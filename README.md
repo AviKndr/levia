@@ -9,12 +9,12 @@ a close-cousin of Linux, but targeted at modern ARMv8.4+ systems, modern power/e
 
 ## Highlights
 
-- **Zero-C AArch64 Kernel (`levia_kernel/`)**: ~340K lines across `258` Rust source files structured into `16` subsystem library crates, a pure-Rust `vdso`, a Verus ghost-erasure proc-macro (`verus/erase`), and the standalone freestanding `image`. Build-graph, link-map, and archive audits enforce **zero C sources or C objects** inside the kernel image (`tools/check-no-c-in-image.py --strict`).
+- **Zero-C AArch64 Kernel (`levia_kernel/`)**: ~339K lines across `256` Rust source files structured into `16` subsystem library crates, a pure-Rust `vdso`, a Verus ghost-erasure proc-macro (`verus/erase`), and the standalone freestanding `image`. Build-graph, link-map, and archive audits enforce **zero C sources or C objects** inside the kernel image (`tools/check-no-c-in-image.py --strict`).
 - **Verus Formal Verification**: All **18 kernel crates** verify with **0 errors**:
-  - `21,765` verified items (`9,529` `exec` functions, `403` `proof` functions, `1,145` `spec` functions, `4,262` constants)
-  - `3,906` `ensures` clauses, `3,036` `requires` clauses, and `71` named security/ABI/correctness/speed contracts
-  - `0` `assume`/`admit`, `0` `exec` functions outside `verus!`, `0` verification debt, and `20/20` explicitly audited TCB `#[verifier::external_body]` primitives
-- **Strict Unsafe Surface**: `37` unsafe blocks, `75` unsafe functions, and `9` unsafe impls across the entire 18-crate kernel (`12` of `18` crates contain zero unsafe code), ratcheted by `tools/check-unsafe-budget.py`.
+  - `21,839` verified items (`9,607` `exec` functions, `398` `proof` functions, `1,131` `spec` functions, `4,247` constants)
+  - `3,882` `ensures` clauses, `3,001` `requires` clauses, and `71` named security/ABI/correctness/speed contracts
+  - `0` `assume`/`admit`, `0` `exec` functions outside `verus!`, `0` verification debt, and `14/14` explicitly audited TCB `#[verifier::external_body]` primitives
+- **Strict Unsafe Surface**: `46` unsafe blocks (`25` in the kernel, `21` scoped inside `vdso`), `24` unsafe functions (`17` in the kernel, `7` in `vdso`), and `9` unsafe impls across the entire 18-crate workspace (`11` of `18` crates contain zero unsafe code), ratcheted by `tools/check-unsafe-budget.py`.
 - **Modern Linux AArch64 ABI & Runtime Parity**:
   - **Core & Arch**: SMP bring-up, 4-level AArch64 MMU/VMA/CoW/mremap/memfd/userfaultfd/hugepages/THP, GICv2/v3/v2m, PL011 UART, PL031 RTC, PSCI, PCIe ECAM + MSI, and VirtIO (`blk`, `net`, `gpu` + virgl, `snd`, `input`, `rng`, `fs`, `console`, `balloon`)
   - **Storage & Integrity**: verified `ext4` + `jbd2` journaling, `overlayfs`, `EROFS` (flat & LZ4), `fs-verity`, `dm-verity`, `composefs`, and `zram`
@@ -65,7 +65,7 @@ All internal dependencies are strictly acyclic and checked against `levia_kernel
 | `crates/uapi` | `#[repr(C)]` Linux/arm64 userspace ABI structs and signal bitmasks | `0 / 0 / 0` |
 | `crates/dt` | Clean-room Flattened Device Tree (FDT) parser | `0 / 0 / 0` |
 | `crates/ext4` | Pure-Rust `ext4` + `jbd2` journal implementation | `1 / 0 / 0` |
-| `crates/mm` | Buddy & slab allocators, page frames, and page-table descriptors | `19 / 37 / 0` |
+| `crates/mm` | Buddy & slab allocators, page frames, and page-table descriptors | `10 / 15 / 0` |
 | `crates/sync` | Spinlocks, mutexes, rwsems, semaphores, lockdep, and RCU | `2 / 0 / 6` |
 | `crates/vfs` | Mount namespaces, `synthfs`, `ramfs`, CPIO/gzip, and `ext4` VFS adapter | `0 / 0 / 0` |
 | `crates/image_arch` | AArch64 sysregs, MMU, GIC, timers, PSCI, EFI, PCIe, and VirtIO base | `5 / 2 / 3` |
@@ -77,8 +77,8 @@ All internal dependencies are strictly acyclic and checked against `levia_kernel
 | `crates/image_proc` | Process/task state, signals, `ptrace`, `nsproxy`, IPC, `mqueue`, `futex` | `0 / 0 / 0` |
 | `crates/image_sec` | DAC/capabilities, `seccomp`, `Landlock`, eBPF security, keyrings | `0 / 0 / 0` |
 | `crates/image_tty` | Device routing, `termios`, and TTY line-discipline cores | `0 / 0 / 0` |
-| `vdso` | Pure-Rust AArch64 userspace `vdso.so` (`LINUX_2.6.39` symbols) | `0 / 20 / 0` |
-| `image` | Standalone freestanding kernel image (`exceptions`, syscalls, VirtIO drivers) | `6 / 16 / 0` |
+| `vdso` | Pure-Rust AArch64 userspace `vdso.so` (`LINUX_2.6.39` symbols, `deny(unsafe_op_in_unsafe_fn)`) | `21 / 7 / 0` |
+| `image` | Standalone freestanding kernel image (`exceptions`, syscalls, VirtIO drivers) | `3 / 0 / 0` |
 
 ---
 

@@ -12,6 +12,7 @@
 //! _text - 4 * PAGE_SIZE`), including timens redirection when
 //! `clock_mode == VDSO_CLOCKMODE_TIMENS`.
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(verus_keep_ghost), deny(unsafe_op_in_unsafe_fn))]
 #![allow(clippy::missing_safety_doc)]
 
 #[cfg(not(verus_keep_ghost))]
@@ -541,41 +542,42 @@ pub const fn vdso_getrandom_check(
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[inline(always)]
-unsafe fn read_u32(ptr: *const u8, off: usize) -> u32 {
-    core::ptr::read_volatile(ptr.add(off) as *const u32)
-}
-
-#[cfg(all(not(test), not(verus_keep_ghost)))]
-#[inline(always)]
-unsafe fn read_i32(ptr: *const u8, off: usize) -> i32 {
-    core::ptr::read_volatile(ptr.add(off) as *const i32)
-}
-
-#[cfg(all(not(test), not(verus_keep_ghost)))]
-#[inline(always)]
-unsafe fn read_u64(ptr: *const u8, off: usize) -> u64 {
-    core::ptr::read_volatile(ptr.add(off) as *const u64)
-}
-
-#[cfg(all(not(test), not(verus_keep_ghost)))]
-#[inline(always)]
-unsafe fn read_i64(ptr: *const u8, off: usize) -> i64 {
-    core::ptr::read_volatile(ptr.add(off) as *const i64)
-}
+#[derive(Clone, Copy)]
+struct Vvar(*const u8);
 
 #[cfg(not(verus_keep_ghost))]
-#[inline(always)]
-unsafe fn seqlock_begin_or_timens(vc: *const u8) -> (bool, u32) {
-    loop {
-        let seq = (*(vc.add(OFF_SEQ) as *const AtomicU32)).load(Ordering::Acquire);
-        if seqlock_is_even(seq) {
-            return (false, seq);
+impl Vvar {
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn add(self, off: usize) -> Self {
+        Self(self.0.wrapping_add(off))
+    }
+
+    #[inline(always)]
+    fn read<T: Copy>(self, off: usize) -> T {
+        // SAFETY: `self.0` points into the kernel-mapped `[vvar]` / timens page and `off`
+        // is a fixed page-bounded ABI offset for `T`.
+        unsafe { core::ptr::read_volatile(self.0.add(off) as *const T) }
+    }
+
+    #[inline(always)]
+    fn seqlock_begin_or_timens(self) -> (bool, u32) {
+        loop {
+            // SAFETY: `OFF_SEQ` in the mapped `[vvar]` page is a 4-byte-aligned `AtomicU32`.
+            let seq = unsafe { (*(self.0.add(OFF_SEQ) as *const AtomicU32)).load(Ordering::Acquire) };
+            if seqlock_is_even(seq) {
+                return (false, seq);
+            }
+            if seqlock_is_timens(self.read::<u32>(OFF_MODE)) {
+                return (true, seq);
+            }
+            spin_loop();
         }
-        if seqlock_is_timens(read_u32(vc, OFF_MODE)) {
-            return (true, seq);
-        }
-        spin_loop();
+    }
+
+    #[cfg(test)]
+    fn from_page(page: &[u8; PAGE_SIZE]) -> Self {
+        Self(page.as_ptr())
     }
 }
 
@@ -613,67 +615,78 @@ mod target {
         "#
     );
 
-    #[inline(always)]
-    unsafe fn vdso_time_data() -> *const u8 {
-        let ptr: *const u8;
-        core::arch::asm!(
-            "adrp {0}, vdso_u_time_data",
-            "add  {0}, {0}, :lo12:vdso_u_time_data",
-            out(reg) ptr,
-            options(pure, nomem, nostack),
-        );
-        ptr
+    impl Vvar {
+        #[inline(always)]
+        fn time_data() -> Self {
+            let ptr: *const u8;
+            // SAFETY: `vdso_u_time_data` is the linker symbol immediately preceding the mapped `[vvar]` pages.
+            unsafe {
+                core::arch::asm!(
+                    "adrp {0}, vdso_u_time_data",
+                    "add  {0}, {0}, :lo12:vdso_u_time_data",
+                    out(reg) ptr,
+                    options(pure, nomem, nostack),
+                );
+            }
+            Self(ptr)
+        }
+
+        #[inline(always)]
+        fn seqlock_retry(self, seq: u32, dep: u64) -> bool {
+            let cur: u32;
+            // SAFETY: `self.0` points to the `[vvar]` sequence word; the false XOR dependency enforces load ordering without `dmb`.
+            unsafe {
+                core::arch::asm!(
+                    "eor {tmp}, {dep}, {dep}",
+                    "ldr {cur:w}, [{vc}, {tmp}]",
+                    vc = in(reg) self.0,
+                    dep = in(reg) dep,
+                    tmp = out(reg) _,
+                    cur = out(reg) cur,
+                    options(nostack, readonly),
+                );
+            }
+            seqlock_needs_retry(cur, seq)
+        }
     }
 
     #[inline(always)]
-    unsafe fn read_cntvct(ecv: bool) -> u64 {
+    fn read_cntvct(ecv: bool) -> u64 {
         let cnt: u64;
-        if ecv {
-            core::arch::asm!(
-                "mrs {0}, s3_3_c14_c0_6",
-                out(reg) cnt,
-                options(nomem, nostack),
-            );
-        } else {
-            core::arch::asm!(
-                "isb",
-                "mrs {0}, cntvct_el0",
-                out(reg) cnt,
-                options(nomem, nostack),
-            );
+        // SAFETY: EL0 read-only counter instructions (`cntvct_el0` / FEAT_ECV `cntvctss_el0`).
+        unsafe {
+            if ecv {
+                core::arch::asm!(
+                    "mrs {0}, s3_3_c14_c0_6",
+                    out(reg) cnt,
+                    options(nomem, nostack),
+                );
+            } else {
+                core::arch::asm!(
+                    "isb",
+                    "mrs {0}, cntvct_el0",
+                    out(reg) cnt,
+                    options(nomem, nostack),
+                );
+            }
         }
         cnt
     }
 
     #[inline(always)]
-    unsafe fn seqlock_retry(vc: *const u8, seq: u32, dep: u64) -> bool {
-        let cur: u32;
-        core::arch::asm!(
-            "eor {tmp}, {dep}, {dep}",
-            "ldr {cur:w}, [{vc}, {tmp}]",
-            vc = in(reg) vc,
-            dep = in(reg) dep,
-            tmp = out(reg) _,
-            cur = out(reg) cur,
-            options(nostack, readonly),
-        );
-        seqlock_needs_retry(cur, seq)
-    }
-
-    #[inline(always)]
-    unsafe fn read_hres_pair(vc: *const u8, bt_off: usize) -> Option<(i64, u64, u64)> {
+    fn read_hres_pair(vc: Vvar, bt_off: usize) -> Option<(i64, u64, u64)> {
         let bt = vc.add(bt_off);
-        let mode = read_u32(vc, OFF_MODE);
+        let mode = vc.read::<u32>(OFF_MODE);
         let cycles = read_cntvct(mode == VDSO_CLOCKMODE_ARCHTIMER_ECV);
         let sample = HresSample {
             mode,
             cycles,
-            cycle_last: read_u64(vc, OFF_CYCLE_LAST),
-            mask: read_u64(vc, OFF_MASK),
-            mult: read_u32(vc, OFF_MULT),
-            shift: read_u32(vc, OFF_SHIFT),
-            base_sec: read_i64(bt, 0),
-            base_nsec: read_u64(bt, 8),
+            cycle_last: vc.read::<u64>(OFF_CYCLE_LAST),
+            mask: vc.read::<u64>(OFF_MASK),
+            mult: vc.read::<u32>(OFF_MULT),
+            shift: vc.read::<u32>(OFF_SHIFT),
+            base_sec: bt.read::<i64>(0),
+            base_nsec: bt.read::<u64>(8),
         };
         let (s, n) = eval_hres_sample(&sample)?;
         // `n` already carries a true data dependency on cycles, cycle_last, mask, mult, shift, base_nsec.
@@ -683,47 +696,39 @@ mod target {
 
     #[cold]
     #[inline(never)]
-    unsafe fn do_hres_timens(vdns: *const u8, vcns: *const u8, clock: i32, ts: *mut Timespec) -> bool {
-        let Some((page_off, vc_off, bt_off)) = vdso_timens_hres_plan(clock) else {
-            return false;
-        };
+    fn do_hres_timens(vdns: Vvar, vcns: Vvar, clock: i32) -> Option<Timespec> {
+        let (page_off, vc_off, bt_off) = vdso_timens_hres_plan(clock)?;
         let vd = vdns.add(page_off);
         let vc = vd.add(vc_off);
         let off_ptr = vcns.add(bt_off);
-        let timens_off = (read_i64(off_ptr, 0), read_i64(off_ptr, 8));
+        let timens_off = (off_ptr.read::<i64>(0), off_ptr.read::<i64>(8));
         let mut sec: i64;
         let mut ns: u64;
         loop {
-            let (_, seq) = seqlock_begin_or_timens(vc);
-            let Some((s, n, dep)) = read_hres_pair(vc, bt_off) else {
-                return false;
-            };
+            let (_, seq) = vc.seqlock_begin_or_timens();
+            let (s, n, dep) = read_hres_pair(vc, bt_off)?;
             sec = s;
             ns = n;
-            if !seqlock_retry(vc, seq, dep) {
+            if !vc.seqlock_retry(seq, dep) {
                 break;
             }
         }
-        let out = finalize_hres(sec, ns, Some(timens_off));
-        core::ptr::write_volatile(&mut (*ts).tv_sec, out.tv_sec);
-        core::ptr::write_volatile(&mut (*ts).tv_nsec, out.tv_nsec);
-        true
+        Some(finalize_hres(sec, ns, Some(timens_off)))
     }
 
     #[inline(always)]
-    unsafe fn do_hres(vd: *const u8, vc: *const u8, clock: i32, bt_off: usize) -> Option<Timespec> {
+    fn do_hres(vd: Vvar, vc: Vvar, clock: i32, bt_off: usize) -> Option<Timespec> {
         let mut sec: i64;
         let mut ns: u64;
         loop {
-            let (is_timens, seq) = seqlock_begin_or_timens(vc);
+            let (is_timens, seq) = vc.seqlock_begin_or_timens();
             if is_timens {
-                let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
-                return if do_hres_timens(vd, vc, clock, &mut ts) { Some(ts) } else { None };
+                return do_hres_timens(vd, vc, clock);
             }
             let (s, n, dep) = read_hres_pair(vc, bt_off)?;
             sec = s;
             ns = n;
-            if !seqlock_retry(vc, seq, dep) {
+            if !vc.seqlock_retry(seq, dep) {
                 break;
             }
         }
@@ -732,159 +737,186 @@ mod target {
 
     #[cold]
     #[inline(never)]
-    unsafe fn do_coarse_timens(vdns: *const u8, vcns: *const u8, clock: i32, ts: *mut Timespec) -> bool {
-        let Some((page_off, vc_off, bt_off)) = vdso_timens_coarse_plan(clock) else {
-            return false;
-        };
+    fn do_coarse_timens(vdns: Vvar, vcns: Vvar, clock: i32) -> Option<Timespec> {
+        let (page_off, vc_off, bt_off) = vdso_timens_coarse_plan(clock)?;
         let vd = vdns.add(page_off);
         let vc = vd.add(vc_off);
         let off_ptr = vcns.add(bt_off);
-        let timens_off = (read_i64(off_ptr, 0), read_i64(off_ptr, 8));
+        let timens_off = (off_ptr.read::<i64>(0), off_ptr.read::<i64>(8));
         let bt = vc.add(bt_off);
         let mut sec: i64;
         let mut ns: i64;
         loop {
-            let (_, seq) = seqlock_begin_or_timens(vc);
-            sec = read_i64(bt, 0);
-            ns = read_i64(bt, 8);
-            if !seqlock_retry(vc, seq, (sec as u64) ^ (ns as u64)) {
+            let (_, seq) = vc.seqlock_begin_or_timens();
+            sec = bt.read::<i64>(0);
+            ns = bt.read::<i64>(8);
+            if !vc.seqlock_retry(seq, (sec as u64) ^ (ns as u64)) {
                 break;
             }
         }
-        let out = finalize_coarse(sec, ns, Some(timens_off));
-        core::ptr::write_volatile(&mut (*ts).tv_sec, out.tv_sec);
-        core::ptr::write_volatile(&mut (*ts).tv_nsec, out.tv_nsec);
-        true
+        Some(finalize_coarse(sec, ns, Some(timens_off)))
     }
 
     #[cold]
     #[inline(never)]
-    unsafe fn do_coarse(vd: *const u8, vc: *const u8, clock: i32, bt_off: usize, ts: *mut Timespec) -> bool {
+    fn do_coarse(vd: Vvar, vc: Vvar, clock: i32, bt_off: usize) -> Option<Timespec> {
         let bt = vc.add(bt_off);
         let mut sec: i64;
         let mut ns: i64;
         loop {
-            let (is_timens, seq) = seqlock_begin_or_timens(vc);
+            let (is_timens, seq) = vc.seqlock_begin_or_timens();
             if is_timens {
-                return do_coarse_timens(vd, vc, clock, ts);
+                return do_coarse_timens(vd, vc, clock);
             }
-            sec = read_i64(bt, 0);
-            ns = read_i64(bt, 8);
-            if !seqlock_retry(vc, seq, (sec as u64) ^ (ns as u64)) {
+            sec = bt.read::<i64>(0);
+            ns = bt.read::<i64>(8);
+            if !vc.seqlock_retry(seq, (sec as u64) ^ (ns as u64)) {
                 break;
             }
         }
-        let out = finalize_coarse(sec, ns, None);
-        core::ptr::write_volatile(&mut (*ts).tv_sec, out.tv_sec);
-        core::ptr::write_volatile(&mut (*ts).tv_nsec, out.tv_nsec);
-        true
+        Some(finalize_coarse(sec, ns, None))
     }
 
     #[cold]
     #[inline(never)]
     unsafe fn clock_gettime_cold(clock: i32, ts: *mut Timespec) -> i32 {
-        let vd = vdso_time_data();
-        let ok = match vdso_clock_dispatch(clock) {
+        let vd = Vvar::time_data();
+        let res = match vdso_clock_dispatch(clock) {
             Some((ClockKind::HresCoarse, vc_off, _))
-            | Some((ClockKind::HresRaw, vc_off, _)) => do_hres_timens(vd, vd.add(vc_off), clock, ts),
-            Some((ClockKind::Coarse, vc_off, bt_off)) => do_coarse(vd, vd.add(vc_off), clock, bt_off, ts),
-            Some((ClockKind::Unsupported, _, _)) | None => false,
+            | Some((ClockKind::HresRaw, vc_off, _)) => do_hres_timens(vd, vd.add(vc_off), clock),
+            Some((ClockKind::Coarse, vc_off, bt_off)) => do_coarse(vd, vd.add(vc_off), clock, bt_off),
+            Some((ClockKind::Unsupported, _, _)) | None => None,
         };
-        if ok { 0 } else { syscall2(113, clock as i64 as u64, ts as u64) as i32 }
+        if let Some(out) = res {
+            // SAFETY: caller ABI guarantees `ts` is a valid writable user `Timespec`.
+            unsafe {
+                core::ptr::write_volatile(&mut (*ts).tv_sec, out.tv_sec);
+                core::ptr::write_volatile(&mut (*ts).tv_nsec, out.tv_nsec);
+            }
+            0
+        } else {
+            // SAFETY: falls back to `SYS_clock_gettime` (113) with caller's `clock` and `ts`.
+            unsafe { syscall2(113, clock as i64 as u64, ts as u64) as i32 }
+        }
     }
 
     #[inline(always)]
     unsafe fn syscall2(nr: u64, a0: u64, a1: u64) -> i64 {
         let ret: i64;
-        core::arch::asm!(
-            "svc #0",
-            in("x8") nr,
-            inout("x0") a0 => ret,
-            in("x1") a1,
-            options(nostack),
-        );
+        // SAFETY: caller selects a valid Linux arm64 syscall number and arguments.
+        unsafe {
+            core::arch::asm!(
+                "svc #0",
+                in("x8") nr,
+                inout("x0") a0 => ret,
+                in("x1") a1,
+                options(nostack),
+            );
+        }
         ret
     }
 
     #[inline(always)]
     unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
         let ret: isize;
-        core::arch::asm!(
-            "svc #0",
-            in("x8") nr,
-            inout("x0") a0 => ret,
-            in("x1") a1,
-            in("x2") a2,
-            options(nostack),
-        );
+        // SAFETY: caller selects a valid Linux arm64 syscall number and arguments.
+        unsafe {
+            core::arch::asm!(
+                "svc #0",
+                in("x8") nr,
+                inout("x0") a0 => ret,
+                in("x1") a1,
+                in("x2") a2,
+                options(nostack),
+            );
+        }
         ret
     }
 
     #[no_mangle]
     pub unsafe extern "C" fn __kernel_clock_gettime(clock: i32, ts: *mut Timespec) -> i32 {
-        let vd = vdso_time_data();
+        let vd = Vvar::time_data();
         let Some((kind, vc_off, bt_off)) = vdso_clock_dispatch(clock) else {
-            return clock_gettime_cold(clock, ts);
+            // SAFETY: caller passed `ts`; cold path checks/falls back to syscall.
+            return unsafe { clock_gettime_cold(clock, ts) };
         };
         if matches!(kind, ClockKind::Coarse | ClockKind::Unsupported) {
-            return clock_gettime_cold(clock, ts);
+            // SAFETY: caller passed `ts`; cold path handles coarse clocks or syscall fallback.
+            return unsafe { clock_gettime_cold(clock, ts) };
         }
         let vc = vd.add(vc_off);
         let mut sec: i64;
         let mut ns: u64;
         loop {
-            let (is_timens, seq) = seqlock_begin_or_timens(vc);
+            let (is_timens, seq) = vc.seqlock_begin_or_timens();
             if is_timens {
-                return clock_gettime_cold(clock, ts);
+                // SAFETY: caller passed `ts`; cold path handles timens namespace clocks.
+                return unsafe { clock_gettime_cold(clock, ts) };
             }
             let Some((s, n, dep)) = read_hres_pair(vc, bt_off) else {
-                return clock_gettime_cold(clock, ts);
+                // SAFETY: caller passed `ts`; cold path falls back to syscall.
+                return unsafe { clock_gettime_cold(clock, ts) };
             };
             sec = s;
             ns = n;
-            if !seqlock_retry(vc, seq, dep) {
+            if !vc.seqlock_retry(seq, dep) {
                 break;
             }
         }
         let out = finalize_hres(sec, ns, None);
-        core::ptr::write_volatile(&mut (*ts).tv_sec, out.tv_sec);
-        core::ptr::write_volatile(&mut (*ts).tv_nsec, out.tv_nsec);
+        // SAFETY: Linux vDSO ABI requires `ts` to point to writable `Timespec`.
+        unsafe {
+            core::ptr::write_volatile(&mut (*ts).tv_sec, out.tv_sec);
+            core::ptr::write_volatile(&mut (*ts).tv_nsec, out.tv_nsec);
+        }
         0
     }
 
     #[no_mangle]
     pub unsafe extern "C" fn __kernel_gettimeofday(tv: *mut Timeval, tz: *mut Timezone) -> i32 {
-        let mut vd = vdso_time_data();
+        let mut vd = Vvar::time_data();
         let Some((_, vc_off, bt_off)) = vdso_clock_dispatch(CLOCK_REALTIME) else {
-            return syscall2(169, tv as u64, tz as u64) as i32;
+            // SAFETY: fallback to `SYS_gettimeofday` (169).
+            return unsafe { syscall2(169, tv as u64, tz as u64) as i32 };
         };
         let vc = vd.add(vc_off);
         if !tv.is_null() {
             let Some(ts) = do_hres(vd, vc, CLOCK_REALTIME, bt_off) else {
-                return syscall2(169, tv as u64, tz as u64) as i32;
+                // SAFETY: fallback to `SYS_gettimeofday` (169).
+                return unsafe { syscall2(169, tv as u64, tz as u64) as i32 };
             };
             let tv_val = vdso_gettimeofday_tv(Timespec { tv_sec: ts.tv_sec, tv_nsec: ts.tv_nsec.clamp(0, (NSEC_PER_SEC - 1) as i64) });
-            core::ptr::write_volatile(&mut (*tv).tv_sec, tv_val.tv_sec);
-            core::ptr::write_volatile(&mut (*tv).tv_usec, tv_val.tv_usec);
+            // SAFETY: checked non-null `tv` per Linux vDSO ABI.
+            unsafe {
+                core::ptr::write_volatile(&mut (*tv).tv_sec, tv_val.tv_sec);
+                core::ptr::write_volatile(&mut (*tv).tv_usec, tv_val.tv_usec);
+            }
         }
         if !tz.is_null() {
-            vd = vd.add(timens_page_off(seqlock_is_timens(read_u32(vc, OFF_MODE))));
-            core::ptr::write_volatile(&mut (*tz).tz_minuteswest, read_i32(vd, OFF_TZ));
-            core::ptr::write_volatile(&mut (*tz).tz_dsttime, read_i32(vd, OFF_TZ + 4));
+            vd = vd.add(timens_page_off(seqlock_is_timens(vc.read::<u32>(OFF_MODE))));
+            // SAFETY: checked non-null `tz` per Linux vDSO ABI.
+            unsafe {
+                core::ptr::write_volatile(&mut (*tz).tz_minuteswest, vd.read::<i32>(OFF_TZ));
+                core::ptr::write_volatile(&mut (*tz).tz_dsttime, vd.read::<i32>(OFF_TZ + 4));
+            }
         }
         0
     }
 
     #[no_mangle]
     pub unsafe extern "C" fn __kernel_clock_getres(clock: i32, res: *mut Timespec) -> i32 {
-        let mut vd = vdso_time_data();
-        vd = vd.add(timens_page_off(seqlock_is_timens(read_u32(vd, OFF_MODE))));
-        let Some(ts) = vdso_getres_timespec(clock, read_u32(vd, OFF_HRTIMER_RES)) else {
-            return syscall2(114, clock as i64 as u64, res as u64) as i32;
+        let mut vd = Vvar::time_data();
+        vd = vd.add(timens_page_off(seqlock_is_timens(vd.read::<u32>(OFF_MODE))));
+        let Some(ts) = vdso_getres_timespec(clock, vd.read::<u32>(OFF_HRTIMER_RES)) else {
+            // SAFETY: fallback to `SYS_clock_getres` (114).
+            return unsafe { syscall2(114, clock as i64 as u64, res as u64) as i32 };
         };
         if !res.is_null() {
-            core::ptr::write_volatile(&mut (*res).tv_sec, ts.tv_sec);
-            core::ptr::write_volatile(&mut (*res).tv_nsec, ts.tv_nsec);
+            // SAFETY: checked non-null `res` per Linux vDSO ABI.
+            unsafe {
+                core::ptr::write_volatile(&mut (*res).tv_sec, ts.tv_sec);
+                core::ptr::write_volatile(&mut (*res).tv_nsec, ts.tv_nsec);
+            }
         }
         0
     }
@@ -900,7 +932,8 @@ mod target {
         if let Some(rc) = vdso_getrandom_check(buf.is_null(), len, flags, opaque_len) {
             return rc;
         }
-        syscall3(278, buf as u64, len as u64, flags as u64)
+        // SAFETY: delegates to `SYS_getrandom` (278) with caller arguments.
+        unsafe { syscall3(278, buf as u64, len as u64, flags as u64) }
     }
 }
 

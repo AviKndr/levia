@@ -30,11 +30,11 @@ fn seqlock_timens_redirect() {
     unsafe {
         (page.as_mut_ptr().add(OFF_SEQ) as *mut u32).write_volatile(1);
         (page.as_mut_ptr().add(OFF_MODE) as *mut u32).write_volatile(VDSO_CLOCKMODE_TIMENS);
-        assert_eq!(seqlock_begin_or_timens(page.as_ptr()), (true, 1));
+        assert_eq!(Vvar::from_page(&page).seqlock_begin_or_timens(), (true, 1));
 
         (page.as_mut_ptr().add(OFF_MODE) as *mut u32).write_volatile(VDSO_CLOCKMODE_ARCHTIMER);
         (page.as_mut_ptr().add(OFF_SEQ) as *mut u32).write_volatile(42);
-        assert_eq!(seqlock_begin_or_timens(page.as_ptr()), (false, 42));
+        assert_eq!(Vvar::from_page(&page).seqlock_begin_or_timens(), (false, 42));
     }
 }
 

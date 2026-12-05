@@ -33,6 +33,48 @@ struct RtcWkalrm {
     time: [i32; 9],
 }
 
+impl crate::uaccess::UserBytes for RtcWkalrm {
+    fn read_from_user(addr: u64) -> (res: core::result::Result<Self, ()>) {
+        let mut b = [0u8; 40];
+        crate::uaccess::copy_from_user(&mut b, addr)?;
+        let mut time = [0i32; 9];
+        let mut i: usize = 0;
+        while i < 9
+            invariant
+                0 <= i <= 9usize,
+                b@.len() == 40,
+            decreases 9usize - i,
+        {
+            time[i] = crate::uaccess::ub_get_i32(&b, 4 + i * 4);
+            i += 1;
+        }
+        Ok(RtcWkalrm {
+            enabled: b[0],
+            pending: b[1],
+            pad: [b[2], b[3]],
+            time,
+        })
+    }
+    fn write_to_user(&self, addr: u64) -> (res: core::result::Result<(), ()>) {
+        let mut b = [0u8; 40];
+        b[0] = self.enabled;
+        b[1] = self.pending;
+        b[2] = self.pad[0];
+        b[3] = self.pad[1];
+        let mut i: usize = 0;
+        while i < 9
+            invariant
+                0 <= i <= 9usize,
+                b@.len() == 40,
+            decreases 9usize - i,
+        {
+            crate::uaccess::ub_put_i32(&mut b, 4 + i * 4, self.time[i]);
+            i += 1;
+        }
+        crate::uaccess::copy_to_user(addr, &b)
+    }
+}
+
 fn usize_min(a: usize, b: usize) -> (r: usize)
     ensures
         r <= a && r <= b,
@@ -40,14 +82,14 @@ fn usize_min(a: usize, b: usize) -> (r: usize)
     if a < b { a } else { b }
 }
 
-fn write_val_zero<T: Copy>(arg: u64, val: &T) -> vfs::Result<i64> {
+fn write_val_zero<T: crate::uaccess::UserBytes>(arg: u64, val: &T) -> vfs::Result<i64> {
     match crate::uaccess::write_val(arg, val) {
         Ok(()) => Ok(0),
         Err(_) => Err(EFAULT),
     }
 }
 
-fn read_val_efault<T: Copy>(arg: u64) -> vfs::Result<T> {
+fn read_val_efault<T: crate::uaccess::UserBytes>(arg: u64) -> vfs::Result<T> {
     match crate::uaccess::read_val(arg) {
         Ok(v) => Ok(v),
         Err(_) => Err(EFAULT),
@@ -1740,3 +1782,6 @@ pub fn populate(fs: &vfs::FsHandle) {
 }
 
 } // verus!
+
+#[cfg(not(verus_keep_ghost))]
+const _: () = assert!(core::mem::size_of::<RtcWkalrm>() == 40);

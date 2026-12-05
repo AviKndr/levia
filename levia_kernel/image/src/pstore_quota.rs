@@ -566,6 +566,39 @@ pub struct IfDqblk {
     pub dqb_id: u32,
 }
 
+impl crate::uaccess::UserBytes for IfDqblk {
+    fn read_from_user(addr: u64) -> (res: core::result::Result<Self, ()>) {
+        let mut b = [0u8; 72];
+        crate::uaccess::copy_from_user(&mut b, addr)?;
+        Ok(IfDqblk {
+            dqb_bhardlimit: crate::uaccess::ub_get_u64(&b, 0),
+            dqb_bsoftlimit: crate::uaccess::ub_get_u64(&b, 8),
+            dqb_curspace: crate::uaccess::ub_get_u64(&b, 16),
+            dqb_ihardlimit: crate::uaccess::ub_get_u64(&b, 24),
+            dqb_isoftlimit: crate::uaccess::ub_get_u64(&b, 32),
+            dqb_curinodes: crate::uaccess::ub_get_u64(&b, 40),
+            dqb_btime: crate::uaccess::ub_get_u64(&b, 48),
+            dqb_itime: crate::uaccess::ub_get_u64(&b, 56),
+            dqb_valid: crate::uaccess::ub_get_u32(&b, 64),
+            dqb_id: crate::uaccess::ub_get_u32(&b, 68),
+        })
+    }
+    fn write_to_user(&self, addr: u64) -> (res: core::result::Result<(), ()>) {
+        let mut b = [0u8; 72];
+        crate::uaccess::ub_put_u64(&mut b, 0, self.dqb_bhardlimit);
+        crate::uaccess::ub_put_u64(&mut b, 8, self.dqb_bsoftlimit);
+        crate::uaccess::ub_put_u64(&mut b, 16, self.dqb_curspace);
+        crate::uaccess::ub_put_u64(&mut b, 24, self.dqb_ihardlimit);
+        crate::uaccess::ub_put_u64(&mut b, 32, self.dqb_isoftlimit);
+        crate::uaccess::ub_put_u64(&mut b, 40, self.dqb_curinodes);
+        crate::uaccess::ub_put_u64(&mut b, 48, self.dqb_btime);
+        crate::uaccess::ub_put_u64(&mut b, 56, self.dqb_itime);
+        crate::uaccess::ub_put_u32(&mut b, 64, self.dqb_valid);
+        crate::uaccess::ub_put_u32(&mut b, 68, self.dqb_id);
+        crate::uaccess::copy_to_user(addr, &b)
+    }
+}
+
 impl IfDqblk {
     pub const fn zero(id: u32) -> Self {
         IfDqblk {
@@ -590,6 +623,27 @@ pub struct IfDqinfo {
     pub dqi_igrace: u64,
     pub dqi_flags: u32,
     pub dqi_valid: u32,
+}
+
+impl crate::uaccess::UserBytes for IfDqinfo {
+    fn read_from_user(addr: u64) -> (res: core::result::Result<Self, ()>) {
+        let mut b = [0u8; 24];
+        crate::uaccess::copy_from_user(&mut b, addr)?;
+        Ok(IfDqinfo {
+            dqi_bgrace: crate::uaccess::ub_get_u64(&b, 0),
+            dqi_igrace: crate::uaccess::ub_get_u64(&b, 8),
+            dqi_flags: crate::uaccess::ub_get_u32(&b, 16),
+            dqi_valid: crate::uaccess::ub_get_u32(&b, 20),
+        })
+    }
+    fn write_to_user(&self, addr: u64) -> (res: core::result::Result<(), ()>) {
+        let mut b = [0u8; 24];
+        crate::uaccess::ub_put_u64(&mut b, 0, self.dqi_bgrace);
+        crate::uaccess::ub_put_u64(&mut b, 8, self.dqi_igrace);
+        crate::uaccess::ub_put_u32(&mut b, 16, self.dqi_flags);
+        crate::uaccess::ub_put_u32(&mut b, 20, self.dqi_valid);
+        crate::uaccess::copy_to_user(addr, &b)
+    }
 }
 
 impl IfDqinfo {
@@ -1311,3 +1365,10 @@ pub fn kunit_run_fs_net_tail() -> (u32, u32) {
 }
 
 } // verus!
+
+#[cfg(not(verus_keep_ghost))]
+const _: () = {
+    use core::mem::size_of;
+    assert!(size_of::<IfDqblk>() == 72);
+    assert!(size_of::<IfDqinfo>() == 24);
+};

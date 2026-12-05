@@ -4,15 +4,10 @@
 # - `tcb`: permanent TCB boundary (inline/sysreg asm, MMIO, exception-table uaccess, cache/TLB barriers).
 # - `debt`: non-TCB verification debt retired across VR1a-VR4 until only `tcb` remains.
 
-# crates/mm (8 permanent RAM/atomic primitives TCB)
+# crates/mm (3 permanent RAM/phys primitives TCB)
 crates/mm raw_mem.rs fn addr_to_ptr tcb
-crates/mm raw_mem.rs fn cas_weak tcb
-crates/mm raw_mem.rs fn load tcb
-crates/mm raw_mem.rs fn new tcb
 crates/mm raw_mem.rs fn phys_read tcb
 crates/mm raw_mem.rs fn phys_write tcb
-crates/mm raw_mem.rs fn swap tcb
-crates/mm raw_mem.rs struct PhysAtomic tcb
 
 # crates/image_arch (4 items: 4 permanent hardware/asm/MMIO/barrier/EFI TCB, 0 debt)
 crates/image_arch efi.rs fn efi_fw_op tcb
@@ -26,8 +21,7 @@ crates/image_mm_sched usermm.rs fn raw_copy_to_frame tcb
 crates/image_mm_sched usermm.rs fn raw_load_u32_acquire tcb
 crates/image_mm_sched usermm.rs fn raw_store_u32_release tcb
 
-# image (4 items: 2 uaccess + 1 arch_exec_op + 1 arch_sched_op permanent TCB, 0 debt)
+# image (3 items: 1 uaccess + 1 arch_exec_op + 1 arch_sched_op permanent TCB, 0 debt)
 image src/module.rs fn arch_exec_op tcb
 image src/sched.rs fn arch_sched_op tcb
 image src/uaccess.rs fn uaccess_op tcb
-image src/uaccess.rs fn raw_val_op tcb

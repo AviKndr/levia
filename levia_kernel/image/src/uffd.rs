@@ -64,7 +64,7 @@ fn read_u64_off(base: u64, off: u64) -> Result<u64, i32> {
     crate::uaccess::read_val(addr).map_err(|_| EFAULT)
 }
 
-fn write_off<T: Copy>(base: u64, off: u64, val: &T) -> Result<(), i32> {
+fn write_off<T: crate::uaccess::UserBytes>(base: u64, off: u64, val: &T) -> Result<(), i32> {
     let addr = base.checked_add(off).ok_or(EFAULT)?;
     write_val(addr, val).map_err(|_| EFAULT)
 }

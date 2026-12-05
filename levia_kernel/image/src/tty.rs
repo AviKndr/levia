@@ -31,6 +31,25 @@ struct KbEntry {
     value: u16,
 }
 
+impl crate::uaccess::UserBytes for KbEntry {
+    fn read_from_user(addr: u64) -> (res: core::result::Result<Self, ()>) {
+        let mut b = [0u8; 4];
+        crate::uaccess::copy_from_user(&mut b, addr)?;
+        Ok(KbEntry {
+            table: b[0],
+            index: b[1],
+            value: crate::uaccess::ub_get_u16(&b, 2),
+        })
+    }
+    fn write_to_user(&self, addr: u64) -> (res: core::result::Result<(), ()>) {
+        let mut b = [0u8; 4];
+        b[0] = self.table;
+        b[1] = self.index;
+        crate::uaccess::ub_put_u16(&mut b, 2, self.value);
+        crate::uaccess::copy_to_user(addr, &b)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ConsoleFontDesc {
@@ -38,6 +57,27 @@ struct ConsoleFontDesc {
     charheight: u16,
     _pad: u32,
     chardata: u64,
+}
+
+impl crate::uaccess::UserBytes for ConsoleFontDesc {
+    fn read_from_user(addr: u64) -> (res: core::result::Result<Self, ()>) {
+        let mut b = [0u8; 16];
+        crate::uaccess::copy_from_user(&mut b, addr)?;
+        Ok(ConsoleFontDesc {
+            charcount: crate::uaccess::ub_get_u16(&b, 0),
+            charheight: crate::uaccess::ub_get_u16(&b, 2),
+            _pad: crate::uaccess::ub_get_u32(&b, 4),
+            chardata: crate::uaccess::ub_get_u64(&b, 8),
+        })
+    }
+    fn write_to_user(&self, addr: u64) -> (res: core::result::Result<(), ()>) {
+        let mut b = [0u8; 16];
+        crate::uaccess::ub_put_u16(&mut b, 0, self.charcount);
+        crate::uaccess::ub_put_u16(&mut b, 2, self.charheight);
+        crate::uaccess::ub_put_u32(&mut b, 4, self._pad);
+        crate::uaccess::ub_put_u64(&mut b, 8, self.chardata);
+        crate::uaccess::copy_to_user(addr, &b)
+    }
 }
 
 fn tty_usize_min(a: usize, b: usize) -> (r: usize)
@@ -51,14 +91,14 @@ fn tty_u16_min(a: u16, b: u16) -> u16 {
     if a < b { a } else { b }
 }
 
-fn tty_write_val_zero<T: Copy>(arg: u64, val: &T) -> Result<i64> {
+fn tty_write_val_zero<T: crate::uaccess::UserBytes>(arg: u64, val: &T) -> Result<i64> {
     match crate::uaccess::write_val(arg, val) {
         Ok(()) => Ok(0),
         Err(_) => Err(EFAULT),
     }
 }
 
-fn tty_read_val_efault<T: Copy>(arg: u64) -> Result<T> {
+fn tty_read_val_efault<T: crate::uaccess::UserBytes>(arg: u64) -> Result<T> {
     match crate::uaccess::read_val(arg) {
         Ok(v) => Ok(v),
         Err(_) => Err(EFAULT),
@@ -1704,3 +1744,9 @@ impl FileSystem for DevPtsFs {
 }
 
 } // verus!
+
+#[cfg(not(verus_keep_ghost))]
+const _: () = {
+    assert!(core::mem::size_of::<KbEntry>() == 4);
+    assert!(core::mem::size_of::<ConsoleFontDesc>() == 16);
+};

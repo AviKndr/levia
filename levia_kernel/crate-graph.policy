@@ -4,7 +4,7 @@
 crates/vfs -> crates/ext4             ext4fs VFS adapter wraps the pure-Rust ext4 crate
 crates/vfs -> crates/sync             VFS mount table and superblocks use sync::spin::SpinLock
 crates/image_arch -> crates/dt         boot device-tree parser
-crates/image_arch -> crates/mm         page allocator, slab/kmem_cache, and page tables
+crates/image_arch -> crates/mm         page allocator, slab, and page tables
 crates/image_arch -> crates/sync       spinlocks, mutex, lockdep
 crates/image_arch -> crates/uapi       ABI-checked userspace structs
 crates/image_arch -> crates/vfs        sysfs synthfs population (fw_cfg, acpi, efi)
@@ -33,7 +33,7 @@ image -> crates/image_net             verified Sans-IO network protocol stack co
 image -> crates/image_proc            verified process, signal, ptrace, nsproxy, IPC, mqueue, and futex cores
 image -> crates/image_sec             verified DAC/cap, seccomp, Landlock, eBPF, and keyring cores
 image -> crates/image_tty             verified device routing, Termios, and TTY line discipline cores
-image -> crates/mm                    page allocator, slab/kmem_cache, and page tables
+image -> crates/mm                    page allocator, slab, and page tables
 image -> crates/sync                  spinlocks, mutex, rwsem, semaphore, scoped lockdep, and RCU
 image -> crates/uapi                  ABI-checked userspace structs and syscall layouts
 image -> crates/vfs                   mount namespaces, synthfs, ramfs, and ext4fs adapter

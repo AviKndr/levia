@@ -8,9 +8,9 @@
 crates/collections lib.rs 40 --max-eb=0 --max-outside=0 --no-cheating --crate-type=lib --edition=2021
 crates/uapi lib.rs 17 --max-eb=0 --max-outside=0 --crate-type=lib --edition=2021
 crates/dt   lib.rs 61 --max-eb=0 --max-outside=0 --crate-type=lib --edition=2021
-vdso        src/lib.rs 52 --max-eb=0 --max-outside=0 --no-cheating --crate-type=lib --edition=2021
+vdso        src/lib.rs 58 --max-eb=0 --max-outside=0 --no-cheating --crate-type=lib --edition=2021
 crates/ext4 lib.rs 1062 --max-eb=0 --max-outside=0 --crate-type=lib --edition=2021
-crates/mm   lib.rs 521 --max-eb=8 --max-outside=0 --crate-type=lib --edition=2021
+crates/mm   lib.rs 438 --max-eb=3 --max-outside=0 --crate-type=lib --edition=2021
 crates/sync lib.rs 468 --max-eb=0 --max-outside=0 --crate-type=lib --edition=2021
 crates/vfs        lib.rs 1161 --max-eb=0 --max-outside=0   --crate-type=lib --edition=2021 --deps=ext4,sync
 crates/image_arch lib.rs 1227 --max-eb=4 --max-outside=0   --crate-type=lib --edition=2021 --deps=uapi,dt,mm,sync,vfs
@@ -22,4 +22,4 @@ crates/image_net  lib.rs  1051 --max-eb=0 --max-outside=0 --no-cheating --crate-
 crates/image_proc lib.rs   668 --max-eb=0 --max-outside=0 --crate-type=lib --edition=2021 --deps=image_mm_sched,image_sec,uapi,vfs
 crates/image_sec  lib.rs  1173 --max-eb=0 --max-outside=0 --crate-type=lib --edition=2021 --deps=vfs
 crates/image_tty  lib.rs  344 --max-eb=0 --max-outside=0 --no-cheating --crate-type=lib --edition=2021 --deps=vfs
-image             src/main.rs 9151 --max-eb=4 --max-outside=0 --crate-type=lib --edition=2021 --deps=uapi,dt,ext4,image_arch,image_bpf,image_fs,image_io,image_mm_sched,image_net,image_proc,image_sec,image_tty,mm,sync,vfs --no-export
+image             src/main.rs 10166 --max-eb=3 --max-outside=0 --crate-type=lib --edition=2021 --deps=uapi,dt,ext4,image_arch,image_bpf,image_fs,image_io,image_mm_sched,image_net,image_proc,image_sec,image_tty,mm,sync,vfs --no-export

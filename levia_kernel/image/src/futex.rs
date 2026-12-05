@@ -906,6 +906,27 @@ struct FutexWaitv {
     reserved: u32,
 }
 
+impl crate::uaccess::UserBytes for FutexWaitv {
+    fn read_from_user(addr: u64) -> (res: core::result::Result<Self, ()>) {
+        let mut b = [0u8; 24];
+        crate::uaccess::copy_from_user(&mut b, addr)?;
+        Ok(FutexWaitv {
+            val: crate::uaccess::ub_get_u64(&b, 0),
+            uaddr: crate::uaccess::ub_get_u64(&b, 8),
+            flags: crate::uaccess::ub_get_u32(&b, 16),
+            reserved: crate::uaccess::ub_get_u32(&b, 20),
+        })
+    }
+    fn write_to_user(&self, addr: u64) -> (res: core::result::Result<(), ()>) {
+        let mut b = [0u8; 24];
+        crate::uaccess::ub_put_u64(&mut b, 0, self.val);
+        crate::uaccess::ub_put_u64(&mut b, 8, self.uaddr);
+        crate::uaccess::ub_put_u32(&mut b, 16, self.flags);
+        crate::uaccess::ub_put_u32(&mut b, 20, self.reserved);
+        crate::uaccess::copy_to_user(addr, &b)
+    }
+}
+
 /// futex_waitv(2): wait on an array of futexes, returning the index woken.
 #[verifier::exec_allows_no_decreases_clause]
 pub fn waitv(waiters_ptr: u64, nr_futexes: u32, flags: u32, timeout_ptr: u64, clockid: u32) -> Result<i64, i32> {
@@ -1851,3 +1872,6 @@ pub fn exit_robust_list(tid: u32, head_addr: u64, head_len: u64) {
 }
 
 } // verus!
+
+#[cfg(not(verus_keep_ghost))]
+const _: () = assert!(core::mem::size_of::<FutexWaitv>() == 24);

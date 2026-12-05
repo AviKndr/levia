@@ -3200,6 +3200,49 @@ struct ProcmapQuery {
     build_id_addr: u64,
 }
 
+impl crate::uaccess::UserBytes for ProcmapQuery {
+    fn read_from_user(addr: u64) -> (res: core::result::Result<Self, ()>) {
+        let mut b = [0u8; 104];
+        crate::uaccess::copy_from_user(&mut b, addr)?;
+        Ok(ProcmapQuery {
+            size: crate::uaccess::ub_get_u64(&b, 0),
+            query_flags: crate::uaccess::ub_get_u64(&b, 8),
+            query_addr: crate::uaccess::ub_get_u64(&b, 16),
+            vma_start: crate::uaccess::ub_get_u64(&b, 24),
+            vma_end: crate::uaccess::ub_get_u64(&b, 32),
+            vma_flags: crate::uaccess::ub_get_u64(&b, 40),
+            vma_page_size: crate::uaccess::ub_get_u64(&b, 48),
+            vma_offset: crate::uaccess::ub_get_u64(&b, 56),
+            inode: crate::uaccess::ub_get_u64(&b, 64),
+            dev_major: crate::uaccess::ub_get_u32(&b, 72),
+            dev_minor: crate::uaccess::ub_get_u32(&b, 76),
+            vma_name_size: crate::uaccess::ub_get_u32(&b, 80),
+            build_id_size: crate::uaccess::ub_get_u32(&b, 84),
+            vma_name_addr: crate::uaccess::ub_get_u64(&b, 88),
+            build_id_addr: crate::uaccess::ub_get_u64(&b, 96),
+        })
+    }
+    fn write_to_user(&self, addr: u64) -> (res: core::result::Result<(), ()>) {
+        let mut b = [0u8; 104];
+        crate::uaccess::ub_put_u64(&mut b, 0, self.size);
+        crate::uaccess::ub_put_u64(&mut b, 8, self.query_flags);
+        crate::uaccess::ub_put_u64(&mut b, 16, self.query_addr);
+        crate::uaccess::ub_put_u64(&mut b, 24, self.vma_start);
+        crate::uaccess::ub_put_u64(&mut b, 32, self.vma_end);
+        crate::uaccess::ub_put_u64(&mut b, 40, self.vma_flags);
+        crate::uaccess::ub_put_u64(&mut b, 48, self.vma_page_size);
+        crate::uaccess::ub_put_u64(&mut b, 56, self.vma_offset);
+        crate::uaccess::ub_put_u64(&mut b, 64, self.inode);
+        crate::uaccess::ub_put_u32(&mut b, 72, self.dev_major);
+        crate::uaccess::ub_put_u32(&mut b, 76, self.dev_minor);
+        crate::uaccess::ub_put_u32(&mut b, 80, self.vma_name_size);
+        crate::uaccess::ub_put_u32(&mut b, 84, self.build_id_size);
+        crate::uaccess::ub_put_u64(&mut b, 88, self.vma_name_addr);
+        crate::uaccess::ub_put_u64(&mut b, 96, self.build_id_addr);
+        crate::uaccess::copy_to_user(addr, &b)
+    }
+}
+
 fn ioctl_ficlone_check_file(kf: &File) -> Result<(), i32> {
     match &kf.kind {
         Kind::Inode { ns, loc, .. } => {
@@ -7454,4 +7497,7 @@ pub(crate) fn read_file_all(fd: i32, max_bytes: usize) -> Result<Vec<u8>, i32> {
 }
 
 } // verus!
+
+#[cfg(not(verus_keep_ghost))]
+const _: () = assert!(core::mem::size_of::<ProcmapQuery>() == 104);
 

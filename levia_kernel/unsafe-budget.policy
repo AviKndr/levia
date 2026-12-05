@@ -14,9 +14,9 @@ crates/image_net      0 0 0      # safe Rust Sans-IO networking protocol cores (
 crates/image_proc     0 0 0      # safe Rust process, signal, ptrace, nsproxy, SysV IPC, mqueue, and futex cores
 crates/image_sec      0 0 0      # safe Rust DAC/caps, seccomp, Landlock, eBPF verifier/encoder, and keyring cores
 crates/image_tty      0 0 0      # safe Rust device routing, Termios, and TTY line-discipline cores
-crates/mm             19 37 0    # buddy/slab raw page frame & page-table descriptor writes
+crates/mm             10 15 0    # buddy/slab/memblock raw page frame & page-table descriptor writes (kmem_cache/nolock removed)
 crates/sync           2 0 6      # PCell shim borrow/borrow_mut + Sync/Send impls for SpinLock/Mutex/RwSem/PCell
 crates/uapi           0 0 0      # pure #[repr(C)] definitions & constants
 crates/vfs            0 0 0      # zero unsafe in non-test crates/vfs sources
-vdso                  0 20 0     # #[no_std] userspace vDSO (unsafe fns contain only bounded ptr/asm helpers)
-image                 6 16 0    # boot/exceptions/uaccess/scheduler/PCI-drivers/KUnit fault probe
+vdso                  21 7 0     # #[no_std] userspace vDSO (deny(unsafe_op_in_unsafe_fn) enabled; unsafe fns 20->7)
+image                 3 0 0      # uaccess/sched/module/PCI-drivers/KUnit fault probe (16 module shims & raw_val_op removed)

@@ -29,9 +29,7 @@ use verus_erase::verus;
 
 pub mod buddy;
 pub mod kfree_rcu;
-pub mod kmem_cache;
 pub mod memblock;
-pub mod nolock;
 pub mod pgtable;
 pub(crate) mod raw_mem;
 pub mod slab;

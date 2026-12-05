@@ -7,10 +7,8 @@ package(default_visibility = ["//levia_kernel:__subpackages__"])
 SRCS = [
     "buddy.rs",
     "kfree_rcu.rs",
-    "kmem_cache.rs",
     "lib.rs",
     "memblock.rs",
-    "nolock.rs",
     "pgtable.rs",
     "raw_mem.rs",
     "slab.rs",

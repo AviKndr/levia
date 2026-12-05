@@ -100,6 +100,159 @@ pub open spec fn spec_valid_block_size(bs: u32) -> bool {
     bs == 512u32 || bs == 1024u32 || bs == 2048u32 || bs == 4096u32
 }
 
+fn loop_info64_from_bytes(b: &[u8], off: usize) -> (info: LoopInfo64)
+    requires
+        off + 232usize <= b@.len(),
+{
+    let _ = b.len();
+    let mut lo_file_name = [0u8; 64];
+    let mut lo_crypt_name = [0u8; 64];
+    let mut lo_encrypt_key = [0u8; 32];
+    crate::uaccess::ub_get_bytes(b, off + 56, &mut lo_file_name);
+    crate::uaccess::ub_get_bytes(b, off + 120, &mut lo_crypt_name);
+    crate::uaccess::ub_get_bytes(b, off + 184, &mut lo_encrypt_key);
+    LoopInfo64 {
+        lo_device: crate::uaccess::ub_get_u64(b, off),
+        lo_inode: crate::uaccess::ub_get_u64(b, off + 8),
+        lo_rdevice: crate::uaccess::ub_get_u64(b, off + 16),
+        lo_offset: crate::uaccess::ub_get_u64(b, off + 24),
+        lo_sizelimit: crate::uaccess::ub_get_u64(b, off + 32),
+        lo_number: crate::uaccess::ub_get_u32(b, off + 40),
+        lo_encrypt_type: crate::uaccess::ub_get_u32(b, off + 44),
+        lo_encrypt_key_size: crate::uaccess::ub_get_u32(b, off + 48),
+        lo_flags: crate::uaccess::ub_get_u32(b, off + 52),
+        lo_file_name,
+        lo_crypt_name,
+        lo_encrypt_key,
+        lo_init: [
+            crate::uaccess::ub_get_u64(b, off + 216),
+            crate::uaccess::ub_get_u64(b, off + 224),
+        ],
+    }
+}
+
+fn loop_info64_to_bytes(info: &LoopInfo64, b: &mut [u8], off: usize)
+    requires
+        off + 232usize <= old(b)@.len(),
+    ensures
+        final(b)@.len() == old(b)@.len(),
+{
+    let _ = b.len();
+    crate::uaccess::ub_put_u64(b, off, info.lo_device);
+    crate::uaccess::ub_put_u64(b, off + 8, info.lo_inode);
+    crate::uaccess::ub_put_u64(b, off + 16, info.lo_rdevice);
+    crate::uaccess::ub_put_u64(b, off + 24, info.lo_offset);
+    crate::uaccess::ub_put_u64(b, off + 32, info.lo_sizelimit);
+    crate::uaccess::ub_put_u32(b, off + 40, info.lo_number);
+    crate::uaccess::ub_put_u32(b, off + 44, info.lo_encrypt_type);
+    crate::uaccess::ub_put_u32(b, off + 48, info.lo_encrypt_key_size);
+    crate::uaccess::ub_put_u32(b, off + 52, info.lo_flags);
+    crate::uaccess::ub_put_bytes(b, off + 56, &info.lo_file_name);
+    crate::uaccess::ub_put_bytes(b, off + 120, &info.lo_crypt_name);
+    crate::uaccess::ub_put_bytes(b, off + 184, &info.lo_encrypt_key);
+    crate::uaccess::ub_put_u64(b, off + 216, info.lo_init[0]);
+    crate::uaccess::ub_put_u64(b, off + 224, info.lo_init[1]);
+}
+
+impl crate::uaccess::UserBytes for LoopInfo {
+    fn read_from_user(addr: u64) -> (res: core::result::Result<Self, ()>) {
+        let mut b = [0u8; 160];
+        crate::uaccess::copy_from_user(&mut b, addr)?;
+        let mut lo_name = [0u8; 64];
+        let mut lo_encrypt_key = [0u8; 32];
+        let mut reserved = [0u8; 4];
+        crate::uaccess::ub_get_bytes(&b, 36, &mut lo_name);
+        crate::uaccess::ub_get_bytes(&b, 100, &mut lo_encrypt_key);
+        crate::uaccess::ub_get_bytes(&b, 152, &mut reserved);
+        Ok(LoopInfo {
+            lo_number: crate::uaccess::ub_get_i32(&b, 0),
+            lo_device: crate::uaccess::ub_get_u32(&b, 4),
+            lo_inode: crate::uaccess::ub_get_u64(&b, 8),
+            lo_rdevice: crate::uaccess::ub_get_u32(&b, 16),
+            lo_offset: crate::uaccess::ub_get_i32(&b, 20),
+            lo_encrypt_type: crate::uaccess::ub_get_i32(&b, 24),
+            lo_encrypt_key_size: crate::uaccess::ub_get_i32(&b, 28),
+            lo_flags: crate::uaccess::ub_get_i32(&b, 32),
+            lo_name,
+            lo_encrypt_key,
+            lo_init: [crate::uaccess::ub_get_u64(&b, 136), crate::uaccess::ub_get_u64(&b, 144)],
+            reserved,
+        })
+    }
+    fn write_to_user(&self, addr: u64) -> (res: core::result::Result<(), ()>) {
+        let mut b = [0u8; 160];
+        crate::uaccess::ub_put_i32(&mut b, 0, self.lo_number);
+        crate::uaccess::ub_put_u32(&mut b, 4, self.lo_device);
+        crate::uaccess::ub_put_u64(&mut b, 8, self.lo_inode);
+        crate::uaccess::ub_put_u32(&mut b, 16, self.lo_rdevice);
+        crate::uaccess::ub_put_i32(&mut b, 20, self.lo_offset);
+        crate::uaccess::ub_put_i32(&mut b, 24, self.lo_encrypt_type);
+        crate::uaccess::ub_put_i32(&mut b, 28, self.lo_encrypt_key_size);
+        crate::uaccess::ub_put_i32(&mut b, 32, self.lo_flags);
+        crate::uaccess::ub_put_bytes(&mut b, 36, &self.lo_name);
+        crate::uaccess::ub_put_bytes(&mut b, 100, &self.lo_encrypt_key);
+        crate::uaccess::ub_put_u64(&mut b, 136, self.lo_init[0]);
+        crate::uaccess::ub_put_u64(&mut b, 144, self.lo_init[1]);
+        crate::uaccess::ub_put_bytes(&mut b, 152, &self.reserved);
+        crate::uaccess::copy_to_user(addr, &b)
+    }
+}
+
+impl crate::uaccess::UserBytes for LoopInfo64 {
+    fn read_from_user(addr: u64) -> (res: core::result::Result<Self, ()>) {
+        let mut b = [0u8; 232];
+        crate::uaccess::copy_from_user(&mut b, addr)?;
+        Ok(loop_info64_from_bytes(&b, 0))
+    }
+    fn write_to_user(&self, addr: u64) -> (res: core::result::Result<(), ()>) {
+        let mut b = [0u8; 232];
+        loop_info64_to_bytes(self, &mut b, 0);
+        crate::uaccess::copy_to_user(addr, &b)
+    }
+}
+
+impl crate::uaccess::UserBytes for LoopConfig {
+    fn read_from_user(addr: u64) -> (res: core::result::Result<Self, ()>) {
+        let mut b = [0u8; 304];
+        crate::uaccess::copy_from_user(&mut b, addr)?;
+        let info = loop_info64_from_bytes(&b, 8);
+        let mut resv = [0u64; 8];
+        let mut i: usize = 0;
+        while i < 8
+            invariant
+                0 <= i <= 8usize,
+                b@.len() == 304,
+            decreases 8usize - i,
+        {
+            resv[i] = crate::uaccess::ub_get_u64(&b, 240 + i * 8);
+            i += 1;
+        }
+        Ok(LoopConfig {
+            fd: crate::uaccess::ub_get_u32(&b, 0),
+            block_size: crate::uaccess::ub_get_u32(&b, 4),
+            info,
+            __reserved: resv,
+        })
+    }
+    fn write_to_user(&self, addr: u64) -> (res: core::result::Result<(), ()>) {
+        let mut b = [0u8; 304];
+        crate::uaccess::ub_put_u32(&mut b, 0, self.fd);
+        crate::uaccess::ub_put_u32(&mut b, 4, self.block_size);
+        loop_info64_to_bytes(&self.info, &mut b, 8);
+        let mut i: usize = 0;
+        while i < 8
+            invariant
+                0 <= i <= 8usize,
+                b@.len() == 304,
+            decreases 8usize - i,
+        {
+            crate::uaccess::ub_put_u64(&mut b, 240 + i * 8, self.__reserved[i]);
+            i += 1;
+        }
+        crate::uaccess::copy_to_user(addr, &b)
+    }
+}
+
 pub open spec fn spec_effective_size(backing_sz: u64, offset: u64, sizelimit: u64) -> u64 {
     let avail: u64 = if backing_sz > offset { (backing_sz - offset) as u64 } else { 0u64 };
     if sizelimit > 0u64 && sizelimit < avail { sizelimit } else { avail }
@@ -326,6 +479,27 @@ struct HdGeometry {
     sectors: u8,
     cylinders: u16,
     start: u64,
+}
+
+impl crate::uaccess::UserBytes for HdGeometry {
+    fn read_from_user(addr: u64) -> (res: core::result::Result<Self, ()>) {
+        let mut b = [0u8; 16];
+        crate::uaccess::copy_from_user(&mut b, addr)?;
+        Ok(HdGeometry {
+            heads: b[0],
+            sectors: b[1],
+            cylinders: crate::uaccess::ub_get_u16(&b, 2),
+            start: crate::uaccess::ub_get_u64(&b, 8),
+        })
+    }
+    fn write_to_user(&self, addr: u64) -> (res: core::result::Result<(), ()>) {
+        let mut b = [0u8; 16];
+        b[0] = self.heads;
+        b[1] = self.sectors;
+        crate::uaccess::ub_put_u16(&mut b, 2, self.cylinders);
+        crate::uaccess::ub_put_u64(&mut b, 8, self.start);
+        crate::uaccess::copy_to_user(addr, &b)
+    }
 }
 
 struct LoopInner {
@@ -750,7 +924,7 @@ impl CharDevice for LoopHandle {
     fn ioctl(&self, cmd: u32, arg: u64) -> vfs::Result<i64> { loop_ioctl(&self.0, cmd, arg) }
 }
 
-fn write_val_efault<T: Copy>(arg: u64, v: &T) -> vfs::Result<i64> {
+fn write_val_efault<T: crate::uaccess::UserBytes>(arg: u64, v: &T) -> vfs::Result<i64> {
     if crate::uaccess::write_val(arg, v).is_err() {
         Err(EFAULT)
     } else {
@@ -1227,3 +1401,12 @@ pub fn sysfs_attr(idx: u32, attr: &str) -> Option<String> {
 }
 
 } // verus!
+
+#[cfg(not(verus_keep_ghost))]
+const _: () = {
+    use core::mem::size_of;
+    assert!(size_of::<LoopInfo>() == 160);
+    assert!(size_of::<LoopInfo64>() == 232);
+    assert!(size_of::<LoopConfig>() == 304);
+    assert!(size_of::<HdGeometry>() == 16);
+};

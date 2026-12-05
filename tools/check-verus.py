@@ -21,9 +21,9 @@ CONTRACTS_POLICY = os.path.join(ROOT, "levia_kernel/verus/contracts.policy")
 DEFAULT_VERUS = "/Users/avikndr/.local/verus/verus-arm64-macos/verus"
 DEFAULT_CACHE_DIR = os.path.expanduser("~/.cache/levia-verus/v2")
 CACHE_SCHEMA_VERSION = "v2"
-EXTERNAL_BODY_MAX = 20
-UNCALLED_TRANSITIVE_MAX = 259  # standalone levia_kernel baseline without Lane A tokens
-NO_DECREASES_MAX = 226
+EXTERNAL_BODY_MAX = 14
+UNCALLED_TRANSITIVE_MAX = 255  # standalone levia_kernel baseline without Lane A tokens
+NO_DECREASES_MAX = 218
 
 ENSURES_RE = re.compile(r"(?m)^[ \t]*ensures\b")
 REQUIRES_RE = re.compile(r"(?m)^[ \t]*requires\b")

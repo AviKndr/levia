@@ -52,6 +52,31 @@ pub struct AbsInfo {
     pub resolution: i32,
 }
 
+impl crate::uaccess::UserBytes for AbsInfo {
+    fn read_from_user(addr: u64) -> (res: core::result::Result<Self, ()>) {
+        let mut b = [0u8; 24];
+        crate::uaccess::copy_from_user(&mut b, addr)?;
+        Ok(AbsInfo {
+            value: crate::uaccess::ub_get_i32(&b, 0),
+            minimum: crate::uaccess::ub_get_i32(&b, 4),
+            maximum: crate::uaccess::ub_get_i32(&b, 8),
+            fuzz: crate::uaccess::ub_get_i32(&b, 12),
+            flat: crate::uaccess::ub_get_i32(&b, 16),
+            resolution: crate::uaccess::ub_get_i32(&b, 20),
+        })
+    }
+    fn write_to_user(&self, addr: u64) -> (res: core::result::Result<(), ()>) {
+        let mut b = [0u8; 24];
+        crate::uaccess::ub_put_i32(&mut b, 0, self.value);
+        crate::uaccess::ub_put_i32(&mut b, 4, self.minimum);
+        crate::uaccess::ub_put_i32(&mut b, 8, self.maximum);
+        crate::uaccess::ub_put_i32(&mut b, 12, self.fuzz);
+        crate::uaccess::ub_put_i32(&mut b, 16, self.flat);
+        crate::uaccess::ub_put_i32(&mut b, 20, self.resolution);
+        crate::uaccess::copy_to_user(addr, &b)
+    }
+}
+
 #[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -984,6 +1009,31 @@ struct EvdevKeymapEntry {
     scancode: [u8; 32],
 }
 
+impl crate::uaccess::UserBytes for EvdevKeymapEntry {
+    fn read_from_user(addr: u64) -> (res: core::result::Result<Self, ()>) {
+        let mut b = [0u8; 40];
+        crate::uaccess::copy_from_user(&mut b, addr)?;
+        let mut scancode = [0u8; 32];
+        crate::uaccess::ub_get_bytes(&b, 8, &mut scancode);
+        Ok(EvdevKeymapEntry {
+            flags: b[0],
+            len: b[1],
+            index: crate::uaccess::ub_get_u16(&b, 2),
+            keycode: crate::uaccess::ub_get_u32(&b, 4),
+            scancode,
+        })
+    }
+    fn write_to_user(&self, addr: u64) -> (res: core::result::Result<(), ()>) {
+        let mut b = [0u8; 40];
+        b[0] = self.flags;
+        b[1] = self.len;
+        crate::uaccess::ub_put_u16(&mut b, 2, self.index);
+        crate::uaccess::ub_put_u32(&mut b, 4, self.keycode);
+        crate::uaccess::ub_put_bytes(&mut b, 8, &self.scancode);
+        crate::uaccess::copy_to_user(addr, &b)
+    }
+}
+
 fn copy_evdev_str(arg: u64, bytes: &[u8], size: usize) -> vfs::Result<i64> {
     if size > EVIOC_MAX_SIZE || bytes.len() >= usize::MAX {
         return Err(EINVAL);
@@ -1334,3 +1384,10 @@ impl CharDevice for EvdevClientHandle {
 }
 
 } // verus!
+
+#[cfg(not(verus_keep_ghost))]
+const _: () = {
+    use core::mem::size_of;
+    assert!(size_of::<AbsInfo>() == 24);
+    assert!(size_of::<EvdevKeymapEntry>() == 40);
+};

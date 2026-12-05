@@ -59,18 +59,20 @@ pub proof fn lemma_psci_fids()
         && (PSCI_SYSTEM_OFF & PSCI_SMC64_FLAG) == 0u64) by (bit_vector);
 }
 
+pub open spec fn spec_valid_psci_fid(fid: u64) -> bool {
+    fid == PSCI_VERSION
+        || fid == PSCI_CPU_SUSPEND_64
+        || fid == PSCI_SYSTEM_OFF
+        || fid == PSCI_SYSTEM_RESET
+        || fid == PSCI_FEATURES
+        || fid == PSCI_CPU_OFF
+        || fid == PSCI_CPU_ON_64
+        || fid == PSCI_AFFINITY_INFO_64
+}
+
 pub fn is_valid_psci_fid(fid: u64) -> (ok: bool)
     ensures
-        ok <==> (
-            fid == PSCI_VERSION
-            || fid == PSCI_CPU_SUSPEND_64
-            || fid == PSCI_SYSTEM_OFF
-            || fid == PSCI_SYSTEM_RESET
-            || fid == PSCI_FEATURES
-            || fid == PSCI_CPU_OFF
-            || fid == PSCI_CPU_ON_64
-            || fid == PSCI_AFFINITY_INFO_64
-        ),
+        ok <==> spec_valid_psci_fid(fid),
 {
     fid == PSCI_VERSION
         || fid == PSCI_CPU_SUSPEND_64
@@ -151,7 +153,10 @@ exec static SUSPEND_SUPPORTED: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static DT_IDLE_STANDBY_PARAM: AtomicU32Cell = AtomicU32Cell::new(0);
 
 #[verifier::external_body]
-fn psci_smc_hvc(hvc: bool, fid: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+fn psci_smc_hvc(hvc: bool, fid: u64, a1: u64, a2: u64, a3: u64) -> i64
+    requires
+        spec_valid_psci_fid(fid),
+{
     let r: u64;
     // SAFETY: a PSCI call; the firmware preserves everything but x0-x3.
     unsafe {
@@ -173,7 +178,10 @@ pub fn is_hvc() -> bool {
     HVC.load()
 }
 
-fn call(fid: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+fn call(fid: u64, a1: u64, a2: u64, a3: u64) -> i64
+    requires
+        spec_valid_psci_fid(fid),
+{
     psci_smc_hvc(HVC.load(), fid, a1, a2, a3)
 }
 

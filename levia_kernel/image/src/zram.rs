@@ -22,14 +22,14 @@ verus! {
 
 pub use image_io::zram::*;
 
-fn zram_read_val<T: Copy>(arg: u64) -> vfs::Result<T> {
+fn zram_read_val<T: crate::uaccess::UserBytes>(arg: u64) -> vfs::Result<T> {
     match read_val(arg) {
         Ok(v) => Ok(v),
         Err(_) => Err(EFAULT),
     }
 }
 
-fn zram_write_val_zero<T: Copy>(arg: u64, v: &T) -> vfs::Result<i64> {
+fn zram_write_val_zero<T: crate::uaccess::UserBytes>(arg: u64, v: &T) -> vfs::Result<i64> {
     match write_val(arg, v) {
         Ok(()) => Ok(0),
         Err(_) => Err(EFAULT),
