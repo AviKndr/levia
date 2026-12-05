@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! AF_UNIX: stream, datagram and seqpacket sockets, bound in the filesystem
 //! (an S_IFSOCK node) or in the abstract namespace. Compare net/unix/af_unix.c.
 //!

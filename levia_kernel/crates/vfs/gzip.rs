@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! RFC 1951 (DEFLATE) + RFC 1952 (gzip) decompressor for compressed initramfs
 //! images (`initramfs.cpio.gz`). Supports streaming decompression with a 64 KiB
 //! circular window (so large archives never exceed buddy `MAX_ORDER`),

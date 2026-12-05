@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified open-addressed hash map (`VMap`) and hash set (`VSet`) for JBD2 and ext4 caches.
 
 use alloc::sync::Arc;

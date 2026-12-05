@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Directory dotdot update, rename, and RENAME_EXCHANGE.
 
 use crate::dirblock::{dir_dec_links_val, dir_inc_links_val, dirblock_csum_write};

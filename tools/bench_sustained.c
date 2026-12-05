@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 // Sustained multi-window throughput & p50/p95/p99 tail-latency benchmark suite
 // comparing Rust kernel vs C Linux under continuous -smp 4 load.
 #define _GNU_SOURCE

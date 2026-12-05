@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The virtual generic timer's interrupt, routed to time.rs. The one every
 //! EL1 kernel on arm64 uses, and the one the `arm,armv8-timer` node's third
 //! interrupt names.

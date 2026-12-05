@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! DRM core, KMS, GEM, dma-buf, syncobj, and virtio-gpu (`+virgl`) UAPI.
 //! Compare drivers/gpu/drm/drm_ioctl.c, drm_mode_object.c, and virtio/virtgpu_ioctl.c.
 extern crate alloc;

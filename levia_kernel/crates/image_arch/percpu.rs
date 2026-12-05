@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Per-CPU data. The CPU's logical number lives in TPIDR_EL1 -- the register
 //! arm64 Linux uses for its per-CPU offset -- set once on each CPU before it
 //! runs anything else, so `this_cpu()` is one `mrs`.

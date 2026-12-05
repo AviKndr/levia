@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified directory block entry insertion and removal.
 
 use crate::dirblock::{dirblock_csum_write_ex, parse_dir_entry, rec_len_for, slices_eq};

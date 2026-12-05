@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! AF_PACKET: net/packet/af_packet.c. A socket bound to a protocol (or
 //! ETH_P_ALL) and, optionally, one interface gets a copy of every frame that
 //! passes -- received, or sent (PACKET_OUTGOING) -- in its namespace; SOCK_RAW

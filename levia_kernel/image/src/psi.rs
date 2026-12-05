@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Runtime Pressure Stall Information (PSI) accumulators and EPOLLPRI triggers.
 extern crate alloc;
 

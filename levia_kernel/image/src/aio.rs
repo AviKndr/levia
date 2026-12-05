@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Linux asynchronous I/O (fs/aio.c): io_setup, io_destroy, io_submit, io_cancel,
 //! io_getevents, io_pgetevents, with async worker execution via pinned `MmRef`.
 extern crate alloc;

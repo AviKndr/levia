@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified ARM64 Image header parser, kexec segment validator, FDT `/chosen` patcher,
 //! and ELF64 `/proc/vmcore` header builder (`kernel/kexec_core.c`).
 use alloc::vec::Vec;

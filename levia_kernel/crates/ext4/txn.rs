@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Filesystem error handling and JBD2 transaction begin/commit/finish lifecycle.
 
 use alloc::vec::Vec;

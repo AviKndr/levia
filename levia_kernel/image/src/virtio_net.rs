@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! virtio-net: frames in and out. Compare drivers/net/virtio_net.c. One
 //! receive queue kept full of 2 KiB buffers, one transmit queue; every
 //! frame carries the 12-byte virtio_net_hdr (VERSION_1), all zero both ways

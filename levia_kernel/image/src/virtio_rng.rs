@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! virtio-rng: the host's entropy as /dev/hwrng. Compare
 //! drivers/char/hw_random/virtio-rng.c and core.c. One request in flight:
 //! a device-writable buffer, filled by the device, handed back on the

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Counting semaphore (`struct semaphore`), matching Linux `sema_init`,
 //! `down`, `down_trylock`, and `up`.
 use crate::hooks;

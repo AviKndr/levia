@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Irreducible physical-RAM and atomic TCB primitives for `crates/mm`.
 //!
 //! All allocator algorithms (buddy split/coalesce, 4-level page-table walks,

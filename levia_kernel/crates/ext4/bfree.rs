@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Block freeing and bitmap/group descriptor updates.
 
 use crate::bitmap::bitmap_clear_range;

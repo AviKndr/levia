@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified NUMA topology, nodemask bitops, memory policy validation, and node selection.
 use vfs::errno::*;
 

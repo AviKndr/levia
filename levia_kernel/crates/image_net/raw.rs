@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Sans-IO raw protocol core extracted from `image/src/net/raw.rs`.
 use alloc::vec::Vec;
 use vfs::errno::*;

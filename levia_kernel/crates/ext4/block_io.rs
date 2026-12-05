@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Block cache, disk block I/O, inode I/O, and stat/iflags operations.
 
 use alloc::sync::Arc;

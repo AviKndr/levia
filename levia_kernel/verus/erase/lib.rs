@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Single-source Verus eraser macro (`verus_erase::verus!`).
 //!
 //! When Verus checks a crate (`verus_keep_ghost` set), `vstd::prelude::verus!`

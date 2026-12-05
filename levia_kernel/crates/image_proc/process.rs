@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified FD table base, exec/elf layout validators, rlimits, credentials checks, and wait status codecs.
 extern crate alloc;
 use alloc::vec::Vec;

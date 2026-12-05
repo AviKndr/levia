@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Sans-IO inet protocol core extracted from `image/src/net/inet.rs`.
 use alloc::vec;
 use alloc::vec::Vec;

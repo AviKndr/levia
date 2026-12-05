@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The namespaces a process holds (kernel/nsproxy.c): user
 //! (kernel/user_namespace.c), UTS (kernel/utsname.c) and network (the
 //! net::ns half). PID, mount, IPC, cgroup and time namespaces are not built;

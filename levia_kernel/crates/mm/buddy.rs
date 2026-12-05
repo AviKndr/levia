@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The page allocator.
 //!
 //! One `Page` of metadata per frame, allocated from memblock before the

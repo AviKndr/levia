@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified DRM GEM/syncobj/property constants, format validators, and dumb-buffer geometry math.
 extern crate alloc;
 use vfs::errno::*;

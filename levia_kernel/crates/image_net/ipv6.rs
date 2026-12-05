@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Sans-IO ipv6 protocol core extracted from `image/src/net/ipv6.rs`.
 use alloc::vec::Vec;
 use crate::iface;

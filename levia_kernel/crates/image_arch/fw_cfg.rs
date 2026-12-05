@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! QEMU fw_cfg MMIO driver and `/sys/firmware/qemu_fw_cfg` exposure.
 //! Compare drivers/firmware/qemu_fw_cfg.c.
 extern crate alloc;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Sans-IO udp protocol core extracted from `image/src/net/udp.rs`.
 use alloc::vec::Vec;
 use crate::ip;

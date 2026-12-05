@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! RCU's grace-period machine: when has every CPU passed a quiescent state
 //! since a grace period began?
 //!

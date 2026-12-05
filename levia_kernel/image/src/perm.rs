@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Credentials and permission checks: struct cred (include/linux/cred.h),
 //! generic_permission() and the capability shortcuts (fs/namei.c,
 //! kernel/capability.c), and the set*id family (kernel/sys.c).

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified ELF64 header, program-header, interpreter, and stack-layout checks (`fs/binfmt_elf.c`).
 use alloc::vec::Vec;
 use vfs::errno::*;

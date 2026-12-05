@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! UEFI stub (runs PIC before high-half relocation) and post-boot `/sys/firmware/efi` state.
 extern crate alloc;
 

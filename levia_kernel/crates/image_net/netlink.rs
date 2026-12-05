@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Sans-IO netlink protocol core extracted from `image/src/net/netlink.rs`.
 use alloc::vec::Vec;
 use crate::sock::{AF_INET, AF_INET6, EAFNOSUPPORT_};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified initramfs/gzip/cpio decoders, MBR parser, and sysfs string/hex formatters.
 extern crate alloc;
 use alloc::string::String;

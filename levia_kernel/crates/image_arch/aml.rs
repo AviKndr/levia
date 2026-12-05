@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust Verus-verified ACPI AML bytecode interpreter, _CRS/_PRT decoders,
 //! and static PPTT / IORT table parsers for ARM64 UEFI/ACPI discovery.
 extern crate alloc;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified block layer core: MBR/EBR and GPT partition table parsers,
 //! partition sub-disk abstraction (`PartDisk<D>`), and mq-deadline queue stats.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Sans-IO packet protocol core extracted from `image/src/net/packet.rs`.
 use crate::sock::AF_PACKET;
 use vfs::errno::*;

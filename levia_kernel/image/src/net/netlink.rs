@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! AF_NETLINK, NETLINK_ROUTE: net/core/rtnetlink.c and the ipv4 parts of
 //! devinet.c and fib_frontend.c. Enough for iproute2 and busybox ip: link,
 //! address and route dumps, link up/down and MTU, address and route

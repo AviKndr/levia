@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! M7: sockets. The file side of a socket (net/socket.c): a `Socket` behind
 //! a file descriptor, the socket syscalls, and SOL_SOCKET options. The
 //! families live beside it: unix (AF_UNIX), netlink (NETLINK_ROUTE), inet

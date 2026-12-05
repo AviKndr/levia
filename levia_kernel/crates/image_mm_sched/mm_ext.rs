@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified protection keys (ARM64 POE), SWIOTLB contiguous slot allocator,
 //! memory hotplug block state machine, hwpoison statistics, and MTE/BTI helpers.
 use crate::usermm::{PROT_EXEC, PROT_READ, PROT_WRITE};

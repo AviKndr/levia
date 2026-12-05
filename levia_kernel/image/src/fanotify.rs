@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Fanotify filesystem notification and access-permission interface
 //! (fs/notify/fanotify/fanotify_user.c, fanotify.c).
 extern crate alloc;

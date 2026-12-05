@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Grace periods, as the allocator sees them.
 //!
 //! `kfree_rcu()` does not free: it queues the object, and the object is freed

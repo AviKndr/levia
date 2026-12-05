@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! zram compressed RAM block device (/dev/zram0) + swapon/swapoff (/proc/swaps).
 extern crate alloc;
 use crate::perm;

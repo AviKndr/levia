@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Files that are not in any filesystem (fs/anon_inodes.c): eventfd,
 //! timerfd and epoll. Each is a small object with read, write and poll;
 //! epoll watches other files through the same readiness function ppoll uses.

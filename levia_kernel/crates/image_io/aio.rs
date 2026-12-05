@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Linux native AIO (io_setup/io_submit/io_getevents) ring/ABI validators and structs.
 extern crate alloc;
 use vfs::errno::*;

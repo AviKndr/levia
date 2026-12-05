@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Time: the clocksource, jiffies, the per-CPU tick, and hrtimers.
 //! Compare drivers/clocksource/arm_arch_timer.c, kernel/time/timekeeping.c,
 //! kernel/time/tick-common.c and kernel/time/hrtimer.c.

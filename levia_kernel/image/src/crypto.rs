@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Kernel Crypto API registry, boot KAT selftests, `/proc/crypto`,
 //! `AF_ALG` sockets (`net/crypto/af_alg.c`), and `NETLINK_CRYPTO` (`crypto/crypto_user.c`).
 //!

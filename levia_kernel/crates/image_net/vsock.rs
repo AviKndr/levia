@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Sans-IO vsock protocol core extracted from `image/src/net/vsock.rs`.
 use alloc::vec::Vec;
 use crate::sock::{AF_VSOCK, EADDRNOTAVAIL, EHOSTUNREACH};

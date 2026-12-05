@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! PL011, the UART QEMU virt puts at 0x09000000 and the harness reads as
 //! ttyAMA0. Transmit by polling the FIFO flag; receive by interrupt, echoed,
 //! so the harness's serial log shows the image answering input.

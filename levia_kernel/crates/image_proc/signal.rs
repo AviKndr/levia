@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified signal mask, sigaction, rt_sigframe, and POSIX timer pure logic.
 extern crate alloc;
 use alloc::vec::Vec;

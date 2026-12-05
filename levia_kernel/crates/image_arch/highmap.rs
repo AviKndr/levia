@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The kernel's high half. Since M6 the image itself runs there (boot.rs),
 //! so this no longer builds a second TTBR1: it adopts the boot root through
 //! `mm::pgtable`, proves the linear map, and sets up vmalloc in the same

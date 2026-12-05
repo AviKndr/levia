@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Processes and threads: what a task is when it has a user half. Compare
 //! kernel/fork.c (copy_process), fs/exec.c, kernel/exit.c (do_exit,
 //! wait_consider_task), fs/file.c (the fd table) and fs/pipe.c.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Live JBD2 journal initialization, checkpointing, transaction block writing, and metadata staging.
 
 use alloc::collections::VecDeque;

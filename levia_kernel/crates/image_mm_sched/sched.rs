@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified scheduler runqueue, nice/priority/timeslice math, and CPU affinity helpers.
 use alloc::vec::Vec;
 use vfs::errno::{EDEADLK, EINVAL, EPERM};

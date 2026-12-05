@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Host/kernel hooks and verified atomic/hook primitives for `sync`.
 use crate::lockdep::{HeldLocks, Kind, Report};
 #[cfg(not(verus_keep_ghost))]

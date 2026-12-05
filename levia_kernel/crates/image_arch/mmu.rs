@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The kernel's page tables since M6. boot.rs builds them in assembly before
 //! the first Rust -- one L0 and one L1 table of 1 GiB blocks serving as both
 //! the identity map (TTBR0, for booting CPUs) and the kernel's linear map

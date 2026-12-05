@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Pressure Stall Information (PSI) EWMA, trigger parsing, and formatting.
 //! Compare Linux `kernel/sched/psi.c`.
 use alloc::string::String;

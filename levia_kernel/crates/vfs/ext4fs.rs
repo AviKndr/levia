@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The `ext4` crate behind the VFS's `FileSystem`: one sleeping lock around
 //! the filesystem, ext4's errors as errno, and the C's rule for unlinked
 //! files -- the inode's storage is freed at the last close, not at unlink

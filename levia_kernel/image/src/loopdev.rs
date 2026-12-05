@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Loop block device driver (`drivers/block/loop.c`):
 //! `/dev/loop-control` (misc 10:237) and `/dev/loop0..N` (blk 7:N).
 extern crate alloc;

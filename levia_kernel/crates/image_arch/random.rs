@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Randomness for getrandom(2), /dev/urandom and AT_RANDOM: ChaCha20 keyed
 //! from the counter, the RTC and timing jitter at boot, reseeded from jitter
 //! on every call. Compare drivers/char/random.c's ChaCha-based CRNG. There is

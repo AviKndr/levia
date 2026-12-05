@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! In-kernel KUnit test framework and all 20 KUnit suites matching
 //! `AVOS_CONFIG=kunit` (lib/kunit/*, kernel/locking/locking_kunit.c,
 //! fs/tests/binfmt_elf_kunit.c, compat_binfmt_elf, fs/tests/exec_kunit.c).

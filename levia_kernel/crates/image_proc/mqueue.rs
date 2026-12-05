@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified POSIX mqueue name/prio/attr validators, DAC checks, and bounded priority-queue model.
 extern crate alloc;
 use alloc::vec::Vec;

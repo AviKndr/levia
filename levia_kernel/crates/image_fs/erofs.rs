@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified read-only EROFS filesystem (`fs/erofs/`) supporting flat, inline,
 //! chunk-based, and LZ4-compressed files, directories, symlinks, and short/long xattrs.
 extern crate alloc;

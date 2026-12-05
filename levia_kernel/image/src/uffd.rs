@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! userfaultfd(2) (fs/userfaultfd.c): user-space page fault handling.
 extern crate alloc;
 use crate::anon::{AnonFile, AnonHandle, POLLIN};

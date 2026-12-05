@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! File reading with extent readahead, symlink reading, and SEEK_DATA/SEEK_HOLE.
 
 use alloc::string::String;

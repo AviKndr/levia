@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Copying to and from user memory. Compare arch/arm64/lib/copy_{from,to}_user.S
 //! and the exception-table fixups in arch/arm64/mm/extable.c.
 //!

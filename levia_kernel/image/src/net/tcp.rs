@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! TCP for both families: net/ipv4/tcp*.c and net/ipv6/tcp_ipv6.c, much
 //! reduced. The RFC 793 state machine with active and passive open,
 //! retransmission with exponential backoff (go-back-N from the first

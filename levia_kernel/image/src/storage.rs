@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! M5, Lane B: the namespace the kernel boots into. A ramfs root, the
 //! initramfs unpacked into it, /proc and /sys skeletons, and the virtio disk
 //! mounted at /mnt/disk -- the same path and the same disk.ext4 the C

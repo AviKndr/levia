@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified anonymous fd (eventfd, timerfd, signalfd, pidfd, memfd) math, LE encoders, and AnonFile trait.
 extern crate alloc;
 use alloc::vec::Vec;

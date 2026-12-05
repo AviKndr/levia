@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! UDP for both families: net/ipv4/udp.c and net/ipv6/udp.c. Sockets are
 //! found by namespace, local port and address (an AF_INET6 socket bound to
 //! the wildcard takes IPv4 too, unless IPV6_V6ONLY); each keeps a queue of

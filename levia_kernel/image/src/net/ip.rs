@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Ethernet, ARP, IPv4 and ICMP: net/ethernet/eth.c, net/ipv4/arp.c,
 //! ip_input.c, ip_output.c, icmp.c. Frames from the driver and packets
 //! looped back to this host wait on one queue that the network thread

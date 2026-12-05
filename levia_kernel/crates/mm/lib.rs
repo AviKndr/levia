@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Lane B, milestone M3: the memory manager's core, written to be tested on
 //! the host over a byte arena and used in the image over real RAM.
 //!

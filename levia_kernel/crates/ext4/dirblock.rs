@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified directory block parsing, lookup, entry insertion/removal, initialization, and link helpers.
 
 use alloc::vec;

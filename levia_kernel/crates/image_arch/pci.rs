@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! PCI on QEMU virt: a generic ECAM host bridge ("pci-host-ecam-generic"),
 //! enumerated and configured by the kernel itself, as Linux does when the
 //! firmware (here, none: -kernel) leaves the BARs unassigned. Compare

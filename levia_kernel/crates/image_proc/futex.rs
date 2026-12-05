@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified futex opcode/bitset/timeout validators and wake/requeue waiter-queue models.
 extern crate alloc;
 use alloc::vec::Vec;

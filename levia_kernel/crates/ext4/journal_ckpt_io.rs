@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! JBD2 checkpoint contiguous run write-back and discard helpers.
 
 use alloc::vec::Vec;

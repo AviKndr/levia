@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! virtio-balloon: inflate/deflate queues + config change handling.
 //! Compare drivers/virtio/virtio_balloon.c.
 extern crate alloc;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Sleeping reader-writer lock (`struct rw_semaphore`), matching Linux
 //! `down_read` / `down_read_trylock` / `down_write` / `down_write_trylock`.
 use crate::hooks::{self, AtomicU32Cell, AtomicU64Cell, HookOp};

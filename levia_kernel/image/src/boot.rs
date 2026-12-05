@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The first instructions. Compare arch/arm64/kernel/head.S: the 64-byte
 //! Image header the bootloader parses, then everything C cannot do -- a
 //! stack, zeroed BSS -- before the first call into Rust.

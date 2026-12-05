@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Virtual terminals (`/dev/tty0..6`), VT/KD ioctls, and Unix98 PTYs (`/dev/ptmx`, `/dev/pts/N`).
 //! Compare drivers/tty/vt/vt.c, vt_ioctl.c, and fs/devpts/inode.c + drivers/tty/pty.c.
 extern crate alloc;

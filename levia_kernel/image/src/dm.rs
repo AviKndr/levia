@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Device Mapper (`/dev/mapper/control`) and `dm-verity` block target.
 extern crate alloc;
 

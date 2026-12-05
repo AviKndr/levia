@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Host tests. Each thread is a "context" with its own held-lock stack, and
 //! lockdep's reports are collected per thread, so tests run in parallel
 //! without reading each other's reports. Every test uses its own lock

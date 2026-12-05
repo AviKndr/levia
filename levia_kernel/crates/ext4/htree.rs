@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Hash-tree (HTree) indexed directories: DX_HASH_HALF_MD4, DX_HASH_TEA,
 //! legacy hashes (signed & unsigned), O(log N) binary search, leaf splitting,
 //! 1/2/3-level internal dx_node splitting with dx_tail CRC32C checksums,

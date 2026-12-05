@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! `kmalloc_nolock()` and `kfree_nolock()`: allocation from a context that
 //! may have interrupted the allocator itself.
 //!

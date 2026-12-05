@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The syscall table: arm64's (asm-generic) numbers, x8 the number, x0-x5 the
 //! arguments, x0 the result. Compare arch/arm64/kernel/syscall.c and the
 //! handlers throughout fs/, kernel/ and mm/.

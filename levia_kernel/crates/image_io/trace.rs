@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified tracefs/ring-buffer lockless slot cursor and ftrace/kprobe pure formatters.
 extern crate alloc;
 

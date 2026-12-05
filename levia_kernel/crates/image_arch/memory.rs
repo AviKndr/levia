@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! M3: bring the memory manager up on real RAM, then prove it under load.
 //!
 //! The order is the C tree's: memblock learns what RAM exists (the device

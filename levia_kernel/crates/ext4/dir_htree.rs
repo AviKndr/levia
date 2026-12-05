@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! HTree indexed directory descent, collision continuation, lookup, and indexed insertion.
 
 use alloc::vec;

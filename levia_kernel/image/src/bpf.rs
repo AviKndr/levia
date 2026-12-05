@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! eBPF subsystem: bpf(2) syscall 280, full maps (per-CPU, LRU, LPM trie, ringbuf,
 //! sockmap/sockhash, prog_array, perf_event_array), BTF, live attachments & hooks,
 //! verified bytecode interpreter, W^X RO+RX AArch64 JIT, and hierarchical bpffs (/sys/fs/bpf).

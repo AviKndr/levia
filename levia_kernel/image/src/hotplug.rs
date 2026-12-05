@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! CPU hotplug: take a CPU offline and bring it back. Compare kernel/cpu.c
 //! (`cpu_down`, `takedown_cpu`) and arch/arm64/kernel/smp.c (`__cpu_disable`,
 //! `cpu_die`, `__cpu_die`).

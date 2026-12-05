@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Lane B, milestone M4: the synchronisation layer every other subsystem
 //! stands on -- spinlocks, the lock-order checker, and RCU's grace periods.
 //!

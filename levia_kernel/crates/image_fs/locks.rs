@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified POSIX/OFD/flock range-lock and wait-graph deadlock core (`fs/locks.c`).
 use alloc::vec::Vec;
 use vfs::errno::*;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Memory-management syscall handlers (`brk`, `mmap`, `munmap`, `mprotect`, `madvise`, `mremap`, `mlock*`, `mseal`).
 extern crate alloc;
 #[allow(unused_imports)]

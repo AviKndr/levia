@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! A process's memory: its page tables (TTBR0 with hardware ASIDs), its merged VMAs,
 //! unified `AddressSpace` page cache, true CoW `fork()`, shared zero page, THP 2 MiB
 //! mappings & splits, KSM deduplication, active/inactive LRU reclaim with compressed zram

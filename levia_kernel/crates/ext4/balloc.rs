@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Block and inode group allocators, bitmap initialization, and block/inode freeing.
 
 use alloc::vec;

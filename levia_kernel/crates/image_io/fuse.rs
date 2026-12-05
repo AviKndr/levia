@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified FUSE wire header/opcode codec and attribute/reply frame builders.
 extern crate alloc;
 use vfs::errno::*;

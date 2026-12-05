@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Raw IP sockets (net/ipv4/raw.c) and ICMP "ping" sockets (ping.c):
 //! what ping(8) uses. A raw socket gets a copy of every packet of its
 //! protocol, IP header included; a ping socket sends echo requests whose

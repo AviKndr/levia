@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Kernel IPsec / XFRM integration (`NETLINK_XFRM`, `/proc/net/xfrm_stat`,
 //! IPv4/IPv6 input & output hooks, and KUnit test suite).
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Host unit tests for pure-Rust arm64 vDSO math, clock classification,
 //! seqlock predicates, and timens offset helpers.
 use super::*;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Workqueues: functions run later, in a kernel thread, on a chosen CPU.
 //! Compare kernel/workqueue.c's per-CPU pools and `kworker/N:0` threads.
 //! One worker per CPU, bound to it; `queue_work_on()` picks the CPU,

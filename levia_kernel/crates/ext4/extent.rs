@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Extent tree node validation, binary search, leaf/index insertion, and block mapping.
 
 use alloc::vec;

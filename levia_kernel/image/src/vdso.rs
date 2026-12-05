@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The vDSO: arch/arm64/kernel/vdso.c and kernel/time/vsyscall.c.
 //!
 //! Every process maps the pure-Rust `vdso.so` built from `//levia_kernel/vdso`

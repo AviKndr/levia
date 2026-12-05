@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Dedicated caches with SLUB's debug facilities: red zones, poisoning,
 //! free-list validation, leak detection on destroy, and `krealloc`.
 //!

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified platform-framework cores: GPIO (with PL061 register math), I2C bus/EEPROM,
 //! Common Clock Framework tree, IOMMU IOVA domain + virtio-iommu wire codecs,
 //! NVMEM + bitfield cells, and firmware loader path validation/search.

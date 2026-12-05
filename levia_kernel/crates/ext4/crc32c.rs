@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! CRC-32C (Castagnoli), the raw update ext4 uses: `crc32c(crc, p, len)` with
 //! no inversion on the way in or out -- ext4 passes ~0 as the first seed
 //! itself and stores the result as-is (fs/ext4/ext4.h, `ext4_chksum`).

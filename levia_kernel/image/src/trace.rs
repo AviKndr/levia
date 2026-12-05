@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Kernel tracing subsystem: unified tracefs & debugfs/tracing, /proc/kallsyms,
 //! ftrace (function & function_graph with depth/us), per-CPU ring buffers,
 //! dynamic instances, syscall/sched/signal/fault/net tracepoints with filters &

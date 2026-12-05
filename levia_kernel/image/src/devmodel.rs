@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Unified device/bus/class/driver model + devicetree sysfs exposure.
 //! Compare drivers/base/core.c, bus.c, class.c, drivers/of/kobj.c.
 extern crate alloc;

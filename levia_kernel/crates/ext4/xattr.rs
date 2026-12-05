@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Extended attributes (xattrs): verified inline inode body (ibody) and
 //! external block (`i_file_acl`) parsers, writers, hashing, and CRC32C checksums.
 

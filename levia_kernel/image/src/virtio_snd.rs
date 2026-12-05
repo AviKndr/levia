@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust VirtIO-snd (`0x1af4:0x1059`) ALSA PCM, Control, and Timer driver.
 //! Compare `sound/virtio/virtio_snd*.c` and `sound/core/pcm_native.c`.
 extern crate alloc;

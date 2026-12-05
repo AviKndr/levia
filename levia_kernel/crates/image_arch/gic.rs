@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The interrupt controller, both generations avos boots on.
 //!
 //! `accel=hvf` presents a GICv3 (distributor + redistributors, CPU interface

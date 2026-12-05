@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Zero-cost ghost & atomic-ghost shim for `#[cfg(not(verus_keep_ghost))]`.
 //!
 //! Mirrors `vstd::prelude::{Ghost, Tracked}` and `vstd::atomic_ghost::*` over

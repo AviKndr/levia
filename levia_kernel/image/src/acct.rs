@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! BSD process accounting (`acct(2)`, `kernel/acct.c`): v3 64-byte records.
 extern crate alloc;
 use crate::process::{current_process, Process};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! virtio-input (`0x1af4:0x1052` / `0x1012`) + Linux evdev (`/dev/input/event0..N`).
 //! Compare drivers/virtio/virtio_input.c and drivers/input/evdev.c.
 extern crate alloc;

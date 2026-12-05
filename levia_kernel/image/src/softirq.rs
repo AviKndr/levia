@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Softirqs: deferred work raised from interrupt context and run in a
 //! per-CPU thread, `ksoftirqd/N`. Compare kernel/softirq.c.
 //!

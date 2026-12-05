@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified POSIX UID/GID/capability and DAC permission checks (`kernel/cred.c`, `fs/namei.c`).
 use alloc::vec::Vec;
 use vfs::errno::*;

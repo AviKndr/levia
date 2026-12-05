@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! PSCI: the firmware interface that powers the machine off, through the
 //! conduit the device tree names. QEMU virt says `hvc` on both paths.
 

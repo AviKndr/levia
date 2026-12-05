@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! procfs: the fixed files (a SynthFs underneath) plus a directory per
 //! process, made up on every lookup from the process table. Compare
 //! fs/proc/base.c (the pid directories), fd.c, array.c (stat, status),

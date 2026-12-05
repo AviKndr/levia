@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Filesystem mounting, statfs, label, and environment/timestamp helpers.
 
 use alloc::collections::VecDeque;

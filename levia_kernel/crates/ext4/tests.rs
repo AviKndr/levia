@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Host tests against testdata/small.ext4 (see its README). Reads are checked
 //! against what debugfs put there; writes are checked three ways: read back
 //! through this code, re-read after a fresh mount of the same bytes (so every

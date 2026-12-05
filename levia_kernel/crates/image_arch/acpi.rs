@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Zero-`unsafe` ACPI 2.0 table parser (Verus-verified pure decoding) and
 //! `/sys/firmware/acpi` exporter.
 extern crate alloc;

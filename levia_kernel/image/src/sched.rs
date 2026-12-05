@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Tasks and the scheduler. Compare kernel/sched/core.c: `__schedule()`,
 //! `try_to_wake_up()`, `finish_task_switch()`, `scheduler_tick()`, and
 //! arch/arm64/kernel/entry.S's `cpu_switch_to`.

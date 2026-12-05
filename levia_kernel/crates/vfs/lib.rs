@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The virtual filesystem for Lane B (M5): one namespace over many
 //! filesystems. Compare fs/namei.c (path walking), fs/namespace.c (mounts),
 //! fs/open.c and fs/read_write.c (files).

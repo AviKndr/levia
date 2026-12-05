@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified shared ownership handle (`Shared<T>`) with weak upgrades (`WeakShared<T>`)
 //! and two-phase cyclic construction (`Shared::new_slot` + `SharedInit::finish`),
 //! replacing `alloc::sync::Weak` and `Arc::{downgrade,new_cyclic,as_ptr,ptr_eq,strong_count}`

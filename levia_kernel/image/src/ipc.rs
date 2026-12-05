@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! System V IPC -- semaphores, message queues, shared memory -- in one IPC
 //! namespace, transcribed from ipc/util.c, ipc/sem.c, ipc/msg.c and
 //! ipc/shm.c: the same limits, identifiers (sequence * 32768 + index,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! JBD2 transaction completion, deferred staging, and snapshot rollback.
 
 use alloc::sync::Arc;

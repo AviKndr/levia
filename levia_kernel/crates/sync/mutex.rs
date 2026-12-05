@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! A sleeping lock usable from crates that cannot see the scheduler: the
 //! filesystems, whose operations wait for disk I/O while holding it.
 //!

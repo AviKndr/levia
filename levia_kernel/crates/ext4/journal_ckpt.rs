@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! JBD2 journal checkpointing (write-back of committed transactions to home blocks).
 
 use alloc::vec::Vec;

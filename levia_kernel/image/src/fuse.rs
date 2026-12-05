@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! FUSE character device (/dev/fuse) + FUSE VFS client and fusectl/virtiofs registration.
 extern crate alloc;
 use crate::process::Kind;

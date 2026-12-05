@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Secondary CPUs: find them in the device tree, start them through PSCI,
 //! and bring each to the same state the boot CPU reached -- MMU on with the
 //! same tables, vectors installed, its own stack, its GIC interface and timer

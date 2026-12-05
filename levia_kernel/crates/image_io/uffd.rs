@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified userfaultfd API negotiation, non-overlapping registered range set, and event codec.
 extern crate alloc;
 use alloc::collections::VecDeque;

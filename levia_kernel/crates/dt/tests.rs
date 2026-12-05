@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 use super::*;
 
 const HVF: &[u8] = include_bytes!("testdata/virt-hvf-4cpu.dtb");

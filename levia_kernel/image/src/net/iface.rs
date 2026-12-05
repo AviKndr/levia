@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Network namespaces and their interfaces: net/core/net_namespace.c's
 //! struct net, dev.c's net_device list (lo in every namespace, eth0 in the
 //! initial one), IPv4 addresses (devinet.c) and IPv6 ones (addrconf.c), and

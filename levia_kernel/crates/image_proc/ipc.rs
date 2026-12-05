@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified System V IPC limits, cyclic ID slot models, and semaphore/msg/shm state machines.
 extern crate alloc;
 use alloc::vec::Vec;

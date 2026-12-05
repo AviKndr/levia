@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! IPv6: net/ipv6/ip6_input.c, ip6_output.c, icmp.c, ndisc.c and the
 //! autoconfiguration part of addrconf.c.
 //!

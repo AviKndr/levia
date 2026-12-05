@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified ELF64 relocatable module validator, modinfo/vermagic parser, and dep solver (`kernel/module/`).
 
 #[cfg(verus_keep_ghost)]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! OverlayFS (fs/overlayfs/): union mount of lowerdir(s) + upperdir with copy-up and whiteouts.
 extern crate alloc;
 use alloc::collections::{BTreeMap, BTreeSet};

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Filesystem, descriptor, stat/statx, mount, ioctl, and xattr syscall handlers.
 extern crate alloc;
 #[allow(unused_imports)]

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! What AF_INET and AF_INET6 sockets share: addresses, sockaddr_in and
 //! sockaddr_in6, the IP- and IPv6-level options, and local port allocation
 //! (inet_csk_get_port(), inet_hash_connect()).

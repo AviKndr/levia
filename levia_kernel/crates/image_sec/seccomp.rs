@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified seccomp-bpf cBPF validator, action precedence, and interpreter (`kernel/seccomp.c`).
 use alloc::vec::Vec;
 use vfs::errno::*;

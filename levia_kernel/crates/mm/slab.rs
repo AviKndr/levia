@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! `kmalloc` and `kfree`: size classes over the page allocator.
 //!
 //! Each class owns slabs -- page blocks whose first bytes are a `SlabHdr`,

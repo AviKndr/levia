@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Host unit tests for `VerifiedArena` and `VerifiedMap` / `VerifiedU64Map`.
 use crate::arena::VerifiedArena;
 use crate::map::{VerifiedMap, VerifiedU64Map};

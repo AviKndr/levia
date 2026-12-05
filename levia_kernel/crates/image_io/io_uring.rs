@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified io_uring SQ/CQ ring index math, bounds checks, and opcode/flag validators.
 extern crate alloc;
 use alloc::vec::Vec;

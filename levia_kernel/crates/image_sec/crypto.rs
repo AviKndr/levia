@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified kernel cryptographic primitives, selftest vectors, template validation,
 //! and AF_ALG / NETLINK_CRYPTO codecs (`crypto/`).
 //!

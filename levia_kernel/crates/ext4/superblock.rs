@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Superblock parsing, filesystem geometry proofs, and GDT/SB update helpers.
 
 use crate::crc32c::{crc32c, crc32c_u32_le, crc32c_zeros};

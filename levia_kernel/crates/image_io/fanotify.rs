@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified fanotify flag/mask validators, MarkMask semantics, and event record encoders.
 extern crate alloc;
 use alloc::vec::Vec;

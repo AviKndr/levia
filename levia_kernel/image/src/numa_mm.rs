@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! NUMA memory policies, ARM64 POE protection keys, MTE tagged-address control,
 //! SWIOTLB bounce buffers, memory hotplug state, and hwpoison sysfs/syscall support.
 extern crate alloc;

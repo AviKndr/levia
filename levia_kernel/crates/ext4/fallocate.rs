@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! `fallocate` (preallocate, punch hole, zero range) and `truncate`.
 
 use alloc::vec;

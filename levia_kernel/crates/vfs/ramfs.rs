@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! ramfs: every file lives in memory and nowhere else. The rootfs the
 //! initramfs unpacks into, and tmpfs's behaviour without its size limit
 //! (fs/ramfs/inode.c, mm/shmem.c).

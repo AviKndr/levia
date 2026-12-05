@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified TTY line discipline ring, canonical buffering, winsize, and ANSI parser.
 use alloc::vec::Vec;
 use vfs::errno::EINVAL;

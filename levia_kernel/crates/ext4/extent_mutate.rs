@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Extent leaf transformation (`ext_mutate_leaf_at`) with splitting, propagation, and pruning.
 
 use alloc::vec;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Virtio over PCI, the modern (1.0) interface, and split virtqueues.
 //! Compare drivers/virtio/virtio_pci_modern_dev.c and virtio_ring.c.
 //!

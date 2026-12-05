@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Host equivalence/compilation tests for the single-source `verus_erase::verus!`
 //! and `verus_erase::tokenized_state_machine!` macros.
 use core::marker::PhantomData;

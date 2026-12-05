@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! On-disk orphan inode list and orphan file tracking/recovery.
 
 use crate::crc32c::{crc32c, crc32c_u32_le};

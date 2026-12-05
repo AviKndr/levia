@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! AF_VSOCK sockets (net/vmw_vsock/af_vsock.c): local CID loopback + protocol registration.
 extern crate alloc;
 

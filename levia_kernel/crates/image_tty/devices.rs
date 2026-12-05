@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified character/block device routing, Termios/Termios2 conversions, and blk I/O plans.
 use alloc::vec::Vec;
 use vfs::errno::*;

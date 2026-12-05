@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! VirtIO-FS PCI client driver and in-kernel FUSE-wire loopback responder.
 //!
 //! Probes VirtIO-FS PCI devices (`vendor=0x1af4`, `device=0x105a`, VirtIO ID `26`),

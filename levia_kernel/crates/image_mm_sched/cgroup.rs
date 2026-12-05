@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified cgroup v2 inode encoding, path/name validation, and memory/pids accounting.
 use alloc::vec::Vec;
 use vfs::errno::*;

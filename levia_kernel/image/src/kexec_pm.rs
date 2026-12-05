@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified kexec / kdump (`kexec_load`, `kexec_file_load`, `/proc/vmcore`,
 //! `/sys/kernel/kexec*`), live Power Management (`/sys/power/*`, wakeup sources),
 //! and `/dev/snapshot` hibernation character device.

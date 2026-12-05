@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Sans-IO kernel IP autoconfiguration (`net/ipv4/ipconfig.c`):
 //! `ip=`/`nfsaddrs=`/`dhcpclass=`/`carrier_timeout=` cmdline parsing, static
 //! classful validation, BOOTP/DHCP packet synthesis, strict reply parsing,

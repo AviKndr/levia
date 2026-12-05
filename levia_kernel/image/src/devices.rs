@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Character devices and devtmpfs: the console tty, /dev/null and friends.
 //! Compare drivers/tty/n_tty.c (the line discipline, much reduced),
 //! drivers/char/mem.c and drivers/base/devtmpfs.c.

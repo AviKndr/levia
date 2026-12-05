@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! POSIX message queues (`ipc/mqueue.c`): mq_open, mq_unlink, mq_timedsend,
 //! mq_timedreceive, mq_notify, mq_getsetattr.
 extern crate alloc;

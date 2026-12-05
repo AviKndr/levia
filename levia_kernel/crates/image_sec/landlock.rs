@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Landlock ABI access bitmasks, layer stacking, and path/port matching (`security/landlock/`).
 use alloc::vec::Vec;
 use vfs::errno::*;

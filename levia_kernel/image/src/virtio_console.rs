@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! virtio-console: single-port `/dev/hvc0` over virtio-pci.
 //! Compare drivers/char/virtio_console.c.
 extern crate alloc;

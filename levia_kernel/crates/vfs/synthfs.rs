@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Filesystems whose files are computed when read: the skeletons of /proc
 //! and /sys (fs/proc/generic.c, fs/kernfs). A tree of directories built at
 //! registration, each file a generator called on every read -- the C's

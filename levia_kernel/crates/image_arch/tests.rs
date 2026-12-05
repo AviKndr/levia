@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Sans-IO host unit tests for `image_arch` (skipped cleanly by check-verus.py & check-unsafe-budget.py).
 
 use super::*;

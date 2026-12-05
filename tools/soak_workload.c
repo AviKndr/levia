@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 // Long-running endurance soak & Linux 7.3/7.4 live UAPI self-check workload.
 // Modes (argv[1]):
 //   verify7374      - live UAPI verification for Linux 7.3.7 & 7.4-rc5 features

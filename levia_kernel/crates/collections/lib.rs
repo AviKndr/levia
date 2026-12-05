@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified `no_std` + `alloc` collections leaf crate (`VerifiedArena`, `VerifiedMap`).
 //!
 //! Zero unsafe code, zero `#[verifier::external_body]`, zero `outside_fn`, verified

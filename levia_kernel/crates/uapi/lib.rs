@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! `#[repr(C)]` mirrors of what userspace can see, and of what crosses the
 //! C<->Rust boundary during Lane A.
 //!

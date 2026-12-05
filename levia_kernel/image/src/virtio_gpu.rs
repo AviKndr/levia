@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Virtio GPU device (`0x1af4:0x1050`): 2D scanout + virgl 3D command transport.
 //! Compare drivers/gpu/drm/virtio/virtgpu_vq.c and virtgpu_kms.c.
 extern crate alloc;

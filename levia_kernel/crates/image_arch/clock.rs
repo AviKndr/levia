@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Hardware clocksource (`arch_sys_counter`, `CNTVCT_EL0` / `CNTFRQ_EL0`) and mult/shift conversion.
 use crate::sysreg::{isb, read_cntvct};
 use sync::hooks::AtomicU64Cell;

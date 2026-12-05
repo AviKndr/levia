@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! On-disk constants, endian helpers, public types, traits, and verified slice utilities.
 
 use alloc::string::String;

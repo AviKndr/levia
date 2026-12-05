@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! virtio-blk: multi-request queued block driver with 64-slot tag table,
 //! physical scatter-gather splitting up to 256 KiB, discard, and write-zeroes.
 

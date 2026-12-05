@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Sans-IO ip protocol core extracted from `image/src/net/ip.rs`.
 use alloc::vec::Vec;
 use crate::inet::{self, Addr};

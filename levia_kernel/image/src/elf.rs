@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! execve: ELF executables, their interpreter, and #! scripts. Compare
 //! fs/exec.c (do_execveat_common, begin_new_exec), fs/binfmt_elf.c
 //! (load_elf_binary, create_elf_tables) and fs/binfmt_script.c.

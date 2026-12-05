@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Linux keyring permission masks, quotas, expiry, and keyctl validation (`security/keys/`).
 use alloc::vec::Vec;
 use vfs::errno::*;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified Linux evdev ring, bitsets, clock timestamps, and VT scancode-to-ASCII/ANSI keymap.
 use alloc::vec::Vec;
 use vfs::errno::*;

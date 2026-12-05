@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified zero-TCB collection, slice, string, and integer-formatting helpers
 //! usable inside `verus!` blocks across `rust_kernel`.
 use alloc::collections::{BTreeMap, VecDeque};

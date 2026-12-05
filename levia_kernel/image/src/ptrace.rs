@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! ptrace(2) (`kernel/ptrace.c` and `arch/arm64/kernel/ptrace.c`).
 extern crate alloc;
 use crate::perm::{PTRACE_MODE_ATTACH, SUID_DUMP_DISABLE, SUID_DUMP_USER};

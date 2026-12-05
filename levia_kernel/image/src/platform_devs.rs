@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Platform device frameworks & runtime drivers for Lane B:
 //! GPIO (`gpiochip0` PL061 / `gpiochip1` gpio-sim + v2 chardev ioctls),
 //! I2C (`/dev/i2c-0` + virtual 256-byte EEPROM at `0x50`),

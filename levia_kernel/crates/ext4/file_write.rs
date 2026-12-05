@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! File data writing, unwritten extent conversion, and contiguous block allocation steps.
 
 use alloc::sync::Arc;

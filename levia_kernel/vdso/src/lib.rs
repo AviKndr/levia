@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Pure-Rust arm64 userspace vDSO (`linux-vdso.so.1`).
 //!
 //! Exports `LINUX_2.6.39`-versioned symbols:

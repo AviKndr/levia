@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! seccomp(2) strict & cBPF filter mode (`kernel/seccomp.c`).
 extern crate alloc;
 use crate::anon::{global_poll_hub, install_anon, AnonFile, AnonHandle, POLLERR, POLLHUP, POLLIN};

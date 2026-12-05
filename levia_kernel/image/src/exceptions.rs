@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The vector table and what happens after it.
 //!
 //! Sixteen entries, four kinds (synchronous, IRQ, FIQ, SError) for each of

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Extent tree insertion, growth, allocation, min-key propagation, and tail truncation.
 
 use alloc::vec;

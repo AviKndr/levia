@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! io_uring subsystem: syscalls 425 (setup), 426 (enter), 427 (register),
 //! shared SQ/CQ ring + SQE page mappings, `IORING_FEAT_NODROP` overflow,
 //! worker pool + `IORING_SETUP_SQPOLL`, `PollHub`-backed async polling/timeouts,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! ext4, for Lane B (M5): read and write the filesystems avos boots with.
 //!
 //! Written against fs/ext4 rather than invented: the on-disk layouts are

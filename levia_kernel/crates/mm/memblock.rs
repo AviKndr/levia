@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Boot-time memory accounting, before there is a page allocator.
 //!
 //! Fixed-capacity tables of regions -- no allocation to describe memory,

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified eBPF map metadata, bytecode verifier, interpreter, and AArch64 JIT encoder (`kernel/bpf/`).
 use crate::crypto;
 use alloc::vec;

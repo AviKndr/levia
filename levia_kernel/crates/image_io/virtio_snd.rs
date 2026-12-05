@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified VirtIO-snd wire codecs, aarch64 ALSA PCM/CTL/Timer UAPI layouts,
 //! `snd_pcm_hw_params` interval/mask refinement, and DMA ring-buffer state.
 extern crate alloc;

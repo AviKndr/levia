@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified driver-model modalias matcher, kobject uevent builder, and Device/Bus/Driver types.
 extern crate alloc;
 use alloc::string::String;

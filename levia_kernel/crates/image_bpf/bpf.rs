@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified eBPF verifier path analyzer, BTF/map validators, bytecode interpreter, and AArch64 JIT core.
 extern crate alloc;
 use alloc::boxed::Box;

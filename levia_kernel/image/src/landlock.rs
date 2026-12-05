@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! securityfs (/sys/kernel/security) and the Landlock LSM (syscalls 444..446).
 extern crate alloc;
 use crate::anon::{AnonFile, AnonHandle};

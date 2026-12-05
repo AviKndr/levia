@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! pstore/ramoops persistent crash & message store (`/sys/fs/pstore`, `/dev/pmsg0`)
 //! and VFS Disk Quotas (`quotactl(2)`, `quotactl_fd(2)`, `EDQUOT` enforcement).
 

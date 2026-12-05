@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Sorted, binary-searched key-value map with verified key uniqueness, sortedness,
 //! lookup-after-insert/remove functional correctness, and length conservation.
 use alloc::vec::Vec;

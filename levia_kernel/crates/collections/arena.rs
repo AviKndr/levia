@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Bounded-capacity slot arena with verified slot disjointness, no double-alloc,
 //! and exact map-view functional correctness.
 use alloc::vec::Vec;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! File locks (`fs/locks.c`): POSIX advisory byte-range locks (`F_GETLK`,
 //! `F_SETLK`, `F_SETLKW`), Open File Description locks (`F_OFD_*`), BSD
 //! `flock(2)`, and file leases (`F_SETLEASE`, `F_GETLEASE`).

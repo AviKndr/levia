@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Signals: sending, blocking, delivering, returning. Compare kernel/signal.c
 //! and arch/arm64/kernel/signal.c (setup_rt_frame, rt_sigreturn). The frame
 //! is arm64's `struct rt_sigframe` byte for byte -- siginfo, then a ucontext

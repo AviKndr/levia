@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Lane B, milestone M1: the standalone Rust image boots on QEMU `virt`,
 //! reads its device tree, turns the MMU on, takes timer and UART interrupts
 //! through both GIC generations, and powers itself off through PSCI.

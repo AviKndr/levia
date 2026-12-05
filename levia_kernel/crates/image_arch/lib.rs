@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Lane B hardware, firmware, MMU, GIC, PL011/PL031, PCIe, and VirtIO base crate.
 #![cfg_attr(not(test), no_std)]
 

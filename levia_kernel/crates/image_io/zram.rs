@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified zram disksize, LZ4/LZO/deflate/zstd compressor framing, and mm_stat accounting.
 extern crate alloc;
 use alloc::vec::Vec;

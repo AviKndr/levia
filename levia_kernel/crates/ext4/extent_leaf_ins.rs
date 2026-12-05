@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Leaf extent insertion into an extent tree leaf node.
 
 #[cfg(verus_keep_ghost)]

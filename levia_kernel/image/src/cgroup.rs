@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Unified cgroup v2 (`/sys/fs/cgroup`) and v1 compat hierarchies (`-t cgroup`),
 //! task membership, resource limits/accounting (`pids`, `memory`, `cpu`, `cpuacct`,
 //! `io`/`blkio`, `cpuset`, `freezer`, `devices`, `hugetlb`, `perf_event`),

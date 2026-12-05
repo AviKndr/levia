@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified GPT/MBR partition parser, CRC32-IEEE, sector bounds math, and mq-deadline queueing model.
 extern crate alloc;
 use alloc::vec::Vec;

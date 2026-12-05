@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Pure verified LeafExtent vector transforms (split, punch, zero, coalesce, insert).
 
 use alloc::vec::Vec;

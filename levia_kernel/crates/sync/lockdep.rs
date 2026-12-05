@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The lock-order checker, scoped as PLAN.md decision D4 chose.
 //!
 //! What C lockdep proves, and this keeps: every lock belongs to a *class* (all

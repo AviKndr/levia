@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Journal recovery and write journaling: fs/jbd2's write-ahead log --
 //! descriptor/data/revoke/commit block encoding, circular ring accounting,
 //! and recovery's three passes (SCAN, REVOKE, REPLAY).

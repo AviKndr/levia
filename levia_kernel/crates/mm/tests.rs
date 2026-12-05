@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Host tests: the allocators over a byte arena, with the invariants the
 //! image will rely on stated as assertions.
 use crate::buddy::{Zone, MAX_ORDER};
@@ -385,7 +385,7 @@ fn vmalloc_guarded_kstack_and_va_recycling_coalescing() {
 }
 
 mod slub_tests {
-    // SPDX-License-Identifier: Apache-2.0 OR MIT
+    // SPDX-License-Identifier: Apache-2.0
     //! `lib/tests/slub_kunit.c`, ported. Same corruptions, same expected error
     //! counts; each test's C original is named.
     use crate::buddy::{Page, Zone};
@@ -647,7 +647,7 @@ mod slub_tests {
 }
 
 mod pgtable_tests {
-    // SPDX-License-Identifier: Apache-2.0 OR MIT
+    // SPDX-License-Identifier: Apache-2.0
     //! The page-table builder against a software walk, on the host.
     use crate::buddy::{Page, Zone};
     use crate::pgtable::*;

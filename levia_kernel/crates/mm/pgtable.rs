@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Page tables: the four-level, 4 KiB-granule, 48-bit format the arm64
 //! kernel runs on, built from the buddy allocator.
 //!

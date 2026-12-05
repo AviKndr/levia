@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! A flattened device tree reader with no allocation.
 //!
 //! The kernel's first act is to ask the firmware what machine it is on, and

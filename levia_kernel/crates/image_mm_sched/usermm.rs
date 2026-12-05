@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified VMA placement/merge/split, hugetlb/mlock accounting, and Frame bounds helpers.
 use alloc::vec::Vec;
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Loadable kernel modules (.ko): AArch64 ET_REL ELF loader, PLT veneers for
 //! branch reach, in-kernel symbol table, init_module (105), finit_module (273),
 //! delete_module (106), and /proc/modules.

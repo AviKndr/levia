@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Unpack an initramfs: the "newc" cpio format (magic 070701) that
 //! usr/gen_init_cpio writes and init/initramfs.c reads -- directories,
 //! regular files, symlinks and device nodes, into a directory of the VFS.

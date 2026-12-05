@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! RCU for the running kernel: quiescent states from the scheduler, a
 //! grace-period kthread driving `sync::rcu::RcuState`, callbacks invoked from
 //! RCU_SOFTIRQ. Compare kernel/rcu/tree.c (`rcu_gp_kthread`, `call_rcu`,

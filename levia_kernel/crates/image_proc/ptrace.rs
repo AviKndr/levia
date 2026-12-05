@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified ptrace request/option validators, arm64 regset offsets, and tracee FSM.
 extern crate alloc;
 #[cfg(verus_keep_ghost)]

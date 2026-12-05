@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! M4's exit, as in-kernel tests. PLAN.md: "kernel threads schedule across
 //! all CPUs; the boot-suite's CPU hotplug and timer checks are reproduced as
 //! in-kernel Rust tests; lockdep-equivalent catches a deliberately inverted

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! JBD2 journal scanning, checksum verification, and crash-recovery replay.
 
 use alloc::vec;

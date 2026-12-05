@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! `println!` for a kernel with one UART. The base address is set once at
 //! boot; before that, printing is a no-op rather than a fault.
 extern crate alloc;

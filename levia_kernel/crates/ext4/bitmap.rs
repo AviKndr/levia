@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified allocation bitmap scanning, setting, clearing, and block-group masking helpers.
 
 use crate::raw::{Error, Result};

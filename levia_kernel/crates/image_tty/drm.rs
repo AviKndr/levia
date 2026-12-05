@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified DRM multi-scanout ID algebra, atomic check validator, vblank pacing,
 //! syncobj readiness logic, DRM lease validation, and virtio-gpu blob validation.
 use alloc::vec::Vec;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Ticket spinlocks: `arch_spinlock_t` as arm64 had it before qspinlock, and
 //! the right shape for eight CPUs -- FIFO, so no CPU starves, one cache line.
 //!

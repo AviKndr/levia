@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Ext4 extended attribute operations (`get_xattr`, `list_xattr`, `set_xattr`, `remove_xattr`).
 
 use alloc::string::String;

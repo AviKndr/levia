@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! The PL031 real-time clock QEMU virt provides (`arm,pl031`): seconds since
 //! the epoch, read once at boot and advanced by the monotonic clock after.
 //! Compare drivers/rtc/rtc-pl031.c and the timekeeping core's wall clock.

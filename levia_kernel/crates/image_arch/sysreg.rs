@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! System register access and the handful of barriers everything needs.
 //! Each is one instruction; the macros exist so the register name is checked
 //! by the assembler rather than by a lookup table of encodings.

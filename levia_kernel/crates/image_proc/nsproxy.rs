@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 //! Verified namespace copy/unshare rules, UID/GID extent maps, and bidirectional PidMap.
 extern crate alloc;
 use alloc::vec::Vec;
