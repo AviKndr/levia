@@ -32,6 +32,7 @@ a close-cousin of Linux, but targeted at modern ARMv8.4+ systems, modern power/e
 ```text
 levia/
 ├── LICENSE                 # Apache License, Version 2.0
+├── PLAN.md                 # Post-split roadmap (testing, observability, EAS, Android)
 ├── MODULE.bazel            # Hermetic Bazel module definition (LLVM 20.1.0 + Rust 1.90.0)
 ├── BUILD.bazel             # Freestanding aarch64_freestanding toolchain & platform
 ├── .bazelrc                # Build configs (aarch64_freestanding default, host, fast)
