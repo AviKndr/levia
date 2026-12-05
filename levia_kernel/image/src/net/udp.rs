@@ -363,7 +363,9 @@ impl Udp {
                 opts_len = n;
             }
             let ip_opts: &[u8] = match &meta.opts { Some(v) => v.as_slice(), None => &opts_buf[..opts_len] };
-            let res = ip::output_opts_full(
+            let fwmark = match meta.mark { Some(m) => m, None => self.common.mark.load_relaxed() };
+            let uid = crate::perm::current().uid;
+            let res = ip::output_opts_full_mark(
                 net,
                 inet::v4_of(src),
                 inet::v4_of(dst),
@@ -376,6 +378,8 @@ impl Udp {
                 oif,
                 self.ip.mc_loop.load_relaxed(),
                 ip_opts,
+                fwmark,
+                uid,
             );
             if res == Err(EMSGSIZE) && self.ip.recverr.load_relaxed() {
                 let mtu = match ip::route_mtu_oif(net, inet::v4_of(dst), oif) { Some(m) => m, None => 1500 };
@@ -409,7 +413,9 @@ impl Udp {
             let tc = match meta.tos { Some(t) => t, None => self.ip6.tclass.load_relaxed() as u8 };
             let md = self.ip6.mtu_discover.load_relaxed();
             let forbid_frag = md == 2 || md == 3 || md == 4;
-            let res = super::ipv6::output_tc_mc(net, src, dst, self.proto, u, self.hop(dst, meta), tc, rt_ref, oif, self.ip6.mtu.load_relaxed(), self.ip6.mc_loop.load_relaxed(), forbid_frag);
+            let fwmark = match meta.mark { Some(m) => m, None => self.common.mark.load_relaxed() };
+            let uid = crate::perm::current().uid;
+            let res = super::ipv6::output_tc_mc_mark(net, src, dst, self.proto, u, self.hop(dst, meta), tc, rt_ref, oif, self.ip6.mtu.load_relaxed(), self.ip6.mc_loop.load_relaxed(), forbid_frag, fwmark, uid);
             if res == Err(EMSGSIZE) && self.ip6.has_flag(25) {
                 let mut mtu = match net.route_mtu6(dst, oif) { Some(m) => m, None => 1500 };
                 let smtu = self.ip6.mtu.load();
@@ -457,6 +463,8 @@ impl Udp {
                 if si != 0 { oif = si; }
             }
         }
+        let fwmark = match meta.mark { Some(m) => m, None => self.common.mark.load_relaxed() };
+        let uid = crate::perm::current().uid;
         let src = if let Some(ms) = meta.src {
             ms
         } else if let Some((sa, _)) = sticky6 {
@@ -466,23 +474,23 @@ impl Udp {
                 src
             } else if oif != 0 {
                 if is_v4 {
-                    match net.lookup_oif(inet::v4_of(dst), oif) { Some(r) => inet::v4(r.2), None => return Err(ENETUNREACH) }
+                    match net.lookup_oif_mark(inet::v4_of(dst), oif, fwmark, uid) { Some(r) => inet::v4(r.2), None => return Err(ENETUNREACH) }
                 } else {
-                    match net.lookup6(dst, oif) { Some(r) => r.2, None => return Err(ENETUNREACH) }
+                    match net.lookup6_mark(dst, oif, fwmark, uid) { Some(r) => r.2, None => return Err(ENETUNREACH) }
                 }
             } else {
-                match ip::route_src(net, dst) { Some(s) => s, None => return Err(ENETUNREACH) }
+                match ip::route_src_mark(net, dst, fwmark, uid) { Some(s) => s, None => return Err(ENETUNREACH) }
             }
         } else if !inet::is_any(src) {
             src
         } else if oif != 0 {
             if is_v4 {
-                match net.lookup_oif(inet::v4_of(dst), oif) { Some(r) => inet::v4(r.2), None => return Err(ENETUNREACH) }
+                match net.lookup_oif_mark(inet::v4_of(dst), oif, fwmark, uid) { Some(r) => inet::v4(r.2), None => return Err(ENETUNREACH) }
             } else {
-                match net.lookup6(dst, oif) { Some(r) => r.2, None => return Err(ENETUNREACH) }
+                match net.lookup6_mark(dst, oif, fwmark, uid) { Some(r) => r.2, None => return Err(ENETUNREACH) }
             }
         } else {
-            match ip::route_src(net, dst) { Some(s) => s, None => return Err(ENETUNREACH) }
+            match ip::route_src_mark(net, dst, fwmark, uid) { Some(s) => s, None => return Err(ENETUNREACH) }
         };
         let (len_field, csum_len) = if self.proto == ip::PROTO_UDPLITE {
             let scov = self.inner.lock().send_cscov;
@@ -1018,7 +1026,9 @@ impl Socket for Udp {
             return Ok(());
         }
         let Some((ip, port)) = udp_parse_dest(a, fam, v6only)? else { return Err(EINVAL); };
-        let Some(src) = ip::route_src(&self.common.ns, ip) else { return Err(ENETUNREACH); };
+        let fwmark = self.common.mark.load();
+        let uid = crate::perm::current().uid;
+        let Some(src) = ip::route_src_mark(&self.common.ns, ip, fwmark, uid) else { return Err(ENETUNREACH); };
         if inet::is_v4(ip) && self.common.ns.is_broadcast(inet::v4_of(ip)) && !self.common.broadcast.load() {
             return Err(EACCES);
         }

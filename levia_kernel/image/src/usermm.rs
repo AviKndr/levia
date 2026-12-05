@@ -3585,6 +3585,13 @@ fn reclaim_mm_anon_pages(g: &mut Mm, target: usize, reclaimed: &mut usize, buf: 
 
 pub fn reclaim_pages(target: usize) -> usize {
     if crate::sched::locks_held() > 0 { return 0; }
+    crate::trace::on_direct_reclaim(true, target as u64);
+    let reclaimed = reclaim_pages_inner(target);
+    crate::trace::on_direct_reclaim(false, reclaimed as u64);
+    reclaimed
+}
+
+fn reclaim_pages_inner(target: usize) -> usize {
     let mut reclaimed = page_cache_reclaim(target);
     if reclaimed >= target {
         return reclaimed;
@@ -5069,6 +5076,7 @@ pub struct Vma {
     pub dontdump: bool,
     pub sealed: bool,
     pub hugetlb: bool,
+    pub anon_name: Option<Arc<String>>,
 }
 
 impl Vma {
@@ -5092,8 +5100,49 @@ impl Vma {
             dontdump: self.dontdump,
             sealed: self.sealed,
             hugetlb: self.hugetlb,
+            anon_name: self.anon_name.clone(),
         }
     }
+}
+
+pub const ANON_VMA_NAME_MAX_LEN: usize = 80;
+
+pub open spec fn spec_valid_vma_anon_char(b: u8) -> bool {
+    0x20u8 <= b && b <= 0x7eu8
+        && b != b'\\' && b != b'`' && b != b'$' && b != b'[' && b != b']'
+}
+
+/// Validate a `PR_SET_VMA_ANON_NAME` string according to Linux `is_valid_name_char`.
+pub fn validate_vma_anon_name(bytes: &[u8]) -> (res: Result<(), i32>)
+    ensures
+        bytes@.len() >= ANON_VMA_NAME_MAX_LEN ==> res == Err::<(), i32>(vfs::errno::EINVAL),
+        res.is_ok() ==> (
+            bytes@.len() < ANON_VMA_NAME_MAX_LEN
+            && forall|i: int| 0 <= i < bytes@.len() ==> spec_valid_vma_anon_char(bytes@[i])
+        ),
+{
+    if bytes.len() >= ANON_VMA_NAME_MAX_LEN {
+        return Err(vfs::errno::EINVAL);
+    }
+    let mut i: usize = 0;
+    while i < bytes.len()
+        invariant
+            0usize <= i <= bytes@.len(),
+            bytes@.len() < ANON_VMA_NAME_MAX_LEN,
+            forall|j: int| 0 <= j < i ==> spec_valid_vma_anon_char(bytes@[j]),
+        decreases bytes@.len() - i,
+    {
+        let b = bytes[i];
+        if b < 0x20u8 || b > 0x7eu8 || b == b'\\' || b == b'`' || b == b'$' || b == b'[' || b == b']' {
+            return Err(vfs::errno::EINVAL);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+pub fn is_anon_shmem_file(f: &FileRef) -> bool {
+    vops::str_eq(f.path.as_str(), "/dev/zero (deleted)")
 }
 
 fn vma_adv_off(v: &mut Vma, d: u64) {
@@ -5486,6 +5535,11 @@ impl Mm {
             }
             _ => (false, false),
         };
+        let anon_name_eq = match (&l.anon_name, &r.anon_name) {
+            (None, None) => true,
+            (Some(a), Some(b)) => vops::str_eq(a.as_str(), b.as_str()),
+            _ => false,
+        };
         !l.grows_down && !r.grows_down
             && !l.hugetlb && !r.hugetlb
             && l.special.is_none() && r.special.is_none()
@@ -5496,8 +5550,75 @@ impl Mm {
             && l.wipe_on_fork == r.wipe_on_fork
             && l.dontdump == r.dontdump
             && l.sealed == r.sealed
+            && anon_name_eq
             && adv_eq
             && vmas_can_merge(l.end, r.start, l.prot, r.prot, l.shared, r.shared, 0, 0, same_file, pgoff_ok)
+    }
+
+    pub fn set_vma_anon_name(&mut self, start: u64, end: u64, name: Option<Arc<String>>) -> Result<(), i32> {
+        if start >= end || (start & (PAGE - 1)) != 0 || (end & (PAGE - 1)) != 0 || end > TASK_SIZE {
+            return Err(vfs::errno::EINVAL);
+        }
+        let mut hit: Vec<u64> = Vec::new();
+        self.collect_overlapping_vma_keys(start, end, &mut hit);
+        let mut cov = start;
+        let mut hi: usize = 0;
+        while hi < hit.len() && cov < end
+            invariant
+                0usize <= hi <= hit@.len(),
+                start <= cov <= end,
+            decreases hit@.len() - hi,
+        {
+            if let Some(v) = self.vmas.get(&hit[hi]) {
+                if v.start > cov {
+                    return Err(vfs::errno::ENOMEM);
+                }
+                if v.end > cov {
+                    if v.special.is_some() || v.sysv.is_some() {
+                        return Err(vfs::errno::EINVAL);
+                    }
+                    if let Some((ref f, _)) = v.file {
+                        if !is_anon_shmem_file(f) {
+                            return Err(vfs::errno::EINVAL);
+                        }
+                    }
+                    cov = if v.end < end { v.end } else { end };
+                }
+            }
+            hi += 1;
+        }
+        if cov < end {
+            return Err(vfs::errno::ENOMEM);
+        }
+        let mut wi: usize = 0;
+        while wi < hit.len()
+            invariant 0usize <= wi <= hit@.len(),
+            decreases hit@.len() - wi,
+        {
+            let k = hit[wi];
+            wi += 1;
+            if let Some(v) = self.vmas.remove(&k) {
+                let adv = if self.vma_advice.is_empty() { 0 } else { match self.vma_advice.remove(&k) { Some(a) => a, None => 0 } };
+                let mid_k = self.split_one_vma(v, start, end, adv);
+                if let Some(m) = self.vmas.get_mut(&mid_k) {
+                    m.anon_name = name.clone();
+                }
+            }
+        }
+        let mut keys: Vec<u64> = Vec::new();
+        self.collect_overlapping_vma_keys(start, end, &mut keys);
+        let mut ki: usize = 0;
+        while ki < keys.len()
+            invariant 0usize <= ki <= keys@.len(),
+            decreases keys@.len() - ki,
+        {
+            let k = keys[ki];
+            if self.vmas.contains_key(&k) { self.vma_try_merge(k); }
+            ki += 1;
+        }
+        self.vma_table_dirty = true;
+        self.vmas_gen = self.vmas_gen.wrapping_add(1);
+        Ok(())
     }
 
     fn vma_try_merge(&mut self, start_key: u64) {
@@ -8165,6 +8286,12 @@ impl Mm {
                 crate::psi::record_stall_ns(crate::psi::PsiResource::Memory, 0, sw_dt, sw_dt);
             }
             let _ = VM_PGMAJFAULT.fetch_add(1);
+            if let Some(p) = crate::sched::current_process_fast() {
+                p.majflt.fetch_add(1);
+                p.zram_refaults.fetch_add(1);
+                p.zram_refault_ns.fetch_add(sw_dt);
+                crate::cgroup::account_zram_refault(p.pid, sw_dt);
+            }
             if !last_ref {
                 swap_ref_dec_free(swap_pte);
             } else {
@@ -9536,11 +9663,11 @@ impl Mm {
         let start = self.find_free(total_len)?;
         self.insert(Vma { start, end: start.saturating_add(dlen), prot: PROT_READ, shared: true, file: None, grows_down: false, is_brk: false,
                           file_end: 0, sysv: None, special: Some(("[vvar]", vvar, 0)), locked: false,
-                          may_write: false, wipe_on_fork: false, dontdump: false, sealed: false, hugetlb: false });
+                          may_write: false, wipe_on_fork: false, dontdump: false, sealed: false, hugetlb: false, anon_name: None });
         let vend = start.saturating_add(dlen);
         self.insert(Vma { start: vend, end: vend.saturating_add(tlen), prot: PROT_READ | PROT_EXEC, shared: true, file: None,
                           grows_down: false, is_brk: false, file_end: 0, sysv: None, special: Some(("[vdso]", v.text.clone(), 0)), locked: false,
-                          may_write: false, wipe_on_fork: false, dontdump: false, sealed: false, hugetlb: false });
+                          may_write: false, wipe_on_fork: false, dontdump: false, sealed: false, hugetlb: false, anon_name: None });
         self.vdso = vend;
         Some(self.vdso)
     }
@@ -10274,8 +10401,12 @@ pub fn handle_fault(addr: u64, write: bool, exec: bool) -> Result<(), u32> {
                 fast_res = Some(Err(crate::signal::SIGKILL));
                 UffdFaultAction::None
             } else {
+                let maj0 = proc_cur.majflt.load_relaxed();
                 match g.fault_in_with(addr, write, exec, &mut pre_frame) {
                     Ok(()) => {
+                        if proc_cur.majflt.load_relaxed() == maj0 {
+                            proc_cur.minflt.fetch_add(1);
+                        }
                         fast_res = Some(Ok(()));
                         UffdFaultAction::None
                     }

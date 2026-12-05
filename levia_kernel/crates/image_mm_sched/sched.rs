@@ -2471,8 +2471,8 @@ pub fn select_cpu_capacity_aware_seeded(
     ensures
         cpu < SCHED_MAX_CPUS,
 {
-    let avail = allowed & online & !dying;
-    let fallback = if last < SCHED_MAX_CPUS { last } else { 0usize };
+    let avail = allowed & online & !dying & VALID_CPU_MASK;
+    let fallback = fallback_allowed_cpu(allowed, last);
     if avail == 0 {
         return fallback;
     }
@@ -3387,6 +3387,653 @@ pub fn format_cgroup_uclamp(val: u32) -> alloc::string::String {
     vfs::vops::push_dec_u64_padded(&mut s, frac, 2, '0');
     s.push('\n');
     s
+}
+
+// ---- Phase 3: Verus-Verified PELT, Energy Model, EAS Placement, schedutil & ADPF ----
+
+pub const PELT_PERIOD_NS: u64 = 1_024_000;
+pub const PELT_MAX_UTIL: u32 = 1024;
+pub const PELT_DECAY_1024: [u32; 33] = [
+    1024, 1002, 980, 960, 939, 919, 899, 880,
+    861, 843, 825, 807, 790, 773, 756, 740,
+    724, 709, 694, 679, 664, 650, 636, 622,
+    609, 596, 583, 571, 559, 547, 535, 523,
+    512,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PeltState {
+    pub util_avg: u32,
+    pub util_est: u32,
+    pub last_update_ns: u64,
+    pub period_contrib_ns: u32,
+}
+
+impl PeltState {
+    pub const fn new() -> (s: Self)
+        ensures
+            spec_pelt_wf(s),
+    {
+        PeltState {
+            util_avg: 0,
+            util_est: 0,
+            last_update_ns: 0,
+            period_contrib_ns: 0,
+        }
+    }
+}
+
+pub open spec fn spec_pelt_wf(s: PeltState) -> bool {
+    s.util_avg <= PELT_MAX_UTIL
+        && s.util_est <= PELT_MAX_UTIL
+        && (s.period_contrib_ns as u64) < PELT_PERIOD_NS
+}
+
+const fn pelt_decay_factor(rem: usize) -> (f: u32)
+    requires
+        rem <= 32usize,
+    ensures
+        512u32 <= f && f <= 1024u32,
+{
+    match rem {
+        0 => 1024, 1 => 1002, 2 => 980, 3 => 960,
+        4 => 939, 5 => 919, 6 => 899, 7 => 880,
+        8 => 861, 9 => 843, 10 => 825, 11 => 807,
+        12 => 790, 13 => 773, 14 => 756, 15 => 740,
+        16 => 724, 17 => 709, 18 => 694, 19 => 679,
+        20 => 664, 21 => 650, 22 => 636, 23 => 622,
+        24 => 609, 25 => 596, 26 => 583, 27 => 571,
+        28 => 559, 29 => 547, 30 => 535, 31 => 523,
+        _ => 512,
+    }
+}
+
+/// Decay a PELT utilization value `val <= 1024` across `periods` (32 ms half-life).
+pub fn pelt_decay_util(val: u32, periods: u64) -> (out: u32)
+    requires
+        val <= PELT_MAX_UTIL,
+    ensures
+        out <= val,
+        out <= PELT_MAX_UTIL,
+{
+    if periods == 0 || val == 0 {
+        return val;
+    }
+    if periods >= 352 {
+        return 0;
+    }
+    let halvings = (periods / 32u64) as u32;
+    let rem = (periods % 32u64) as usize;
+    let f = pelt_decay_factor(rem);
+    let shifted = val >> halvings;
+    proof {
+        assert(shifted <= 1024u32) by (bit_vector)
+            requires
+                val <= 1024u32,
+                halvings <= 10u32,
+                shifted == (val >> halvings);
+        assert(shifted <= val) by (bit_vector)
+            requires
+                val <= 1024u32,
+                halvings <= 10u32,
+                shifted == (val >> halvings);
+        assert(((shifted as u64) * (f as u64)) <= 1_048_576u64) by (nonlinear_arith)
+            requires
+                shifted <= 1024u32,
+                f <= 1024u32;
+        assert((((shifted as int) * (f as int)) / 1024int) <= (shifted as int)) by (nonlinear_arith)
+            requires
+                shifted <= 1024u32,
+                f <= 1024u32;
+    }
+    let scaled = ((shifted as u64) * (f as u64)) / 1024u64;
+    let res = scaled as u32;
+    if res > shifted {
+        shifted
+    } else {
+        res
+    }
+}
+
+/// Advance PELT `util_avg` across `[st.last_update_ns .. now_ns]` normalized by `(cpu_cap * freq_scale)`.
+pub fn pelt_update(
+    st: PeltState,
+    now_ns: u64,
+    running: bool,
+    cpu_cap: u32,
+    freq_scale: u32,
+) -> (out: PeltState)
+    requires
+        spec_pelt_wf(st),
+        1 <= cpu_cap <= SCHED_CAPACITY_SCALE,
+        1 <= freq_scale <= SCHED_CAPACITY_SCALE,
+    ensures
+        spec_pelt_wf(out),
+{
+    if st.last_update_ns == 0 {
+        return PeltState { last_update_ns: now_ns, ..st };
+    }
+    if now_ns <= st.last_update_ns {
+        return st;
+    }
+    let delta = now_ns - st.last_update_ns;
+    proof {
+        assert(((cpu_cap as u64) * (freq_scale as u64)) <= 1_048_576u64) by (nonlinear_arith)
+            requires
+                cpu_cap <= 1024u32,
+                freq_scale <= 1024u32;
+    }
+    let raw_scale = ((cpu_cap as u64) * (freq_scale as u64)) / 1024u64;
+    let scale = if raw_scale == 0 {
+        1u64
+    } else if raw_scale > (PELT_MAX_UTIL as u64) {
+        PELT_MAX_UTIL as u64
+    } else {
+        raw_scale
+    };
+    let total = (st.period_contrib_ns as u64).saturating_add(delta);
+    let periods = total / PELT_PERIOD_NS;
+    let rem = (total % PELT_PERIOD_NS) as u32;
+    let new_util: u32 = if periods > 0 {
+        let decayed = pelt_decay_util(st.util_avg, periods);
+        let added_u64 = if running {
+            let max_dec = pelt_decay_util(PELT_MAX_UTIL, periods);
+            let contrib = PELT_MAX_UTIL - max_dec;
+            proof {
+                assert(((contrib as u64) * scale) <= 1_048_576u64) by (nonlinear_arith)
+                    requires
+                        contrib <= 1024u32,
+                        scale <= 1024u64;
+            }
+            ((contrib as u64) * scale) / (PELT_MAX_UTIL as u64)
+        } else {
+            0u64
+        };
+        let added = if added_u64 > (PELT_MAX_UTIL as u64) {
+            PELT_MAX_UTIL
+        } else {
+            added_u64 as u32
+        };
+        let sum = decayed + added;
+        if sum > PELT_MAX_UTIL { PELT_MAX_UTIL } else { sum }
+    } else if running {
+        let d_rem = delta % PELT_PERIOD_NS;
+        proof {
+            assert((d_rem * 22u64) < 22_528_000u64) by (nonlinear_arith)
+                requires d_rem < 1_024_000u64;
+            assert((((d_rem as int) * 22int) / 1_024_000int) * (scale as int) <= 22_528int) by (nonlinear_arith)
+                requires
+                    d_rem < 1_024_000u64,
+                    scale <= 1024u64;
+        }
+        let gain_u64 = (((d_rem * 22u64) / PELT_PERIOD_NS) * scale) / (PELT_MAX_UTIL as u64);
+        let gain = if gain_u64 > (PELT_MAX_UTIL as u64) {
+            PELT_MAX_UTIL
+        } else {
+            gain_u64 as u32
+        };
+        let cap_target = scale as u32;
+        if st.util_avg < cap_target {
+            let sum = st.util_avg + gain;
+            if sum > cap_target { cap_target } else { sum }
+        } else {
+            st.util_avg
+        }
+    } else {
+        st.util_avg
+    };
+    PeltState {
+        util_avg: new_util,
+        util_est: st.util_est,
+        last_update_ns: now_ns,
+        period_contrib_ns: rem,
+    }
+}
+
+/// Update PELT `util_est` when a task goes to sleep (fast rise, 7/8 EWMA decay).
+pub const fn pelt_util_est_on_sleep(prev_est: u32, util_avg: u32) -> (out: u32)
+    ensures
+        out <= PELT_MAX_UTIL,
+{
+    let pe = if prev_est > PELT_MAX_UTIL { PELT_MAX_UTIL } else { prev_est };
+    let ua = if util_avg > PELT_MAX_UTIL { PELT_MAX_UTIL } else { util_avg };
+    if ua >= pe {
+        ua
+    } else {
+        let ewma = ((pe as u64) * 7u64 + (ua as u64)) / 8u64;
+        if ewma > (PELT_MAX_UTIL as u64) {
+            PELT_MAX_UTIL
+        } else {
+            ewma as u32
+        }
+    }
+}
+
+/// Compute effective clamped utilization from `max(util_avg, util_est)` and `(uclamp_min, uclamp_max)`.
+pub const fn pelt_effective_util(
+    util_avg: u32,
+    util_est: u32,
+    uclamp_min: u32,
+    uclamp_max: u32,
+) -> (eff: u32)
+    ensures
+        eff <= PELT_MAX_UTIL,
+{
+    let ua = if util_avg > PELT_MAX_UTIL { PELT_MAX_UTIL } else { util_avg };
+    let ue = if util_est > PELT_MAX_UTIL { PELT_MAX_UTIL } else { util_est };
+    let raw = if ue > ua { ue } else { ua };
+    let umax = if uclamp_max > UCLAMP_MAX_VAL { UCLAMP_MAX_VAL } else { uclamp_max };
+    let umin = if uclamp_min > umax { umax } else { uclamp_min };
+    if raw < umin {
+        umin
+    } else if raw > umax {
+        umax
+    } else {
+        raw
+    }
+}
+
+pub const EM_MAX_OPPS: usize = 6;
+pub const EM_MAX_CLUSTERS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct OppPoint {
+    pub freq_khz: u64,
+    pub power_mw: u64,
+    pub cap: u32,
+}
+
+impl OppPoint {
+    pub const fn empty() -> (p: Self) {
+        OppPoint { freq_khz: 0, power_mw: 0, cap: 0 }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ClusterEm {
+    pub cpu_mask: u64,
+    pub max_cap: u32,
+    pub n_opps: usize,
+    pub opps: [OppPoint; EM_MAX_OPPS],
+}
+
+impl ClusterEm {
+    pub const fn empty() -> (c: Self) {
+        ClusterEm {
+            cpu_mask: 0,
+            max_cap: SCHED_CAPACITY_SCALE,
+            n_opps: 1,
+            opps: [
+                OppPoint { freq_khz: 1_400_000, power_mw: 620, cap: 1024 },
+                OppPoint::empty(),
+                OppPoint::empty(),
+                OppPoint::empty(),
+                OppPoint::empty(),
+                OppPoint::empty(),
+            ],
+        }
+    }
+}
+
+/// Select the lowest OPP index in `cl` whose compute capacity satisfies `req_util`.
+pub fn em_opp_for_util(cl: &ClusterEm, req_util: u32) -> (idx: usize)
+    requires
+        1 <= cl.n_opps <= EM_MAX_OPPS,
+    ensures
+        idx < cl.n_opps,
+{
+    let mut i: usize = 0;
+    while i + 1 < cl.n_opps
+        invariant
+            0 <= i < cl.n_opps <= EM_MAX_OPPS,
+        decreases cl.n_opps - i,
+    {
+        if cl.opps[i].cap >= req_util {
+            return i;
+        }
+        i += 1;
+    }
+    cl.n_opps - 1
+}
+
+/// `schedutil` frequency-selection policy: applies 25% headroom, `uclamp` bounds, and RT boost.
+pub fn schedutil_target_freq(
+    cl: &ClusterEm,
+    rq_util: u32,
+    rq_uclamp_min: u32,
+    rq_uclamp_max: u32,
+    rt_boost: bool,
+    rt_default_min: u32,
+) -> (idx: usize)
+    requires
+        1 <= cl.n_opps <= EM_MAX_OPPS,
+    ensures
+        idx < cl.n_opps,
+{
+    let u0 = if rq_util > PELT_MAX_UTIL { PELT_MAX_UTIL } else { rq_util };
+    let u_hr = u0 + u0 / 4u32;
+    let u_headroom = if u_hr > PELT_MAX_UTIL { PELT_MAX_UTIL } else { u_hr };
+    let u_min0 = if rt_boost && rt_default_min > rq_uclamp_min {
+        rt_default_min
+    } else {
+        rq_uclamp_min
+    };
+    let umax = if rq_uclamp_max > UCLAMP_MAX_VAL { UCLAMP_MAX_VAL } else { rq_uclamp_max };
+    let umin = if u_min0 > umax { umax } else { u_min0 };
+    let eff = if u_headroom < umin {
+        umin
+    } else if u_headroom > umax {
+        umax
+    } else {
+        u_headroom
+    };
+    em_opp_for_util(cl, eff)
+}
+
+/// Determine whether a task on `cur_cpu` is misfit relative to allowed online CPUs (under-provisioned or over-provisioned).
+pub fn eas_is_misfit(
+    cur_cpu: usize,
+    eff_util: u32,
+    uclamp_min: u32,
+    uclamp_max: u32,
+    allowed: u64,
+    online: u64,
+    dying: u64,
+    caps: &[u32; SCHED_MAX_CPUS],
+) -> (misfit: bool) {
+    let avail = allowed & online & !dying;
+    if cur_cpu >= SCHED_MAX_CPUS || avail == 0 {
+        return false;
+    }
+    let cur_cap = if caps[cur_cpu] > 0 { caps[cur_cpu] } else { 1u32 };
+    let umax = if uclamp_max > UCLAMP_MAX_VAL { UCLAMP_MAX_VAL } else { uclamp_max };
+    let umin = if uclamp_min > umax { umax } else { uclamp_min };
+    let eu = if eff_util > PELT_MAX_UTIL { PELT_MAX_UTIL } else { eff_util };
+    let need_bigger = cur_cap < umin || (((eu as u64) * 5u64 > (cur_cap as u64) * 4u64) && umax > cur_cap);
+    let too_big = umax < cur_cap;
+    let mut c: usize = 0;
+    while c < SCHED_MAX_CPUS
+        invariant 0 <= c <= SCHED_MAX_CPUS,
+        decreases SCHED_MAX_CPUS - c,
+    {
+        if (avail & (1u64 << (c as u64))) != 0 {
+            let cap = if caps[c] > 0 { caps[c] } else { 1u32 };
+            if need_bigger && cap > cur_cap {
+                return true;
+            }
+            if too_big && cap >= umax && cap < cur_cap {
+                return true;
+            }
+        }
+        c += 1;
+    }
+    false
+}
+
+/// Energy-Aware Scheduling (EAS) CPU placement across asymmetric clusters with uclamp + OPP energy model.
+pub fn select_cpu_eas(
+    allowed: u64,
+    online: u64,
+    dying: u64,
+    last: usize,
+    loads: &[usize; SCHED_MAX_CPUS],
+    caps: &[u32; SCHED_MAX_CPUS],
+    cpu_utils: &[u32; SCHED_MAX_CPUS],
+    cluster_of: &[usize; SCHED_MAX_CPUS],
+    clusters: &[ClusterEm; EM_MAX_CLUSTERS],
+    n_clusters: usize,
+    task_util: u32,
+    uclamp_min: u32,
+    uclamp_max: u32,
+    seed: usize,
+) -> (cpu: usize)
+    requires
+        1 <= n_clusters <= EM_MAX_CLUSTERS,
+    ensures
+        cpu < SCHED_MAX_CPUS,
+{
+    let avail = allowed & online & !dying & VALID_CPU_MASK;
+    let fallback = fallback_allowed_cpu(allowed, last);
+    if avail == 0 {
+        return fallback;
+    }
+    let eff_util = pelt_effective_util(task_util, 0, uclamp_min, uclamp_max);
+    let umax = if uclamp_max > UCLAMP_MAX_VAL { UCLAMP_MAX_VAL } else { uclamp_max };
+    let umin = if uclamp_min > umax { umax } else { uclamp_min };
+    let req_cap = if eff_util > umin { eff_util } else { umin };
+    let off = seed % SCHED_MAX_CPUS;
+
+    // Pass 1: fit task onto a CPU satisfying `caps[c] >= req_cap` & spare capacity, minimizing energy proxy.
+    let mut best_eas: Option<usize> = None;
+    let mut best_energy: u64 = u64::MAX;
+    let mut i: usize = 0;
+    while i < SCHED_MAX_CPUS
+        invariant
+            0 <= i <= SCHED_MAX_CPUS,
+            off < SCHED_MAX_CPUS,
+            best_eas.is_some() ==> best_eas.unwrap() < SCHED_MAX_CPUS,
+        decreases SCHED_MAX_CPUS - i,
+    {
+        let c = (i + off) % SCHED_MAX_CPUS;
+        if (avail & (1u64 << (c as u64))) != 0 {
+            let cap = if caps[c] > 0 { caps[c] } else { 1u32 };
+            let util_c = if cpu_utils[c] > cap { cap } else { cpu_utils[c] };
+            let spare_limit = (cap as u64) + (cap as u64) / 5u64;
+            let fits_spare = (loads[c] == 0) || ((util_c as u64) + (eff_util as u64) <= spare_limit);
+            if cap >= req_cap && fits_spare {
+                let raw_cl = cluster_of[c];
+                let cl_idx = if raw_cl < n_clusters && raw_cl < EM_MAX_CLUSTERS { raw_cl } else { 0usize };
+                let cl = &clusters[cl_idx];
+                let cand_u0 = util_c.saturating_add(eff_util);
+                let cand_u = if cand_u0 > cap { cap } else { cand_u0 };
+                let req_opp_u = if cand_u > eff_util { cand_u } else { eff_util };
+                let opp_idx = if cl.n_opps >= 1 && cl.n_opps <= EM_MAX_OPPS {
+                    em_opp_for_util(cl, req_opp_u)
+                } else {
+                    0usize
+                };
+                let opp = &cl.opps[opp_idx];
+                let opp_cap = if opp.cap > 0 { opp.cap as u64 } else { cap as u64 };
+                let eu_weight = if eff_util > 0 { eff_util as u64 } else { 64u64 };
+                let delta_e = opp.power_mw.saturating_mul(eu_weight).saturating_mul(1024u64) / opp_cap;
+                let load_tie = (loads[c] as u64).saturating_mul(4000u64);
+                let score = delta_e.saturating_add(load_tie);
+                let better = match best_eas {
+                    None => true,
+                    Some(be) => score < best_energy || (score == best_energy && c == last && be != last),
+                };
+                if better {
+                    best_eas = Some(c);
+                    best_energy = score;
+                }
+            }
+        }
+        i += 1;
+    }
+    if let Some(c) = best_eas {
+        return c;
+    }
+
+    // Pass 2: high demand / overutilized fallback — prefer `caps[c] >= req_cap` first, else highest-cap lowest normalized load.
+    let mut best_fit_cap: Option<usize> = None;
+    let mut best_fit_score: u64 = u64::MAX;
+    let mut best_any: usize = fallback;
+    let mut best_any_score: u64 = u64::MAX;
+    let mut found_any = false;
+    i = 0;
+    while i < SCHED_MAX_CPUS
+        invariant
+            0 <= i <= SCHED_MAX_CPUS,
+            off < SCHED_MAX_CPUS,
+            best_fit_cap.is_some() ==> best_fit_cap.unwrap() < SCHED_MAX_CPUS,
+            best_any < SCHED_MAX_CPUS,
+        decreases SCHED_MAX_CPUS - i,
+    {
+        let c = (i + off) % SCHED_MAX_CPUS;
+        if (avail & (1u64 << (c as u64))) != 0 {
+            let cap = if caps[c] > 0 { caps[c] as u64 } else { 1u64 };
+            let norm_load = (loads[c] as u64).saturating_mul(1_048_576u64) / cap;
+            if caps[c] >= req_cap {
+                let better_fit = match best_fit_cap {
+                    None => true,
+                    Some(bf) => norm_load < best_fit_score || (norm_load == best_fit_score && c == last && bf != last),
+                };
+                if better_fit {
+                    best_fit_cap = Some(c);
+                    best_fit_score = norm_load;
+                }
+            }
+            if !found_any || norm_load < best_any_score || (norm_load == best_any_score && c == last) {
+                found_any = true;
+                best_any = c;
+                best_any_score = norm_load;
+            }
+        }
+        i += 1;
+    }
+    match best_fit_cap {
+        Some(c) => c,
+        None => best_any,
+    }
+}
+
+/// Per-session ADPF frame-timing PID boost state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AdpfHintState {
+    pub target_ns: u64,
+    pub integral_err_ns: i64,
+    pub prev_err_ns: i64,
+    pub boost_uclamp_min: u32,
+    pub deadline_misses: u64,
+    pub frames_reported: u64,
+}
+
+impl AdpfHintState {
+    pub const fn new(target_ns: u64) -> (s: Self) {
+        AdpfHintState {
+            target_ns,
+            integral_err_ns: 0,
+            prev_err_ns: 0,
+            boost_uclamp_min: 0,
+            deadline_misses: 0,
+            frames_reported: 0,
+        }
+    }
+}
+
+/// Fixed-point PID frame-hint controller: raises `boost_uclamp_min` on overrun, decays when meeting budget.
+pub fn adpf_report_actual_duration(
+    st: AdpfHintState,
+    actual_ns: u64,
+    target_ns: u64,
+    rt_ceiling_min: u32,
+) -> (next: AdpfHintState)
+    ensures
+        next.boost_uclamp_min <= UCLAMP_MAX_VAL,
+        next.frames_reported == st.frames_reported.saturating_add(1),
+{
+    let tgt = if target_ns == 0 { 16_666_667u64 } else { target_ns };
+    let tgt_c: i64 = if tgt > 1_000_000_000u64 { 1_000_000_000i64 } else { tgt as i64 };
+    let act_c: i64 = if actual_ns > 1_000_000_000u64 { 1_000_000_000i64 } else { actual_ns as i64 };
+    let err: i64 = act_c - tgt_c;
+    let max_i: i64 = tgt_c * 4i64;
+    let raw_i: i64 = i64_sat_add(st.integral_err_ns, err);
+    let new_i: i64 = if raw_i > max_i {
+        max_i
+    } else if raw_i < -max_i {
+        -max_i
+    } else {
+        raw_i
+    };
+    let prev_err_c: i64 = if st.prev_err_ns > 1_000_000_000i64 {
+        1_000_000_000i64
+    } else if st.prev_err_ns < -1_000_000_000i64 {
+        -1_000_000_000i64
+    } else {
+        st.prev_err_ns
+    };
+    let deriv: i64 = err - prev_err_c;
+    let pid_num: i128 = (err as i128) * 384i128 + (new_i as i128) * 96i128 + (deriv as i128) * 64i128;
+    let pid_q: i128 = pid_num / (tgt_c as i128);
+    let pid_delta: i64 = if pid_q > 4096i128 {
+        4096i64
+    } else if pid_q < -4096i128 {
+        -4096i64
+    } else {
+        pid_q as i64
+    };
+    let floor_ceil = if rt_ceiling_min > UCLAMP_MAX_VAL { UCLAMP_MAX_VAL } else { rt_ceiling_min };
+    let step: i64 = if err > 0 {
+        if pid_delta < 64i64 { 64i64 } else { pid_delta }
+    } else {
+        if pid_delta > -32i64 { -32i64 } else { pid_delta }
+    };
+    let cur_b = if st.boost_uclamp_min > UCLAMP_MAX_VAL {
+        UCLAMP_MAX_VAL as i64
+    } else {
+        st.boost_uclamp_min as i64
+    };
+    let raw_b = cur_b + step;
+    let clamped_b: u32 = if raw_b <= 0i64 {
+        0u32
+    } else if raw_b >= (UCLAMP_MAX_VAL as i64) {
+        UCLAMP_MAX_VAL
+    } else {
+        raw_b as u32
+    };
+    let new_boost = if err > 0 && clamped_b < floor_ceil {
+        floor_ceil
+    } else {
+        clamped_b
+    };
+    let misses = if actual_ns > tgt {
+        st.deadline_misses.saturating_add(1)
+    } else {
+        st.deadline_misses
+    };
+    AdpfHintState {
+        target_ns: tgt,
+        integral_err_ns: new_i,
+        prev_err_ns: err,
+        boost_uclamp_min: new_boost,
+        deadline_misses: misses,
+        frames_reported: st.frames_reported.saturating_add(1),
+    }
+}
+
+/// Convert UI refresh target `(fps, duty_pct)` to verified `SCHED_DEADLINE` `(runtime_ns, deadline_ns, period_ns)`.
+pub const fn adpf_deadline_params_for_fps(fps: u32, duty_pct: u32) -> (params: (u64, u64, u64))
+    ensures
+        spec_dl_params_valid(params.0, params.1, params.2),
+{
+    let f: u64 = if fps == 0 {
+        60u64
+    } else if fps > 240u32 {
+        240u64
+    } else {
+        fps as u64
+    };
+    let d: u64 = if duty_pct < 5u32 {
+        5u64
+    } else if duty_pct > 80u32 {
+        80u64
+    } else {
+        duty_pct as u64
+    };
+    let period: u64 = 1_000_000_000u64 / f;
+    proof {
+        assert(4_166_666u64 <= period && period <= 1_000_000_000u64) by (nonlinear_arith)
+            requires
+                1u64 <= f <= 240u64,
+                period == 1_000_000_000u64 / f;
+        assert((period * d) <= 80_000_000_000int && (((period as int) * (d as int)) / 100int) <= (period as int)) by (nonlinear_arith)
+            requires
+                4_166_666u64 <= period <= 1_000_000_000u64,
+                5u64 <= d <= 80u64;
+    }
+    let rt0: u64 = (period * d) / 100u64;
+    let runtime: u64 = if rt0 == 0 { 1u64 } else if rt0 > period { period } else { rt0 };
+    (runtime, period, period)
 }
 
 } // verus!

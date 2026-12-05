@@ -2084,6 +2084,7 @@ pub struct Process {
     pub comm: SpinLock<String>,
     pub cmdline: SpinLock<Vec<u8>>,
     pub exe: SpinLock<String>,
+    pub exe_loc: SpinLock<Option<vfs::Loc>>,
     pub start_ns: u64,
     pub utime_ns: AtomicU64Cell,
     pub cutime_ns: AtomicU64Cell,
@@ -2132,6 +2133,7 @@ pub struct Process {
     /// The namespaces it lives in (struct nsproxy, and cred->user_ns).
     pub ns: SpinLock<crate::nsproxy::NsProxy>,
     pub landlock: SpinLock<Vec<Arc<crate::landlock::LandlockLayer>>>,
+    pub selinux: SpinLock<crate::selinux::ProcSecAttr>,
     pub seccomp_mode: AtomicU32Cell,
     pub seccomp_filters: SpinLock<Arc<Vec<Shared<Vec<crate::seccomp::SockFilter>>>>>,
     pub aio: SpinLock<BTreeMap<u64, Arc<crate::aio::AioCtx>>>,
@@ -2147,18 +2149,58 @@ pub struct Process {
     pub ioprio: AtomicU16Cell,
     /// Lock-free mirror of cgroup v2/v1 effective frozen state (avoids global lock on user return).
     pub cg_frozen: AtomicBoolCell,
+    /// Lock-free mirror of raw cgroup v2 node id (`0` = root).
+    pub cg_v2_raw: AtomicU64Cell,
     /// Number of threads currently parked inside `cgroup::park_if_frozen()`.
     pub cg_parked_threads: AtomicU32Cell,
     /// Lock-free mirror of `PR_SET_TIMERSLACK` / `/proc/<pid>/timerslack_ns` (default 50,000 ns).
     pub timerslack_ns: AtomicU64Cell,
     pub uclamp_min: AtomicU32Cell,
     pub uclamp_max: AtomicU32Cell,
+    pub minflt: AtomicU64Cell,
+    pub majflt: AtomicU64Cell,
+    pub cminflt: AtomicU64Cell,
+    pub cmajflt: AtomicU64Cell,
+    pub nvcsw: AtomicU64Cell,
+    pub nivcsw: AtomicU64Cell,
+    pub cnvcsw: AtomicU64Cell,
+    pub cnivcsw: AtomicU64Cell,
+    pub inblock: AtomicU64Cell,
+    pub oublock: AtomicU64Cell,
+    pub cinblock: AtomicU64Cell,
+    pub coublock: AtomicU64Cell,
+    pub rchar: AtomicU64Cell,
+    pub wchar: AtomicU64Cell,
+    pub syscr: AtomicU64Cell,
+    pub syscw: AtomicU64Cell,
+    pub read_bytes: AtomicU64Cell,
+    pub write_bytes: AtomicU64Cell,
+    pub zram_refaults: AtomicU64Cell,
+    pub zram_refault_ns: AtomicU64Cell,
+}
+
+#[derive(Clone, Copy)]
+pub struct ChildRusage {
+    pub minflt: u64,
+    pub majflt: u64,
+    pub inblock: u64,
+    pub oublock: u64,
+    pub nvcsw: u64,
+    pub nivcsw: u64,
+    pub maxrss_kb: u64,
+}
+
+impl ChildRusage {
+    pub const fn zero() -> Self {
+        ChildRusage { minflt: 0, majflt: 0, inblock: 0, oublock: 0, nvcsw: 0, nivcsw: 0, maxrss_kb: 0 }
+    }
 }
 
 exec static P_SIGQ: LockClass = LockClass::new("proc.sigq");
 exec static P_TIMERS: LockClass = LockClass::new("proc.timers");
 exec static P_NS: LockClass = LockClass::new("process_nsproxy");
 exec static P_LANDLOCK: LockClass = LockClass::new("proc.landlock");
+exec static P_SELINUX: LockClass = LockClass::new("proc.selinux");
 exec static P_SECCOMP: LockClass = LockClass::new("proc.seccomp");
 exec static P_AIO: LockClass = LockClass::new("proc.aio");
 exec static P_PRCTL: LockClass = LockClass::new("proc.prctl");
@@ -2176,6 +2218,7 @@ exec static P_THREADS: LockClass = LockClass::new("proc.threads");
 exec static P_COMM: LockClass = LockClass::new("proc.comm");
 exec static P_CMDLINE: LockClass = LockClass::new("proc.cmdline");
 exec static P_EXE: LockClass = LockClass::new("proc.exe");
+exec static P_EXE_LOC: LockClass = LockClass::new("proc.exe_loc");
 exec static P_VFORK_DONE: LockClass = LockClass::new("proc.vfork_done");
 exec static P_STOP_WQ: LockClass = LockClass::new("proc.stop_wq");
 exec static P_PTRACE_SI: LockClass = LockClass::new("proc.ptrace_siginfo");
@@ -2427,7 +2470,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         signalfd_hub: Arc::new(crate::anon::PollHub::new()),
         child_wq: WaitQueue::new(), pgid: AtomicU32Cell::new(pgid), sid: AtomicU32Cell::new(sid),
         comm: SpinLock::new(&P_COMM, String::new()), cmdline: SpinLock::new(&P_CMDLINE, Vec::new()),
-        exe: SpinLock::new(&P_EXE, String::new()), start_ns: crate::time::now_ns(),
+        exe: SpinLock::new(&P_EXE, String::new()), exe_loc: SpinLock::new(&P_EXE_LOC, None), start_ns: crate::time::now_ns(),
         utime_ns: AtomicU64Cell::new(0), cutime_ns: AtomicU64Cell::new(0),
         stime_ns: AtomicU64Cell::new(0), cstime_ns: AtomicU64Cell::new(0),
         rlimit_stack: AtomicU64Cell::new(crate::usermm::STACK_MAX), rlimit_nofile: AtomicU64Cell::new(NOFILE as u64),
@@ -2456,6 +2499,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         cred: SpinLock::new(&P_CRED, cred), itimers: SpinLock::new(&P_ITIMER, [(0, 0, 0); 3]), oom_score_adj: AtomicI32Cell::new(0), prctl: SpinLock::new(&P_PRCTL, BTreeMap::new()), sigq: SpinLock::new(&P_SIGQ, Vec::new()), timers: SpinLock::new(&P_TIMERS, BTreeMap::new()),
         ns: SpinLock::new(&P_NS, ns),
         landlock: SpinLock::new(&P_LANDLOCK, Vec::new()),
+        selinux: SpinLock::new(&P_SELINUX, crate::selinux::ProcSecAttr::new()),
         seccomp_mode: AtomicU32Cell::new(0),
         seccomp_filters: SpinLock::new(&P_SECCOMP, Arc::new(Vec::new())),
         aio: SpinLock::new(&P_AIO, BTreeMap::new()),
@@ -2470,8 +2514,29 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         sysvsem_id: AtomicU64Cell::new(alloc_kcmp_id()),
         ioprio: AtomicU16Cell::new(0),
         cg_frozen: AtomicBoolCell::new(false),
+        cg_v2_raw: AtomicU64Cell::new(0),
         cg_parked_threads: AtomicU32Cell::new(0),
         timerslack_ns: AtomicU64Cell::new(50_000),
+        minflt: AtomicU64Cell::new(0),
+        majflt: AtomicU64Cell::new(0),
+        cminflt: AtomicU64Cell::new(0),
+        cmajflt: AtomicU64Cell::new(0),
+        nvcsw: AtomicU64Cell::new(0),
+        nivcsw: AtomicU64Cell::new(0),
+        cnvcsw: AtomicU64Cell::new(0),
+        cnivcsw: AtomicU64Cell::new(0),
+        inblock: AtomicU64Cell::new(0),
+        oublock: AtomicU64Cell::new(0),
+        cinblock: AtomicU64Cell::new(0),
+        coublock: AtomicU64Cell::new(0),
+        rchar: AtomicU64Cell::new(0),
+        wchar: AtomicU64Cell::new(0),
+        syscr: AtomicU64Cell::new(0),
+        syscw: AtomicU64Cell::new(0),
+        read_bytes: AtomicU64Cell::new(0),
+        write_bytes: AtomicU64Cell::new(0),
+        zram_refaults: AtomicU64Cell::new(0),
+        zram_refault_ns: AtomicU64Cell::new(0),
     })
 }
 
@@ -2712,6 +2777,20 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         *np.cmdline.lock_irqsave() = cmdline;
         let exe = p.exe.lock_irqsave().clone();
         *np.exe.lock_irqsave() = exe;
+        let exe_loc = *p.exe_loc.lock_irqsave();
+        *np.exe_loc.lock_irqsave() = exe_loc;
+        let se = {
+            let g = p.selinux.lock_irqsave();
+            crate::selinux::ProcSecAttr {
+                current: g.current.clone(),
+                exec: String::new(),
+                fscreate: String::new(),
+                sockcreate: String::new(),
+                keycreate: String::new(),
+                prev: g.prev.clone(),
+            }
+        };
+        *np.selinux.lock_irqsave() = se;
         np.rlimit_stack.store(p.rlimit_stack.load());
         np.rlimit_nofile.store(p.rlimit_nofile.load());
         np.rlimit_fsize.store(p.rlimit_fsize.load());
@@ -2966,6 +3045,7 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
     } else {
         crate::tty::disassociate_ctty(&p);
         crate::ipc::exit(p.pid);
+        crate::binder::on_process_exit(p.pid);
         crate::numa_mm::on_process_exit(p.pid);
         crate::cgroup::on_exit(p.pid);
         if pns.is_ns_init(p.pid) {
@@ -3187,18 +3267,32 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
     sched::exit()
 }
 
+fn proc_child_rusage(p: &Process) -> ChildRusage {
+    let m1 = p.maxrss_kb.load();
+    let m2 = p.cmaxrss_kb.load();
+    ChildRusage {
+        minflt: p.minflt.load().saturating_add(p.cminflt.load()),
+        majflt: p.majflt.load().saturating_add(p.cmajflt.load()),
+        inblock: p.inblock.load().saturating_add(p.cinblock.load()),
+        oublock: p.oublock.load().saturating_add(p.coublock.load()),
+        nvcsw: p.nvcsw.load().saturating_add(p.cnvcsw.load()),
+        nivcsw: p.nivcsw.load().saturating_add(p.cnivcsw.load()),
+        maxrss_kb: if m1 > m2 { m1 } else { m2 },
+    }
+}
+
 /// wait4 / waitid: find a child that matches and has something to report.
-/// Returns (vpid, status, utime_ns, stime_ns) or ECHILD / 0 (WNOHANG, nothing yet).
-pub fn wait(pid: i64, options: u32) -> Result<(u32, i32, u64, u64), i32> {
+/// Returns (vpid, status, utime_ns, stime_ns, ChildRusage) or ECHILD / 0 (WNOHANG, nothing yet).
+pub fn wait(pid: i64, options: u32) -> Result<(u32, i32, u64, u64, ChildRusage), i32> {
     match wait_opts(pid, options | 4, false) {
-        Ok((p, st, ut, sm, _)) => Ok((p, st, ut, sm)),
+        Ok((p, st, ut, sm, _, ru)) => Ok((p, st, ut, sm, ru)),
         Err(e) => Err(e),
     }
 }
 
-/// wait4/waitid: (caller_vpid, status, utime, stime, uid); `nowait` leaves the zombie/state (WNOWAIT).
+/// wait4/waitid: (caller_vpid, status, utime, stime, uid, rusage); `nowait` leaves the zombie/state (WNOWAIT).
 #[verifier::exec_allows_no_decreases_clause]
-pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64, u64, u32), i32> {
+pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64, u64, u32, ChildRusage), i32> {
     const WNOHANG: u32 = 1;
     const WSTOPPED: u32 = 2;
     const WEXITED: u32 = 4;
@@ -3265,18 +3359,22 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                     let z_ut = z.utime_ns.load();
                     let z_st_raw = z.stime_ns.load();
                     let z_st = if z_st_raw < z_ut { z_st_raw } else { z_ut };
+                    let z_ru = proc_child_rusage(&z);
                     if !nowait {
                         vec_remove_proc_by_pid(&mut *me.children.lock_irqsave(), z.pid);
                         PROCS.lock_irqsave().remove(&z.pid);
                         z.ns.lock_irqsave().pid.clone().unregister_host_id(z.pid);
                         me.cutime_ns.fetch_add(z_ut.saturating_add(z.cutime_ns.load()));
                         me.cstime_ns.fetch_add(z_st.saturating_add(z.cstime_ns.load()));
-                        let m1 = z.maxrss_kb.load();
-                        let m2 = z.cmaxrss_kb.load();
-                        let z_max = if m1 > m2 { m1 } else { m2 };
-                        me.cmaxrss_kb.fetch_max(z_max);
+                        me.cmaxrss_kb.fetch_max(z_ru.maxrss_kb);
+                        me.cminflt.fetch_add(z_ru.minflt);
+                        me.cmajflt.fetch_add(z_ru.majflt);
+                        me.cinblock.fetch_add(z_ru.inblock);
+                        me.coublock.fetch_add(z_ru.oublock);
+                        me.cnvcsw.fetch_add(z_ru.nvcsw);
+                        me.cnivcsw.fetch_add(z_ru.nivcsw);
                     }
-                    return Ok((vpid, z.exit_status.load(), z_ut, z_st, z.cred().uid));
+                    return Ok((vpid, z.exit_status.load(), z_ut, z_st, z.cred().uid, z_ru));
                 }
                 zi += 1;
             }
@@ -3296,7 +3394,7 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                 let k_ut = k.cpu_ns();
                 let k_st_raw = k.stime_ns.load();
                 let k_st = if k_st_raw < k_ut { k_st_raw } else { k_ut };
-                return Ok((vpid, st, k_ut, k_st, k.cred().uid));
+                return Ok((vpid, st, k_ut, k_st, k.cred().uid, proc_child_rusage(&k)));
             }
             si += 1;
         }
@@ -3313,7 +3411,7 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                     let k_ut = k.cpu_ns();
                     let k_st_raw = k.stime_ns.load();
                     let k_st = if k_st_raw < k_ut { k_st_raw } else { k_ut };
-                    return Ok((vpid, st, k_ut, k_st, k.cred().uid));
+                    return Ok((vpid, st, k_ut, k_st, k.cred().uid, proc_child_rusage(&k)));
                 }
                 wi += 1;
             }
@@ -3329,12 +3427,12 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                     let k_ut = k.cpu_ns();
                     let k_st_raw = k.stime_ns.load();
                     let k_st = if k_st_raw < k_ut { k_st_raw } else { k_ut };
-                    return Ok((vpid, encode_wait_continued(), k_ut, k_st, k.cred().uid));
+                    return Ok((vpid, encode_wait_continued(), k_ut, k_st, k.cred().uid, proc_child_rusage(&k)));
                 }
                 ci += 1;
             }
         }
-        if options & WNOHANG != 0 { return Ok((0, 0, 0, 0, 0)); }
+        if options & WNOHANG != 0 { return Ok((0, 0, 0, 0, 0, ChildRusage::zero())); }
         if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
         me.child_wq.wait_until(|| -> bool {
             let ch_hit = {

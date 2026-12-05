@@ -298,7 +298,7 @@ pub fn tunnel4_active() -> bool {
 
 fn deliver_rx_frame(i: &Shared<Iface>, f: &[u8]) {
     if i.is_loopback() {
-        if super::packet::PKT_NONEMPTY.load_relaxed() && f.len() <= usize::MAX - 14 {
+        if super::packet::wants_lo_pkt(f) && f.len() <= usize::MAX - 14 {
             super::packet::tap(i, &loop_frame(f), super::packet::PACKET_HOST);
         }
         ip_rcv(i, f);
@@ -444,13 +444,13 @@ fn ip_rcv(i: &Shared<Iface>, p: &[u8]) {
 /// (loopback_xmit() keeps one, zero-addressed) is verified in `loop_frame`.
 /// A loopback sends to itself; deliver synchronously when in non-atomic context
 /// and bounded recursion depth to avoid RXQ locking and cross-CPU SGI IPIs.
-fn try_deliver_loop_udp_v4(i: &Shared<Iface>, p: &[u8]) -> bool {
+fn try_deliver_loop_udp_v4(net_opt: Option<&NetNs>, i: &Shared<Iface>, p: &[u8]) -> bool {
     if p.len() < 28
         || p[0] != 0x45
         || p[9] != PROTO_UDP
         || (p[6] & 0x3f) != 0
         || p[7] != 0
-        || super::packet::PKT_NONEMPTY.load_relaxed()
+        || super::packet::PKT_LO_IPV4.load_relaxed()
         || super::raw::RAW4_ACTIVE.load_relaxed() != 0
         || super::xfrm::XFRM_ACTIVE.load_relaxed()
         || crate::sched::in_atomic_uaccess()
@@ -462,25 +462,43 @@ fn try_deliver_loop_udp_v4(i: &Shared<Iface>, p: &[u8]) -> bool {
     if tot < 28 || tot > p.len() {
         return false;
     }
-    let Some(rx_net) = i.net() else { return false; };
     let src = vfs::vops::u32_from_be([p[12], p[13], p[14], p[15]]);
     let dst = vfs::vops::u32_from_be([p[16], p[17], p[18], p[19]]);
-    if super::udp::rcv_meta(&rx_net, inet::v4(src), inet::v4(dst), &p[20..tot], i.index, PROTO_UDP, p[8], p[1], 0, &[]) {
+    let ok = match net_opt {
+        Some(rx_net) => {
+            if super::udp::rcv_meta(rx_net, inet::v4(src), inet::v4(dst), &p[20..tot], i.index, PROTO_UDP, p[8], p[1], 0, &[]) {
+                rx_net.snmp.ip_in_receives.fetch_add(1);
+                rx_net.snmp.ip_in_delivers.fetch_add(1);
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            let Some(rx_net) = i.net() else { return false; };
+            if super::udp::rcv_meta(&rx_net, inet::v4(src), inet::v4(dst), &p[20..tot], i.index, PROTO_UDP, p[8], p[1], 0, &[]) {
+                rx_net.snmp.ip_in_receives.fetch_add(1);
+                rx_net.snmp.ip_in_delivers.fetch_add(1);
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if ok {
         i.stats.rx_packets.fetch_add(1);
         i.stats.rx_bytes.fetch_add(p.len() as u64);
-        rx_net.snmp.ip_in_receives.fetch_add(1);
-        rx_net.snmp.ip_in_delivers.fetch_add(1);
         true
     } else {
         false
     }
 }
 
-fn try_deliver_loop_udp_v6(i: &Shared<Iface>, p: &[u8]) -> bool {
+fn try_deliver_loop_udp_v6(net_opt: Option<&NetNs>, i: &Shared<Iface>, p: &[u8]) -> bool {
     if p.len() < 48
         || (p[0] >> 4) != 6
         || p[6] != PROTO_UDP
-        || super::packet::PKT_NONEMPTY.load_relaxed()
+        || super::packet::PKT_LO_IPV6.load_relaxed()
         || super::raw::RAW6_ACTIVE.load_relaxed() != 0
         || super::xfrm::XFRM_ACTIVE.load_relaxed()
         || crate::sched::in_atomic_uaccess()
@@ -493,7 +511,6 @@ fn try_deliver_loop_udp_v6(i: &Shared<Iface>, p: &[u8]) -> bool {
         return false;
     }
     let tot = 40 + plen;
-    let Some(rx_net) = i.net() else { return false; };
     let tclass = ((p[0] & 0x0f) << 4) | (p[1] >> 4);
     let hop = p[7];
     let src = vfs::vops::u128_from_be([
@@ -504,36 +521,55 @@ fn try_deliver_loop_udp_v6(i: &Shared<Iface>, p: &[u8]) -> bool {
         p[24], p[25], p[26], p[27], p[28], p[29], p[30], p[31],
         p[32], p[33], p[34], p[35], p[36], p[37], p[38], p[39],
     ]);
-    if super::udp::rcv_meta(&rx_net, src, dst, &p[40..tot], i.index, PROTO_UDP, hop, tclass, 0, &[]) {
+    let ok = match net_opt {
+        Some(rx_net) => {
+            if super::udp::rcv_meta(rx_net, src, dst, &p[40..tot], i.index, PROTO_UDP, hop, tclass, 0, &[]) {
+                rx_net.snmp.ip6_in_receives.fetch_add(1);
+                rx_net.snmp.ip6_in_delivers.fetch_add(1);
+                true
+            } else {
+                false
+            }
+        }
+        None => {
+            let Some(rx_net) = i.net() else { return false; };
+            if super::udp::rcv_meta(&rx_net, src, dst, &p[40..tot], i.index, PROTO_UDP, hop, tclass, 0, &[]) {
+                rx_net.snmp.ip6_in_receives.fetch_add(1);
+                rx_net.snmp.ip6_in_delivers.fetch_add(1);
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if ok {
         i.stats.rx_packets.fetch_add(1);
         i.stats.rx_bytes.fetch_add(p.len() as u64);
-        rx_net.snmp.ip6_in_receives.fetch_add(1);
-        rx_net.snmp.ip6_in_delivers.fetch_add(1);
         true
     } else {
         false
     }
 }
 
-pub fn loop_xmit_slice(i: &Shared<Iface>, p: &[u8]) {
+pub fn loop_xmit_slice_net(net: &NetNs, i: &Shared<Iface>, p: &[u8]) {
     i.stats.tx_packets.fetch_add(1);
     i.stats.tx_bytes.fetch_add(p.len() as u64);
-    if super::packet::PKT_NONEMPTY.load_relaxed() && p.len() <= usize::MAX - 14 {
+    if super::packet::wants_lo_pkt(p) && p.len() <= usize::MAX - 14 {
         super::packet::tap(i, &loop_frame(p), super::packet::PACKET_OUTGOING);
     }
-    if try_deliver_loop_udp_v4(i, p) || try_deliver_loop_udp_v6(i, p) {
+    if try_deliver_loop_udp_v4(Some(net), i, p) || try_deliver_loop_udp_v6(Some(net), i, p) {
         return;
     }
     rx_enqueue(i.clone(), vfs::vops::vec_from_slice(p));
 }
 
-pub fn loop_xmit(i: &Shared<Iface>, p: Vec<u8>) {
+pub fn loop_xmit_net(net: &NetNs, i: &Shared<Iface>, p: Vec<u8>) {
     i.stats.tx_packets.fetch_add(1);
     i.stats.tx_bytes.fetch_add(p.len() as u64);
-    if super::packet::PKT_NONEMPTY.load_relaxed() && p.len() <= usize::MAX - 14 {
+    if super::packet::wants_lo_pkt(&p) && p.len() <= usize::MAX - 14 {
         super::packet::tap(i, &loop_frame(&p), super::packet::PACKET_OUTGOING);
     }
-    if try_deliver_loop_udp_v4(i, &p) || try_deliver_loop_udp_v6(i, &p) {
+    if try_deliver_loop_udp_v4(Some(net), i, &p) || try_deliver_loop_udp_v6(Some(net), i, &p) {
         return;
     }
     rx_enqueue(i.clone(), p);
@@ -1590,19 +1626,24 @@ pub fn icmp_global_allow(net: &NetNs) -> bool {
 
 // ---- IPv4 --------------------------------------------------------------------------------
 
-/// The source address a packet to `dst` would leave with.
-pub fn route_src(net: &NetNs, dst: Addr) -> Option<Addr> {
+/// The source address a packet to `dst` would leave with (honoring FIB policy rules).
+pub fn route_src_mark(net: &NetNs, dst: Addr, fwmark: u32, uid: u32) -> Option<Addr> {
     if inet::is_v4(dst) {
-        match net.lookup_oif(inet::v4_of(dst), 0) {
+        match net.lookup_oif_mark(inet::v4_of(dst), 0, fwmark, uid) {
             Some(r) => Some(inet::v4(r.2)),
             None => None,
         }
     } else {
-        match net.lookup6(dst, 0) {
+        match net.lookup6_mark(dst, 0, fwmark, uid) {
             Some(r) => Some(r.2),
             None => None,
         }
     }
+}
+
+/// The source address a packet to `dst` would leave with.
+pub fn route_src(net: &NetNs, dst: Addr) -> Option<Addr> {
+    route_src_mark(net, dst, 0, 0)
 }
 
 /// The MTU toward `dst`.
@@ -1619,7 +1660,7 @@ fn deliver_ip4_mc(net: &NetNs, i: &Shared<Iface>, nexthop: u32, src: u32, pk: Ve
         return;
     }
     if i.is_loopback() {
-        loop_xmit(i, pk);
+        loop_xmit_net(net, i, pk);
         return;
     }
     if nexthop == 0xffff_ffff || net.is_broadcast(nexthop) {
@@ -2008,6 +2049,43 @@ pub fn output_opts_full(
         oif,
         mc_loop,
         ip_opts,
+        0,
+        0,
+        6,
+    )
+}
+
+pub fn output_opts_full_mark(
+    net: &NetNs,
+    src: u32,
+    dst: u32,
+    proto: u8,
+    payload: &[u8],
+    ttl: u8,
+    tos: u8,
+    set_df: bool,
+    forbid_frag: bool,
+    oif: u32,
+    mc_loop: bool,
+    ip_opts: &[u8],
+    fwmark: u32,
+    uid: u32,
+) -> Result<(), i32> {
+    output_opts_full_depth(
+        net,
+        src,
+        dst,
+        proto,
+        payload,
+        ttl,
+        tos,
+        set_df,
+        forbid_frag,
+        oif,
+        mc_loop,
+        ip_opts,
+        fwmark,
+        uid,
         6,
     )
 }
@@ -2025,6 +2103,8 @@ fn output_opts_full_depth(
     oif: u32,
     mc_loop: bool,
     ip_opts: &[u8],
+    fwmark: u32,
+    uid: u32,
     xfrm_depth: u8,
 ) -> Result<(), i32>
     decreases xfrm_depth,
@@ -2040,7 +2120,7 @@ fn output_opts_full_depth(
         if let Some(e) = find_src_mcast_iface(net, src) {
             (e, dst, src)
         } else {
-            match net.lookup_oif(dst, oif) {
+            match net.lookup_oif_mark(dst, oif, fwmark, uid) {
                 Some(r) => r,
                 None => {
                     net.snmp.ip_out_no_routes.fetch_add(1);
@@ -2049,7 +2129,7 @@ fn output_opts_full_depth(
             }
         }
     } else {
-        match net.lookup_oif(dst, oif) {
+        match net.lookup_oif_mark(dst, oif, fwmark, uid) {
             Some(r) => r,
             None => {
                 net.snmp.ip_out_no_routes.fetch_add(1);
@@ -2082,6 +2162,8 @@ fn output_opts_full_depth(
                     oif,
                     mc_loop,
                     ip_opts,
+                    fwmark,
+                    uid,
                     xfrm_depth - 1,
                 );
             }
@@ -2133,7 +2215,7 @@ fn output_opts_full_depth(
             pbuf[10] = cb[0];
             pbuf[11] = cb[1];
             vfs::vops::slice_copy(&mut pbuf[20..tot], payload);
-            loop_xmit_slice(&i, &pbuf[..tot]);
+            loop_xmit_slice_net(net, &i, &pbuf[..tot]);
             return Ok(());
         }
         let mut pbuf = [0u8; 320];
@@ -2154,7 +2236,7 @@ fn output_opts_full_depth(
         pbuf[10] = cb[0];
         pbuf[11] = cb[1];
         vfs::vops::slice_copy(&mut pbuf[20..tot], payload);
-        loop_xmit_slice(&i, &pbuf[..tot]);
+        loop_xmit_slice_net(net, &i, &pbuf[..tot]);
         return Ok(());
     }
     let mut opts_buf = if ip_opts.is_empty() { Vec::new() } else { vfs::vops::vec_from_slice(ip_opts) };
@@ -2836,7 +2918,7 @@ fn icmp_rcv(net: &NetNs, i: &Shared<Iface>, src: u32, dst: u32, ttl: u8, tos: u8
                 }
             }
             if on_link || gw != 0 {
-                let r = Route { dst: qdst, prefix: 32, gw, ifindex: i.index, metric: 0, proto: 5, scope: 0, prefsrc: 0, mtu: 0, rtype: 1 };
+                let r = Route { dst: qdst, prefix: 32, gw, ifindex: i.index, metric: 0, proto: 5, scope: 0, prefsrc: 0, mtu: 0, rtype: 1, table: iface::RT_TABLE_MAIN };
                 if net.add_route_opts(r, true, false).is_ok() {
                     super::netlink::notify_route4(net, &r, true);
                 }
@@ -3062,11 +3144,12 @@ fn apply_boot_ip_cfg(
         let mut g = dev.addrs.lock_irqsave();
         g.clear();
         g.push(iface::IfAddr4 { addr: ip, prefix, label: String::new(), scope: 0 });
+        dev.sync_addr4_hints(g.as_slice());
     }
     if gw != 0 {
         let _ = net.add_route_opts(Route {
             dst: 0, prefix: 0, gw, ifindex: dev.index, metric: 0,
-            proto: 2, scope: 0, prefsrc: ip, mtu: 0, rtype: 1,
+            proto: 2, scope: 0, prefsrc: ip, mtu: 0, rtype: 1, table: iface::RT_TABLE_MAIN,
         }, true, false);
     }
     if !host.is_empty() {

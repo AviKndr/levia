@@ -555,6 +555,7 @@ pub struct SpinLock<T, I: LockInv<T> = TrueInv> {
 pub struct SpinGuard<'a, T> {
     lock: &'a SpinLock<T, TrueInv>,
     irq: Option<usize>,
+    acq_ns: u64,
     tok: Tracked<ticket_proto::holder<T, TrueInv>>,
     perm: Tracked<PointsTo<T>>,
 }
@@ -700,8 +701,19 @@ impl<T> SpinLock<T, TrueInv> {
     pub fn lock(&self) -> (g: SpinGuard<'_, T>) {
         proof { use_type_invariant(self); }
         lockdep::spin_enter(self.class, &self.id);
+        if lockdep::lockstat_enabled() {
+            let t0 = hooks::call_op(HookOp::NowNs) as u64;
+            if let Some((tok, perm)) = self.raw.try_lock_tok() {
+                lockdep::lockstat_record_acquire(self.class, 0, false);
+                return SpinGuard { lock: self, irq: None, acq_ns: t0, tok, perm };
+            }
+            let (tok, perm) = self.raw.lock_tok();
+            let t1 = hooks::call_op(HookOp::NowNs) as u64;
+            lockdep::lockstat_record_acquire(self.class, t1.saturating_sub(t0), true);
+            return SpinGuard { lock: self, irq: None, acq_ns: t1, tok, perm };
+        }
         let (tok, perm) = self.raw.lock_tok();
-        SpinGuard { lock: self, irq: None, tok, perm }
+        SpinGuard { lock: self, irq: None, acq_ns: 0, tok, perm }
     }
 
     /// `spin_lock_irqsave()`: interrupts masked too, restored on drop.
@@ -710,8 +722,19 @@ impl<T> SpinLock<T, TrueInv> {
     pub fn lock_irqsave(&self) -> (g: SpinGuard<'_, T>) {
         proof { use_type_invariant(self); }
         let flags = lockdep::spin_irq_enter(self.class, &self.id);
+        if lockdep::lockstat_enabled() {
+            let t0 = hooks::call_op(HookOp::NowNs) as u64;
+            if let Some((tok, perm)) = self.raw.try_lock_tok() {
+                lockdep::lockstat_record_acquire(self.class, 0, false);
+                return SpinGuard { lock: self, irq: Some(flags), acq_ns: t0, tok, perm };
+            }
+            let (tok, perm) = self.raw.lock_tok();
+            let t1 = hooks::call_op(HookOp::NowNs) as u64;
+            lockdep::lockstat_record_acquire(self.class, t1.saturating_sub(t0), true);
+            return SpinGuard { lock: self, irq: Some(flags), acq_ns: t1, tok, perm };
+        }
         let (tok, perm) = self.raw.lock_tok();
-        SpinGuard { lock: self, irq: Some(flags), tok, perm }
+        SpinGuard { lock: self, irq: Some(flags), acq_ns: 0, tok, perm }
     }
 
     #[cfg_attr(not(verus_keep_ghost), track_caller)]
@@ -722,7 +745,14 @@ impl<T> SpinLock<T, TrueInv> {
         if let Some((tok, perm)) = self.raw.try_lock_tok() {
             let lid = hooks::lock_id_of(&self.id);
             lockdep::acquire(self.class, lockdep::Kind::Spin, lid);
-            Some(SpinGuard { lock: self, irq: Some(flags), tok, perm })
+            let acq_ns = if lockdep::lockstat_enabled() {
+                let t = hooks::call_op(HookOp::NowNs) as u64;
+                lockdep::lockstat_record_acquire(self.class, 0, false);
+                t
+            } else {
+                0
+            };
+            Some(SpinGuard { lock: self, irq: Some(flags), acq_ns, tok, perm })
         } else {
             let _ = hooks::call_op(HookOp::IrqRestorePreemptEnable { flags });
             None
@@ -764,6 +794,7 @@ impl<'a, T> SpinGuard<'a, T> {
     fn release_parts(
         lock: &'a SpinLock<T, TrueInv>,
         irq: Option<usize>,
+        acq_ns: u64,
         tok: Tracked<ticket_proto::holder<T, TrueInv>>,
         perm: Tracked<PointsTo<T>>,
     )
@@ -773,6 +804,10 @@ impl<'a, T> SpinGuard<'a, T> {
     {
         proof { use_type_invariant(lock); }
         lock.raw.unlock_tok(tok, perm);
+        if acq_ns != 0 && lockdep::lockstat_enabled() {
+            let now = hooks::call_op(HookOp::NowNs) as u64;
+            lockdep::lockstat_record_release(lock.class, now.saturating_sub(acq_ns));
+        }
         // spin_unlock_irqrestore()'s order: release lockdep, restore interrupts,
         // then re-enable preemption so a reschedule runs with caller IRQ state.
         match irq {
@@ -868,7 +903,7 @@ impl<T> DerefMut for SpinGuard<'_, T> {
 impl<T> Drop for SpinGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        Self::release_parts(self.lock, self.irq, self.tok, self.perm);
+        Self::release_parts(self.lock, self.irq, self.acq_ns, self.tok, self.perm);
     }
 }
 

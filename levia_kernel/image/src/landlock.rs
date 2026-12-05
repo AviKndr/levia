@@ -507,7 +507,7 @@ pub fn normalize_abs_path(s: &str) -> String {
 
 pub fn new_securityfs() -> Arc<SynthFs> {
     let sec = Arc::new(SynthFs::new("securityfs", SECURITYFS_MAGIC));
-    sec.text("lsm", || String::from("capability,landlock"));
+    sec.text("lsm", || String::from("capability,selinux,landlock"));
     sec
 }
 

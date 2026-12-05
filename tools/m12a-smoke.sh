@@ -12,19 +12,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KTREE="$(cd "$HERE/.." && pwd)"
-if [ -n "${VM_DIR:-}" ]; then
-  VM="$VM_DIR"
-elif [ -d "$KTREE/../vm" ]; then
-  VM="$KTREE/../vm"
-elif [ -d "$KTREE/../../vm" ]; then
-  VM="$KTREE/../../vm"
-else
-  echo "m12a-smoke: ERROR: cannot locate vm directory" >&2
-  exit 1
-fi
-
-CC_MUSL="${CC_MUSL:-$KTREE/avos/tools/aarch64-linux-musl-gcc}"
-SYSROOT_INC="${SYSROOT_INC:-$VM/sysroot/usr/include}"
+VM="${LEVIA_OUT_DIR:-$KTREE/.build/vm}"
 TIMEOUT_S="${TIMEOUT:-180}"
 ACCEL="${ACCEL:-hvf}"
 CPU=host
@@ -1071,17 +1059,12 @@ int main(void) {
 }
 EOF
 
-WORK="$OUT/initrd_root"
-mkdir -p "$WORK/bin"
-if [ -x "$CC_MUSL" ]; then
-  "$CC_MUSL" -O2 -Wall -Werror -static -idirafter "$SYSROOT_INC" -o "$WORK/bin/m12a_smoke" "$OUT/m12a_smoke.c"
-else
-  echo "m12a-smoke: ERROR: missing static aarch64 musl compiler at $CC_MUSL" >&2
-  exit 1
-fi
+OVL="$OUT/ovl"
+mkdir -p "$OVL/bin"
+"$HERE/aarch64-cc.sh" -O2 -Wall -Werror -o "$OVL/bin/m12a_smoke" "$OUT/m12a_smoke.c"
 
 if [ "${COMPILE_ONLY:-0}" = "1" ]; then
-  echo "M12A_SMOKE_COMPILE_ONLY_OK binary=$WORK/bin/m12a_smoke"
+  echo "M12A_SMOKE_COMPILE_ONLY_OK binary=$OVL/bin/m12a_smoke"
   exit 0
 fi
 
@@ -1092,35 +1075,20 @@ if [ ! -f "$IMG" ]; then
   exit 1
 fi
 
-(cd "$WORK" && cpio -id --quiet < "$VM/initramfs.cpio" 2>/dev/null || true)
-"$CC_MUSL" -O2 -Wall -Werror -static -idirafter "$SYSROOT_INC" -o "$WORK/bin/m12a_smoke" "$OUT/m12a_smoke.c"
-
-cat > "$WORK/m12a_smoke.sh" <<'EOF'
+cat > "$OVL/autorun.sh" <<'EOF'
 #!/bin/sh
-/bin/busybox --install -s /bin 2>/dev/null || true
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mkdir -p /dev/pts /tmp /sys/kernel/tracing /sys/fs/bpf /sys/fs/cgroup
-mount -t tmpfs tmpfs /tmp 2>/dev/null || true
-mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null || true
 mount -t bpf bpf /sys/fs/bpf 2>/dev/null || true
 mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true
-insmod /lib/modules/intree/af_alg.ko 2>/dev/null || true
-insmod /lib/modules/intree/algif_rng.ko 2>/dev/null || true
 
 /bin/m12a_smoke
-RC=$?
-sync
-poweroff -f
-exit $RC
 EOF
-chmod +x "$WORK/m12a_smoke.sh"
-(cd "$WORK" && find . | cpio -o -H newc --quiet | gzip -9) > "$OUT/m12a_smoke.cpio.gz"
+chmod +x "$OVL/autorun.sh"
+(cd "$OVL" && find bin autorun.sh | cpio -o -H newc --quiet | gzip -1) > "$OUT/ovl.cpio.gz"
+cat "$VM/test-initramfs.cpio.gz" "$OUT/ovl.cpio.gz" > "$OUT/m12a_smoke.cpio.gz"
 
-if pgrep -ax qemu-system-aarch64 >/dev/null 2>&1; then
-  echo "m12a-smoke: ERROR: stray qemu process running" >&2
-  pgrep -ax qemu-system-aarch64 >&2
+if [ "${LEVIA_SKIP_QEMU_GUARD:-0}" != "1" ] && pgrep -f "qemu-system-aarch64.*${KTREE}" >/dev/null 2>&1; then
+  echo "m12a-smoke: ERROR: stray levia qemu process running" >&2
   exit 1
 fi
 
@@ -1129,12 +1097,11 @@ rc=0
 timeout "$TIMEOUT_S" qemu-system-aarch64 \
   -M "virt,accel=$ACCEL" -cpu "$CPU" -smp 4 -m 2048 \
   -kernel "$IMG" -initrd "$OUT/m12a_smoke.cpio.gz" \
-  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/m12a_smoke.sh panic=-1 loglevel=7" \
-  -drive "file=$VM/disk.ext4,format=raw,if=none,id=d0" -device virtio-blk-pci,drive=d0 \
+  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1 loglevel=7" \
   -device virtio-gpu-pci,xres=1024,yres=768 \
   -device virtio-keyboard-pci -device virtio-tablet-pci \
   -device virtio-rng-pci \
-  -nographic -no-reboot -snapshot </dev/null > "$LOGF" 2>&1 || rc=$?
+  -nographic -no-reboot </dev/null > "$LOGF" 2>&1 || rc=$?
 
 echo "QEMU_EXIT=$rc (log=$LOGF)"
 if [ "$rc" -ne 0 ]; then

@@ -16,7 +16,7 @@ pub const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
 pub const FUSECTL_SUPER_MAGIC: u64 = 0x6573_5543;
 
 pub const FUSE_KERNEL_VERSION: u32 = 7;
-pub const FUSE_KERNEL_MINOR_VERSION: u32 = 39;
+pub const FUSE_KERNEL_MINOR_VERSION: u32 = 40;
 pub const FUSE_MIN_MINOR_VERSION: u32 = 1;
 
 pub const FUSE_IN_HEADER_LEN: usize = 40;
@@ -76,6 +76,12 @@ pub const FUSE_FLOCK_LOCKS: u32 = 1u32 << 10;
 pub const FUSE_INIT_EXT: u32 = 1u32 << 30;
 pub const FUSE_INIT_IN_FLAGS: u32 =
     FUSE_ASYNC_READ | FUSE_POSIX_LOCKS | FUSE_ATOMIC_O_TRUNC | FUSE_BIG_WRITES | FUSE_DONT_MASK | FUSE_FLOCK_LOCKS | FUSE_INIT_EXT;
+pub const FUSE_PASSTHROUGH_FLAGS2: u32 = 1u32 << 5; // bit 37 = FUSE_PASSTHROUGH (1ULL << 37)
+pub const FUSE_INIT_IN_FLAGS2: u32 = FUSE_PASSTHROUGH_FLAGS2;
+pub const FOPEN_PASSTHROUGH: u32 = 1u32 << 7;
+pub const FUSE_MAX_STACK_DEPTH: u32 = 2;
+pub const FUSE_DEV_IOC_BACKING_OPEN: u32 = 0x4010_e501;
+pub const FUSE_DEV_IOC_BACKING_CLOSE: u32 = 0x4004_e502;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FuseInitParams {
@@ -83,7 +89,9 @@ pub struct FuseInitParams {
     pub minor: u32,
     pub max_readahead: u32,
     pub flags: u32,
+    pub flags2: u32,
     pub max_write: u32,
+    pub max_stack_depth: u32,
 }
 
 pub open spec fn spec_read_u32_le(b: Seq<u8>, off: int) -> u32 {
@@ -341,12 +349,14 @@ pub fn build_init_in() -> (buf: [u8; 64])
         spec_read_u32_le(buf@, 4) == FUSE_KERNEL_MINOR_VERSION,
         spec_read_u32_le(buf@, 8) == FUSE_DEFAULT_MAX_READAHEAD,
         spec_read_u32_le(buf@, 12) == FUSE_INIT_IN_FLAGS,
+        spec_read_u32_le(buf@, 16) == FUSE_INIT_IN_FLAGS2,
 {
     let mut buf = [0u8; FUSE_INIT_IN_LEN];
     write_u32_le_at(&mut buf, 0, FUSE_KERNEL_VERSION);
     write_u32_le_at(&mut buf, 4, FUSE_KERNEL_MINOR_VERSION);
     write_u32_le_at(&mut buf, 8, FUSE_DEFAULT_MAX_READAHEAD);
     write_u32_le_at(&mut buf, 12, FUSE_INIT_IN_FLAGS);
+    write_u32_le_at(&mut buf, 16, FUSE_INIT_IN_FLAGS2);
     buf
 }
 
@@ -379,13 +389,43 @@ pub fn negotiate_fuse_init(rep: &[u8]) -> (res: Result<FuseInitParams, i32>)
     } else {
         FUSE_DEFAULT_MAX_WRITE
     };
+    let flags2 = if rep.len() >= 36 { read_u32_le_at(rep, 32) } else { 0 };
+    let max_stack_depth = if rep.len() >= 40 { read_u32_le_at(rep, 36) } else { 0 };
     Ok(FuseInitParams {
         major,
         minor,
         max_readahead,
         flags,
+        flags2,
         max_write,
+        max_stack_depth,
     })
+}
+
+pub fn decode_fuse_backing_map(buf: &[u8]) -> (res: Result<i32, i32>)
+    ensures
+        res.is_ok() ==> res.unwrap() >= 0i32,
+{
+    if buf.len() < 16 {
+        return Err(EINVAL);
+    }
+    let fd = read_i32_le_at(buf, 0);
+    let flags = read_u32_le_at(buf, 4);
+    let padding = read_u64_le_at(buf, 8);
+    if fd < 0 || flags != 0 || padding != 0 {
+        return Err(EINVAL);
+    }
+    Ok(fd)
+}
+
+pub fn decode_fuse_open_out(rep: &[u8], off: usize) -> (u64, u32, i32) {
+    if off > rep.len() || rep.len() - off < 8 {
+        return (0, 0, 0);
+    }
+    let fh = read_u64_le_at(rep, off);
+    let open_flags = if rep.len() - off >= 12 { read_u32_le_at(rep, off + 8) } else { 0 };
+    let backing_id = if rep.len() - off >= 16 { read_i32_le_at(rep, off + 12) } else { 0 };
+    (fh, open_flags, backing_id)
 }
 
 pub fn fuse_attr_bounds_ok(buf_len: usize, off: usize) -> (ok: bool)

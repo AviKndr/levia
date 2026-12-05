@@ -188,6 +188,10 @@ pub exec static EXT4_CLASS: LockClass ensures true {
     LockClass::new("ext4_sb")
 }
 
+pub exec static EXT4_NESTED_CLASS: LockClass ensures true {
+    LockClass::new("ext4_sb_nested")
+}
+
 pub const EXT4_DCACHE_MAX: usize = 65_536;
 pub const EXT4_LCACHE_MAX: usize = 16_384;
 pub const EXT4_SCACHE_MAX: usize = 32_768;
@@ -328,6 +332,17 @@ impl<D: Disk + Send> Ext4Fs<D> {
         Ext4Fs {
             sb_id: alloc_sb_id(),
             fs: Mutex::new_inv(&EXT4_CLASS, (fs, BTreeMap::new(), Ext4MetaCache::new())),
+            mount_refs: AtomicUsizeCell::new(0),
+        }
+    }
+
+    pub fn new_nested(fs: Ext4<D>) -> Self
+        requires
+            fs.wf(),
+    {
+        Ext4Fs {
+            sb_id: alloc_sb_id(),
+            fs: Mutex::new_inv(&EXT4_NESTED_CLASS, (fs, BTreeMap::new(), Ext4MetaCache::new())),
             mount_refs: AtomicUsizeCell::new(0),
         }
     }

@@ -399,7 +399,7 @@ fn deliver_ip6(net: &NetNs, i: &Shared<Iface>, nexthop: u128, pk: Vec<u8>, mc_lo
         return;
     }
     if i.is_loopback() {
-        ip::loop_xmit(i, pk);
+        ip::loop_xmit_net(net, i, pk);
         return;
     }
     if net.is_local6(nexthop) {
@@ -613,6 +613,43 @@ pub fn output_tc_mc(
         mtu,
         mc_loop,
         forbid_frag,
+        0,
+        0,
+        6,
+    )
+}
+
+pub fn output_tc_mc_mark(
+    net: &NetNs,
+    src: Addr,
+    dst: Addr,
+    nh: u8,
+    payload: &[u8],
+    hop: u8,
+    tclass: u8,
+    rthdr: Option<&[u8]>,
+    oif: u32,
+    mtu: u32,
+    mc_loop: bool,
+    forbid_frag: bool,
+    fwmark: u32,
+    uid: u32,
+) -> Result<(), i32> {
+    output_tc_mc_depth(
+        net,
+        src,
+        dst,
+        nh,
+        payload,
+        hop,
+        tclass,
+        rthdr,
+        oif,
+        mtu,
+        mc_loop,
+        forbid_frag,
+        fwmark,
+        uid,
         6,
     )
 }
@@ -630,12 +667,14 @@ fn output_tc_mc_depth(
     mtu: u32,
     mc_loop: bool,
     forbid_frag: bool,
+    fwmark: u32,
+    uid: u32,
     xfrm_depth: u8,
 ) -> Result<(), i32>
     decreases xfrm_depth,
 {
     let (first_hop, ext) = parse_rthdr_first_hop(rthdr, dst);
-    let Some((i, nexthop, rsrc)) = net.lookup6(first_hop, oif) else { return Err(super::ENETUNREACH); };
+    let Some((i, nexthop, rsrc)) = net.lookup6_mark(first_hop, oif, fwmark, uid) else { return Err(super::ENETUNREACH); };
     net.snmp.ip6_out_requests.fetch_add(1);
     let src = if inet::is_any(src) { rsrc } else { src };
     if xfrm_depth > 0 && super::xfrm::XFRM_ACTIVE.load_relaxed() && nh != 50 && nh != 51 && nh != 108 {
@@ -659,6 +698,8 @@ fn output_tc_mc_depth(
                     mtu,
                     mc_loop,
                     forbid_frag,
+                    fwmark,
+                    uid,
                     xfrm_depth - 1,
                 );
             }
@@ -718,7 +759,7 @@ fn output_tc_mc_depth(
             vfs::vops::slice_copy(&mut pbuf[8..24], &src_b);
             vfs::vops::slice_copy(&mut pbuf[24..40], &dst_b);
             vfs::vops::slice_copy(&mut pbuf[40..tot], payload);
-            ip::loop_xmit_slice(&i, &pbuf[..tot]);
+            ip::loop_xmit_slice_net(net, &i, &pbuf[..tot]);
             return Ok(());
         }
         let mut pbuf = [0u8; 320];
@@ -733,7 +774,7 @@ fn output_tc_mc_depth(
         vfs::vops::slice_copy(&mut pbuf[8..24], &src_b);
         vfs::vops::slice_copy(&mut pbuf[24..40], &dst_b);
         vfs::vops::slice_copy(&mut pbuf[40..tot], payload);
-        ip::loop_xmit_slice(&i, &pbuf[..tot]);
+        ip::loop_xmit_slice_net(net, &i, &pbuf[..tot]);
         return Ok(());
     }
     if 40 + plen <= mtu {
@@ -1160,7 +1201,7 @@ fn icmp6_rcv(net: &Shared<NetNs>, i: &Shared<Iface>, src: Addr, dst: Addr, hop: 
                 learn(net, i, target, m);
             }
             if target != 0 && rdst != 0 {
-                let r6 = Route6 { dst: rdst, prefix: 128, gw: target, ifindex: i.index, metric: 0, proto: 5, mtu: 0, rtype: 1 };
+                let r6 = Route6 { dst: rdst, prefix: 128, gw: target, ifindex: i.index, metric: 0, proto: 5, mtu: 0, rtype: 1, table: iface::RT_TABLE_MAIN };
                 if net.add_route6_opts(r6, true, false).is_ok() {
                     super::netlink::notify_route6(net.id, &r6, true);
                 }
@@ -1247,7 +1288,7 @@ fn ra_rcv(net: &NetNs, i: &Shared<Iface>, src: Addr, d: &[u8]) {
             remove_ra_route(&mut *rr, src);
             rr.push((src, exp));
         }
-        let r6 = Route6 { dst: 0, prefix: 0, gw: src, ifindex: i.index, metric: 1024, proto: 9, mtu: 0, rtype: 1 };
+        let r6 = Route6 { dst: 0, prefix: 0, gw: src, ifindex: i.index, metric: 1024, proto: 9, mtu: 0, rtype: 1, table: iface::RT_TABLE_MAIN };
         if net.add_route6_opts(r6, true, false).is_ok() {
             super::netlink::notify_route6(net.id, &r6, true);
         }

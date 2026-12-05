@@ -19,6 +19,7 @@ pub use crate::percpu::{
 use crate::psci;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use image_mm_sched::sched::{ClusterEm, OppPoint, EM_MAX_CLUSTERS, SCHED_CAPACITY_SCALE};
 use sync::hooks::{AtomicBoolCell, AtomicU64Cell};
 use sync::lockdep::LockClass;
 use sync::spin::SpinLock;
@@ -167,6 +168,57 @@ pub fn enumerate(fdt: &dt::Fdt) -> usize {
     }
     let (norm_caps, asym) = crate::sched::normalize_cpu_capacities(&raw_caps, n);
     crate::percpu::set_cpu_capacities(&norm_caps, asym);
+
+    // Optional DT `arm,scmi-smc` doorbell discovery + `operating-points-v2` OPP extraction.
+    let mut scmi_id: u64 = 0;
+    let mut dt_opp_khz = [0u64; 6];
+    let mut dt_opp_mw = [0u64; 6];
+    let mut dt_n_opps: usize = 0;
+    let mut sit = fdt.nodes();
+    while let Some(node) = sit.next_node()
+        invariant
+            sit.spec_fdt() == *fdt,
+            sit.spec_wf(),
+            dt_n_opps <= 6usize,
+        decreases fdt.spec_structs_len() - sit.spec_pos(),
+    {
+        if fdt.node_is_compatible(node, "arm,scmi-smc") && scmi_id == 0 {
+            if let Some(p) = fdt.prop(node, "arm,smc-id") {
+                if let Some(id) = p.first_u32() {
+                    scmi_id = id as u64;
+                }
+            }
+        } else if fdt.prop(node, "opp-hz").is_some() && dt_n_opps < 6usize {
+            if let Some(p) = fdt.prop(node, "opp-hz") {
+                let hz_opt = match (p.cell(0), p.cell(1)) {
+                    (Some(hi), Some(lo)) => Some(((hi as u64) << 32) | (lo as u64)),
+                    (Some(v), None) => Some(v as u64),
+                    _ => None,
+                };
+                if let Some(hz) = hz_opt {
+                    let khz = hz / 1000u64;
+                    if khz > 0 {
+                        let mw = match fdt.prop(node, "opp-microwatt") {
+                            Some(mp) => match mp.first_u32() {
+                                Some(uw) if uw >= 1000 => (uw as u64) / 1000u64,
+                                _ => 250u64 + (dt_n_opps as u64) * 200u64,
+                            },
+                            None => 250u64 + (dt_n_opps as u64) * 200u64,
+                        };
+                        dt_opp_khz[dt_n_opps] = khz;
+                        dt_opp_mw[dt_n_opps] = mw;
+                        dt_n_opps += 1;
+                    }
+                }
+            }
+        }
+    }
+    if scmi_id != 0 {
+        crate::obs::set_scmi_binding(scmi_id, 0);
+    }
+    if asym {
+        configure_clusters_from_caps(crate::obs::TOPO_DT, &norm_caps, n, &dt_opp_khz, &dt_opp_mw, dt_n_opps);
+    }
     // Discover explicit DT `/cpus/idle-states` (`compatible = "arm,idle-state"`) retention param
     // for real SoC PSCI standby (e.g. Snapdragon 8 Elite); platforms without DT idle-states stay on WFI.
     let mut idle_param: u32 = 0;
@@ -191,6 +243,293 @@ pub fn enumerate(fdt: &dt::Fdt) -> usize {
     psci::set_dt_idle_standby_param(idle_param);
     POSSIBLE.store(n);
     n
+}
+
+fn configure_clusters_from_caps(
+    profile: u32,
+    caps: &[u32; MAX_CPUS],
+    ncpus: usize,
+    dt_khz: &[u64; 6],
+    dt_mw: &[u64; 6],
+    dt_n: usize,
+) {
+    let lim = if ncpus == 0 { 1 } else if ncpus > MAX_CPUS { MAX_CPUS } else { ncpus };
+    let mut cl_caps = [0u32; EM_MAX_CLUSTERS];
+    let mut n_cls: usize = 0;
+    let mut cpu_cl = [0usize; MAX_CPUS];
+    let mut c: usize = 0;
+    while c < lim
+        invariant
+            c <= lim <= MAX_CPUS,
+            n_cls <= EM_MAX_CLUSTERS,
+        decreases lim - c,
+    {
+        let cap = caps[c];
+        let mut found: Option<usize> = None;
+        let mut k: usize = 0;
+        while k < n_cls
+            invariant
+                k <= n_cls <= EM_MAX_CLUSTERS,
+                found.is_some() ==> found.unwrap() < n_cls,
+            decreases n_cls - k,
+        {
+            if cl_caps[k] == cap {
+                found = Some(k);
+                break;
+            }
+            k += 1;
+        }
+        let cid = match found {
+            Some(k) => k,
+            None => {
+                if n_cls < EM_MAX_CLUSTERS {
+                    let idx = n_cls;
+                    cl_caps[idx] = cap;
+                    n_cls += 1;
+                    idx
+                } else {
+                    EM_MAX_CLUSTERS - 1
+                }
+            }
+        };
+        cpu_cl[c] = cid;
+        c += 1;
+    }
+    if n_cls == 0 {
+        n_cls = 1;
+        cl_caps[0] = SCHED_CAPACITY_SCALE;
+    }
+    let mut clusters = [
+        ClusterEm::empty(), ClusterEm::empty(), ClusterEm::empty(), ClusterEm::empty(),
+    ];
+    let mut cl: usize = 0;
+    while cl < n_cls
+        invariant
+            cl <= n_cls <= EM_MAX_CLUSTERS,
+            lim <= MAX_CPUS,
+        decreases n_cls - cl,
+    {
+        let mut mask: u64 = 0;
+        let mut ci: usize = 0;
+        while ci < lim
+            invariant ci <= lim <= MAX_CPUS,
+            decreases lim - ci,
+        {
+            if cpu_cl[ci] == cl {
+                mask |= 1u64 << (ci as u64);
+            }
+            ci += 1;
+        }
+        let raw_c = cl_caps[cl];
+        let max_c = if raw_c == 0 || raw_c > SCHED_CAPACITY_SCALE { SCHED_CAPACITY_SCALE } else { raw_c };
+        let mut em = ClusterEm::empty();
+        em.cpu_mask = mask;
+        em.max_cap = max_c;
+        if dt_n >= 2 && dt_n <= 6 && n_cls == 1 {
+            em.n_opps = dt_n;
+            let mut oi: usize = 0;
+            while oi < dt_n
+                invariant
+                    oi <= dt_n <= 6usize,
+                    1u32 <= max_c <= SCHED_CAPACITY_SCALE,
+                decreases dt_n - oi,
+            {
+                proof {
+                    assert(((max_c as u64) * ((oi + 1) as u64)) <= 7168u64) by (nonlinear_arith)
+                        requires
+                            max_c <= 1024u32,
+                            oi < 6usize;
+                }
+                let num = (max_c as u64) * ((oi + 1) as u64);
+                let c_step = num / (dt_n as u64);
+                let c_u32: u32 = if c_step == 0 {
+                    1u32
+                } else if c_step > (SCHED_CAPACITY_SCALE as u64) {
+                    SCHED_CAPACITY_SCALE
+                } else {
+                    c_step as u32
+                };
+                em.opps[oi] = OppPoint {
+                    freq_khz: dt_khz[oi],
+                    power_mw: dt_mw[oi],
+                    cap: c_u32,
+                };
+                oi += 1;
+            }
+        } else {
+            em.n_opps = 3;
+            let f_hi: u64 = if max_c >= 900 { 2_400_000 } else if max_c >= 600 { 1_800_000 } else { 1_400_000 };
+            let f_mid: u64 = (f_hi * 3u64) / 4u64;
+            let f_lo: u64 = f_hi / 2u64;
+            let p_hi: u64 = if max_c >= 900 { 1800 } else if max_c >= 600 { 720 } else { 260 };
+            let p_mid: u64 = (p_hi * 54u64) / 100u64;
+            let p_lo: u64 = (p_hi * 30u64) / 100u64;
+            let c0 = (max_c * 45u32) / 100u32;
+            let c1 = (max_c * 75u32) / 100u32;
+            em.opps[0] = OppPoint { freq_khz: f_lo, power_mw: p_lo, cap: if c0 == 0 { 1 } else { c0 } };
+            em.opps[1] = OppPoint { freq_khz: f_mid, power_mw: p_mid, cap: if c1 == 0 { 1 } else { c1 } };
+            em.opps[2] = OppPoint { freq_khz: f_hi, power_mw: p_hi, cap: max_c };
+        }
+        clusters[cl] = em;
+        cl += 1;
+    }
+    crate::obs::configure_energy_model(profile, n_cls, &cpu_cl, &clusters);
+}
+
+/// Apply QEMU / bring-up asymmetric topology & Energy Model override from kernel cmdline:
+/// `levia.topology=biglittle | s8elite | custom:c0,c1,...`.
+pub fn apply_cmdline_topology(bootargs: Option<&str>, ncpus: usize) {
+    let Some(args) = bootargs else { return };
+    let ab = args.as_bytes();
+    let pfx = b"levia.topology=";
+    if ab.len() <= pfx.len() {
+        return;
+    }
+    let mut found_val: Option<&[u8]> = None;
+    let mut tok_start: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < ab.len()
+        invariant
+            i <= ab@.len(),
+            tok_start.is_some() ==> tok_start.unwrap() < i,
+        decreases ab@.len() - i,
+    {
+        if ab[i] == b' ' || ab[i] == b'\t' || ab[i] == b'\n' {
+            if let Some(st) = tok_start {
+                let tok = &ab[st..i];
+                if tok.len() > pfx.len() && bytes_starts_with(tok, pfx) {
+                    found_val = Some(&tok[pfx.len()..]);
+                }
+                tok_start = None;
+            }
+        } else if tok_start.is_none() {
+            tok_start = Some(i);
+        }
+        i += 1;
+    }
+    if let Some(st) = tok_start {
+        let tok = &ab[st..ab.len()];
+        if tok.len() > pfx.len() && bytes_starts_with(tok, pfx) {
+            found_val = Some(&tok[pfx.len()..]);
+        }
+    }
+    let Some(val) = found_val else { return };
+    let lim = if ncpus < 2 { 2 } else if ncpus > MAX_CPUS { MAX_CPUS } else { ncpus };
+    if ncpus < 2 {
+        return;
+    }
+    if bytes_eq(val, b"biglittle") {
+        let split = lim / 2;
+        let mut caps = [SCHED_CAPACITY_SCALE; MAX_CPUS];
+        let mut cpu_cl = [0usize; MAX_CPUS];
+        let mut little_mask: u64 = 0;
+        let mut big_mask: u64 = 0;
+        let mut c: usize = 0;
+        while c < lim
+            invariant c <= lim <= MAX_CPUS,
+            decreases lim - c,
+        {
+            if c < split {
+                caps[c] = 384;
+                cpu_cl[c] = 0;
+                little_mask |= 1u64 << (c as u64);
+            } else {
+                caps[c] = 1024;
+                cpu_cl[c] = 1;
+                big_mask |= 1u64 << (c as u64);
+            }
+            c += 1;
+        }
+        let mut little = ClusterEm::empty();
+        little.cpu_mask = little_mask;
+        little.max_cap = 384;
+        little.n_opps = 3;
+        little.opps[0] = OppPoint { freq_khz: 600_000, power_mw: 80, cap: 160 };
+        little.opps[1] = OppPoint { freq_khz: 1_000_000, power_mw: 150, cap: 270 };
+        little.opps[2] = OppPoint { freq_khz: 1_400_000, power_mw: 260, cap: 384 };
+
+        let mut big = ClusterEm::empty();
+        big.cpu_mask = big_mask;
+        big.max_cap = 1024;
+        big.n_opps = 3;
+        big.opps[0] = OppPoint { freq_khz: 1_200_000, power_mw: 520, cap: 480 };
+        big.opps[1] = OppPoint { freq_khz: 1_800_000, power_mw: 980, cap: 768 };
+        big.opps[2] = OppPoint { freq_khz: 2_400_000, power_mw: 1800, cap: 1024 };
+
+        let clusters = [little, big, ClusterEm::empty(), ClusterEm::empty()];
+        crate::percpu::set_cpu_capacities(&caps, true);
+        crate::obs::configure_energy_model(crate::obs::TOPO_BIGLITTLE, 2, &cpu_cl, &clusters);
+    } else if bytes_eq(val, b"s8elite") {
+        let n_prime = if lim / 4 > 0 { lim / 4 } else { 1 };
+        let split = lim - n_prime;
+        let mut caps = [SCHED_CAPACITY_SCALE; MAX_CPUS];
+        let mut cpu_cl = [0usize; MAX_CPUS];
+        let mut perf_mask: u64 = 0;
+        let mut prime_mask: u64 = 0;
+        let mut c: usize = 0;
+        while c < lim
+            invariant c <= lim <= MAX_CPUS,
+            decreases lim - c,
+        {
+            if c < split {
+                caps[c] = 768;
+                cpu_cl[c] = 0;
+                perf_mask |= 1u64 << (c as u64);
+            } else {
+                caps[c] = 1024;
+                cpu_cl[c] = 1;
+                prime_mask |= 1u64 << (c as u64);
+            }
+            c += 1;
+        }
+        let mut perf = ClusterEm::empty();
+        perf.cpu_mask = perf_mask;
+        perf.max_cap = 768;
+        perf.n_opps = 3;
+        perf.opps[0] = OppPoint { freq_khz: 1_100_000, power_mw: 380, cap: 240 };
+        perf.opps[1] = OppPoint { freq_khz: 2_300_000, power_mw: 790, cap: 500 };
+        perf.opps[2] = OppPoint { freq_khz: 3_530_000, power_mw: 1350, cap: 768 };
+
+        let mut prime = ClusterEm::empty();
+        prime.cpu_mask = prime_mask;
+        prime.max_cap = 1024;
+        prime.n_opps = 3;
+        prime.opps[0] = OppPoint { freq_khz: 1_500_000, power_mw: 680, cap: 360 };
+        prime.opps[1] = OppPoint { freq_khz: 2_900_000, power_mw: 1380, cap: 690 };
+        prime.opps[2] = OppPoint { freq_khz: 4_320_000, power_mw: 2400, cap: 1024 };
+
+        let clusters = [perf, prime, ClusterEm::empty(), ClusterEm::empty()];
+        crate::percpu::set_cpu_capacities(&caps, true);
+        crate::obs::configure_energy_model(crate::obs::TOPO_S8ELITE, 2, &cpu_cl, &clusters);
+    } else if bytes_starts_with(val, b"custom:") {
+        let rest = &val[7..];
+        let mut raw = [0u32; MAX_CPUS];
+        let mut ci: usize = 0;
+        let mut pos: usize = 0;
+        while pos < rest.len() && ci < lim
+            invariant pos <= rest@.len(), ci <= lim <= MAX_CPUS,
+            decreases rest@.len() - pos,
+        {
+            let mut end = pos;
+            while end < rest.len() && rest[end] != b','
+                invariant pos <= end <= rest@.len(),
+                decreases rest@.len() - end,
+            {
+                end += 1;
+            }
+            if let Some(v) = vfs::vops::parse_u64_dec(&rest[pos..end]) {
+                raw[ci] = if v == 0 { 1 } else if v > u32::MAX as u64 { u32::MAX } else { v as u32 };
+                ci += 1;
+            }
+            pos = if end < rest.len() { end + 1 } else { end };
+        }
+        if ci == lim {
+            let (norm_caps, asym) = crate::sched::normalize_cpu_capacities(&raw, lim);
+            crate::percpu::set_cpu_capacities(&norm_caps, asym);
+            let dummy = [0u64; 6];
+            configure_clusters_from_caps(crate::obs::TOPO_CUSTOM, &norm_caps, lim, &dummy, &dummy, 0);
+        }
+    }
 }
 
 /// Record the CPUs described by ACPI MADT GICC entries. Logical 0 is this CPU.
@@ -341,6 +680,7 @@ pub(crate) extern "C" fn secondary_start(cpu: usize) -> ! {
         }
     }
     crate::time::cpu_start();
+    crate::pmu::init_cpu();
     crate::rcu::cpu_online(cpu);
     if cpu < MAX_CPUS {
         let _ = ONLINE.fetch_or(1u64 << (cpu as u64));

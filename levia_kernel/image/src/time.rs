@@ -617,6 +617,7 @@ pub fn tick_nohz_idle_enter() -> bool {
     }
     let t = CPU_TIME.this();
     t.tick_stopped.store(true);
+    crate::obs::record_nohz_stop();
     reprogram();
     true
 }
@@ -660,7 +661,11 @@ pub fn start_timer_range_id(ns: u64, slack_ns: u64, action: Action) -> (usize, u
         let expires = if slack_ticks > 0 {
             let hard = soft.saturating_add(slack_ticks);
             let ex = find_timer_in_range(qv, soft, hard);
-            coalesce_expiry_ticks(soft, slack_ticks, align_grid, ex)
+            let co = coalesce_expiry_ticks(soft, slack_ticks, align_grid, ex);
+            if co > soft {
+                crate::obs::record_timerslack(cnt_to_ns(co - soft));
+            }
+            co
         } else {
             soft
         };
@@ -760,6 +765,8 @@ pub fn timer_interrupt() {
             sched::account_current_stime_tick(1_000_000_000u64 / (HZ as u64));
         }
         sched::tick();
+        crate::pmu::handle_pmi_or_tick(cpu, true);
+        crate::trace::poll_pipe_wake();
         crate::rcu::tick(cpu);
     }
     let seq_limit = SEQ.load();
@@ -771,6 +778,7 @@ pub fn timer_interrupt() {
         };
         let Some(timer) = fire else { break };
         t.fired.fetch_add(1);
+        crate::trace::on_hrtimer_expire(timer.seq, now_ns());
         match timer.action {
             Action::Wake(task) => { sched::wake_up(&task); }
             Action::Call(mut f) => { f.call_mut(); }

@@ -51,7 +51,7 @@ const VIS_V1_BASE: u32 = 1 << 30;
 const VIS_BOTH: u32 = VIS_V2 | VIS_V1_BASE;
 
 /// `(name, kind, mode, visibility_mask)` where `kind` 1..=254 fits in the low 8 bits of `enc_file`.
-const CONTROLS: [(&str, u8, u32, u32); 80] = [
+const CONTROLS: [(&str, u8, u32, u32); 83] = [
     // Base / common
     ("cgroup.procs", 1, 0o644, VIS_BOTH),
     ("cgroup.threads", 2, 0o644, VIS_V2),
@@ -141,6 +141,9 @@ const CONTROLS: [(&str, u8, u32, u32); 80] = [
     ("io.pressure", 81, 0o644, VIS_V2),
     ("cpu.uclamp.min", 82, 0o644, VIS_V2),
     ("cpu.uclamp.max", 83, 0o644, VIS_V2),
+    ("cpu.energy_uj", 84, 0o444, VIS_V2),
+    ("memory.zram_refaults", 85, 0o444, VIS_V2),
+    ("wakeup.count", 86, 0o444, VIS_V2),
 ];
 
 struct CgNode {
@@ -174,7 +177,12 @@ struct CgNode {
     cpu_nr_periods: u64,
     cpu_nr_throttled: u64,
     cpu_throttled_ns: u64,
+    cpu_energy_uj: u64,
+    zram_refaults: u64,
+    zram_refault_ns: u64,
+    wakeup_count: u64,
     cpuset_cpus_mask: u64,
+    bpf_types: u64,
     cpuset_mems_mask: u64,
     cpuset_mem_migrate: bool,
     io_max_rules: BTreeMap<(u32, u32), (Option<u64>, Option<u64>, Option<u64>, Option<u64>)>,
@@ -198,6 +206,8 @@ struct CgNode {
 struct TreeStats {
     bytes: u64,
     cpu_ns: u64,
+    energy_uj: u64,
+    wakeup_count: u64,
     pids: usize,
     descendants: usize,
     has_live: bool,
@@ -771,6 +781,10 @@ fn default_cg_node(
         cpu_nr_periods: 0,
         cpu_nr_throttled: 0,
         cpu_throttled_ns: 0,
+        cpu_energy_uj: 0,
+        zram_refaults: 0,
+        zram_refault_ns: 0,
+        wakeup_count: 0,
         cpuset_cpus_mask,
         cpuset_mems_mask,
         cpuset_mem_migrate: false,
@@ -793,6 +807,7 @@ fn default_cg_node(
         hugetlb_max_bytes: None,
         uclamp_min: 0,
         uclamp_max: crate::sched::UCLAMP_MAX_VAL,
+        bpf_types: 0,
         file_attr: BTreeMap::new(),
     }
 }
@@ -801,9 +816,9 @@ impl Hierarchy {
     #[verifier::exec_allows_no_decreases_clause]
     fn tree_stats(&self, cg: u64) -> TreeStats {
         if !self.nodes.contains_key(&cg) {
-            return TreeStats { bytes: 0, cpu_ns: 0, pids: 0, descendants: 0, has_live: false };
+            return TreeStats { bytes: 0, cpu_ns: 0, energy_uj: 0, wakeup_count: 0, pids: 0, descendants: 0, has_live: false };
         }
-        let mut out = TreeStats { bytes: 0, cpu_ns: 0, pids: 0, descendants: 0, has_live: false };
+        let mut out = TreeStats { bytes: 0, cpu_ns: 0, energy_uj: 0, wakeup_count: 0, pids: 0, descendants: 0, has_live: false };
         let mut stack: Vec<u64> = Vec::new();
         stack.push(cg);
         let mut subtree: BTreeMap<u64, ()> = BTreeMap::new();
@@ -817,6 +832,8 @@ impl Hierarchy {
             if let Some(n) = self.nodes.get(&cur) {
                 out.bytes = out.bytes.saturating_add(n.charged_bytes);
                 out.cpu_ns = out.cpu_ns.saturating_add(n.cpu_usage_ns);
+                out.energy_uj = out.energy_uj.saturating_add(n.cpu_energy_uj);
+                out.wakeup_count = out.wakeup_count.saturating_add(n.wakeup_count);
                 out.descendants = out.descendants.saturating_add(n.children.len());
                 let mut cit = n.children.iter();
                 while let Some((_, &ch)) = cit.next()
@@ -960,6 +977,116 @@ exec static V1_MEM_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 
 pub fn tmpfs_charged_any() -> bool {
     TMPFS_CHARGED_ANY.load_relaxed()
+}
+
+exec static CGROUP_BPF_TYPE_BUCKETS: [AtomicU64Cell; 64] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+];
+
+pub fn enc_dir_pub(id: u64) -> u64 {
+    if id <= CG_MAX_ID { enc_dir(id) } else { enc_dir(0) }
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn v2_raw_has_bpf_type(raw: u64, attach_type: u32) -> bool {
+    if attach_type >= 64 {
+        return true;
+    }
+    #[verifier::truncate]
+    let idx = (raw as usize) & 63usize;
+    proof {
+        assert((((raw as usize) & 63usize) < 64usize)) by (bit_vector);
+    }
+    (CGROUP_BPF_TYPE_BUCKETS[idx].load_relaxed() & (1u64 << (attach_type as u64))) != 0
+}
+
+pub fn rebuild_bpf_type_buckets(attached: &[(u64, u32)]) {
+    let mut direct: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut ai: usize = 0;
+    while ai < attached.len()
+        invariant 0 <= ai <= attached@.len(),
+        decreases attached@.len() - ai,
+    {
+        let (cg_ino, at) = attached[ai];
+        if at < 64 {
+            let raw_cg = match dec_ino(cg_ino) {
+                Some((c, 0)) => c,
+                _ => cg_ino,
+            };
+            let cur_m = match direct.get(&raw_cg) {
+                Some(&v) => v,
+                None => 0u64,
+            };
+            direct.insert(raw_cg, cur_m | (1u64 << (at as u64)));
+        }
+        ai += 1;
+    }
+    let mut tmp = [0u64; 64];
+    {
+        let mut cg_g = CG_STATE.lock_irqsave();
+        ensure_state(&mut *cg_g);
+        if let Some(ref mut st) = *cg_g {
+            let nids = vfs::vops::btree_keys(&st.v2.nodes);
+            let mut ni: usize = 0;
+            while ni < nids.len()
+                invariant 0 <= ni <= nids@.len(),
+                decreases nids@.len() - ni,
+            {
+                let nid = nids[ni];
+                let mut eff: u64 = 0;
+                let mut cur = nid;
+                let mut step: usize = 0;
+                while step < CG_MAX_DEPTH
+                    invariant 0 <= step <= CG_MAX_DEPTH,
+                    decreases CG_MAX_DEPTH - step,
+                {
+                    if let Some(&dm) = direct.get(&cur) {
+                        eff |= dm;
+                    }
+                    let Some(n) = st.v2.nodes.get(&cur) else { break };
+                    if cur == 0 || n.parent == cur {
+                        break;
+                    }
+                    cur = n.parent;
+                    step += 1;
+                }
+                if let Some(node) = st.v2.nodes.get_mut(&nid) {
+                    node.bpf_types = eff;
+                }
+                if eff != 0 {
+                    #[verifier::truncate]
+                    let bidx = (nid as usize) & 63usize;
+                    proof {
+                        assert((((nid as usize) & 63usize) < 64usize)) by (bit_vector);
+                    }
+                    tmp[bidx] = tmp[bidx] | eff;
+                }
+                ni += 1;
+            }
+        }
+    }
+    let mut bi: usize = 0;
+    while bi < 64
+        decreases 64usize - bi,
+    {
+        CGROUP_BPF_TYPE_BUCKETS[bi].store(tmp[bi]);
+        bi += 1;
+    }
 }
 
 struct CpuRootCgStats {
@@ -1314,7 +1441,7 @@ pub fn try_fork_admit(parent_pid: u32, target_cg: Option<u64>) -> core::result::
 }
 
 pub fn on_fork(parent_pid: u32, child_pid: u32) {
-    let child_frozen = {
+    let (child_frozen, dst_cg) = {
         let mut cg_g = CG_STATE.lock_irqsave();
         ensure_state(&mut *cg_g);
         let Some(ref mut st) = *cg_g else { return };
@@ -1354,11 +1481,17 @@ pub fn on_fork(parent_pid: u32, child_pid: u32) {
             }
             hi += 1;
         }
-        FROZEN_COUNT.load_relaxed() > 0 && state_is_pid_frozen(st, child_pid)
+        let frz = FROZEN_COUNT.load_relaxed() > 0 && state_is_pid_frozen(st, child_pid);
+        (frz, dst)
     };
-    if child_frozen {
+    if child_frozen || dst_cg != 0 {
         if let Some(p) = crate::process::find_process(child_pid) {
-            p.cg_frozen.store(true);
+            if child_frozen {
+                p.cg_frozen.store(true);
+            }
+            if dst_cg != 0 {
+                p.cg_v2_raw.store_relaxed(dst_cg);
+            }
         }
     }
 }
@@ -1433,6 +1566,9 @@ pub fn move_pid(pid: u32, cg: u64) {
             hier_refresh_peaks(&mut st.v2, &cgs);
             freeze_upd = Some((pid, state_is_pid_frozen(st, pid)));
         }
+    }
+    if let Some(p) = crate::process::find_process(pid) {
+        p.cg_v2_raw.store_relaxed(cg);
     }
     if let Some((fpid, frz)) = freeze_upd {
         let mut upd: Vec<(u32, bool)> = Vec::new();
@@ -1847,8 +1983,10 @@ pub fn account_cpu_ns(pid: u32, delta_ns: u64) -> bool {
         Some(&c) => c,
         None => 0,
     };
+    let uj = crate::obs::opp_power_mw(crate::percpu::this_cpu()).saturating_mul(delta_ns) / 1_000_000;
     if let Some(n) = st.v2.nodes.get_mut(&cg) {
         n.cpu_usage_ns = n.cpu_usage_ns.saturating_add(delta_ns);
+        n.cpu_energy_uj = n.cpu_energy_uj.saturating_add(uj);
     }
     let mut ancs = Vec::new();
     st.v2.collect_ancestors(cg, &mut ancs);
@@ -1894,7 +2032,48 @@ pub fn account_cpu_ns(pid: u32, delta_ns: u64) -> bool {
     throttled
 }
 
+pub fn account_zram_refault(pid: u32, ns: u64) {
+    let mut cg_g = CG_STATE.lock_irqsave();
+    ensure_state(&mut *cg_g);
+    let Some(ref mut st) = *cg_g else { return };
+    let cg = match st.v2.pid_to_cg.get(&pid) {
+        Some(&c) => c,
+        None => 0,
+    };
+    if let Some(n) = st.v2.nodes.get_mut(&cg) {
+        n.zram_refaults = n.zram_refaults.saturating_add(1);
+        n.zram_refault_ns = n.zram_refault_ns.saturating_add(ns);
+    }
+}
+
+pub fn account_wakeup_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let Some(mut cg_g) = CG_STATE.try_lock_irqsave() else { return };
+    ensure_state(&mut *cg_g);
+    let Some(ref mut st) = *cg_g else { return };
+    let cg = match st.v2.pid_to_cg.get(&pid) {
+        Some(&c) => c,
+        None => 0,
+    };
+    if let Some(n) = st.v2.nodes.get_mut(&cg) {
+        n.wakeup_count = n.wakeup_count.saturating_add(1);
+    }
+}
+
 pub fn account_io_current(is_write: bool, bytes: u64) {
+    if crate::sched::STARTED.load_relaxed() {
+        if let Some(p) = crate::sched::current_process_fast() {
+            if is_write {
+                p.wchar.fetch_add(bytes);
+                p.syscw.fetch_add(1);
+            } else {
+                p.rchar.fetch_add(bytes);
+                p.syscr.fetch_add(1);
+            }
+        }
+    }
     if !IO_MULTI_CG.load_relaxed() {
         let s = ROOT_CG_STATS.this();
         if is_write {
@@ -1995,6 +2174,10 @@ pub fn current_v2_id() -> u64 {
 
 pub fn v2_ancestor_ids(cg_id: u64) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::new();
+    if cg_id == 0 || cg_id == enc_dir(0) {
+        out.push(enc_dir(0));
+        return out;
+    }
     let mut cg_g = CG_STATE.lock_irqsave();
     ensure_state(&mut *cg_g);
     let Some(ref st) = *cg_g else {
@@ -2179,6 +2362,7 @@ fn apply_freeze_updates(updates: &[(u32, bool)]) {
         let (pid, frz) = updates[i];
         if let Some(p) = crate::process::find_process(pid) {
             let old = p.cg_frozen.swap(frz);
+            crate::binder::on_cgroup_freeze(pid, frz);
             if !old && frz {
                 any_froze = true;
             } else if old && !frz {
@@ -3003,6 +3187,7 @@ fn read_control(st: &State, fs: &CgroupFs, cg: u64, kind: u8) -> Result<Vec<u8>>
             push_kv_u64(&mut out, "nr_periods ", n.cpu_nr_periods);
             push_kv_u64(&mut out, "nr_throttled ", n.cpu_nr_throttled);
             push_kv_u64(&mut out, "throttled_usec ", n.cpu_throttled_ns / 1000);
+            push_kv_u64(&mut out, "energy_uj ", ts.energy_uj);
             out
         }
         40 => line_opt_limit(n.cpu_max_quota_us, "-1\n"),
@@ -3175,6 +3360,14 @@ fn read_control(st: &State, fs: &CgroupFs, cg: u64, kind: u8) -> Result<Vec<u8>>
         }
         82 => crate::sched::format_cgroup_uclamp(n.uclamp_min),
         83 => crate::sched::format_cgroup_uclamp(n.uclamp_max),
+        84 => line_u64(ts.energy_uj),
+        85 => {
+            let mut out = String::new();
+            push_kv_u64(&mut out, "count ", n.zram_refaults);
+            push_kv_u64(&mut out, "time_ns ", n.zram_refault_ns);
+            out
+        }
+        86 => line_u64(ts.wakeup_count),
         _ => return Err(ENOENT),
     };
     Ok(vfs::vops::vec_from_slice(s.as_str().as_bytes()))
@@ -3335,6 +3528,8 @@ impl FileSystem for CgroupFs {
         let mut kill_pids: Vec<u32> = Vec::new();
         let mut notify_cgs: Vec<u64> = Vec::new();
         let mut freeze_updates: Vec<(u32, bool)> = Vec::new();
+        let mut uclamp_sync_cgs: Vec<(u64, u32)> = Vec::new();
+        let mut uclamp_move_pid: Option<(u64, u32)> = None;
         let hid = self.hier_id;
         {
             let mut cg_g = CG_STATE.lock_irqsave();
@@ -3399,6 +3594,9 @@ impl FileSystem for CgroupFs {
                         freeze_updates.push((pid, state_is_pid_frozen(st, pid)));
                     } else {
                         freeze_updates.push((pid, false));
+                    }
+                    if hid == 0 {
+                        uclamp_move_pid = Some((cg, pid));
                     }
                 }
                 4 => {
@@ -3722,11 +3920,49 @@ impl FileSystem for CgroupFs {
                     let v = crate::sched::parse_cgroup_uclamp(buf)?;
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.uclamp_min = v;
+                    if hid == 0 {
+                        let mut stack: Vec<u64> = Vec::new();
+                        stack.push(cg);
+                        while stack.len() > 0 {
+                            let Some(cur_cg) = stack.pop() else { break };
+                            let mut pit = h.pid_to_cg.iter();
+                            while let Some((&p, &pc)) = pit.next() {
+                                if pc == cur_cg {
+                                    uclamp_sync_cgs.push((cur_cg, p));
+                                }
+                            }
+                            if let Some(node) = h.nodes.get(&cur_cg) {
+                                let mut cit = node.children.iter();
+                                while let Some((_, &ch)) = cit.next() {
+                                    stack.push(ch);
+                                }
+                            }
+                        }
+                    }
                 }
                 83 => {
                     let v = crate::sched::parse_cgroup_uclamp(buf)?;
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.uclamp_max = v;
+                    if hid == 0 {
+                        let mut stack: Vec<u64> = Vec::new();
+                        stack.push(cg);
+                        while stack.len() > 0 {
+                            let Some(cur_cg) = stack.pop() else { break };
+                            let mut pit = h.pid_to_cg.iter();
+                            while let Some((&p, &pc)) = pit.next() {
+                                if pc == cur_cg {
+                                    uclamp_sync_cgs.push((cur_cg, p));
+                                }
+                            }
+                            if let Some(node) = h.nodes.get(&cur_cg) {
+                                let mut cit = node.children.iter();
+                                while let Some((_, &ch)) = cit.next() {
+                                    stack.push(ch);
+                                }
+                            }
+                        }
+                    }
                 }
                 _ => return Err(EACCES),
             }
@@ -3735,6 +3971,32 @@ impl FileSystem for CgroupFs {
             apply_freeze_updates(freeze_updates.as_slice());
         }
         notify_events(notify_cgs.as_slice());
+        if let Some((mc, mp)) = uclamp_move_pid {
+            if let Some(p) = crate::process::find_process(mp) {
+                p.cg_v2_raw.store_relaxed(mc);
+            }
+            uclamp_sync_cgs.push((mc, mp));
+        }
+        let mut ui: usize = 0;
+        while ui < uclamp_sync_cgs.len()
+            decreases uclamp_sync_cgs.len() - ui,
+        {
+            let (sync_cg, sync_pid) = uclamp_sync_cgs[ui];
+            if let Some(p) = crate::process::find_process(sync_pid) {
+                let ths = p.threads.lock_irqsave().clone();
+                let mut ti: usize = 0;
+                while ti < ths.len()
+                    decreases ths.len() - ti,
+                {
+                    let th = &ths[ti];
+                    if let Some(k) = th.task_get() {
+                        crate::sched::set_task_uclamp(&k, th.uclamp_min.load(), th.uclamp_max.load(), sync_cg);
+                    }
+                    ti += 1;
+                }
+            }
+            ui += 1;
+        }
         let mut ki: usize = 0;
         while ki < kill_pids.len()
             decreases kill_pids.len() - ki,
@@ -3868,13 +4130,23 @@ impl FileSystem for CgroupFs {
         let p_mems = if self.is_v1 && clone_children { p.cpuset_mems_mask } else { 0 };
         let p_dev_ops = p.devices_ops.clone();
         let p_dev_rules = p.devices_rules.clone();
+        let p_bpf_types = p.bpf_types;
         let id = h.next_id;
         h.next_id += 1;
         let mut child_node = default_cg_node(cg, String::from(name), mode & 0o777, p_cpus, p_mems, clone_children, use_hier);
         child_node.devices_ops = p_dev_ops;
         child_node.devices_rules = p_dev_rules;
+        child_node.bpf_types = p_bpf_types;
         h.nodes.insert(id, child_node);
         h.nodes.get_mut(&cg).ok_or(ENOENT)?.children.insert(String::from(name), id);
+        if !self.is_v1 && p_bpf_types != 0 {
+            #[verifier::truncate]
+            let bidx = (id as usize) & 63usize;
+            proof {
+                assert((((id as usize) & 63usize) < 64usize)) by (bit_vector);
+            }
+            let _ = CGROUP_BPF_TYPE_BUCKETS[bidx].fetch_or(p_bpf_types);
+        }
         IO_MULTI_CG.store(true);
         if self.is_v1 && (self.subsys_mask & CTRL_CPUSET) != 0 {
             CPUSET_CUSTOM.store(true);

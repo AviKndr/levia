@@ -10,14 +10,13 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KTREE="$(cd "$HERE/.." && pwd)"
-VM="${VM_DIR:-$KTREE/../vm}"
+VM="${LEVIA_OUT_DIR:-$KTREE/.build/vm}"
 BB="$(cd "$KTREE" && bazel info bazel-bin 2>/dev/null || echo "$KTREE/bazel-bin")"
 IMG="${IMAGE:-$BB/levia_kernel/image/Image}"
-CC_MUSL="$KTREE/avos/tools/aarch64-linux-musl-gcc"
 SECS=90
 DOMAINS="mm ext4 smp net"
-MKE2FS="$(command -v mke2fs || echo /opt/homebrew/opt/e2fsprogs/sbin/mke2fs)"
-E2FSCK="$(command -v e2fsck || echo /opt/homebrew/opt/e2fsprogs/sbin/e2fsck)"
+MKE2FS="$(command -v mke2fs 2>/dev/null || echo /opt/homebrew/opt/e2fsprogs/sbin/mke2fs)"
+E2FSCK="$(command -v e2fsck 2>/dev/null || echo /opt/homebrew/opt/e2fsprogs/sbin/e2fsck)"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -32,22 +31,20 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -f "$IMG" ]] || { echo "missing kernel image: $IMG" >&2; exit 1; }
-[[ -x "$CC_MUSL" ]] || { echo "missing musl cross compiler: $CC_MUSL" >&2; exit 1; }
+[[ -f "$VM/test-initramfs.cpio.gz" ]] || { echo "missing $VM/test-initramfs.cpio.gz" >&2; exit 1; }
 [[ -x "$MKE2FS" && -x "$E2FSCK" ]] || { echo "missing e2fsprogs (mke2fs/e2fsck)" >&2; exit 1; }
 
-if pgrep -ax qemu-system-aarch64 >/dev/null 2>&1; then
-    echo "FAIL: stray qemu-system-aarch64 process active" >&2
+if [ "${LEVIA_SKIP_QEMU_GUARD:-0}" != "1" ] && pgrep -f "qemu-system-aarch64.*${KTREE}" >/dev/null 2>&1; then
+    echo "FAIL: stray levia qemu-system-aarch64 process active" >&2
     exit 1
 fi
 
 OUT="$(mktemp -d /tmp/avos_soak.XXXXXX)"
 trap 'rm -rf "$OUT"' EXIT
 
-WORK="$OUT/initrd_root"
-mkdir -p "$WORK"
-(cd "$WORK" && cpio -id --quiet < "$VM/initramfs.cpio" 2>/dev/null || true)
-
-"$CC_MUSL" -O2 -static -pthread -o "$WORK/bin/soak_workload" "$HERE/soak_workload.c"
+OVL="$OUT/ovl"
+mkdir -p "$OVL/bin"
+"$HERE/aarch64-cc.sh" -O2 -pthread -o "$OVL/bin/soak_workload" "$HERE/soak_workload.c"
 
 # Create a fresh 64 MiB ext4 image (small 4 MiB journal so 90s forces multiple full journal wraps!)
 EXT4_IMG="$OUT/soak_ext4.img"
@@ -56,7 +53,7 @@ truncate -s 64M "$EXT4_IMG"
 
 run_domain() {
     local dom="$1"
-    local mode_script="$WORK/soak_init.sh"
+    local mode_script="$OVL/autorun.sh"
     local logf="$OUT/soak_${dom}.log"
     local timeout_s=$((SECS + 90))
     local extra_args=()
@@ -65,75 +62,49 @@ run_domain() {
         extra_args=(-drive "file=$EXT4_IMG,format=raw,if=none,id=d0" -device virtio-blk-pci,drive=d0)
         cat > "$mode_script" <<EOF
 #!/bin/sh
-/bin/busybox --install -s /bin 2>/dev/null
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-mount -t tmpfs tmpfs /tmp
 mkdir -p /mnt
 # Verify Linux 7.4 rejects buffered_iomap + data=journal
 if mount -t ext4 -o buffered_iomap,data=journal /dev/vda /mnt 2>/dev/null; then
     echo "SOAK_ERR domain=ext4 buffered_iomap_data_journal_should_fail"
     umount /mnt
-    poweroff -f
+    exit 1
 fi
 echo "V7374_PASS ext4_buffered_iomap_rejects_data_journal"
-mount -t ext4 -o buffered_iomap,data=ordered /dev/vda /mnt || { echo "SOAK_ERR domain=ext4 mount_failed"; poweroff -f; }
+mount -t ext4 -o buffered_iomap,data=ordered /dev/vda /mnt || { echo "SOAK_ERR domain=ext4 mount_failed"; exit 1; }
 echo "V7374_PASS ext4_buffered_iomap_mount"
 /bin/soak_workload ext4 $SECS || echo "SOAK_ERR domain=ext4 workload_rc=\$?"
 sync
 umount /mnt || echo "SOAK_ERR domain=ext4 umount_failed"
 sync
-poweroff -f
 EOF
     elif [[ "$dom" == "mm" ]]; then
         cat > "$mode_script" <<EOF
 #!/bin/sh
-/bin/busybox --install -s /bin 2>/dev/null
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-mount -t tmpfs tmpfs /tmp
 /bin/soak_workload verify7374 || echo "SOAK_ERR domain=verify7374 failed"
 /bin/soak_workload mm $SECS || echo "SOAK_ERR domain=mm workload_rc=\$?"
-sync
-poweroff -f
 EOF
     elif [[ "$dom" == "net" ]]; then
         cat > "$mode_script" <<EOF
 #!/bin/sh
-/bin/busybox --install -s /bin 2>/dev/null
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-mount -t tmpfs tmpfs /tmp
-ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
+/sbin/ip link set lo up 2>/dev/null || ifconfig lo 127.0.0.1 up 2>/dev/null || true
 /bin/soak_workload net $SECS || echo "SOAK_ERR domain=net workload_rc=\$?"
-sync
-poweroff -f
 EOF
     else
         cat > "$mode_script" <<EOF
 #!/bin/sh
-/bin/busybox --install -s /bin 2>/dev/null
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-mount -t tmpfs tmpfs /tmp
 /bin/soak_workload $dom $SECS || echo "SOAK_ERR domain=$dom workload_rc=\$?"
-sync
-poweroff -f
 EOF
     fi
     chmod +x "$mode_script"
-    (cd "$WORK" && find . | cpio -o -H newc --quiet | gzip -9) > "$OUT/soak_${dom}.cpio.gz"
+    (cd "$OVL" && find bin autorun.sh | cpio -o -H newc --quiet | gzip -1) > "$OUT/ovl_${dom}.cpio.gz"
+    cat "$VM/test-initramfs.cpio.gz" "$OUT/ovl_${dom}.cpio.gz" > "$OUT/soak_${dom}.cpio.gz"
 
     echo "=== SOAK domain=$dom secs=$SECS (-smp 4 -m 512) ==="
     local rc=0
     timeout "$timeout_s" qemu-system-aarch64 \
         -M virt,accel=hvf -cpu host -smp 4 -m 512 \
         -kernel "$IMG" -initrd "$OUT/soak_${dom}.cpio.gz" \
-        -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/soak_init.sh panic=-1 loglevel=4" \
+        -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1 loglevel=4" \
         ${extra_args[@]+"${extra_args[@]}"} \
         -nographic -no-reboot </dev/null > "$logf" 2>&1 || rc=$?
 

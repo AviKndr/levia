@@ -6,10 +6,10 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KTREE="$(cd "$HERE/.." && pwd)"
-VM_DIR="$(cd "$KTREE/../vm" && pwd)"
+VM_DIR="${LEVIA_OUT_DIR:-$KTREE/.build/vm}"
 
 SECS=20
-C_IMAGE="$KTREE/bazel-bin/arch/arm64/boot/Image"
+C_IMAGE="$VM_DIR/stock-linux-6.18-arm64.Image"
 RUST_IMAGE="$KTREE/bazel-bin/levia_kernel/image/Image"
 JSON_OUT=""
 
@@ -44,7 +44,7 @@ done
 
 [[ -f "$C_IMAGE" ]] || { echo "missing C image: $C_IMAGE" >&2; exit 1; }
 [[ -f "$RUST_IMAGE" ]] || { echo "missing Rust image: $RUST_IMAGE" >&2; exit 1; }
-[[ -x "$KTREE/avos/tools/aarch64-linux-musl-gcc" ]] || { echo "missing musl cross compiler" >&2; exit 1; }
+[[ -f "$VM_DIR/test-initramfs.cpio.gz" ]] || { echo "missing $VM_DIR/test-initramfs.cpio.gz (run tools/prepare-vm-assets.sh)" >&2; exit 1; }
 
 if pgrep -ax qemu-system-aarch64 >/dev/null 2>&1; then
     echo "refusing to run: existing qemu-system-aarch64 process active" >&2
@@ -63,31 +63,18 @@ for cand in mke2fs /opt/homebrew/bin/mke2fs /opt/homebrew/opt/e2fsprogs/sbin/mke
 done
 [[ -n "$MKE2FS" ]] || { echo "missing mke2fs" >&2; exit 1; }
 
-source "$VM_DIR/paths.sh"
-if [[ ! -x "${GEN_INIT_CPIO:-}" ]]; then
-    (cd "$KTREE" && bazel build --platforms=@platforms//host //usr:gen_init_cpio)
-fi
-
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/avos_bench_sust.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 
-"$KTREE/avos/tools/aarch64-linux-musl-gcc" -O2 -static -pthread \
-    "$HERE/bench_sustained.c" -o "$WORK/init"
-
-cat >"$WORK/initrd.spec" <<EOF
-dir /bin 0755 0 0
-dir /dev 0755 0 0
-nod /dev/console 0600 0 0 c 5 1
-nod /dev/null 0666 0 0 c 1 3
-dir /mnt 0755 0 0
-dir /mnt/ext4 0755 0 0
-dir /proc 0755 0 0
-dir /sys 0755 0 0
-dir /tmp 1777 0 0
-file /init $WORK/init 0755 0 0
+mkdir -p "$WORK/ovl/bin"
+"$HERE/aarch64-cc.sh" -O2 -pthread "$HERE/bench_sustained.c" -o "$WORK/ovl/bin/bench_bin"
+cat >"$WORK/ovl/autorun.sh" <<'EOF'
+#!/bin/sh
+/bin/bench_bin
 EOF
-
-"$GEN_INIT_CPIO" "$WORK/initrd.spec" | gzip -9 >"$WORK/sust-initrd.gz"
+chmod 0755 "$WORK/ovl/autorun.sh"
+(cd "$WORK/ovl" && find bin autorun.sh | cpio -o -H newc --quiet | gzip -1) >"$WORK/ovl.cpio.gz"
+cat "$VM_DIR/test-initramfs.cpio.gz" "$WORK/ovl.cpio.gz" >"$WORK/sust-initrd.gz"
 
 truncate -s 64M "$WORK/base.ext4" 2>/dev/null || dd if=/dev/zero of="$WORK/base.ext4" bs=1M count=64 2>/dev/null
 "$MKE2FS" -t ext4 -F -q -b 4096 "$WORK/base.ext4" >/dev/null 2>&1

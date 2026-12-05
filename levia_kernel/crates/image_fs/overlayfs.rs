@@ -382,6 +382,9 @@ struct Layer {
 struct OvlNode {
     path: Vec<String>,
     opaque: bool,
+    open_refs: usize,
+    pinned_upper: Option<Ino>,
+    unlinked_upper: Option<Ino>,
 }
 
 fn clone_path_range(parts: &[String], start: usize, end: usize) -> (out: Vec<String>)
@@ -412,6 +415,9 @@ fn clone_node(n: &OvlNode) -> OvlNode {
     OvlNode {
         path: clone_path_range(n.path.as_slice(), 0, n.path.len()),
         opaque: n.opaque,
+        open_refs: n.open_refs,
+        pinned_upper: n.pinned_upper,
+        unlinked_upper: n.unlinked_upper,
     }
 }
 
@@ -690,7 +696,13 @@ pub fn mount_overlay_with_locs(
     };
 
     let mut nodes: BTreeMap<Ino, OvlNode> = BTreeMap::new();
-    nodes.insert(1, OvlNode { path: Vec::new(), opaque: false });
+    nodes.insert(1, OvlNode {
+        path: Vec::new(),
+        opaque: false,
+        open_refs: 0,
+        pinned_upper: None,
+        unlinked_upper: None,
+    });
     let mut path_to_ino: BTreeMap<Vec<String>, Ino> = BTreeMap::new();
     path_to_ino.insert(Vec::new(), 1);
     Ok(Arc::new(OverlayFs {
@@ -722,7 +734,13 @@ impl OverlayFs {
         };
         st.next_ino = next;
         st.path_to_ino.insert(clone_path_range(path.as_slice(), 0, path.len()), ino);
-        st.nodes.insert(ino, OvlNode { path, opaque });
+        st.nodes.insert(ino, OvlNode {
+            path,
+            opaque,
+            open_refs: 0,
+            pinned_upper: None,
+            unlinked_upper: None,
+        });
         ino
     }
 
@@ -1313,26 +1331,34 @@ impl FileSystem for OverlayFs {
     }
 
     fn getattr(&self, ino: Ino) -> vfs::Result<Attr> {
-        let path = {
+        let (path, unlinked_u) = {
             let st = self.state.lock();
             match st.nodes.get(&ino) {
-                Some(n) => clone_path_range(n.path.as_slice(), 0, n.path.len()),
+                Some(n) => (clone_path_range(n.path.as_slice(), 0, n.path.len()), n.unlinked_upper),
                 None => return Err(ENOENT),
             }
         };
+        if let (Some(uino), Some(up)) = (unlinked_u, &self.upper) {
+            let mut a = up.fs.getattr(uino)?;
+            a.ino = ino;
+            return Ok(a);
+        }
         let (_, _, _, mut a) = self.resolve_backing(path.as_slice())?;
         a.ino = ino;
         Ok(a)
     }
 
     fn read(&self, ino: Ino, off: u64, buf: &mut [u8]) -> vfs::Result<usize> {
-        let path = {
+        let (path, unlinked_u) = {
             let st = self.state.lock();
             match st.nodes.get(&ino) {
-                Some(n) => clone_path_range(n.path.as_slice(), 0, n.path.len()),
+                Some(n) => (clone_path_range(n.path.as_slice(), 0, n.path.len()), n.unlinked_upper),
                 None => return Err(ENOENT),
             }
         };
+        if let (Some(uino), Some(up)) = (unlinked_u, &self.upper) {
+            return up.fs.read(uino, off, buf);
+        }
         let (is_upper, fs, bino, _) = self.resolve_backing(path.as_slice())?;
         if !is_upper && !self.data_lowers.is_empty() {
             if let Ok(FsOpReply::Bytes(rb)) = fs.fs_ctl(bino, FsOp::GetXattr("trusted.overlay.redirect")) {
@@ -1414,13 +1440,16 @@ impl FileSystem for OverlayFs {
     }
 
     fn write(&self, ino: Ino, off: u64, buf: &[u8]) -> vfs::Result<usize> {
-        let path = {
+        let (path, unlinked_u) = {
             let st = self.state.lock();
             match st.nodes.get(&ino) {
-                Some(n) => clone_path_range(n.path.as_slice(), 0, n.path.len()),
+                Some(n) => (clone_path_range(n.path.as_slice(), 0, n.path.len()), n.unlinked_upper),
                 None => return Err(ENOENT),
             }
         };
+        if let (Some(uino), Some(up)) = (unlinked_u, &self.upper) {
+            return up.fs.write(uino, off, buf);
+        }
         let (fs, uino) = self.copy_up(path.as_slice())?;
         fs.write(uino, off, buf)
     }
@@ -1602,6 +1631,7 @@ impl FileSystem for OverlayFs {
         };
         let mut cp = clone_path_range(node.path.as_slice(), 0, node.path.len());
         cp.push(String::from(name));
+        let mut unlinked_uino: Option<Ino> = None;
         let in_upper = if let Ok(up_dir) = resolve_in_layer(up, node.path.as_slice()) {
             if let Ok(uino) = up.fs.lookup(up_dir, name) {
                 let a = up.fs.getattr(uino)?;
@@ -1609,6 +1639,7 @@ impl FileSystem for OverlayFs {
                     return Err(ENOENT);
                 }
                 up.fs.unlink(up_dir, name)?;
+                unlinked_uino = Some(uino);
                 true
             } else {
                 false
@@ -1627,7 +1658,17 @@ impl FileSystem for OverlayFs {
             let _ = up.fs.create(up_dir, name, S_IFCHR | 0o000, 0)?;
         }
         if let Some(ino) = st.path_to_ino.remove(&cp) {
-            st.nodes.remove(&ino);
+            let keep_open = match st.nodes.get(&ino) {
+                Some(n) => n.open_refs > 0 && unlinked_uino.is_some(),
+                None => false,
+            };
+            if keep_open {
+                if let Some(n) = st.nodes.get_mut(&ino) {
+                    n.unlinked_upper = unlinked_uino;
+                }
+            } else {
+                st.nodes.remove(&ino);
+            }
         }
         Ok(())
     }
@@ -1902,6 +1943,60 @@ impl FileSystem for OverlayFs {
         Ok(())
     }
 
+    fn rename_exchange(&self, odir: Ino, oname: &str, ndir: Ino, nname: &str) -> vfs::Result<()> {
+        let up = match &self.upper {
+            Some(u) => u,
+            None => return Err(EROFS),
+        };
+        let (op, np, o_full, n_full) = {
+            let st_guard = self.state.lock();
+            let st = &*st_guard;
+            let op = match st.nodes.get(&odir) {
+                Some(n) => clone_path_range(n.path.as_slice(), 0, n.path.len()),
+                None => return Err(ENOENT),
+            };
+            let np = match st.nodes.get(&ndir) {
+                Some(n) => clone_path_range(n.path.as_slice(), 0, n.path.len()),
+                None => return Err(ENOENT),
+            };
+            let mut o_full = clone_path_range(op.as_slice(), 0, op.len());
+            o_full.push(String::from(oname));
+            let mut n_full = clone_path_range(np.as_slice(), 0, np.len());
+            n_full.push(String::from(nname));
+            if path_eq(o_full.as_slice(), n_full.as_slice()) {
+                return Ok(());
+            }
+            if path_starts_with(n_full.as_slice(), o_full.as_slice())
+                || path_starts_with(o_full.as_slice(), n_full.as_slice())
+            {
+                return Err(EINVAL);
+            }
+            (op, np, o_full, n_full)
+        };
+        let (_, _) = self.copy_up(o_full.as_slice())?;
+        let (_, _) = self.copy_up(n_full.as_slice())?;
+        let mut st_guard = self.state.lock();
+        let st = &mut *st_guard;
+        let up_odir = self.ensure_upper_dir(up, op.as_slice())?;
+        let up_ndir = self.ensure_upper_dir(up, np.as_slice())?;
+        up.fs.rename_exchange(up_odir, oname, up_ndir, nname)?;
+        let o_ino_opt = st.path_to_ino.remove(&o_full);
+        let n_ino_opt = st.path_to_ino.remove(&n_full);
+        if let Some(oi) = o_ino_opt {
+            if let Some(node) = st.nodes.get_mut(&oi) {
+                node.path = clone_path_range(n_full.as_slice(), 0, n_full.len());
+            }
+            st.path_to_ino.insert(clone_path_range(n_full.as_slice(), 0, n_full.len()), oi);
+        }
+        if let Some(ni) = n_ino_opt {
+            if let Some(node) = st.nodes.get_mut(&ni) {
+                node.path = clone_path_range(o_full.as_slice(), 0, o_full.len());
+            }
+            st.path_to_ino.insert(clone_path_range(o_full.as_slice(), 0, o_full.len()), ni);
+        }
+        Ok(())
+    }
+
     fn symlink(&self, dir: Ino, name: &str, target: &str) -> vfs::Result<Ino> {
         let up = match &self.upper {
             Some(u) => u,
@@ -2011,6 +2106,46 @@ impl FileSystem for OverlayFs {
             Err(_) => return None,
         };
         Some((fs.sb_id(), bino))
+    }
+
+    fn open_ref(&self, ino: Ino) {
+        let mut st_guard = self.state.lock();
+        let st = &mut *st_guard;
+        if let Some(n) = st.nodes.get_mut(&ino) {
+            n.open_refs = n.open_refs.saturating_add(1);
+            if n.pinned_upper.is_none() {
+                if let Some(up) = &self.upper {
+                    if let Ok(uino) = resolve_in_layer(up, n.path.as_slice()) {
+                        up.fs.open_ref(uino);
+                        n.pinned_upper = Some(uino);
+                    }
+                }
+            }
+        }
+    }
+
+    fn release(&self, ino: Ino) {
+        let mut st_guard = self.state.lock();
+        let st = &mut *st_guard;
+        let mut evict = false;
+        let mut release_uino: Option<Ino> = None;
+        if let Some(n) = st.nodes.get_mut(&ino) {
+            if n.open_refs > 0 {
+                n.open_refs -= 1;
+            }
+            if n.open_refs == 0 {
+                release_uino = n.pinned_upper.take();
+                if n.unlinked_upper.is_some() {
+                    evict = true;
+                }
+            }
+        }
+        if evict {
+            st.nodes.remove(&ino);
+        }
+        if let (Some(uino), Some(up)) = (release_uino, &self.upper) {
+            up.fs.release(uino);
+        }
     }
 
     fn fs_ctl(&self, ino: Ino, op: FsOp<'_>) -> vfs::Result<FsOpReply> {

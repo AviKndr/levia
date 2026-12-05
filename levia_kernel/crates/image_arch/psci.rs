@@ -70,6 +70,14 @@ pub open spec fn spec_valid_psci_fid(fid: u64) -> bool {
         || fid == PSCI_AFFINITY_INFO_64
 }
 
+pub open spec fn spec_valid_scmi_fid(fid: u64) -> bool {
+    (fid & 0xbf00_0000u64) == 0x8200_0000u64 || (fid & 0xbf00_0000u64) == 0x8300_0000u64
+}
+
+pub open spec fn spec_valid_smc_fid(fid: u64) -> bool {
+    spec_valid_psci_fid(fid) || spec_valid_scmi_fid(fid)
+}
+
 pub fn is_valid_psci_fid(fid: u64) -> (ok: bool)
     ensures
         ok <==> spec_valid_psci_fid(fid),
@@ -155,7 +163,7 @@ exec static DT_IDLE_STANDBY_PARAM: AtomicU32Cell = AtomicU32Cell::new(0);
 #[verifier::external_body]
 fn psci_smc_hvc(hvc: bool, fid: u64, a1: u64, a2: u64, a3: u64) -> i64
     requires
-        spec_valid_psci_fid(fid),
+        spec_valid_smc_fid(fid),
 {
     let r: u64;
     // SAFETY: a PSCI call; the firmware preserves everything but x0-x3.
@@ -249,6 +257,15 @@ pub fn has_dt_standby_idle() -> bool {
 pub fn cpu_suspend_standby(power_state: u32) -> i64 {
     let ps = (power_state & !PSCI_STATE_TYPE_POWERDOWN) as u64;
     call(PSCI_CPU_SUSPEND_64, ps, 0, 0)
+}
+
+/// ARM `arm,scmi-smc` doorbell conduit (SMCCC SiP/OEM Fast Call `0x8200_0000..0x83ff_ffff`).
+pub fn scmi_smc_doorbell(fid: u64, param: u64) -> i64 {
+    if (fid & 0xbf00_0000u64) == 0x8200_0000u64 || (fid & 0xbf00_0000u64) == 0x8300_0000u64 {
+        psci_smc_hvc(false, fid, param, 0, 0)
+    } else {
+        PSCI_RET_NOT_SUPPORTED
+    }
 }
 
 #[verifier::exec_allows_no_decreases_clause]

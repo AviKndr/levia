@@ -4,6 +4,7 @@ extern crate alloc;
 
 pub mod aio;
 pub mod anon;
+pub mod binder;
 pub mod blk;
 pub mod devmodel;
 pub mod drm;

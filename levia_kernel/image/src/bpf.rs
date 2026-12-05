@@ -35,8 +35,11 @@ pub use image_sec::bpf::{
     in_mem_region, insn_mem_bytes, jit_calc_order, lpm_prefix_matches, validate_btf_bytes,
     validate_map_create, BpfInsn, BpfMapMeta, BPF_ALU, BPF_ALU64, BPF_ANY, BPF_ATOMIC,
     BPF_ATOMIC_CMPXCHG, BPF_ATOMIC_FETCH, BPF_ATOMIC_XCHG, BPF_BTF_GET_FD_BY_ID, BPF_BTF_LOAD,
-    BPF_CALL, BPF_CGROUP_DEVICE, BPF_CGROUP_INET_EGRESS, BPF_CGROUP_INET_INGRESS,
-    BPF_CGROUP_INET_SOCK_CREATE, BPF_CGROUP_SOCK_OPS, BPF_ENABLE_STATS, BPF_END, BPF_EXIST,
+    BPF_CALL, BPF_CGROUP_DEVICE, BPF_CGROUP_INET4_BIND, BPF_CGROUP_INET4_CONNECT,
+    BPF_CGROUP_INET6_BIND, BPF_CGROUP_INET6_CONNECT, BPF_CGROUP_INET_EGRESS,
+    BPF_CGROUP_INET_INGRESS, BPF_CGROUP_INET_SOCK_CREATE, BPF_CGROUP_SOCK_OPS,
+    BPF_CGROUP_UDP4_RECVMSG, BPF_CGROUP_UDP4_SENDMSG, BPF_CGROUP_UDP6_RECVMSG,
+    BPF_CGROUP_UDP6_SENDMSG, BPF_ENABLE_STATS, BPF_END, BPF_EXIST,
     BPF_EXIT, BPF_FS_MAGIC, BPF_FUNC_GET_CURRENT_CGROUP_ID, BPF_FUNC_GET_CURRENT_COMM,
     BPF_FUNC_GET_CURRENT_PID_TGID, BPF_FUNC_GET_CURRENT_TASK, BPF_FUNC_GET_CURRENT_UID_GID,
     BPF_FUNC_GET_NUMA_NODE_ID, BPF_FUNC_GET_PRANDOM_U32, BPF_FUNC_GET_SMP_PROCESSOR_ID,
@@ -1246,11 +1249,12 @@ impl BpfAnon {
                             }
                         }
                     }
-                    {
+                    let cg_active = {
                         let mut cg = CGROUP_ATTACH.lock_irqsave();
                         cg_remove_prog(&mut cg, lr.target_id, lr.attach_type, pid);
-                        recompute_cgroup_bpf_mask(&cg);
-                    }
+                        recompute_cgroup_bpf_mask(&cg)
+                    };
+                    crate::cgroup::rebuild_bpf_type_buckets(cg_active.as_slice());
                     {
                         let mut tg = TRACE_ATTACH.lock_irqsave();
                         trace_remove_prog(&mut tg, lr.attach_type, lr.target_id, pid);
@@ -1745,6 +1749,7 @@ pub struct BpfProg {
     pub(crate) insns: Vec<BpfInsn>,
     pub(crate) maps: Vec<(usize, Arc<BpfMap>)>,
     pub(crate) bound_maps: Vec<u32>,
+    pub(crate) uses_helpers: bool,
     pub(crate) jit: Option<JitImage>,
 }
 
@@ -1812,7 +1817,28 @@ struct JitRtState {
     decision: SockMapDecision,
 }
 
-exec static BPF_RTS: SpinLock<Vec<(u64, JitRtState)>> = SpinLock::new(&RT_CLASS, Vec::new());
+exec static BPF_RTS: [SpinLock<Vec<(u64, JitRtState)>>; 16] = [
+    SpinLock::new(&RT_CLASS, Vec::new()), SpinLock::new(&RT_CLASS, Vec::new()),
+    SpinLock::new(&RT_CLASS, Vec::new()), SpinLock::new(&RT_CLASS, Vec::new()),
+    SpinLock::new(&RT_CLASS, Vec::new()), SpinLock::new(&RT_CLASS, Vec::new()),
+    SpinLock::new(&RT_CLASS, Vec::new()), SpinLock::new(&RT_CLASS, Vec::new()),
+    SpinLock::new(&RT_CLASS, Vec::new()), SpinLock::new(&RT_CLASS, Vec::new()),
+    SpinLock::new(&RT_CLASS, Vec::new()), SpinLock::new(&RT_CLASS, Vec::new()),
+    SpinLock::new(&RT_CLASS, Vec::new()), SpinLock::new(&RT_CLASS, Vec::new()),
+    SpinLock::new(&RT_CLASS, Vec::new()), SpinLock::new(&RT_CLASS, Vec::new()),
+];
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn bpf_rt_bucket(rt_id: u64) -> (idx: usize)
+    ensures idx < 16usize,
+{
+    #[verifier::truncate]
+    let idx = (rt_id as usize) & 15usize;
+    proof {
+        assert((((rt_id as usize) & 15usize) < 16usize)) by (bit_vector);
+    }
+    idx
+}
 
 struct RtGuard {
     rt_id: u64,
@@ -1821,7 +1847,7 @@ struct RtGuard {
 impl RtGuard {
     fn cleanup(&mut self) {
         if self.rt_id != 0 {
-            let mut g_lock = BPF_RTS.lock_irqsave();
+            let mut g_lock = BPF_RTS[bpf_rt_bucket(self.rt_id)].lock_irqsave();
             let g = &mut *g_lock;
             let mut i: usize = 0;
             while i < g.len()
@@ -1853,7 +1879,7 @@ fn rt_find_map(rt_id: u64, ptr: u64) -> Option<Arc<BpfMap>> {
     }
     #[verifier::truncate]
     let target_id = ptr as u32;
-    let g_lock = BPF_RTS.lock_irqsave();
+    let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
     let g = &*g_lock;
     let mut i: usize = 0;
     while i < g.len()
@@ -1883,7 +1909,7 @@ fn rt_find_map(rt_id: u64, ptr: u64) -> Option<Arc<BpfMap>> {
 }
 
 fn rt_map_by_pc(rt_id: u64, pc: usize) -> Option<u64> {
-    let g_lock = BPF_RTS.lock_irqsave();
+    let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
     let g = &*g_lock;
     let mut i: usize = 0;
     while i < g.len()
@@ -1913,7 +1939,7 @@ fn rt_map_by_pc(rt_id: u64, pc: usize) -> Option<u64> {
 }
 
 fn rt_addr_in_bounds(addr: u64, sz: usize, rt_id: u64) -> bool {
-    let g_lock = BPF_RTS.lock_irqsave();
+    let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
     let g = &*g_lock;
     let mut i: usize = 0;
     while i < g.len()
@@ -1965,7 +1991,7 @@ fn rt_addr_in_bounds(addr: u64, sz: usize, rt_id: u64) -> bool {
 }
 
 fn rt_pkt_base(rt_id: u64) -> u64 {
-    let g_lock = BPF_RTS.lock_irqsave();
+    let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
     let g = &*g_lock;
     let mut i: usize = 0;
     while i < g.len()
@@ -1982,7 +2008,7 @@ fn rt_pkt_base(rt_id: u64) -> u64 {
 }
 
 fn rt_ctx_bounds(rt_id: u64) -> (u64, u64) {
-    let g_lock = BPF_RTS.lock_irqsave();
+    let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
     let g = &*g_lock;
     let mut i: usize = 0;
     while i < g.len()
@@ -2134,7 +2160,7 @@ pub(crate) extern "C" fn jit_helper_trampoline(
             let Some(m) = rt_find_map(rt_id, r1) else { return 0; };
             let Ok(key) = verified_mem_rw(r2, m.key_size as usize, rt_id, None, None) else { return 0; };
             {
-                let g_lock = BPF_RTS.lock_irqsave();
+                let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
                 let g = &*g_lock;
                 let mut i: usize = 0;
                 while i < g.len()
@@ -2167,7 +2193,7 @@ pub(crate) extern "C" fn jit_helper_trampoline(
             }
             let (ptr, _) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut [], &v);
             {
-                let mut g_lock = BPF_RTS.lock_irqsave();
+                let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
                 let g = &mut *g_lock;
                 let mut i: usize = 0;
                 while i < g.len()
@@ -2194,7 +2220,7 @@ pub(crate) extern "C" fn jit_helper_trampoline(
             };
             let r = m.op(1, &key, &val, r4, Some(cpu));
             if r.is_ok() {
-                let mut g_lock = BPF_RTS.lock_irqsave();
+                let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
                 let g = &mut *g_lock;
                 let mut i: usize = 0;
                 while i < g.len()
@@ -2235,7 +2261,7 @@ pub(crate) extern "C" fn jit_helper_trampoline(
                 return bpf_neg_err(EFAULT);
             };
             {
-                let mut g_lock = BPF_RTS.lock_irqsave();
+                let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
                 let g = &mut *g_lock;
                 let mut i: usize = 0;
                 while i < g.len()
@@ -2368,7 +2394,7 @@ pub(crate) extern "C" fn jit_helper_trampoline(
             }
             let buf = vec_zeroed(sz);
             let (ptr, _) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut [], &buf);
-            let mut g_lock = BPF_RTS.lock_irqsave();
+            let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
             let g = &mut *g_lock;
             let mut i: usize = 0;
             while i < g.len()
@@ -2387,7 +2413,7 @@ pub(crate) extern "C" fn jit_helper_trampoline(
         BPF_FUNC_RINGBUF_SUBMIT | BPF_FUNC_RINGBUF_DISCARD => {
             let discard = fid == BPF_FUNC_RINGBUF_DISCARD;
             let removed = {
-                let mut g_lock = BPF_RTS.lock_irqsave();
+                let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
                 let g = &mut *g_lock;
                 let mut found: Option<(Arc<BpfMap>, Vec<u8>)> = None;
                 let mut i: usize = 0;
@@ -2498,7 +2524,7 @@ pub(crate) extern "C" fn jit_helper_trampoline(
             if let Ok(key) = key_res {
                 if let Ok(v) = m.op(0, &key, &[], 0, None) {
                     let cookie = if m.value_size == 4 { g32(&v, 0) as u64 } else { g64(&v, 0) };
-                    let mut g_lock = BPF_RTS.lock_irqsave();
+                    let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
                     let g = &mut *g_lock;
                     let mut i: usize = 0;
                     while i < g.len()
@@ -2520,7 +2546,7 @@ pub(crate) extern "C" fn jit_helper_trampoline(
             0 // SK_DROP
         }
         BPF_FUNC_MSG_APPLY_BYTES => {
-            let mut g_lock = BPF_RTS.lock_irqsave();
+            let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
             let g = &mut *g_lock;
             let mut i: usize = 0;
             while i < g.len()
@@ -2539,7 +2565,7 @@ pub(crate) extern "C" fn jit_helper_trampoline(
             0
         }
         BPF_FUNC_MSG_CORK_BYTES => {
-            let mut g_lock = BPF_RTS.lock_irqsave();
+            let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
             let g = &mut *g_lock;
             let mut i: usize = 0;
             while i < g.len()
@@ -2588,6 +2614,23 @@ fn eval_prog_with_pkt(
         None
     };
 
+    if !prog.uses_helpers && prog.maps.is_empty() {
+        if let Some(ref jit) = prog.jit {
+            let (tramp_addr, _) = arch_exec_op(ArchExecOp::BpfTrampolineAddr, 0, 0, 0, &mut [], &[]);
+            let (ret, _) = arch_exec_op(ArchExecOp::BpfJitCall, jit.base, tramp_addr, 0, ctx, &[]);
+            let mut d = SOCKMAP_PASS;
+            #[verifier::truncate]
+            let iv = ret as i32;
+            d.verdict = if iv == 0 { 0 } else { 1 };
+            if let Some(start) = t0 {
+                let dt = sat_sub_u64(crate::time::now_ns(), start);
+                let _ = prog.run_cnt.fetch_add(1);
+                let _ = prog.run_time_ns.fetch_add(dt);
+            }
+            return (Ok(ret), d);
+        }
+    }
+
     let mut interp_stack = if prog.jit.is_some() { Vec::new() } else { vec_zeroed(4096) };
     let anchor_arr = [0u8; 8];
     let (stack_base, stack_top) = if prog.jit.is_some() {
@@ -2619,7 +2662,7 @@ fn eval_prog_with_pkt(
 
     let rt_id = NEXT_RT_ID.fetch_add(1);
     {
-        let mut g = BPF_RTS.lock_irqsave();
+        let mut g = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
         g.push((
             rt_id,
             JitRtState {
@@ -3067,7 +3110,7 @@ fn eval_prog_with_pkt(
     };
 
     let (mut d, drained_bufs) = {
-        let mut g_lock = BPF_RTS.lock_irqsave();
+        let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
         let g = &mut *g_lock;
         let mut dec = SOCKMAP_PASS;
         let mut bufs: Vec<(Arc<BpfMap>, Vec<u8>, Vec<u8>)> = Vec::new();
@@ -3144,8 +3187,9 @@ fn ensure_bpffs_root_fn(g: &mut BpfFsTree) {
     g.nodes.push((1, BpfFsNode::Dir { parent: 1, children: Vec::new() }));
 }
 
-fn recompute_cgroup_bpf_mask(cg: &Vec<(u64, u32, Vec<(u32, u32)>)>) {
+fn recompute_cgroup_bpf_mask(cg: &Vec<(u64, u32, Vec<(u32, u32)>)>) -> Vec<(u64, u32)> {
     let mut mask: u64 = 0;
+    let mut active: Vec<(u64, u32)> = Vec::new();
     let mut i: usize = 0;
     while i < cg.len()
         invariant 0 <= i <= cg@.len(),
@@ -3154,35 +3198,47 @@ fn recompute_cgroup_bpf_mask(cg: &Vec<(u64, u32, Vec<(u32, u32)>)>) {
         let at = cg[i].1;
         if at < 64 && !cg[i].2.is_empty() {
             mask |= 1u64 << (at as u64);
+            active.push((cg[i].0, at));
         }
         i += 1;
     }
     CGROUP_BPF_MASK.store(mask);
+    active
 }
 
 fn is_cgroup_attach_type(at: u32) -> bool {
     at == BPF_CGROUP_INET_INGRESS
         || at == BPF_CGROUP_INET_EGRESS
         || at == BPF_CGROUP_INET_SOCK_CREATE
-        || at == BPF_CGROUP_DEVICE
         || at == BPF_CGROUP_SOCK_OPS
+        || at == BPF_CGROUP_DEVICE
+        || at == BPF_CGROUP_INET4_BIND
+        || at == BPF_CGROUP_INET6_BIND
+        || at == BPF_CGROUP_INET4_CONNECT
+        || at == BPF_CGROUP_INET6_CONNECT
+        || at == BPF_CGROUP_UDP4_SENDMSG
+        || at == BPF_CGROUP_UDP6_SENDMSG
+        || at == BPF_CGROUP_UDP4_RECVMSG
+        || at == BPF_CGROUP_UDP6_RECVMSG
 }
 
 fn bpf_set_attach(
     attach: bool,
     link_type: u32,
     target_id: u64,
+    is_map: bool,
     attach_type: u32,
     prog_id: u32,
     flags: u32,
 ) -> Result<(), i32> {
-    #[verifier::truncate]
-    let map_id = target_id as u32;
-    let m_opt = {
-        let gm = BPF_MAPS.lock_irqsave();
-        reg_get_arc(&gm, map_id)
-    };
-    if let Some(m) = m_opt {
+    if is_map {
+        #[verifier::truncate]
+        let map_id = target_id as u32;
+        let m_opt = {
+            let gm = BPF_MAPS.lock_irqsave();
+            reg_get_arc(&gm, map_id)
+        };
+        let Some(m) = m_opt else { return Err(EBADF); };
         if m.map_type == BPF_MAP_TYPE_SOCKMAP || m.map_type == BPF_MAP_TYPE_SOCKHASH {
             let mut sp = m.sock_progs.lock_irqsave();
             let val = if attach { Some(prog_id) } else { None };
@@ -3206,20 +3262,24 @@ fn bpf_set_attach(
         }
     }
     if !attach {
-        {
+        let cg_active = {
             let mut cg = CGROUP_ATTACH.lock_irqsave();
             cg_remove_prog(&mut cg, target_id, attach_type, prog_id);
-            recompute_cgroup_bpf_mask(&cg);
-        }
+            recompute_cgroup_bpf_mask(&cg)
+        };
+        crate::cgroup::rebuild_bpf_type_buckets(cg_active.as_slice());
         {
             let mut tg = TRACE_ATTACH.lock_irqsave();
             trace_remove_prog(&mut tg, attach_type, target_id, prog_id);
         }
         Ok(())
     } else if link_type == BPF_LINK_TYPE_CGROUP || is_cgroup_attach_type(attach_type) {
-        let mut cg = CGROUP_ATTACH.lock_irqsave();
-        cg_insert_prog(&mut cg, target_id, attach_type, prog_id, flags);
-        recompute_cgroup_bpf_mask(&cg);
+        let cg_active = {
+            let mut cg = CGROUP_ATTACH.lock_irqsave();
+            cg_insert_prog(&mut cg, target_id, attach_type, prog_id, flags);
+            recompute_cgroup_bpf_mask(&cg)
+        };
+        crate::cgroup::rebuild_bpf_type_buckets(cg_active.as_slice());
         Ok(())
     } else {
         let mut tg = TRACE_ATTACH.lock_irqsave();
@@ -3287,7 +3347,7 @@ pub fn run_cgroup_bpf_hook(cgroup_id: u64, attach_type: u32, ctx: &mut [u8]) -> 
 }
 
 pub fn attach_trace_prog(attach_kind: u32, target_id: u64, prog_id: u32) -> Result<(), i32> {
-    bpf_set_attach(true, BPF_LINK_TYPE_TRACING, target_id, attach_kind, prog_id, 0)
+    bpf_set_attach(true, BPF_LINK_TYPE_TRACING, target_id, false, attach_kind, prog_id, 0)
 }
 
 pub fn run_trace_bpf_hooks(attach_kind: u32, target_id: u64, ctx: &mut [u8]) {
@@ -3526,34 +3586,41 @@ fn btf_id_from_fd(btf_fd: i32) -> u32 {
     }
 }
 
-fn resolve_bpf_target(tfd: i32, atype: u32) -> Result<u64, i32> {
-    if atype == BPF_SK_MSG_VERDICT
-        || atype == BPF_SK_SKB_STREAM_PARSER
-        || atype == BPF_SK_SKB_STREAM_VERDICT
-    {
-        let f = file(tfd)?;
-        let process::Kind::Anon(a) = &f.kind else { return Err(EBADF); };
-        let Some(m) = a.as_bpf_map() else { return Err(EBADF); };
-        return Ok(m.id as u64);
-    }
+fn resolve_bpf_target(tfd: i32, atype: u32) -> Result<(u64, bool), i32> {
     if atype == BPF_PERF_EVENT {
         let f = file(tfd)?;
         let process::Kind::Anon(a) = &f.kind else { return Err(EBADF); };
         let Some(pe) = a.as_perf_event() else { return Err(EBADF); };
-        return Ok(pe.id);
+        return Ok((pe.id, false));
     }
     if tfd <= 0 {
+        if atype == BPF_SK_MSG_VERDICT {
+            return Err(EBADF);
+        }
         let pid = match crate::process::current_process() {
             Some(p) => p.pid,
             None => 1,
         };
-        return Ok(crate::cgroup::cgroup_id_of_pid(pid));
+        return Ok((crate::cgroup::cgroup_id_of_pid(pid), false));
     }
     let f = file(tfd)?;
+    if let process::Kind::Anon(a) = &f.kind {
+        if let Some(m) = a.as_bpf_map() {
+            if atype == BPF_SK_MSG_VERDICT
+                || atype == BPF_SK_SKB_STREAM_PARSER
+                || atype == BPF_SK_SKB_STREAM_VERDICT
+            {
+                return Ok((m.id as u64, true));
+            }
+        }
+    }
+    if atype == BPF_SK_MSG_VERDICT {
+        return Err(EBADF);
+    }
     if let process::Kind::Inode { loc, .. } = &f.kind {
-        Ok(loc.ino)
+        Ok((loc.ino, false))
     } else {
-        Ok(tfd as u64)
+        Ok((tfd as u64, false))
     }
 }
 
@@ -4154,6 +4221,19 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             let mut name = [0u8; 16];
             slice_copy(&mut name, 0, &attr, 48, 16);
             let tag = compute_prog_tag(&insns);
+            let mut uses_helpers = false;
+            let mut hi: usize = 0;
+            while hi < insns.len()
+                invariant 0 <= hi <= insns@.len(),
+                decreases insns@.len() - hi,
+            {
+                let c = insns[hi].code;
+                if c == 0x85 || c == 0x18 {
+                    uses_helpers = true;
+                    break;
+                }
+                hi += 1;
+            }
             let jit = jit_compile(&insns);
             let id = NEXT_ID.fetch_add(1);
             let prog = Arc::new(BpfProg {
@@ -4171,6 +4251,7 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                 insns,
                 maps,
                 bound_maps,
+                uses_helpers,
                 jit,
             });
             {
@@ -4258,9 +4339,9 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             let pfd = g32(&attr, 4) as i32;
             let attach_type = g32(&attr, 8);
             let flags = g32(&attr, 12);
-            let target_id = resolve_bpf_target(tfd, attach_type)?;
+            let (target_id, is_map) = resolve_bpf_target(tfd, attach_type)?;
             let prog = prog_from_fd(pfd)?;
-            bpf_set_attach(cmd == BPF_PROG_ATTACH, 0, target_id, attach_type, prog.id, flags)?;
+            bpf_set_attach(cmd == BPF_PROG_ATTACH, 0, target_id, is_map, attach_type, prog.id, flags)?;
             Ok(0)
         }
         BPF_PROG_QUERY => {
@@ -4269,14 +4350,15 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             let attach_type = g32(&attr, 4);
             let ids_ptr = g64(&attr, 16);
             let in_cnt = g32(&attr, 24) as usize;
-            let target_id = resolve_bpf_target(target_fd, attach_type)?;
-            #[verifier::truncate]
-            let map_id = target_id as u32;
-            let m_opt = {
-                let gm = BPF_MAPS.lock_irqsave();
-                reg_get_arc(&gm, map_id)
-            };
-            let ids: Vec<u32> = if let Some(m) = m_opt {
+            let (target_id, is_map) = resolve_bpf_target(target_fd, attach_type)?;
+            let ids: Vec<u32> = if is_map {
+                #[verifier::truncate]
+                let map_id = target_id as u32;
+                let m_opt = {
+                    let gm = BPF_MAPS.lock_irqsave();
+                    reg_get_arc(&gm, map_id)
+                };
+                let Some(m) = m_opt else { return Err(EBADF); };
                 let sp = m.sock_progs.lock_irqsave();
                 let mut v = Vec::new();
                 let slot = match attach_type {
@@ -4609,19 +4691,15 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             let target_fd = g32(&attr, 4) as i32;
             let prog = prog_from_fd(pfd)?;
             let attach_type = g32(&attr, 8);
-            let target_id = resolve_bpf_target(target_fd, attach_type)?;
-            let link_type = if attach_type == BPF_CGROUP_INET_INGRESS
-                || attach_type == BPF_CGROUP_INET_EGRESS
-                || attach_type == BPF_CGROUP_INET_SOCK_CREATE
-                || attach_type == BPF_CGROUP_DEVICE
-            {
+            let (target_id, is_map) = resolve_bpf_target(target_fd, attach_type)?;
+            let link_type = if !is_map && is_cgroup_attach_type(attach_type) {
                 BPF_LINK_TYPE_CGROUP
             } else if attach_type == BPF_PERF_EVENT {
                 BPF_LINK_TYPE_PERF_EVENT
             } else {
                 BPF_LINK_TYPE_TRACING
             };
-            bpf_set_attach(true, link_type, target_id, attach_type, prog.id, 0)?;
+            bpf_set_attach(true, link_type, target_id, is_map, attach_type, prog.id, 0)?;
             let id = NEXT_ID.fetch_add(1);
             let link = Shared::new(BpfLink {
                 id,
@@ -4650,8 +4728,8 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                 let old = lr.prog_id.swap(new_prog.id);
                 (old, lr.link_type, lr.target_id, lr.attach_type)
             };
-            let _ = bpf_set_attach(false, lt, tid, at, old_pid, 0);
-            bpf_set_attach(true, lt, tid, at, new_prog.id, 0)?;
+            let _ = bpf_set_attach(false, lt, tid, false, at, old_pid, 0);
+            bpf_set_attach(true, lt, tid, false, at, new_prog.id, 0)?;
             Ok(0)
         }
         BPF_ENABLE_STATS => {

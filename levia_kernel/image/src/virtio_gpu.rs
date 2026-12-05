@@ -46,8 +46,18 @@ const CMD_GET_CAPSET: u32 = 0x0109;
 const CMD_GET_EDID: u32 = 0x010a;
 const CMD_RESOURCE_ASSIGN_UUID: u32 = 0x010b;
 const CMD_RESOURCE_CREATE_BLOB: u32 = 0x010c;
+pub const CMD_SET_SCANOUT_BLOB: u32 = 0x010d;
+
 #[allow(dead_code)]
-const CMD_SET_SCANOUT_BLOB: u32 = 0x010d;
+pub const CAPSET_VIRGL: u32 = 1;
+#[allow(dead_code)]
+pub const CAPSET_VIRGL2: u32 = 2;
+#[allow(dead_code)]
+pub const CAPSET_GFXSTREAM: u32 = 3;
+#[allow(dead_code)]
+pub const CAPSET_VENUS: u32 = 4;
+#[allow(dead_code)]
+pub const CAPSET_CROSS_DOMAIN: u32 = 5;
 
 const CMD_CTX_CREATE: u32 = 0x0200;
 const CMD_CTX_DESTROY: u32 = 0x0201;
@@ -74,6 +84,7 @@ pub const RESP_ERR_UNSPEC: u32 = 0x1200;
 pub const RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
 
 const FLAG_FENCE: u32 = 1 << 0;
+const FLAG_INFO_RING_IDX: u32 = 1 << 1;
 
 pub const CTRL_HDR_SIZE: usize = 24;
 pub const MAX_CTRL_DMA: usize = 2 * 1024 * 1024;
@@ -175,6 +186,51 @@ pub fn write_hdr(b: &mut [u8], ty: u32, flags: u32, fence_id: u64, ctx_id: u32)
     put64(b, 8, fence_id);
     put32(b, 16, ctx_id);
     put32(b, 20, 0);
+}
+
+pub fn write_hdr_ring(b: &mut [u8], ty: u32, flags: u32, fence_id: u64, ctx_id: u32, ring_idx: u8)
+    requires
+        old(b)@.len() >= CTRL_HDR_SIZE,
+    ensures
+        final(b)@.len() == old(b)@.len(),
+{
+    put32(b, 0, ty);
+    put32(b, 4, flags);
+    put64(b, 8, fence_id);
+    put32(b, 16, ctx_id);
+    put32(b, 20, ring_idx as u32);
+}
+
+pub fn encode_set_scanout_blob(
+    scanout_id: u32,
+    res_id: u32,
+    w: u32,
+    h: u32,
+    fmt: u32,
+    stride: u32,
+    offset: u32,
+) -> (res: Result<[u8; 96], i32>)
+    ensures
+        res.is_ok() ==> res.unwrap()@.len() == 96,
+{
+    if res_id == 0 || !validate_rect_bounds(0, 0, w, h) {
+        return Err(EINVAL);
+    }
+    let mut req = [0u8; 96];
+    write_hdr(&mut req, CMD_SET_SCANOUT_BLOB, 0, 0, 0);
+    put32(&mut req, 24, 0);
+    put32(&mut req, 28, 0);
+    put32(&mut req, 32, w);
+    put32(&mut req, 36, h);
+    put32(&mut req, 40, scanout_id);
+    put32(&mut req, 44, res_id);
+    put32(&mut req, 48, w);
+    put32(&mut req, 52, h);
+    put32(&mut req, 56, fmt);
+    put32(&mut req, 60, 0);
+    put32(&mut req, 64, stride);
+    put32(&mut req, 80, offset);
+    Ok(req)
 }
 
 pub fn ctrl_hdr(ty: u32, flags: u32, fence_id: u64, ctx_id: u32) -> (b: [u8; 24])
@@ -466,7 +522,7 @@ pub fn encode_transfer_3d(
     Ok(req)
 }
 
-pub fn encode_submit_3d_hdr(fence_id: u64, ctx_id: u32, cmd_len: usize) -> (res: Result<[u8; 32], i32>)
+pub fn encode_submit_3d_hdr(fence_id: u64, ctx_id: u32, ring_idx: u8, use_ring_idx: bool, cmd_len: usize) -> (res: Result<[u8; 32], i32>)
     ensures
         res.is_ok() <==> cmd_len <= MAX_CTRL_DMA,
 {
@@ -474,7 +530,8 @@ pub fn encode_submit_3d_hdr(fence_id: u64, ctx_id: u32, cmd_len: usize) -> (res:
         return Err(EINVAL);
     }
     let mut req = [0u8; 32];
-    write_hdr(&mut req, CMD_SUBMIT_3D, FLAG_FENCE, fence_id, ctx_id);
+    let fl = FLAG_FENCE | if use_ring_idx { FLAG_INFO_RING_IDX } else { 0 };
+    write_hdr_ring(&mut req, CMD_SUBMIT_3D, fl, fence_id, ctx_id, if use_ring_idx { ring_idx } else { 0 });
     put32(&mut req, 24, cmd_len as u32);
     Ok(req)
 }
@@ -970,7 +1027,7 @@ impl VirtioGpu {
         let _ = gpu.refresh_displays();
         let (dw, dh) = gpu.display_size();
         let mut cap_cnt = 0usize;
-        if has_virgl {
+        if has_virgl || has_context_init {
             let mut cs = Vec::new();
             let mut mask = 0u64;
             let mut idx: u32 = 0;
@@ -1316,6 +1373,21 @@ impl VirtioGpu {
         Ok(())
     }
 
+    pub fn set_scanout_blob(
+        &self,
+        scanout_id: u32,
+        res_id: u32,
+        w: u32,
+        h: u32,
+        fmt: u32,
+        stride: u32,
+        offset: u32,
+    ) -> Result<(), i32> {
+        let req = encode_set_scanout_blob(scanout_id, res_id, w, h, fmt, stride, offset)?;
+        self.ctrl_exec(&req, None, 24)?;
+        Ok(())
+    }
+
     pub fn set_scanout(&self, scanout_id: u32, res_id: u32, x: u32, y: u32, w: u32, h: u32) -> Result<(), i32> {
         let req = encode_set_scanout(scanout_id, res_id, x, y, w, h)?;
         self.ctrl_exec(&req, None, 24)?;
@@ -1375,9 +1447,9 @@ impl VirtioGpu {
         Ok(())
     }
 
-    pub fn submit_3d(&self, ctx_id: u32, cmd: &[u8]) -> Result<(), i32> {
+    pub fn submit_3d_ring(&self, ctx_id: u32, ring_idx: u8, use_ring_idx: bool, cmd: &[u8]) -> Result<(), i32> {
         let f = self.fence_seq.fetch_add(1);
-        let req = encode_submit_3d_hdr(f, ctx_id, cmd.len())?;
+        let req = encode_submit_3d_hdr(f, ctx_id, ring_idx, use_ring_idx, cmd.len())?;
         self.ctrl_exec(&req, Some(cmd), 24)?;
         Ok(())
     }

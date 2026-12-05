@@ -12,7 +12,12 @@ import sys
 import time
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-OUT_DIR = os.environ.get("LEVIA_OUT_DIR", "/Users/avikndr/avos/build/distro-nix")
+_DEFAULT_VM_DIR = os.path.join(REPO_ROOT, ".build", "vm")
+_LEGACY_VM_DIR = "/Users/avikndr/avos/build/distro-nix"
+OUT_DIR = os.environ.get(
+    "LEVIA_OUT_DIR",
+    _DEFAULT_VM_DIR if (os.path.isdir(_DEFAULT_VM_DIR) or not os.path.isdir(_LEGACY_VM_DIR)) else _LEGACY_VM_DIR,
+)
 QEMU_DEFAULT = "/Users/avikndr/avos/kernel/avos/distro/qemu/.build/qemu-gpu-runtime/bin/qemu-system-aarch64"
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r")
 

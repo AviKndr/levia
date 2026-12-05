@@ -1142,3 +1142,103 @@ fn test_psi_ewma_trigger_and_uclamp() {
     assert_eq!(sched::effective_uclamp(256, 1024, 128, 300, 1024, 1024), (256, 300));
     assert_eq!(sched::effective_uclamp(800, 1024, 0, 200, 1024, 1024), (200, 200));
 }
+
+#[test]
+fn test_pelt_decay_convergence_and_util_est() {
+    let mut st = sched::PeltState::new();
+    let mut now = 1_000_000_000u64;
+    st = sched::pelt_update(st, now, true, 1024, 1024);
+    assert_eq!(st.util_avg, 0);
+
+    // 100 ms of 100% running on full-capacity core converges high (> 850/1024).
+    for _ in 0..100 {
+        now += 1_024_000;
+        st = sched::pelt_update(st, now, true, 1024, 1024);
+    }
+    let peak = st.util_avg;
+    assert!(peak > 850 && peak <= 1024, "peak util_avg={peak}");
+
+    // util_est rises fast on sleep, then decays gently across low-util sleeps.
+    let est1 = sched::pelt_util_est_on_sleep(st.util_est, peak);
+    assert_eq!(est1, peak);
+
+    // 64 ms of sleep halves util_avg (~1/4 after 64 ms).
+    for _ in 0..64 {
+        now += 1_024_000;
+        st = sched::pelt_update(st, now, false, 1024, 1024);
+    }
+    assert!(st.util_avg <= peak / 3, "sleep util_avg={}", st.util_avg);
+    let est2 = sched::pelt_util_est_on_sleep(est1, st.util_avg);
+    assert!(est2 < est1 && est2 > st.util_avg);
+    assert_eq!(sched::pelt_effective_util(st.util_avg, est2, 512, 768), core::cmp::min(est2, 768));
+}
+
+#[test]
+fn test_eas_big_little_uclamp_placement() {
+    // Cluster 0: cpu 0..=1 LITTLE (cap=384); Cluster 1: cpu 2..=3 BIG (cap=1024)
+    let mut little = sched::ClusterEm::empty();
+    little.cpu_mask = 0x3;
+    little.max_cap = 384;
+    little.n_opps = 3;
+    little.opps[0] = sched::OppPoint { freq_khz: 600_000, power_mw: 80, cap: 160 };
+    little.opps[1] = sched::OppPoint { freq_khz: 1_000_000, power_mw: 150, cap: 270 };
+    little.opps[2] = sched::OppPoint { freq_khz: 1_400_000, power_mw: 260, cap: 384 };
+
+    let mut big = sched::ClusterEm::empty();
+    big.cpu_mask = 0xc;
+    big.max_cap = 1024;
+    big.n_opps = 3;
+    big.opps[0] = sched::OppPoint { freq_khz: 1_200_000, power_mw: 520, cap: 480 };
+    big.opps[1] = sched::OppPoint { freq_khz: 1_800_000, power_mw: 980, cap: 768 };
+    big.opps[2] = sched::OppPoint { freq_khz: 2_400_000, power_mw: 1800, cap: 1024 };
+
+    let clusters = [little, big, sched::ClusterEm::empty(), sched::ClusterEm::empty()];
+    let cluster_of = [0, 0, 1, 1, 0, 0, 0, 0];
+    let caps = [384, 384, 1024, 1024, 1024, 1024, 1024, 1024];
+    let loads_idle = [0usize; 8];
+    let utils_idle = [0u32; 8];
+
+    // Low-uclamp task picks energy-efficient LITTLE core.
+    let c_low = sched::select_cpu_eas(0xf, 0xf, 0, 2, &loads_idle, &caps, &utils_idle, &cluster_of, &clusters, 2, 100, 0, 256, 0);
+    assert!(c_low <= 1, "low-uclamp task picked cpu{c_low}");
+
+    // Boosted high-uclamp_min task picks BIG core.
+    let c_high = sched::select_cpu_eas(0xf, 0xf, 0, 0, &loads_idle, &caps, &utils_idle, &cluster_of, &clusters, 2, 100, 800, 1024, 0);
+    assert!(c_high == 2 || c_high == 3, "high-uclamp task picked cpu{c_high}");
+
+    // Misfit check detects boosted task stuck on LITTLE cpu0 or capped task on BIG cpu2.
+    assert!(sched::eas_is_misfit(0, 100, 800, 1024, 0xf, 0xf, 0, &caps));
+    assert!(sched::eas_is_misfit(2, 100, 0, 256, 0xf, 0xf, 0, &caps));
+    assert!(!sched::eas_is_misfit(2, 900, 800, 1024, 0xf, 0xf, 0, &caps));
+}
+
+#[test]
+fn test_schedutil_and_adpf_controller() {
+    let mut big = sched::ClusterEm::empty();
+    big.cpu_mask = 0xc;
+    big.max_cap = 1024;
+    big.n_opps = 3;
+    big.opps[0] = sched::OppPoint { freq_khz: 1_200_000, power_mw: 520, cap: 480 };
+    big.opps[1] = sched::OppPoint { freq_khz: 1_800_000, power_mw: 980, cap: 768 };
+    big.opps[2] = sched::OppPoint { freq_khz: 2_400_000, power_mw: 1800, cap: 1024 };
+
+    assert_eq!(sched::schedutil_target_freq(&big, 100, 0, 1024, false, 1024), 0);
+    assert_eq!(sched::schedutil_target_freq(&big, 100, 850, 1024, false, 1024), 2);
+    assert_eq!(sched::schedutil_target_freq(&big, 900, 0, 400, false, 1024), 0);
+    assert_eq!(sched::schedutil_target_freq(&big, 10, 0, 1024, true, 1024), 2);
+
+    let mut adpf = sched::AdpfHintState::new(8_333_333);
+    for _ in 0..5 {
+        adpf = sched::adpf_report_actual_duration(adpf, 14_000_000, 8_333_333, 512);
+    }
+    assert!(adpf.boost_uclamp_min >= 512 && adpf.deadline_misses == 5 && adpf.frames_reported == 5);
+    let peak_boost = adpf.boost_uclamp_min;
+    for _ in 0..8 {
+        adpf = sched::adpf_report_actual_duration(adpf, 3_000_000, 8_333_333, 512);
+    }
+    assert!(adpf.boost_uclamp_min < peak_boost);
+
+    let (rt, dl, per) = sched::adpf_deadline_params_for_fps(120, 25);
+    assert!(sched::dl_params_valid(rt, dl, per));
+    assert_eq!(per, 8_333_333);
+}

@@ -1252,6 +1252,12 @@ pub fn check_security_xattr_perm(c: &Cred, name: &[u8], is_write: bool) -> (res:
         }
         return Err(EPERM);
     }
+    if bytes_eq_slice(name, b"security.selinux") {
+        if c.has(CAP_SYS_ADMIN) || c.has(CAP_MAC_ADMIN) {
+            return Ok(());
+        }
+        return Err(EPERM);
+    }
     if c.has(CAP_SYS_ADMIN) {
         Ok(())
     } else {

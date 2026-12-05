@@ -34,6 +34,7 @@ use verus_erase::verus;
 mod acct;
 mod aio;
 mod anon;
+mod binder;
 pub mod blk;
 mod boot;
 mod bpf;
@@ -63,9 +64,11 @@ mod mqueue;
 mod net;
 mod nsproxy;
 mod numa_mm;
+mod obs;
 pub use image_fs::overlayfs;
 mod perm;
 mod platform_devs;
+mod pmu;
 mod process;
 mod procfs;
 mod psi;
@@ -74,6 +77,7 @@ mod ptrace;
 mod rcu;
 mod sched;
 mod seccomp;
+mod selinux;
 mod selftest;
 mod signal;
 mod smp;
@@ -1060,6 +1064,7 @@ pub extern "C" fn rust_start(dtb: *const u8) -> ! {
     } else {
         1
     };
+    smp::apply_cmdline_topology(bootargs, ncpus);
     {
         let mut kl = KLine::new();
         kl.push_str("avos-rust: PSCI v");
@@ -1102,6 +1107,7 @@ pub extern "C" fn rust_start(dtb: *const u8) -> ! {
         kl.print_line();
     }
     let gic_name = gic::init(&m);
+    trace::register_irq_hook();
     {
         let mut kl = KLine::new();
         kl.push_str("avos-rust: interrupt controller ");
@@ -1116,6 +1122,7 @@ pub extern "C" fn rust_start(dtb: *const u8) -> ! {
     sched::init_idle(0);
     rcu::cpu_online(0);
     time::cpu_start();
+    pmu::init_cpu();
     uart::enable_rx_irq(m.uart);
     sched::start();
     sysreg::enable_irqs();

@@ -26,6 +26,7 @@ test_suite(
         "//levia_kernel/crates/sync:sync_test",
         "//levia_kernel/crates/uapi:uapi_test",
         "//levia_kernel/crates/vfs:vfs_test",
+        "//levia_kernel/host_sim:host_sim_test",
         "//levia_kernel/vdso:vdso_test",
         "//levia_kernel/verus/erase:erase_test",
     ],

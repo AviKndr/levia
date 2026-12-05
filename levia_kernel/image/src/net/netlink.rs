@@ -767,8 +767,10 @@ fn route_msg_ty(net: &NetNs, r: &Route, ty: u16, flags: u16, seq: u32, pid: u32)
     let proto = if r.proto != 0 { r.proto } else if connected { 2 } else { 4 };
     let scope = if r.proto != 0 { r.scope } else if connected { 253 } else { 0 };
     let rtype = if r.rtype != 0 { r.rtype } else { 1 };
-    m.put(&[AF_INET as u8, r.prefix, 0, 0, 254, proto, scope, rtype, 0, 0, 0, 0]);
-    m.attr(15, &vfs::vops::u32_to_le(254));                                // RTA_TABLE
+    let tbl = if r.table != 0 { r.table } else { iface::RT_TABLE_MAIN };
+    let t8 = if tbl < 256 { tbl as u8 } else { 252 };
+    m.put(&[AF_INET as u8, r.prefix, 0, 0, t8, proto, scope, rtype, 0, 0, 0, 0]);
+    m.attr(15, &vfs::vops::u32_to_le(tbl));                                // RTA_TABLE
     if r.prefix > 0 { m.attr(1, &vfs::vops::u32_to_be(r.dst)); }           // RTA_DST
     if r.gw != 0 { m.attr(5, &vfs::vops::u32_to_be(r.gw)); }               // RTA_GATEWAY
     if r.metric != 0 { m.attr(6, &vfs::vops::u32_to_le(r.metric)); }       // RTA_PRIORITY
@@ -845,8 +847,10 @@ fn route6_msg_ty(net: Option<&NetNs>, r: &Route6, ty: u16, flags: u16, seq: u32,
     let connected = r.gw == 0;
     let proto = if r.proto != 0 { r.proto } else if r.metric == 1024 { 9 } else if connected { 2 } else { 4 };
     let rtype = if r.rtype != 0 { r.rtype } else { 1 };
-    m.put(&[AF_INET6 as u8, r.prefix, 0, 0, 254, proto, 0, rtype, 0, 0, 0, 0]);
-    m.attr(15, &vfs::vops::u32_to_le(254));                                // RTA_TABLE
+    let tbl = if r.table != 0 { r.table } else { iface::RT_TABLE_MAIN };
+    let t8 = if tbl < 256 { tbl as u8 } else { 252 };
+    m.put(&[AF_INET6 as u8, r.prefix, 0, 0, t8, proto, 0, rtype, 0, 0, 0, 0]);
+    m.attr(15, &vfs::vops::u32_to_le(tbl));                                // RTA_TABLE
     if r.prefix > 0 { m.attr(1, &vfs::vops::u128_to_be(r.dst)); }          // RTA_DST
     if r.gw != 0 { m.attr(5, &vfs::vops::u128_to_be(r.gw)); }              // RTA_GATEWAY
     m.attr(6, &vfs::vops::u32_to_le(r.metric));                            // RTA_PRIORITY
@@ -867,6 +871,54 @@ fn route6_msg_ty(net: Option<&NetNs>, r: &Route6, ty: u16, flags: u16, seq: u32,
         rm.mtu = r.mtu;
     }
     emit_route_metrics(&rm, &mut m);
+    m.done()
+}
+
+fn rule_msg_ty(net: &NetNs, r: &iface::FibRule, ty: u16, flags: u16, seq: u32, pid: u32) -> Vec<u8> {
+    let mut m = NlPkt::new(ty, flags, seq, pid);
+    let t8 = if r.table < 256 { r.table as u8 } else { 252 };
+    let mut rflags = if r.permanent { iface::FIB_RULE_PERMANENT } else { 0 };
+    if r.invert { rflags |= iface::FIB_RULE_INVERT; }
+    let mut h = [0u8; 12];
+    h[0] = r.family;
+    h[1] = r.dst_prefix;
+    h[2] = r.src_prefix;
+    h[4] = t8;
+    h[7] = r.action;
+    vfs::vops::slice_copy(&mut h[8..12], &vfs::vops::u32_to_le(rflags));
+    m.put(&h);
+    m.attr(15, &vfs::vops::u32_to_le(r.table)); // FRA_TABLE
+    if r.priority != 0 {
+        m.attr(6, &vfs::vops::u32_to_le(r.priority)); // FRA_PRIORITY
+    }
+    if r.fwmark != 0 || r.fwmask != 0 {
+        m.attr(10, &vfs::vops::u32_to_le(r.fwmark)); // FRA_FWMARK
+        m.attr(16, &vfs::vops::u32_to_le(r.fwmask)); // FRA_FWMASK
+    }
+    if r.suppress_prefixlen >= 0 {
+        m.attr(14, &vfs::vops::i32_to_le(r.suppress_prefixlen)); // FRA_SUPPRESS_PREFIXLEN
+    }
+    if r.dst_prefix > 0 {
+        if r.family == AF_INET as u8 {
+            m.attr(1, &vfs::vops::u32_to_be(r.dst4));
+        } else {
+            m.attr(1, &vfs::vops::u128_to_be(r.dst6));
+        }
+    }
+    if r.oif_idx != 0 {
+        if let Some(dev) = net.by_index(r.oif_idx) {
+            let nm = dev.name();
+            let mut nb = vfs::vops::vec_from_slice(nm.as_str().as_bytes());
+            nb.push(0);
+            m.attr(17, &nb); // FRA_OIFNAME
+        }
+    }
+    if r.has_uid_range {
+        let mut ub = [0u8; 8];
+        vfs::vops::slice_copy(&mut ub[0..4], &vfs::vops::u32_to_le(r.uid_start));
+        vfs::vops::slice_copy(&mut ub[4..8], &vfs::vops::u32_to_le(r.uid_end));
+        m.attr(20, &ub); // FRA_UID_RANGE
+    }
     m.done()
 }
 
@@ -2248,11 +2300,12 @@ impl Netlink {
                             return Err(EADDRNOTAVAIL);
                         }
                     }
+                    i.sync_addr4_hints(g.as_slice());
                 }
                 let a4 = IfAddr4 { addr: ip, prefix, label: lbl, scope: req_scope };
                 broadcast_rtnl(net.id, RTNLGRP_IPV4_IFADDR, &addr_msg_one(&i, &a4, if ty == RTM_NEWADDR { RTM_NEWADDR } else { RTM_DELADDR }, 0, 0, 0));
                 if ty == RTM_NEWADDR && !i.is_loopback() && i.up() && prefix > 0 && prefix < 32 && (req_flags & 0x200) == 0 {
-                    let nr = Route { dst: ip & iface::mask(prefix), prefix, gw: 0, ifindex: i.index, metric: 0, proto: 2, scope: 253, prefsrc: ip, mtu: 0, rtype: 1 };
+                    let nr = Route { dst: ip & iface::mask(prefix), prefix, gw: 0, ifindex: i.index, metric: 0, proto: 2, scope: 253, prefsrc: ip, mtu: 0, rtype: 1, table: iface::RT_TABLE_MAIN };
                     broadcast_rtnl(net.id, RTNLGRP_IPV4_ROUTE, &route_msg_ty(&net, &nr, RTM_NEWROUTE, 0, 0, 0));
                 }
                 return Ok(());
@@ -2291,7 +2344,9 @@ impl Netlink {
                     if fam == AF_INET6 {
                         let dst = match find_attr_u128_be(&at, 1) { Some(v) => v, None => 0 };
                         let oif = match find_attr_u32_le(&at, 4) { Some(v) => v, None => 0 };
-                        let Some((i, nh, _src)) = net.lookup6(dst, oif) else { return Err(ENETUNREACH); };
+                        let rmark = match find_attr_u32_le(&at, 16) { Some(v) => v, None => 0 };
+                        let ruid = match find_attr_u32_le(&at, 25) { Some(v) => v, None => 0 };
+                        let Some((i, nh, _src)) = net.lookup6_mark(dst, oif, rmark, ruid) else { return Err(ENETUNREACH); };
                         let rm = net.best_route_metrics(dst, false);
                         let br6 = iface::select_best_route6(&net.routes6(), dst, oif);
                         let nhid = match br6 {
@@ -2303,7 +2358,7 @@ impl Netlink {
                             Some(m) => m.mtu,
                             None => if dev_mtu != 1500 { dev_mtu } else { 0 },
                         };
-                        let r6 = Route6 { dst, prefix: 128, gw: if nh != dst { nh } else { 0 }, ifindex: i.index, metric: 0, proto: 4, mtu: rmtu, rtype: 1 };
+                        let r6 = Route6 { dst, prefix: 128, gw: if nh != dst { nh } else { 0 }, ifindex: i.index, metric: 0, proto: 4, mtu: rmtu, rtype: 1, table: iface::RT_TABLE_MAIN };
                         let mut pkt = route6_msg_ty(Some(&net), &r6, RTM_NEWROUTE, 0, seq, pid);
                         if let Some(nid) = nhid {
                             let mut extra = NlPkt(Vec::new());
@@ -2319,10 +2374,12 @@ impl Netlink {
                     }
                     let dst = match find_attr_u32_be(&at, 1) { Some(v) => v, None => 0 };
                     let oif = match find_attr_u32_le(&at, 4) { Some(v) => v, None => 0 };
+                    let rmark = match find_attr_u32_le(&at, 16) { Some(v) => v, None => 0 };
+                    let ruid = match find_attr_u32_le(&at, 25) { Some(v) => v, None => 0 };
                     if (dst >> 28) == 0xe && oif == 0 && iface::select_best_route4(&net.routes(), dst, 0).is_none() {
                         return Err(ENETUNREACH);
                     }
-                    let Some((i, nh, src)) = net.lookup_oif(dst, oif) else { return Err(ENETUNREACH); };
+                    let Some((i, nh, src)) = net.lookup_oif_mark(dst, oif, rmark, ruid) else { return Err(ENETUNREACH); };
                     let rm = net.best_route_metrics(dst as u128, true);
                     let br4 = iface::select_best_route4(&net.routes(), dst, oif);
                     let nhid = match br4 {
@@ -2335,7 +2392,7 @@ impl Netlink {
                     } else {
                         match rm { Some(m) => m.mtu, None => 0 }
                     };
-                    let r = Route { dst, prefix: 32, gw: if nh != dst { nh } else { 0 }, ifindex: i.index, metric: 0, proto: 4, scope: if nh != dst { 0 } else { 253 }, prefsrc: src, mtu: rmtu, rtype: 1 };
+                    let r = Route { dst, prefix: 32, gw: if nh != dst { nh } else { 0 }, ifindex: i.index, metric: 0, proto: 4, scope: if nh != dst { 0 } else { 253 }, prefsrc: src, mtu: rmtu, rtype: 1, table: iface::RT_TABLE_MAIN };
                     let mut pkt = route_msg_ty(&net, &r, RTM_NEWROUTE, 0, seq, pid);
                     if let Some(nid) = nhid {
                         let mut extra = NlPkt(Vec::new());
@@ -2358,6 +2415,11 @@ impl Netlink {
                 let replace = (flags & F_REPLACE) != 0;
                 let append = (flags & F_APPEND) != 0;
                 let at = attrs(&body[12..]);
+                let raw_tbl = match find_attr_u32_le(&at, 15) {
+                    Some(t) => t,
+                    None => body[4] as u32,
+                };
+                let rtm_table = if raw_tbl != 0 { raw_tbl } else { iface::RT_TABLE_MAIN };
                 let nh_id = match find_attr(&at, 30) {
                     Some(b) => {
                         let v = attr_u32_le_or(b, 0);
@@ -2389,7 +2451,7 @@ impl Netlink {
                             while hi < nhs.len() {
                                 let (hoif, hgw) = nhs[hi];
                                 let hoif_eff = if hoif != 0 { hoif } else { match oif_opt { Some(v) => v, None => 0 } };
-                                match net.del_route6_match_metric(dst, prefix, hgw, hoif_eff, metric) {
+                                match net.del_route6_match_metric_table(dst, prefix, hgw, hoif_eff, metric, rtm_table) {
                                     Ok(()) => any_ok = true,
                                     Err(e) => last_e = e,
                                 }
@@ -2397,14 +2459,14 @@ impl Netlink {
                             }
                             if !any_ok { return Err(last_e); }
                             remove_route_aux_entries(&net, true, dst, prefix);
-                            let r6 = Route6 { dst, prefix, gw, ifindex: match oif_opt { Some(v) => v, None => 0 }, metric, proto: rtm_proto, mtu: 0, rtype: rtm_type };
+                            let r6 = Route6 { dst, prefix, gw, ifindex: match oif_opt { Some(v) => v, None => 0 }, metric, proto: rtm_proto, mtu: 0, rtype: rtm_type, table: rtm_table };
                             broadcast_rtnl(net.id, RTNLGRP_IPV6_ROUTE, &route6_msg_ty(Some(&net), &r6, RTM_DELROUTE, 0, 0, 0));
                             return Ok(());
                         }
                         let oif_val = match oif_opt { Some(v) => v, None => 0 };
-                        net.del_route6_match_metric(dst, prefix, gw, oif_val, metric)?;
+                        net.del_route6_match_metric_table(dst, prefix, gw, oif_val, metric, rtm_table)?;
                         remove_route_aux_entries(&net, true, dst, prefix);
-                        let r6 = Route6 { dst, prefix, gw, ifindex: oif_val, metric: 0, proto: rtm_proto, mtu: 0, rtype: rtm_type };
+                        let r6 = Route6 { dst, prefix, gw, ifindex: oif_val, metric: 0, proto: rtm_proto, mtu: 0, rtype: rtm_type, table: rtm_table };
                         broadcast_rtnl(net.id, RTNLGRP_IPV6_ROUTE, &route6_msg_ty(Some(&net), &r6, RTM_DELROUTE, 0, 0, 0));
                         return Ok(());
                     }
@@ -2437,7 +2499,7 @@ impl Netlink {
                                     None => return Err(ENETUNREACH),
                                 }
                             };
-                            let r6 = Route6 { dst, prefix, gw: hgw, ifindex: oif, metric, proto: if rtm_proto != 0 { rtm_proto } else { 4 }, mtu: rtax_mtu, rtype: rtm_type };
+                            let r6 = Route6 { dst, prefix, gw: hgw, ifindex: oif, metric, proto: if rtm_proto != 0 { rtm_proto } else { 4 }, mtu: rtax_mtu, rtype: rtm_type, table: rtm_table };
                             if hi == 0 {
                                 net.add_route6_opts(r6, replace, append)?;
                             } else {
@@ -2450,7 +2512,7 @@ impl Netlink {
                             net.route_metrics_nonempty.store(true);
                         }
                         let (hoif0, hgw0) = nhs[0];
-                        let r6 = Route6 { dst, prefix, gw: hgw0, ifindex: hoif0, metric, proto: if rtm_proto != 0 { rtm_proto } else { 4 }, mtu: rtax_mtu, rtype: rtm_type };
+                        let r6 = Route6 { dst, prefix, gw: hgw0, ifindex: hoif0, metric, proto: if rtm_proto != 0 { rtm_proto } else { 4 }, mtu: rtax_mtu, rtype: rtm_type, table: rtm_table };
                         broadcast_rtnl(net.id, RTNLGRP_IPV6_ROUTE, &route6_msg_ty(Some(&net), &r6, RTM_NEWROUTE, 0, 0, 0));
                         return Ok(());
                     }
@@ -2481,7 +2543,7 @@ impl Netlink {
                     if !special || oif != 0 {
                         if net.by_index(oif).is_none() { return Err(ENODEV); }
                     }
-                    let r6 = Route6 { dst, prefix, gw, ifindex: oif, metric, proto: if rtm_proto != 0 { rtm_proto } else { 4 }, mtu: rtax_mtu, rtype: rtm_type };
+                    let r6 = Route6 { dst, prefix, gw, ifindex: oif, metric, proto: if rtm_proto != 0 { rtm_proto } else { 4 }, mtu: rtax_mtu, rtype: rtm_type, table: rtm_table };
                     net.add_route6_opts(r6, replace, append)?;
                     if let Some(nid) = nh_id {
                         net.route_nhids.lock_irqsave().insert((true, dst, prefix, metric), nid);
@@ -2502,9 +2564,9 @@ impl Netlink {
                 if ty == RTM_DELROUTE {
                     let mdst = dst & iface::mask(prefix);
                     let oif_val = match oif_opt { Some(v) => v, None => 0 };
-                    net.del_route_match(mdst, prefix, gw, oif_val)?;
+                    net.del_route_match_table(mdst, prefix, gw, oif_val, rtm_table)?;
                     remove_route_aux_entries(&net, false, mdst as u128, prefix);
-                    let r = Route { dst: mdst, prefix, gw, ifindex: oif_val, metric: 0, proto: rtm_proto, scope: rtm_scope, prefsrc: 0, mtu: 0, rtype: rtm_type };
+                    let r = Route { dst: mdst, prefix, gw, ifindex: oif_val, metric: 0, proto: rtm_proto, scope: rtm_scope, prefsrc: 0, mtu: 0, rtype: rtm_type, table: rtm_table };
                     broadcast_rtnl(net.id, RTNLGRP_IPV4_ROUTE, &route_msg_ty(&net, &r, RTM_DELROUTE, 0, 0, 0));
                     return Ok(());
                 }
@@ -2541,7 +2603,7 @@ impl Netlink {
                     dst: mdst, prefix, gw, ifindex: oif, metric,
                     proto: if rtm_proto != 0 { rtm_proto } else if gw == 0 { 2 } else { 4 },
                     scope: if rtm_scope != 0 || gw != 0 { rtm_scope } else { 253 },
-                    prefsrc, mtu: rtax_mtu, rtype: rtm_type,
+                    prefsrc, mtu: rtax_mtu, rtype: rtm_type, table: rtm_table,
                 };
                 net.add_route_opts(r, replace, append)?;
                 if let Some(nid) = nh_id {
@@ -2552,6 +2614,103 @@ impl Netlink {
                     net.route_metrics_nonempty.store(true);
                 }
                 broadcast_rtnl(net.id, RTNLGRP_IPV4_ROUTE, &route_msg_ty(&net, &r, RTM_NEWROUTE, 0, 0, 0));
+                return Ok(());
+            }
+            RTM_GETRULE => {
+                let fam = if !body.is_empty() { body[0] } else { 0 };
+                let rules = net.fib_rules_snapshot();
+                let mut k = 0usize;
+                while k < rules.len() {
+                    if fam == 0 || rules[k].family == fam {
+                        out.push(rule_msg_ty(&net, &rules[k], RTM_NEWRULE, if dump { F_MULTI } else { 0 }, seq, pid));
+                    }
+                    k += 1;
+                }
+            }
+            RTM_NEWRULE | RTM_DELRULE => {
+                check_net_admin(&net)?;
+                if body.len() < 12 {
+                    return Err(EINVAL);
+                }
+                let fam = body[0];
+                if fam != AF_INET as u8 && fam != AF_INET6 as u8 {
+                    return Err(EAFNOSUPPORT_);
+                }
+                let dst_prefix = body[1];
+                let src_prefix = body[2];
+                let hdr_table = body[4] as u32;
+                let hdr_action = body[7];
+                let hdr_flags = read_u32_le(&body[8..12]);
+                let at = attrs(&body[12..]);
+                let prio_opt = find_attr_u32_le(&at, 6);
+                let table = match find_attr_u32_le(&at, 15) {
+                    Some(t) => t,
+                    None => hdr_table,
+                };
+                let fwmark = match find_attr_u32_le(&at, 10) { Some(v) => v, None => 0 };
+                let fwmask = match find_attr_u32_le(&at, 16) {
+                    Some(v) => v,
+                    None => if fwmark != 0 { 0xffff_ffff } else { 0 },
+                };
+                let suppress_prefixlen = match find_attr_i32_le(&at, 14) { Some(v) => v, None => -1 };
+                let (uid_start, uid_end, has_uid_range) = match find_attr(&at, 20) {
+                    Some(ub) if ub.len() >= 8 => {
+                        let s = read_u32_le(&ub[0..4]);
+                        let e = read_u32_le(&ub[4..8]);
+                        if s > e { return Err(EINVAL); }
+                        (s, e, true)
+                    }
+                    Some(_) => return Err(EINVAL),
+                    None => (0, 0, false),
+                };
+                let oif_idx = match find_attr(&at, 17) {
+                    Some(ob) => {
+                        let oname = cstr_string(ob);
+                        match net.by_exact_name(oname.as_str()) {
+                            Some(d) => d.index,
+                            None => 0,
+                        }
+                    }
+                    None => 0,
+                };
+                let (dst4, dst6) = if dst_prefix > 0 {
+                    if fam == AF_INET as u8 {
+                        (match find_attr_u32_be(&at, 1) { Some(v) => v, None => 0 }, 0u128)
+                    } else {
+                        (0u32, match find_attr_u128_be(&at, 1) { Some(v) => v, None => 0 })
+                    }
+                } else {
+                    (0u32, 0u128)
+                };
+                let rule = iface::FibRule {
+                    family: fam,
+                    priority: match prio_opt { Some(p) => p, None => 0 },
+                    table: if table != 0 { table } else { iface::RT_TABLE_MAIN },
+                    action: if hdr_action != 0 { hdr_action } else if ty == RTM_NEWRULE { iface::FR_ACT_TO_TBL } else { 0 },
+                    fwmark,
+                    fwmask,
+                    dst_prefix,
+                    src_prefix,
+                    dst4,
+                    src4: 0,
+                    dst6,
+                    src6: 0,
+                    uid_start,
+                    uid_end,
+                    has_uid_range,
+                    invert: (hdr_flags & iface::FIB_RULE_INVERT) != 0,
+                    oif_idx,
+                    suppress_prefixlen,
+                    permanent: false,
+                };
+                let grp = if fam == AF_INET6 as u8 { RTNLGRP_IPV6_RULE } else { RTNLGRP_IPV4_RULE };
+                if ty == RTM_DELRULE {
+                    let removed = net.del_fib_rule(&rule, prio_opt.is_some(), table != 0)?;
+                    broadcast_rtnl(net.id, grp, &rule_msg_ty(&net, &removed, RTM_DELRULE, 0, 0, 0));
+                    return Ok(());
+                }
+                net.add_fib_rule(rule)?;
+                broadcast_rtnl(net.id, grp, &rule_msg_ty(&net, &rule, RTM_NEWRULE, 0, 0, 0));
                 return Ok(());
             }
             RTM_GETNEIGH => {
@@ -3781,16 +3940,17 @@ impl Socket for Netlink {
                 let pid = *self.pid.lock_irqsave();
                 if let Some((fl_addr, fl_fwmark, fl_tos, fl_scope, tb_id_in)) = parse_fib_lookup_req(&req[16..]) {
                     let net = &self.common.ns;
-                    let (tb_out, err, plen, rtype, sc_out) = if net.is_local(fl_addr) {
+                    let eff_tbl = if tb_id_in != 0 { tb_id_in } else { iface::RT_TABLE_MAIN };
+                    let (tb_out, err, plen, rtype, sc_out) = if net.is_local(fl_addr) && tb_id_in == 0 {
                         (255u32, 0i32, 32u8, 2u8, 254u8)
-                    } else if let Some(r) = iface::select_best_route4(&net.routes(), fl_addr, 0) {
+                    } else if let Some(r) = iface::select_best_route4_table(&net.routes(), fl_addr, 0, eff_tbl) {
                         let er = match r.rtype {
                             6 => -ENETUNREACH,
                             7 => -EINVAL,
                             8 => -EACCES,
                             _ => 0,
                         };
-                        (if tb_id_in != 0 { tb_id_in } else { 254 }, er, r.prefix, if r.rtype != 0 { r.rtype } else { 1 }, r.scope)
+                        (eff_tbl, er, r.prefix, if r.rtype != 0 { r.rtype } else { 1 }, r.scope)
                     } else {
                         (0u32, -ENETUNREACH, 0u8, 0u8, 0u8)
                     };

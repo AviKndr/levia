@@ -13,18 +13,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KTREE="$(cd "$HERE/.." && pwd)"
-if [ -n "${VM_DIR:-}" ]; then
-  VM="$VM_DIR"
-elif [ -d "$KTREE/../vm" ]; then
-  VM="$KTREE/../vm"
-elif [ -d "$KTREE/../../vm" ]; then
-  VM="$KTREE/../../vm"
-else
-  echo "debug-smoke: ERROR: cannot locate vm directory" >&2
-  exit 1
-fi
-
-CC_MUSL="${CC_MUSL:-$KTREE/avos/tools/aarch64-linux-musl-gcc}"
+VM="${LEVIA_OUT_DIR:-$KTREE/.build/vm}"
 TIMEOUT_S="${TIMEOUT:-180}"
 ACCEL="${ACCEL:-hvf}"
 CPU=host
@@ -388,17 +377,11 @@ int main(void) {
 }
 EOF
 
-WORK="$OUT/initrd_root"
-mkdir -p "$WORK/bin"
-if [ -x "$CC_MUSL" ]; then
-  "$CC_MUSL" -O2 -Wall -Werror -static -o "$WORK/bin/debug_smoke" "$OUT/debug_smoke.c"
-else
-  echo "debug-smoke: ERROR: missing static aarch64 musl compiler at $CC_MUSL" >&2
-  exit 1
-fi
-
+OVL="$OUT/ovl"
+mkdir -p "$OVL/bin"
+"$HERE/aarch64-cc.sh" -O2 -Wall -Werror -o "$OVL/bin/debug_smoke" "$OUT/debug_smoke.c"
 if [ "${COMPILE_ONLY:-0}" = "1" ]; then
-  echo "DEBUG_SMOKE_COMPILE_ONLY_OK binary=$WORK/bin/debug_smoke"
+  echo "DEBUG_SMOKE_COMPILE_ONLY_OK binary=$OVL/bin/debug_smoke"
   exit 0
 fi
 
@@ -409,17 +392,8 @@ if [ ! -f "$IMG" ]; then
   exit 1
 fi
 
-(cd "$WORK" && cpio -id --quiet < "$VM/initramfs.cpio" 2>/dev/null || true)
-"$CC_MUSL" -O2 -Wall -Werror -static -o "$WORK/bin/debug_smoke" "$OUT/debug_smoke.c"
-
-cat > "$WORK/debug_smoke.sh" <<'EOF'
+cat > "$OVL/autorun.sh" <<'EOF'
 #!/bin/sh
-/bin/busybox --install -s /bin 2>/dev/null || true
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-mount -t tmpfs tmpfs /tmp 2>/dev/null || true
-
 echo "=== cpuinfo ==="
 grep -iE "processor|Features|CPU" /proc/cpuinfo || true
 echo "=== vulnerabilities ==="
@@ -441,16 +415,13 @@ if command -v gdb >/dev/null 2>&1; then
 else
   echo "SMOKE_INFO: optional_gdb=absent"
 fi
-
-sync
-poweroff -f
 EOF
-chmod +x "$WORK/debug_smoke.sh"
-(cd "$WORK" && find . | cpio -o -H newc --quiet | gzip -9) > "$OUT/debug_smoke.cpio.gz"
+chmod +x "$OVL/autorun.sh"
+(cd "$OVL" && find bin autorun.sh | cpio -o -H newc --quiet | gzip -1) > "$OUT/ovl.cpio.gz"
+cat "$VM/test-initramfs.cpio.gz" "$OUT/ovl.cpio.gz" > "$OUT/debug_smoke.cpio.gz"
 
-if pgrep -a qemu >/dev/null 2>&1; then
-  echo "debug-smoke: ERROR: stray qemu process running" >&2
-  pgrep -a qemu >&2
+if [ "${LEVIA_SKIP_QEMU_GUARD:-0}" != "1" ] && pgrep -f "qemu-system-aarch64.*${KTREE}" >/dev/null 2>&1; then
+  echo "debug-smoke: ERROR: stray levia qemu process running" >&2
   exit 1
 fi
 
@@ -459,9 +430,8 @@ rc=0
 timeout "$TIMEOUT_S" qemu-system-aarch64 \
   -M "virt,accel=$ACCEL" -cpu "$CPU" -smp 4 -m 2048 \
   -kernel "$IMG" -initrd "$OUT/debug_smoke.cpio.gz" \
-  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/debug_smoke.sh panic=-1 loglevel=7" \
-  -drive "file=$VM/disk.ext4,format=raw,if=none,id=d0" -device virtio-blk-pci,drive=d0 \
-  -nographic -no-reboot -snapshot </dev/null > "$LOGF" 2>&1 || rc=$?
+  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1 loglevel=7" \
+  -nographic -no-reboot </dev/null > "$LOGF" 2>&1 || rc=$?
 
 echo "QEMU_EXIT=$rc (log=$LOGF)"
 if [ "$rc" -ne 0 ]; then

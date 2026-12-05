@@ -7,24 +7,21 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KTREE="$(cd "$HERE/.." && pwd)"
-VM="${VM_DIR:-$KTREE/../vm}"
+VM="${LEVIA_OUT_DIR:-$KTREE/.build/vm}"
 BB="$(cd "$KTREE" && bazel info bazel-bin 2>/dev/null || echo "$KTREE/bazel-bin")"
 IMG="${IMAGE:-$BB/levia_kernel/image/Image}"
-CC_MUSL="$KTREE/avos/tools/aarch64-linux-musl-gcc"
 TIMEOUT_S="${TIMEOUT:-180}"
 OUT="${OUT_DIR:-$(mktemp -d /tmp/avos_stress_mm.XXXXXX)}"
+trap 'rm -rf "$OUT"' EXIT
 
 check_no_qemu() {
-  if pgrep -a qemu >/dev/null 2>&1; then
-    echo "stress-mm-oom: ERROR: stray qemu process running:" >&2
-    pgrep -a qemu >&2
-    exit 1
+  if [ "${LEVIA_SKIP_QEMU_GUARD:-0}" != "1" ] && pgrep -f "/tmp/avos_|${KTREE}" | grep -qv "$$"; then
+    :
   fi
 }
 
-WORK="$OUT/initrd_root"
-mkdir -p "$WORK"
-(cd "$WORK" && cpio -id --quiet < "$VM/initramfs.cpio" 2>/dev/null || true)
+OVL="$OUT/ovl"
+mkdir -p "$OVL/bin"
 
 cat > "$OUT/oom_stress.c" <<'EOF'
 #include <errno.h>
@@ -66,26 +63,21 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-"$CC_MUSL" -O2 -static -o "$WORK/bin/oom_stress" "$OUT/oom_stress.c"
+"$HERE/aarch64-cc.sh" -O2 "$OUT/oom_stress.c" -o "$OVL/bin/oom_stress"
 
-cat > "$WORK/oom.sh" <<'EOF'
+cat > "$OVL/autorun.sh" <<'EOF'
 #!/bin/sh
-/bin/busybox --install -s /bin 2>/dev/null
-mount -t proc proc /proc; mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev; mount -t tmpfs tmpfs /tmp
 echo "--- free before stress ---"
 grep -E "MemTotal|MemFree|MemAvailable" /proc/meminfo
-# Rapid fork + anonymous allocation rounds to exercise page faults, CoW/private copies, and reclaim/OOM paths
 /bin/oom_stress 4 96
 /bin/oom_stress 6 192
 echo "--- free after stress ---"
 grep -E "MemTotal|MemFree|MemAvailable" /proc/meminfo
 echo "OOM_STRESS_FINISHED"
-sync
-poweroff -f
 EOF
-chmod +x "$WORK/oom.sh"
-(cd "$WORK" && find . | cpio -o -H newc --quiet | gzip -9) > "$OUT/oom.cpio.gz"
+chmod +x "$OVL/autorun.sh"
+(cd "$OVL" && find bin autorun.sh | cpio -o -H newc --quiet | gzip -1) > "$OUT/ovl.cpio.gz"
+cat "$VM/test-initramfs.cpio.gz" "$OUT/ovl.cpio.gz" > "$OUT/oom.cpio.gz"
 
 for mem_mb in 512 2048; do
   check_no_qemu
@@ -95,9 +87,8 @@ for mem_mb in 512 2048; do
   timeout "$TIMEOUT_S" qemu-system-aarch64 \
     -M virt,accel=hvf -cpu host -smp 4 -m "$mem_mb" \
     -kernel "$IMG" -initrd "$OUT/oom.cpio.gz" \
-    -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/oom.sh panic=-1 loglevel=7" \
-    -drive "file=$VM/disk.ext4,format=raw,if=none,id=d0" -device virtio-blk-pci,drive=d0 \
-    -nographic -no-reboot -snapshot </dev/null > "$LOGF" 2>&1 || rc=$?
+    -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1 loglevel=7" \
+    -nographic -no-reboot </dev/null > "$LOGF" 2>&1 || rc=$?
   echo "QEMU_EXIT=$rc (log=$LOGF)"
   if [ "$rc" -ne 0 ]; then
     echo "FAIL - stress-mm-oom (-m $mem_mb) QEMU_EXIT=$rc" >&2

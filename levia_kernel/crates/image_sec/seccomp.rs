@@ -50,6 +50,8 @@ pub const SECCOMP_IOCTL_NOTIF_ADDFD: u32 = 0x4018_2103;
 pub const SECCOMP_IOCTL_NOTIF_SET_FLAGS: u32 = 0x4008_2104;
 
 pub const MAX_SECCOMP_FILTER_INSNS: usize = 4096;
+pub const MAX_SECCOMP_INSNS_PER_PATH: usize = 32768;
+pub const SECCOMP_FILTER_PENALTY: usize = 4;
 pub const SECCOMP_DATA_SIZE: u32 = 64;
 pub const BPF_MEMWORDS: u32 = 16;
 
@@ -1146,6 +1148,20 @@ pub fn seccomp_errno_from_ret(best: u32) -> i32 {
 
 pub fn seccomp_trace_msg_from_ret(best: u32) -> u64 {
     (best & SECCOMP_RET_DATA) as u64
+}
+
+pub fn check_filter_chain_budget(existing_total: usize, new_insns: usize) -> (res: Result<usize, i32>)
+    ensures
+        res.is_ok() ==> res.unwrap() <= MAX_SECCOMP_INSNS_PER_PATH,
+        res.is_err() ==> res.unwrap_err() == ENOMEM,
+{
+    let add = new_insns.saturating_add(SECCOMP_FILTER_PENALTY);
+    let total = existing_total.saturating_add(add);
+    if total > MAX_SECCOMP_INSNS_PER_PATH {
+        Err(ENOMEM)
+    } else {
+        Ok(total)
+    }
 }
 
 /// Live seccomp state machine proving monotonic restriction across stacked filters.

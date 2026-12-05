@@ -53,6 +53,7 @@ exec static FUSE_REQ_WQ: LockClass = LockClass::new("fuse_req_wq");
 exec static FUSE_REP_WQ: LockClass = LockClass::new("fuse_rep_wq");
 exec static FUSE_POLL_WQ_CLASS: LockClass = LockClass::new("fuse_poll_wq");
 exec static FUSE_FH_CLASS: LockClass = LockClass::new("fuse_fhs");
+exec static FUSE_BACKING_CLASS: LockClass = LockClass::new("fuse_backings");
 
 pub struct FuseConn {
     conn_id: u64,
@@ -63,6 +64,16 @@ pub struct FuseConn {
     pub poll_wq: SpinLock<Option<Arc<WaitQueue>>>,
     init_max_write: AtomicU32Cell,
     init_flags: AtomicU32Cell,
+    init_flags2: AtomicU32Cell,
+    next_backing_id: AtomicU32Cell,
+    backings: SpinLock<BTreeMap<i32, Shared<crate::process::File>>>,
+}
+
+#[derive(Clone)]
+struct FuseOpenEntry {
+    fh: u64,
+    writable: bool,
+    backing: Option<Shared<crate::process::File>>,
 }
 
 struct FuseConnHandle(Shared<FuseConn>);
@@ -162,6 +173,7 @@ impl FuseConn {
                                     Ok(params) => {
                                         self.init_max_write.store(params.max_write);
                                         self.init_flags.store(params.flags);
+                                        self.init_flags2.store(params.flags2);
                                         g.init = FuseInitPhase::Ready(params);
                                         break;
                                     }
@@ -251,6 +263,7 @@ impl FuseConn {
 
     fn close_conn(&self) {
         FUSE_CONNS.lock_irqsave().remove(&self.conn_id);
+        self.backings.lock_irqsave().clear();
         self.st.lock_irqsave().closed = true;
         self.edge_gen.fetch_add(1);
         self.req_wq.wake_all();
@@ -311,6 +324,51 @@ impl FuseConn {
         self.rep_wq.wake_all();
         Ok(buf.len())
     }
+    fn ioctl_conn(&self, cmd: u32, arg: u64) -> vfs::Result<i64> {
+        match cmd {
+            FUSE_DEV_IOC_BACKING_OPEN => {
+                if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) {
+                    return Err(EPERM);
+                }
+                let mut buf = [0u8; 16];
+                if crate::uaccess::copy_from_user(&mut buf, arg).is_err() {
+                    return Err(EFAULT);
+                }
+                let bfd = decode_fuse_backing_map(&buf)?;
+                let bf = crate::syscall::file(bfd)?;
+                match &bf.kind {
+                    Kind::Inode { fs, .. } => {
+                        if vfs::vops::str_eq(fs.name(), "fuse") {
+                            return Err(EINVAL);
+                        }
+                    }
+                    _ => return Err(EINVAL),
+                }
+                let raw_id = self.next_backing_id.fetch_add(1);
+                if raw_id == 0 || raw_id > (i32::MAX as u32) {
+                    return Err(ENOSPC);
+                }
+                let id = raw_id as i32;
+                self.backings.lock_irqsave().insert(id, bf);
+                Ok(id as i64)
+            }
+            FUSE_DEV_IOC_BACKING_CLOSE => {
+                let raw: u32 = match crate::uaccess::read_val(arg) {
+                    Ok(v) => v,
+                    Err(_) => return Err(EFAULT),
+                };
+                if raw == 0 || raw > (i32::MAX as u32) {
+                    return Err(EINVAL);
+                }
+                let id = raw as i32;
+                if self.backings.lock_irqsave().remove(&id).is_none() {
+                    return Err(ENOENT);
+                }
+                Ok(0)
+            }
+            _ => Err(ENOTTY),
+        }
+    }
 }
 
 const ENOTCONN_ERR: i32 = 107;
@@ -321,6 +379,7 @@ impl CharDevice for FuseConnHandle {
     fn poll(&self) -> u16 { self.0.poll_conn() }
     fn read(&self, off: u64, buf: &mut [u8], nonblock: bool) -> vfs::Result<usize> { self.0.read_conn(off, buf, nonblock) }
     fn write(&self, off: u64, buf: &[u8]) -> vfs::Result<usize> { self.0.write_conn(off, buf) }
+    fn ioctl(&self, cmd: u32, arg: u64) -> vfs::Result<i64> { self.0.ioctl_conn(cmd, arg) }
 }
 
 pub struct FuseDev;
@@ -348,6 +407,9 @@ impl CharDeviceNode for FuseDev {
             poll_wq: SpinLock::new(&FUSE_POLL_WQ_CLASS, None),
             init_max_write: AtomicU32Cell::new(FUSE_DEFAULT_MAX_WRITE),
             init_flags: AtomicU32Cell::new(0),
+            init_flags2: AtomicU32Cell::new(0),
+            next_backing_id: AtomicU32Cell::new(1),
+            backings: SpinLock::new(&FUSE_BACKING_CLASS, BTreeMap::new()),
         });
         FUSE_CONNS.lock_irqsave().insert(conn_id, Shared::downgrade(&conn));
         Ok(Some(vfs::CharDeviceHandle::new(Arc::new(FuseConnHandle(conn)))))
@@ -357,7 +419,25 @@ impl CharDeviceNode for FuseDev {
 pub struct FuseFs {
     sb_id: usize,
     conn: Shared<FuseConn>,
-    open_fhs: SpinLock<BTreeMap<Ino, (u64, bool)>>,
+    open_fhs: SpinLock<BTreeMap<Ino, FuseOpenEntry>>,
+}
+
+impl FuseFs {
+    fn resolve_open_entry(&self, rep: &[u8], off: usize, writable: bool) -> FuseOpenEntry {
+        let (fh, open_flags, backing_id) = decode_fuse_open_out(rep, off);
+        let backing = if (open_flags & FOPEN_PASSTHROUGH) != 0
+            && backing_id > 0
+            && (self.conn.init_flags2.load() & FUSE_PASSTHROUGH_FLAGS2) != 0
+        {
+            match self.conn.backings.lock_irqsave().get(&backing_id) {
+                Some(f) => Some(f.clone()),
+                None => None,
+            }
+        } else {
+            None
+        };
+        FuseOpenEntry { fh, writable, backing }
+    }
 }
 
 pub fn mount_fuse(opts: &str) -> Result<vfs::FsHandle, i32> {
@@ -502,28 +582,54 @@ impl FileSystem for FuseFs {
         let body = [0u8; 16];
         let rep = self.conn.roundtrip(FUSE_GETATTR, ino, &body)?;
         let ae = decode_fuse_attr_ext(rep.as_slice(), 16)?;
-        Ok(ae.attr)
+        let mut attr = ae.attr;
+        let pt_backing = {
+            let g = self.open_fhs.lock_irqsave();
+            match g.get(&ino) {
+                Some(e) => match &e.backing {
+                    Some(b) => Some(b.clone()),
+                    None => None,
+                },
+                None => None,
+            }
+        };
+        if let Some(bf) = pt_backing {
+            if let Kind::Inode { fs: bfs, loc: bloc, .. } = &bf.kind {
+                if let Ok(ba) = bfs.getattr(bloc.ino) {
+                    attr.size = ba.size;
+                    attr.blocks = ba.blocks;
+                    attr.mtime = ba.mtime;
+                    attr.ctime = ba.ctime;
+                }
+            }
+        }
+        Ok(attr)
     }
 
     fn read(&self, ino: Ino, off: u64, buf: &mut [u8]) -> vfs::Result<usize> {
         let existing = {
             let g = self.open_fhs.lock_irqsave();
             match g.get(&ino) {
-                Some(v) => Some(*v),
+                Some(v) => Some(v.clone()),
                 None => None,
             }
         };
-        let fh = match existing {
-            Some((fh, _)) => fh,
+        let entry = match existing {
+            Some(e) => e,
             None => {
                 let rep = self.conn.roundtrip(FUSE_OPEN, ino, &[0u8; 8])?;
-                let fh = if rep.len() >= 8 { read_le_u64_prefix(rep.as_slice(), 0) } else { 0 };
-                self.open_fhs.lock_irqsave().insert(ino, (fh, false));
-                fh
+                let e = self.resolve_open_entry(rep.as_slice(), 0, false);
+                self.open_fhs.lock_irqsave().insert(ino, e.clone());
+                e
             }
         };
+        if let Some(ref bf) = entry.backing {
+            if let Kind::Inode { fs: bfs, loc: bloc, .. } = &bf.kind {
+                return bfs.read(bloc.ino, off, buf);
+            }
+        }
         let mut rb = [0u8; 40];
-        write_le_u64_into(&mut rb, 0, fh);
+        write_le_u64_into(&mut rb, 0, entry.fh);
         write_le_u64_into(&mut rb, 8, off);
         write_le_u32_into(&mut rb, 16, buf.len() as u32);
         let data = self.conn.roundtrip(FUSE_READ, ino, &rb)?;
@@ -536,24 +642,29 @@ impl FileSystem for FuseFs {
         let existing = {
             let g = self.open_fhs.lock_irqsave();
             match g.get(&ino) {
-                Some(v) => Some(*v),
+                Some(v) => Some(v.clone()),
                 None => None,
             }
         };
-        let fh = match existing {
-            Some((fh, true)) => fh,
+        let entry = match existing {
+            Some(e) if e.writable => e,
             old => {
                 let mut open_in = [0u8; 8];
                 write_le_u32_into(&mut open_in, 0, 2);
                 let rep = self.conn.roundtrip(FUSE_OPEN, ino, &open_in)?;
-                let fh = if rep.len() >= 8 { read_le_u64_prefix(rep.as_slice(), 0) } else { 0 };
-                self.open_fhs.lock_irqsave().insert(ino, (fh, true));
-                if let Some((old_fh, _)) = old {
-                    let _ = self.conn.roundtrip(FUSE_RELEASE, ino, &encode_release_in(old_fh, 0));
+                let e = self.resolve_open_entry(rep.as_slice(), 0, true);
+                self.open_fhs.lock_irqsave().insert(ino, e.clone());
+                if let Some(old_e) = old {
+                    let _ = self.conn.roundtrip(FUSE_RELEASE, ino, &encode_release_in(old_e.fh, 0));
                 }
-                fh
+                e
             }
         };
+        if let Some(ref bf) = entry.backing {
+            if let Kind::Inode { fs: bfs, loc: bloc, .. } = &bf.kind {
+                return bfs.write(bloc.ino, off, buf);
+            }
+        }
         let raw_mw = self.conn.init_max_write.load();
         let mw = if raw_mw < FUSE_MIN_MAX_WRITE {
             FUSE_MIN_MAX_WRITE
@@ -564,7 +675,7 @@ impl FileSystem for FuseFs {
         };
         let take = clamp_write_len(buf.len(), mw);
         let mut wb = vfs::vops::vec_zeroed(40);
-        write_le_u64_into(wb.as_mut_slice(), 0, fh);
+        write_le_u64_into(wb.as_mut_slice(), 0, entry.fh);
         write_le_u64_into(wb.as_mut_slice(), 8, off);
         write_le_u32_into(wb.as_mut_slice(), 16, take as u32);
         vfs::vops::vec_extend_from_slice(&mut wb, &buf[..take]);
@@ -626,8 +737,8 @@ impl FileSystem for FuseFs {
                 if rep.len() >= 8 {
                     let nodeid = read_le_u64_prefix(rep.as_slice(), 0);
                     if rep.len() >= FUSE_ENTRY_OUT_LEN + 8 {
-                        let fh = read_le_u64_prefix(rep.as_slice(), FUSE_ENTRY_OUT_LEN);
-                        self.open_fhs.lock_irqsave().insert(nodeid, (fh, true));
+                        let e = self.resolve_open_entry(rep.as_slice(), FUSE_ENTRY_OUT_LEN, true);
+                        self.open_fhs.lock_irqsave().insert(nodeid, e);
                     }
                     return Ok(nodeid);
                 }
@@ -706,13 +817,24 @@ impl FileSystem for FuseFs {
     }
 
     fn setattr(&self, ino: Ino, a: &SetAttr) -> vfs::Result<()> {
-        let fh = {
+        let entry = {
             let g = self.open_fhs.lock_irqsave();
             match g.get(&ino) {
-                Some(&(f, _)) => Some(f),
+                Some(e) => Some(e.clone()),
                 None => None,
             }
         };
+        let fh = match &entry {
+            Some(e) => Some(e.fh),
+            None => None,
+        };
+        if let Some(ref e) = entry {
+            if let Some(ref bf) = e.backing {
+                if let Kind::Inode { fs: bfs, loc: bloc, .. } = &bf.kind {
+                    let _ = bfs.setattr(bloc.ino, a);
+                }
+            }
+        }
         let se = SetAttrExt { base: *a, atime_ns: None, mtime_ns: None };
         let body = encode_setattr_in(&se, fh);
         let _ = self.conn.roundtrip(FUSE_SETATTR, ino, body.as_slice())?;
@@ -748,8 +870,9 @@ impl FileSystem for FuseFs {
     }
 
     fn release(&self, ino: Ino) {
-        if let Some((fh, _)) = self.open_fhs.lock_irqsave().remove(&ino) {
-            let _ = self.conn.roundtrip(FUSE_RELEASE, ino, &encode_release_in(fh, 0));
+        let removed = self.open_fhs.lock_irqsave().remove(&ino);
+        if let Some(e) = removed {
+            let _ = self.conn.roundtrip(FUSE_RELEASE, ino, &encode_release_in(e.fh, 0));
         }
     }
 
@@ -764,7 +887,7 @@ impl FileSystem for FuseFs {
                     fh
                 } else {
                     match self.open_fhs.lock_irqsave().get(&ino) {
-                        Some(&(f, _)) => f,
+                        Some(e) => e.fh,
                         None => 0,
                     }
                 };
@@ -772,8 +895,22 @@ impl FileSystem for FuseFs {
                 Ok(FsOpReply::Ok)
             }
             FsOp::FsyncFile(datasync) => {
-                let use_fh = match self.open_fhs.lock_irqsave().get(&ino) {
-                    Some(&(f, _)) => f,
+                let existing = {
+                    let g = self.open_fhs.lock_irqsave();
+                    match g.get(&ino) {
+                        Some(e) => Some(e.clone()),
+                        None => None,
+                    }
+                };
+                let use_fh = match &existing {
+                    Some(e) => {
+                        if let Some(ref bf) = e.backing {
+                            if let Kind::Inode { fs: bfs, loc: bloc, .. } = &bf.kind {
+                                return bfs.fs_ctl(bloc.ino, FsOp::FsyncFile(datasync));
+                            }
+                        }
+                        e.fh
+                    }
                     None => 0,
                 };
                 let _ = self.conn.roundtrip(FUSE_FSYNC, ino, &encode_fsync_in(use_fh, datasync))?;
@@ -783,25 +920,30 @@ impl FileSystem for FuseFs {
                 let existing = {
                     let g = self.open_fhs.lock_irqsave();
                     match g.get(&ino) {
-                        Some(v) => Some(*v),
+                        Some(v) => Some(v.clone()),
                         None => None,
                     }
                 };
-                let use_fh = match existing {
-                    Some((fh, true)) => fh,
+                let entry = match existing {
+                    Some(e) if e.writable => e,
                     old => {
                         let mut open_in = [0u8; 8];
                         write_le_u32_into(&mut open_in, 0, 2);
                         let rep = self.conn.roundtrip(FUSE_OPEN, ino, &open_in)?;
-                        let fh = if rep.len() >= 8 { read_le_u64_prefix(rep.as_slice(), 0) } else { 0 };
-                        self.open_fhs.lock_irqsave().insert(ino, (fh, true));
-                        if let Some((old_fh, _)) = old {
-                            let _ = self.conn.roundtrip(FUSE_RELEASE, ino, &encode_release_in(old_fh, 0));
+                        let e = self.resolve_open_entry(rep.as_slice(), 0, true);
+                        self.open_fhs.lock_irqsave().insert(ino, e.clone());
+                        if let Some(old_e) = old {
+                            let _ = self.conn.roundtrip(FUSE_RELEASE, ino, &encode_release_in(old_e.fh, 0));
                         }
-                        fh
+                        e
                     }
                 };
-                let _ = self.conn.roundtrip(FUSE_FALLOCATE, ino, &encode_fallocate_in(use_fh, off, len, mode))?;
+                if let Some(ref bf) = entry.backing {
+                    if let Kind::Inode { fs: bfs, loc: bloc, .. } = &bf.kind {
+                        return bfs.fs_ctl(bloc.ino, FsOp::Fallocate { mode, off, len });
+                    }
+                }
+                let _ = self.conn.roundtrip(FUSE_FALLOCATE, ino, &encode_fallocate_in(entry.fh, off, len, mode))?;
                 Ok(FsOpReply::Ok)
             }
             FsOp::GetXattr(name) => {
@@ -885,7 +1027,7 @@ impl FileSystem for FuseFs {
             }
             FsOp::SetAttrExt(se) => {
                 let fh = match self.open_fhs.lock_irqsave().get(&ino) {
-                    Some(&(f, _)) => Some(f),
+                    Some(e) => Some(e.fh),
                     None => None,
                 };
                 let body = encode_setattr_in(&se, fh);

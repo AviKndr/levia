@@ -27,6 +27,20 @@ pub const MIN_MTU6: u32 = 1280;
 pub const MAX_MTU: u32 = 65535;
 pub const IFNAME_MAX: usize = 15;
 
+pub const RT_TABLE_UNSPEC: u32 = 0;
+pub const RT_TABLE_DEFAULT: u32 = 253;
+pub const RT_TABLE_MAIN: u32 = 254;
+pub const RT_TABLE_LOCAL: u32 = 255;
+
+pub const FR_ACT_UNSPEC: u8 = 0;
+pub const FR_ACT_TO_TBL: u8 = 1;
+pub const FR_ACT_BLACKHOLE: u8 = 6;
+pub const FR_ACT_UNREACHABLE: u8 = 7;
+pub const FR_ACT_PROHIBIT: u8 = 8;
+
+pub const FIB_RULE_PERMANENT: u32 = 1;
+pub const FIB_RULE_INVERT: u32 = 2;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkKind {
     Loopback,
@@ -78,6 +92,7 @@ pub struct Route {
     pub prefsrc: u32,
     pub mtu: u32,
     pub rtype: u8,
+    pub table: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +105,30 @@ pub struct Route6 {
     pub proto: u8,
     pub mtu: u32,
     pub rtype: u8,
+    pub table: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FibRule {
+    pub family: u8,
+    pub priority: u32,
+    pub table: u32,
+    pub action: u8,
+    pub fwmark: u32,
+    pub fwmask: u32,
+    pub dst_prefix: u8,
+    pub src_prefix: u8,
+    pub dst4: u32,
+    pub src4: u32,
+    pub dst6: u128,
+    pub src6: u128,
+    pub uid_start: u32,
+    pub uid_end: u32,
+    pub has_uid_range: bool,
+    pub invert: bool,
+    pub oif_idx: u32,
+    pub suppress_prefixlen: i32,
+    pub permanent: bool,
 }
 
 pub open spec fn spec_mask(prefix: u8) -> u32 {
@@ -135,6 +174,14 @@ pub open spec fn spec_mcast6_mac(a: u128) -> [u8; 6] {
 
 pub open spec fn spec_route4_matches(r: Route, dst: u32, oif: u32) -> bool {
     (oif == 0u32 || r.ifindex == oif) && ((dst & spec_mask(r.prefix)) == r.dst)
+}
+
+pub open spec fn spec_route4_matches_table(r: Route, dst: u32, oif: u32, table: u32) -> bool {
+    r.table == table && spec_route4_matches(r, dst, oif)
+}
+
+pub open spec fn spec_route6_matches_table(r: Route6, dst: u128, oif: u32, table: u32) -> bool {
+    r.table == table && spec_route6_matches(r, dst, oif)
 }
 
 pub open spec fn spec_route4_score(r: Route) -> (u8, u32) {
@@ -532,6 +579,40 @@ pub fn select_best_route4(routes: &[Route], dst: u32, oif: u32) -> (res: Option<
     best
 }
 
+pub fn select_best_route4_table(routes: &[Route], dst: u32, oif: u32, table: u32) -> (res: Option<Route>)
+    ensures
+        res.is_some() ==> spec_route4_matches_table(res.unwrap(), dst, oif, table),
+        res.is_some() ==> forall|k: int| 0 <= k < routes@.len() && spec_route4_matches_table(#[trigger] routes@[k], dst, oif, table)
+            ==> spec_route4_ge(res.unwrap(), routes@[k]),
+        res.is_none() ==> forall|k: int| 0 <= k < routes@.len() ==> !spec_route4_matches_table(#[trigger] routes@[k], dst, oif, table),
+{
+    let mut best: Option<Route> = None;
+    let mut i: usize = 0;
+    while i < routes.len()
+        invariant
+            0 <= i <= routes@.len(),
+            best.is_some() ==> spec_route4_matches_table(best.unwrap(), dst, oif, table),
+            best.is_some() ==> forall|k: int| 0 <= k < i && spec_route4_matches_table(#[trigger] routes@[k], dst, oif, table)
+                ==> spec_route4_ge(best.unwrap(), routes@[k]),
+            best.is_none() ==> forall|k: int| 0 <= k < i ==> !spec_route4_matches_table(#[trigger] routes@[k], dst, oif, table),
+        decreases routes@.len() - i,
+    {
+        let r = routes[i];
+        if r.table == table && route4_matches(&r, dst, oif) {
+            match best {
+                None => best = Some(r),
+                Some(b) => {
+                    if route4_ge(&r, &b) {
+                        best = Some(r);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
 pub fn route6_matches(r: &Route6, dst: u128, oif: u32) -> (ok: bool)
     ensures
         ok == spec_route6_matches(*r, dst, oif),
@@ -581,6 +662,147 @@ pub fn select_best_route6(routes: &[Route6], dst: u128, oif: u32) -> (res: Optio
         i += 1;
     }
     best
+}
+
+pub fn select_best_route6_table(routes: &[Route6], dst: u128, oif: u32, table: u32) -> (res: Option<Route6>)
+    ensures
+        res.is_some() ==> spec_route6_matches_table(res.unwrap(), dst, oif, table),
+        res.is_some() ==> forall|k: int| 0 <= k < routes@.len() && spec_route6_matches_table(#[trigger] routes@[k], dst, oif, table)
+            ==> spec_route6_ge(res.unwrap(), routes@[k]),
+        res.is_none() ==> forall|k: int| 0 <= k < routes@.len() ==> !spec_route6_matches_table(#[trigger] routes@[k], dst, oif, table),
+{
+    let mut best: Option<Route6> = None;
+    let mut i: usize = 0;
+    while i < routes.len()
+        invariant
+            0 <= i <= routes@.len(),
+            best.is_some() ==> spec_route6_matches_table(best.unwrap(), dst, oif, table),
+            best.is_some() ==> forall|k: int| 0 <= k < i && spec_route6_matches_table(#[trigger] routes@[k], dst, oif, table)
+                ==> spec_route6_ge(best.unwrap(), routes@[k]),
+            best.is_none() ==> forall|k: int| 0 <= k < i ==> !spec_route6_matches_table(#[trigger] routes@[k], dst, oif, table),
+        decreases routes@.len() - i,
+    {
+        let r = routes[i];
+        if r.table == table && route6_matches(&r, dst, oif) {
+            match best {
+                None => best = Some(r),
+                Some(b) => {
+                    if route6_ge(&r, &b) {
+                        best = Some(r);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
+pub fn default_fib_rules() -> Vec<FibRule> {
+    let tiers: [(u32, u32, bool); 3] = [
+        (0, RT_TABLE_LOCAL, true),
+        (32766, RT_TABLE_MAIN, false),
+        (32767, RT_TABLE_DEFAULT, false),
+    ];
+    let fams = [2u8 /* AF_INET */, 10u8 /* AF_INET6 */];
+    let mut rules: Vec<FibRule> = Vec::with_capacity(6);
+    let mut ti: usize = 0;
+    while ti < 3
+        invariant
+            0 <= ti <= 3usize,
+        decreases 3usize - ti,
+    {
+        let (prio, table, permanent) = tiers[ti];
+        let mut fi: usize = 0;
+        while fi < 2
+            invariant
+                0 <= fi <= 2usize,
+            decreases 2usize - fi,
+        {
+            rules.push(FibRule {
+                family: fams[fi],
+                priority: prio,
+                table,
+                action: FR_ACT_TO_TBL,
+                fwmark: 0,
+                fwmask: 0,
+                dst_prefix: 0,
+                src_prefix: 0,
+                dst4: 0,
+                src4: 0,
+                dst6: 0,
+                src6: 0,
+                uid_start: 0,
+                uid_end: 0,
+                has_uid_range: false,
+                invert: false,
+                oif_idx: 0,
+                suppress_prefixlen: -1,
+                permanent,
+            });
+            fi += 1;
+        }
+        ti += 1;
+    }
+    rules
+}
+
+pub fn fib_rule_matches(
+    rule: &FibRule,
+    family: u8,
+    dst4: u32,
+    dst6: u128,
+    fwmark: u32,
+    uid: u32,
+    oif: u32,
+) -> bool {
+    if rule.family != family {
+        return false;
+    }
+    let mut matched = true;
+    if rule.fwmark != 0 || rule.fwmask != 0 {
+        let m = if rule.fwmask != 0 { rule.fwmask } else { 0xffff_ffffu32 };
+        if (fwmark & m) != (rule.fwmark & m) {
+            matched = false;
+        }
+    }
+    if matched && rule.has_uid_range {
+        if uid < rule.uid_start || uid > rule.uid_end {
+            matched = false;
+        }
+    }
+    if matched && rule.oif_idx != 0 {
+        if oif != rule.oif_idx {
+            matched = false;
+        }
+    }
+    if matched && rule.dst_prefix > 0 {
+        if family == 2 {
+            if (dst4 & mask(rule.dst_prefix)) != (rule.dst4 & mask(rule.dst_prefix)) {
+                matched = false;
+            }
+        } else {
+            if (dst6 & mask6(rule.dst_prefix)) != (rule.dst6 & mask6(rule.dst_prefix)) {
+                matched = false;
+            }
+        }
+    }
+    if rule.invert { !matched } else { matched }
+}
+
+pub fn insert_fib_rule_sorted(rules: &mut Vec<FibRule>, r: FibRule) {
+    let mut pos: usize = 0;
+    while pos < rules.len()
+        invariant
+            0 <= pos <= rules@.len(),
+        decreases rules@.len() - pos,
+    {
+        if r.priority < rules[pos].priority {
+            break;
+        }
+        pos += 1;
+    }
+    rules.insert(pos, r);
 }
 
 pub fn compute_iface_flags(base_flags: u32, has_carrier: bool, promisc_cnt: u32) -> (res: u32)

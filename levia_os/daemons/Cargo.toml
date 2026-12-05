@@ -19,3 +19,11 @@ path = "src/bin/avos-dozed.rs"
 [[bin]]
 name = "avos-memd"
 path = "src/bin/avos-memd.rs"
+
+[[bin]]
+name = "levia-trace"
+path = "src/bin/levia-trace.rs"
+
+[[bin]]
+name = "levia-netd"
+path = "src/bin/levia-netd.rs"

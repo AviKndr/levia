@@ -1,6 +1,9 @@
 //! Shared zero-dependency Linux aarch64 syscall, cgroup v2, eBPF, and IPC helpers
 //! for `avos-lifecycled`, `avos-dozed`, and `avos-memd`.
 
+pub mod pftrace;
+pub mod netd;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -54,6 +57,7 @@ pub const PR_SET_TIMERSLACK: i32 = 29;
 pub const PR_GET_TIMERSLACK: i32 = 30;
 
 pub const SCHED_NORMAL: u32 = 0;
+pub const SCHED_DEADLINE: u32 = 6;
 pub const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
 pub const SCHED_FLAG_UTIL_CLAMP_MAX: u64 = 0x40;
 
@@ -285,6 +289,46 @@ pub fn sched_setattr_uclamp(pid: i32, min: u32, max: u32) -> io::Result<()> {
         )
     };
     last_err(rc).map(|_| ())
+}
+
+pub fn sched_setattr_deadline(pid: i32, runtime_ns: u64, deadline_ns: u64, period_ns: u64) -> io::Result<()> {
+    let attr = SchedAttr {
+        size: std::mem::size_of::<SchedAttr>() as u32,
+        sched_policy: SCHED_DEADLINE,
+        sched_runtime: runtime_ns,
+        sched_deadline: deadline_ns,
+        sched_period: period_ns,
+        ..Default::default()
+    };
+    let rc = unsafe {
+        syscall(
+            SYS_SCHED_SETATTR,
+            pid as i64,
+            &attr as *const SchedAttr as i64,
+            0i64,
+        )
+    };
+    last_err(rc).map(|_| ())
+}
+
+pub fn adpf_create_session(id: u32, target_ns: u64, tids: &[i32]) -> io::Result<()> {
+    if tids.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty adpf tids"));
+    }
+    let mut cmd = format!("create {id} {target_ns}");
+    for tid in tids {
+        cmd.push_str(&format!(" {tid}"));
+    }
+    cmd.push('\n');
+    write_str("/proc/levia/adpf", &cmd)
+}
+
+pub fn adpf_report_actual(id: u32, actual_ns: u64) -> io::Result<()> {
+    write_str("/proc/levia/adpf", &format!("actual {id} {actual_ns}\n"))
+}
+
+pub fn adpf_close_session(id: u32) -> io::Result<()> {
+    write_str("/proc/levia/adpf", &format!("close {id}\n"))
 }
 
 pub fn ptrace_attach(pid: i32) -> io::Result<()> {

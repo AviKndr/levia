@@ -7,7 +7,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KTREE="$(cd "$HERE/.." && pwd)"
-VM="${VM_DIR:-$KTREE/../vm}"
+VM="${LEVIA_OUT_DIR:-$KTREE/.build/vm}"
 BB="$(cd "$KTREE" && bazel info bazel-bin 2>/dev/null || echo "$KTREE/bazel-bin")"
 IMG_A="${IMG_A:-$BB/levia_kernel/image/Image}"
 IMG_B="${IMG_B:-$BB/levia_kernel/image/Image}"
@@ -16,24 +16,14 @@ DELAY_MS="${DELAY_MS:-25}"
 BYTES_KB="${BYTES_KB:-512}"
 TIMEOUT_S="${TIMEOUT:-180}"
 OUT="${OUT_DIR:-$(mktemp -d /tmp/avos_stress_lossy.XXXXXX)}"
-CC_MUSL="$KTREE/avos/tools/aarch64-linux-musl-gcc"
 
-if pgrep -a qemu >/dev/null 2>&1; then
-  echo "stress-net-lossy: ERROR: stray qemu process running:" >&2
-  pgrep -a qemu >&2
+if [ "${LEVIA_SKIP_QEMU_GUARD:-0}" != "1" ] && pgrep -f "qemu-system-aarch64.*${KTREE}" >/dev/null 2>&1; then
+  echo "stress-net-lossy: ERROR: stray levia qemu process running" >&2
   exit 1
 fi
 
-WORK="$OUT/initrd"
-mkdir -p "$WORK"
-if [ -f "$VM/initramfs.cpio" ]; then
-  (cd "$WORK" && cpio -id --quiet < "$VM/initramfs.cpio" 2>/dev/null || true)
-elif [ -f "$VM/initramfs.cpio.gz" ]; then
-  (cd "$WORK" && gzip -dc "$VM/initramfs.cpio.gz" | cpio -id --quiet 2>/dev/null || true)
-else
-  echo "stress-net-lossy: ERROR: neither $VM/initramfs.cpio nor $VM/initramfs.cpio.gz found" >&2
-  exit 1
-fi
+OVL="$OUT/ovl"
+mkdir -p "$OVL/bin"
 
 cat > "$OUT/lossy_xfer.c" <<'EOF'
 #include <arpa/inet.h>
@@ -102,12 +92,10 @@ int main(int argc, char **argv) {
     }
 }
 EOF
-"$CC_MUSL" -O2 -static -o "$WORK/bin/lossy_xfer" "$OUT/lossy_xfer.c"
+"$HERE/aarch64-cc.sh" -O2 "$OUT/lossy_xfer.c" -o "$OVL/bin/lossy_xfer"
 
-cat > "$WORK/lossy.sh" <<'EOF'
+cat > "$OVL/autorun.sh" <<'EOF'
 #!/bin/sh
-/bin/busybox --install -s /bin 2>/dev/null
-mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t tmpfs tmpfs /tmp
 role=a; kb=512
 for w in $(cat /proc/cmdline); do
   case "$w" in
@@ -115,22 +103,22 @@ for w in $(cat /proc/cmdline); do
     lossy.kb=*)   kb=${w#lossy.kb=} ;;
   esac
 done
-ip link set lo up; ip link set eth0 up
+/sbin/ip link set lo up; /sbin/ip link set eth0 up
 if [ "$role" = "a" ]; then
-  ip addr add 192.0.2.1/24 dev eth0
+  /sbin/ip addr add 192.0.2.1/24 dev eth0
   /bin/lossy_xfer server "$kb"
 else
-  ip addr add 192.0.2.2/24 dev eth0
+  /sbin/ip addr add 192.0.2.2/24 dev eth0
   /bin/lossy_xfer client "$kb"
 fi
 rc=$?
 echo "LOSSY_EXIT role=$role rc=$rc"
 dmesg | grep -E "Panic|Oops|BUG:|WARNING:" || echo "LOSSY_DMESG_CLEAN"
-sync
-poweroff -f
+exit $rc
 EOF
-chmod +x "$WORK/lossy.sh"
-(cd "$WORK" && find . | cpio -o -H newc --quiet | gzip -9) > "$OUT/lossy.cpio.gz"
+chmod +x "$OVL/autorun.sh"
+(cd "$OVL" && find bin autorun.sh | cpio -o -H newc --quiet | gzip -1) > "$OUT/ovl.cpio.gz"
+cat "$VM/test-initramfs.cpio.gz" "$OUT/ovl.cpio.gz" > "$OUT/lossy.cpio.gz"
 
 read -r PA PXA PB PXB < <(python3 - <<'PY'
 import socket
@@ -181,7 +169,7 @@ echo "=== stress-net-lossy: drop=${DROP_PCT}% delay=${DELAY_MS}ms payload=${BYTE
 timeout "$TIMEOUT_S" qemu-system-aarch64 \
   -M virt,accel=hvf -cpu host -smp 2 -m 1024 \
   -kernel "$IMG_A" -initrd "$OUT/lossy.cpio.gz" \
-  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/lossy.sh lossy.role=a lossy.kb=$BYTES_KB panic=-1" \
+  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init lossy.role=a lossy.kb=$BYTES_KB panic=-1" \
   -netdev "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$PA,remote.type=inet,remote.host=127.0.0.1,remote.port=$PXA" \
   -device virtio-net-pci,netdev=n0,mac=02:00:00:00:04:01 \
   -nographic -no-reboot </dev/null > "$OUT/guest_a.log" 2>&1 &
@@ -197,7 +185,7 @@ rc_b=0
 timeout "$TIMEOUT_S" qemu-system-aarch64 \
   -M virt,accel=hvf -cpu host -smp 2 -m 1024 \
   -kernel "$IMG_B" -initrd "$OUT/lossy.cpio.gz" \
-  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/lossy.sh lossy.role=b lossy.kb=$BYTES_KB panic=-1" \
+  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init lossy.role=b lossy.kb=$BYTES_KB panic=-1" \
   -netdev "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=$PB,remote.type=inet,remote.host=127.0.0.1,remote.port=$PXB" \
   -device virtio-net-pci,netdev=n0,mac=02:00:00:00:04:02 \
   -nographic -no-reboot </dev/null > "$OUT/guest_b.log" 2>&1 || rc_b=$?

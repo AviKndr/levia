@@ -124,10 +124,10 @@ static void setup_env(void) {
     (void)mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
     mkdir("/sys/fs", 0755);
     mkdir("/sys/fs/cgroup", 0755);
-    if (mount("none", "/sys/fs/cgroup", "cgroup2", 0, NULL) == 0) {
+    if (mount("none", "/sys/fs/cgroup", "cgroup2", 0, NULL) == 0 || errno == EBUSY) {
         g_cg2_ready = 1;
     }
-    if (mount("/dev/vda", "/mnt/ext4", "ext4", 0, NULL) == 0) {
+    if (mount("/dev/vda", "/mnt/ext4", "ext4", 0, NULL) == 0 || errno == EBUSY) {
         g_ext4_ready = 1;
     }
     bring_up_loopback();

@@ -1,143 +1,340 @@
-# Levia Roadmap & Execution Plan
+# Levia Full-Stack Domination Plan: Outperforming Stock Linux 6.18 & Android 15 GKI 6.6 on Every Benchmark and Sub-Span
 
-This document tracks Levia's post-split engineering roadmap across **differential testing**, **kernel observability (`{performance, energy, scheduling}`)**, **heterogeneous scheduling (`PELT + uclamp + EAS + schedutil`)**, and **full 64-bit Android app runtime support** (at parity with or faster than stock Android on modern ARMv8.4+ hardware).
-
-Every new kernel subsystem follows the same invariant discipline enforced across `levia_kernel/`:
-- Pure Rust inside `verus!`, **zero C** in `//levia_kernel/image` (`tools/check-no-c-in-image.py --strict`), acyclic crate layering (`levia_kernel/crate-graph.policy`).
-- **0 Verus errors**, **0 `assume`/`admit`**, **0 verification debt**, and explicit TCB auditing (`levia_kernel/verus/tcb-manifest.policy`, `levia_kernel/unsafe-budget.policy`).
-- **Differential verification** against a prebuilt stock arm64 Linux oracle image (`stock-linux-6.18-arm64.Image`) running identical userspace binaries and kselftests under HVF-accelerated QEMU.
+**Baseline Snapshot:** `release (-O2)` (`bazel-bin/levia_kernel/image/Image`, 8.5M) after Stage 3A correctness fixes + Stage 3B initial profiling optimizations.  
+**Hardware / Harness Baseline:** `tools/bench_full_matrix.py` + `/proc/levia/lockstat` (`4 vCPU`, QEMU/HVF-TCG matrix, comparing **Levia** vs **Stock Linux 6.18.1** vs **Android 15 GKI 6.6.x**).  
+**Primary Objective:** Move from **68/100 Tier-1 wins** (plus Binder sweep, partial Tier 2–4 wins) to **100% superiority across every benchmark metric and every profiled sub-span** in Tiers 1, 2, 3, and 4 against **both** Stock Linux 6.18 and Android 15 GKI 6.6, while strictly honoring every Levia policy gate and Verus formal verification invariant.
 
 ---
 
-## Phase 0 — Completed Foundation (Baseline)
+## 1. Non-Negotiable Policy & Verus Invariants
 
-- **Standalone Repository Split**: `levia_kernel/` + `levia_os/` + `tools/` extracted from the Linux rewrite tree under a single **Apache-2.0** license (`LICENSE`), with zero Linux C source dependencies.
-- **Unsafe & TCB Hardening**: Dead `crates/mm/{kmem_cache,nolock}` and legacy C `.ko` shims removed; `raw_val_op<T: Copy>` replaced with Verus-verified `UserBytes` (`image` at `3` unsafe blocks / `0` `unsafe fn`); `vdso` hardened with `deny(unsafe_op_in_unsafe_fn)`; `uaccess_op` and `psci_smc_hvc` strengthened with `requires` preconditions; `14/14` permanent TCB `#[verifier::external_body]` primitives (`21,839` verified Verus items across all 18 crates, `0` errors).
-- **Track B & Track C D6 Green**: Event-driven 0-wakeup `cgroup.freeze`, PSI + `EPOLLPRI`, `zram` + `process_madvise(MADV_PAGEOUT)`, `NO_HZ_IDLE`, `CLOCK_BOOTTIME_ALARM` + `EPOLLWAKEUP` + `/sys/power/wakeup_count` + `s2idle`, `EROFS` (flat + LZ4), `fs-verity`, `dm-verity`, `composefs`, `BPF_CGROUP_INET_{EGRESS,INGRESS}`, and the `avos-{lifecycled,dozed,memd}` NixOS/Wayland stack all passing (`verify_track_c_d6.py` 6/6, `verify_track_b.py` 7/7).
+Every change in `P1`–`P8` MUST keep all Layer 1 gates permanently green on the final `-O2` image:
 
----
-
-## Phase 1 — Behavioral & Differential Testing Hardening
-
-### Why HVF QEMU + Stock Oracle Beats Classic UML
-Classic User-Mode Linux (`arch/um`) relies on Linux host `PTRACE_SYSEMU`, `clone()`, and `/proc/mm`, which do not exist on macOS / Apple Silicon, limiting UML to in-kernel C KUnit tests rather than real Linux userspace execution. By contrast, HVF-accelerated QEMU boots an arm64 kernel in ~2–4 s and runs **identical unmodified userspace binaries** against both `levia_kernel` and a prebuilt stock arm64 Linux `Image` (`stock-linux-6.18-arm64.Image`) as the differential oracle — with zero Linux C source tree in this repo.
-
-### Existing Suites Already Carried Into `levia`
-- **Syscall & POSIX matrix**: `tools/ltp-parallel.sh` (sharded parallel `-snapshot` VMs across LTP syscalls + `mm`, `fs`, `dio`, `ipc`, `pty`, `sched`, `hugetlb`, `containers` comparing `stock` vs `levia_kernel`).
-- **Stress & endurance**: `tools/stress-net-lossy.sh`, `tools/test-track4-storage.sh`, `tools/stress-mm-oom.sh`, `tools/soak-endurance.sh`.
-- **Subsystem, distro & D6 suites**: `tools/m12a-smoke.sh`, `tools/m12b-smoke.sh`, `tools/debug-smoke.sh`, `levia_os/verify-phase.py`, `tools/verify_track_b.py`, `tools/verify_track_c_d6.py`.
-- **Unit tests & formal proofs**: `./tools/bhost` (18 host test suites) + `python3 tools/check-verus.py --contract-report`.
-
-### Planned Additions
-1. **Upstream gVisor Syscall Suite + Full Arm64 Linux `kselftest` Tarball**:
-   - Bake both suites into a compact reproducible test disk/initramfs and run side-by-side (`stock-linux-6.18-arm64.Image` vs `levia_kernel`) in CI.
-   - gVisor's syscall suite is explicitly designed to catch subtle Linux ABI corner cases across clean-room kernel implementations.
-2. **Standalone Differential `netdiff` & `fsdiff` Runners**:
-   - Bring over clean, stock-image-only differential networking (`netdiff`) and filesystem (`fsdiff`) harnesses under `tools/` without any dependency on a local Linux source build.
-3. **Deterministic Host-Side Syscall Harness (`levia-host-sim`)**:
-   - Optional host-compiled simulation harness for sub-second iteration on VFS, MM, scheduler, and networking logic without booting QEMU, while keeping HVF QEMU + `stock-linux-6.18` as the final ABI truth oracle.
+| Gate | Command | Hard Ceiling / Requirement |
+| :--- | :--- | :--- |
+| Zero C in kernel | `python3 tools/check-no-c-in-image.py --strict` | **0** C objects / assembly shims in kernel image |
+| Crate dependency DAG | `python3 tools/check-crate-graph.py` | **<= 37** directed crate edges, zero cycles |
+| `unsafe` budget | `python3 tools/check-unsafe-budget.py` | **<= 46** blocks, **<= 24** `unsafe fn`, **<= 9** `unsafe impl` |
+| Linux ABI surface | `python3 tools/check-abi.py` | **5/5** vDSO symbols, **41/41** `/proc` entries preserved |
+| Verus verification | `python3 tools/check-verus.py --contract-report` | **0** errors, **0** `assume`/`admit`, `exec_inside`, `eb=14/14`, `no_decreases=218/218`, `uncalled_trans <= 255` |
+| Host & userspace checks | `./tools/bhost` & `cargo test --manifest-path levia_os/daemons/Cargo.toml` | **19/19** host crates + **2/2** daemon suites passing |
+| Release image build | `./tools/bimg` | Clean `-O2` `Image` build |
+| Full stack regression | Layers 2–5 (`verify_phase*.py`, `netdiff.py`, `fsdiff.py`, `diff-suites.py`, `verify-phase.py --phase n4`, `verify_track_*`) | Zero regressions; parity monotonically non-decreasing |
 
 ---
 
-## Phase 2 — Deep Kernel Observability & Profiling (`{Performance, Energy, Scheduling}`)
+## 2. Completed Baseline Summary (Phases 0–4 + Stage 3A/3B)
 
-Build observability **before** major scheduler/Android work so every optimization and feature is measured from day one.
+All Phases 0–4 of the prior roadmap (full 5-layer stack verification, `/proc/levia/lockstat` + profiling harness, SMP/EAS refinements, 64-bit Android runtime & Binder parity) plus Stage 3A bug fixes (`elf.rs` 64 KiB coredump streaming, `ext4fs.rs` nested lock class, `/proc/sys/vm/mmap_min_addr`, `unix.rs` `sockaddr_un` bounds, `syscall.rs` `openat2` flags) and Stage 3B first-wave optimizations (4096-bit `INOTIFY_BLOOM`, `Process::cg_v2_raw` + 64-bucket `CGROUP_BPF_TYPE_BUCKETS`, 16-shard `BPF_RTS` + helper-free JIT skip, `Tcp::tw_deadline_ns`, `PKT_IFACE_MASK` / `Iface::has_127_slash8` / synchronous loopback UDP fast path) are complete and verified.
 
-### Current Baseline & Gaps
-The kernel already provides `ftrace` function/function_graph + per-CPU ring buffers (`levia_kernel/image/src/trace.rs`), `perf_event_open` (`levia_kernel/image/src/anon.rs`), PSI (`levia_kernel/image/src/psi.rs`), and eBPF ringbuf/kprobe/tracepoint hooks (`levia_kernel/image/src/bpf.rs`), **but four critical measurement primitives are currently missing or stubbed**:
-1. **Hardware PMU counters are stubbed**: `perf_cur_raw` (`levia_kernel/image/src/anon.rs`) only reads `PMCCNTR_EL0` (approximating `INSTRUCTIONS = cyc / 2`) — it does not program ARMv8 `PMEVTYPER<n>_EL0` / `PMEVCNTR<n>_EL0` or handle PMU overflow interrupts (PMI) for PC/call-stack sampling.
-2. **Task & `rusage` accounting gaps**: `/proc/<pid>/status` hardcodes `voluntary_ctxt_switches: 0` / `nonvoluntary_ctxt_switches: 0` (`levia_kernel/image/src/procfs.rs`), and `sys_getrusage` (`levia_kernel/image/src/syscall.rs`) leaves `ru_minflt`, `ru_majflt`, `ru_nvcsw`, `ru_nivcsw`, `ru_inblock`, and `ru_oublock` at `0`.
-3. **No wakeup / idle / energy attribution**: No per-source wakeup counter (timer vs IRQ vs futex vs pipe/socket vs binder), no per-CPU idle-state (`WFI` / cluster-off) residency time, and no DVFS/energy-model tracepoints.
-4. **Limited tracepoint coverage**: `levia_kernel/image/src/trace.rs` covers `sched_switch`, `sched_wakeup`, `sched_process_{fork,exit}`, `signal_*`, `page_fault_*`, and `kmalloc`, but lacks `sched_waking`, `sched_migrate_task`, `sched_stat_runtime`, `sched_blocked_reason`, `irq_handler_{entry,exit}`, `hrtimer_expire_entry`, `cpu_idle`, `cpu_frequency`, `power/wakeup_source_{activate,deactivate}`, `mm_vmscan_*`, and `binder_*`.
+### Current 3-Kernel Scoreboard (`.build/vm/bench_after_results.json`)
 
-### Target Architecture
-All instrumentation sits behind **zero-cost-when-off static switches (`AtomicBool` / branch-predicted fast paths)** feeding **one unified binary ring buffer** compatible with **Perfetto / `tracefs` + `perf` + eBPF `BPF_MAP_TYPE_RINGBUF`**, enabling both live Perfetto UI inspection and automated CI regression gates.
-
-#### 2A. Performance (CPU, Microarchitecture, Lock & Syscall Latency)
-- **ARMv8 PMUv3 Driver (`pmu.rs`)**: Program `PMCR_EL0`, `PMCNTENSET_EL0`, and `PMEVTYPER0..5_EL0` / `PMEVCNTR0..5_EL0` for true hardware `cycles`, `instructions`, `L1D_CACHE_REFILL`, `L2D_CACHE_REFILL`, `BR_MIS_PRED`, `STALL_FRONTEND`, and `STALL_BACKEND`, context-switched per task (with `PMUSERENR_EL0` opt-in for low-overhead userspace reads).
-- **PMI + Timer Stack Sampler (`perf record`)**: Capture EL0 + EL1 frame-pointer (`x29`) callchains on PMI or `hrtimer` sample period into `perf_event` mmap ring buffers (`PERF_SAMPLE_IP | TID | TIME | CPU | CALLCHAIN | PERIOD`) for combined kernel+userspace flamegraphs.
-- **Lock Contention & Syscall Histograms**: Optional per-`LockClass` hold-time & wait-time counters in `sync::spin::SpinLock` and `sync::mutex::Mutex` (`/proc/levia/lockstat` + `lock_acquire`/`lock_contended` tracepoints) and per-CPU log2 syscall latency histograms.
-- **Complete `rusage` & `/proc/<pid>/{status,sched,schedstat,io}`**: Populate real `nvcsw`, `nivcsw`, `minflt`, `majflt`, `run_delay_ns` (runqueue wait latency), `inblock`/`oublock`, and `zram` refault latency per process and per cgroup.
-
-#### 2B. Scheduling (Wakeup Chains, Frame Jitter, Heterogeneity)
-- **Critical-Path & Wakeup-Latency Tracepoints**: Add `sched_waking` (waker PID + target CPU), `sched_wakeup`, `sched_switch` (`prev_state` + `run_delay_ns`), `sched_migrate_task`, `sched_blocked_reason` (caller PC of `wait_until`), `sched_util_clamp`, and `sched_pelt_se`.
-- **Per-Task & Per-Cgroup `schedstat`**: Track `run_ns`, `wait_on_rq_ns` (runnable-but-not-running latency), `sleep_ns`, `iowait_ns`, `nr_migrations`, and effective `uclamp_{min,max}` — proving Tier-0 foreground tasks (compositor, audio, input) stay `< 1 ms` p99 wakeup latency under background load.
-- **IPC Causal Tracing (Unix/Wayland + Binder)**: Propagate an optional 64-bit trace correlation ID / waker attribution across `UnixStream`, `futex`, and `binder` transactions so Perfetto renders end-to-end causal flows (input IRQ → compositor → app → GPU submit → pageflip).
-
-#### 2C. Energy & Idle Efficiency (Wakeups, Residency, Cgroup Power Attribution)
-- **Wakeup-Attribution Engine (`/proc/levia/wakeups` + `power/wakeup_event`)**: Record *why* each CPU exits `WFI` (`idle_loop`): specific IRQ (PL011, virtio-net, virtio-gpu, PL031, GIC IPI), `hrtimer` owner PID + callsite + timerslack coalescing stats, or `EPOLLWAKEUP` FD/process — directly pinpointing idle blockers even in QEMU.
-- **Per-CPU C-State & P-State Residency**: Expose `/sys/devices/system/cpu/cpuN/cpuidle/` and `cpufreq/stats` tracking active vs `WFI` (`NO_HZ_IDLE` tick-stopped duration histograms) vs `s2idle` (`suspend_stats`), backed by synthetic OPP/energy-model accounting in QEMU and real SCMI/PMIC/thermal counters on Snapdragon 8 Elite.
-- **Per-Cgroup Energy & Efficiency Counters**: Expose `cpu.energy_uj`, `memory.zram_refaults`, and `wakeup.count` computed from `(runtime_ns × OPP_power(cpu, freq)) + wakeup_penalty`, giving `avos-lifecycled` / `avos-dozed` closed-loop feedback to demote noisy/battery-draining workloads automatically.
-- **Perfetto Exporter (`levia-trace` in `levia_os/`)**: Lightweight userspace collector reading the kernel binary ring buffer + `/proc/levia/*` + DRM `drm_vblank_event` timestamps to emit `.pftrace` timelines on every benchmark and CI run.
+| Tier / Workload | Levia `-O2` | Stock Linux 6.18 | Android 15 GKI 6.6 | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **Tier 1 Bare Syscall & Sub-Span Suite** | **68 / 100 beat BOTH** | Baseline | Baseline | **32 metrics lag >= 1 kernel** |
+| **Tier 1 Binder Sync / Async / Batch** | **11.92 / 24.54 / 32.17 us** | 29.79 / 47.42 / 66.83 us | 27.17 / 46.25 / 63.38 us | **Beats both (2.1x–2.5x faster)** |
+| **Tier 2 Distro Boot (`avos-nixos-desktop.ext4`)** | **6.24s** (systemd) | 4.68s (systemd) | 0.33s (`fallback_nixos_root`) | **Lags Stock (1.33x)** |
+| **Tier 2 Distro Hosted Benchmarks** | 4 win, **4 lag** | — | — | `stat_tmp`, `open_close_tmp`, `udp_loopback`, `pipe_pingpong` lag |
+| **Tier 3 App A (Multi-client Web/HTTP)** | **1452.49 req/s** (`p50 2.416ms / p95 4.107ms / p99 6.775ms`) | 1613.00 (`2.146 / 3.941 / 6.048ms`) | 1699.72 (`2.005 / 3.699 / 5.630ms`) | **Lags both (~15–17%)** |
+| **Tier 3 App B (Streaming Storage/Archive)** | **0.766s / 31.32 MB/s** | 0.500s / 48.00 MB/s | 0.519s / 46.26 MB/s | **Lags both (~35% slower)** |
+| **Tier 3 App C (Service IPC / Binder Mix)** | **28,769.5 ops/s** (`p50 11.21us / p95 17.79us / p99 1295.71us`), hosted binder `p95/p99 52.67/72.96us` | 17,691.0 (`32.24 / 53.21 / 676.20us`), binder `44.61/56.89us` | 15,804.1 (`42.62 / 75.83 / 549.88us`), binder `35.17/41.92us` | Throughput/p50/p95 win; **p99 tail & hosted binder p95/p99 lag** |
+| **Tier 4A Sustained Mix** | `sust_smp4_server` `80,283` & `sust_net_churn` `35,307` win >2x; `sust_ext4_mix` `9,977.0` (`p99 480.5us`), `sust_mm_workset` `13,150.8` (`p99 367.5us`), `sust_eevdf_interactive` `p99 13.5us` | `ext4_mix 11,253.7 / 397.5us`; `mm_workset 9,877.8 / 418.1us`; `eevdf p99 12.7us` | `ext4_mix 11,343.4 / 394.5us`; `mm_workset 14,747.8 / 292.2us`; `eevdf p99 15.1us` | **`sust_ext4_mix`, `sust_mm_workset` (vs A15), `sust_eevdf` p99 (vs Stk) lag** |
+| **Tier 4B Sustained App Under Load** | **1411.08 req/s** (`p50 2.470 / p95 4.257 / p99 6.595ms`), `mem_drop 160,420 KB` | 1412.88 (`2.507 / 4.337 / 6.327ms`), `51,660 KB` | 1509.77 (`2.312 / 4.051 / 5.920ms`), `82,948 KB` | **Throughput/p99 lag A15 (~6.5%), `mem_drop` 1.9x–3.1x higher** |
 
 ---
 
-## Phase 3 — Real Heterogeneous Scheduling (`PELT + uclamp + EAS + schedutil`)
+## 3. Complete Lag & Sub-Span Gap Ledger
 
-### Current Limitation to Fix
-In `levia_kernel/image/src/sched.rs`, `uclamp_min` / `uclamp_max` currently scale `vruntime` (`dv0 * 1024 / eff_u`). That does not match Linux `uclamp` semantics (and advances `vruntime` *faster* whenever `uclamp_min < 1024`).
+Every benchmark and profiled sub-span where Levia currently trails either Stock Linux 6.18 or Android 15 GKI 6.6 is enumerated below.
 
-### Deliverables
-1. **PELT (Per-Entity Load Tracking)**: Verus-verified exponentially decayed per-task and per-rq `util_avg` / `util_est` tracking.
-2. **CPU Capacity & OPP Energy Model**:
-   - Emulated asymmetric big.LITTLE CPU capacity + OPP tables in QEMU (via DT/cmdline test profile) so EAS and `uclamp` steering are observable and regression-tested in CI without physical hardware.
-   - Real SCMI / OPP binding for Snapdragon 8 Elite bare-metal bring-up.
-3. **Energy-Aware Scheduling (EAS) Placement**: Pick the lowest-energy CPU whose capacity satisfies `capacity >= clamp(util, uclamp_min, uclamp_max)` instead of mutating `vruntime`.
-4. **`schedutil` Frequency Governor**: Drive per-cluster frequency requests directly from `rq.uclamp_min` / `rq.uclamp_max` + PELT utilization.
-5. **ADPF / Frame-Hint Integration**: Support RenderThread `uclamp_min` boosts and `SCHED_DEADLINE` / RT ceilings for jitter-free 60–120 fps UI rendering.
+### 3A. All 32 Lagging Tier-1 Metrics (Units: ns, lower is better)
+
+| # | Metric (`bench_*`) | Levia (ns) | Stock 6.18 (ns) | Android 15 (ns) | Worst Ratio | Target (ns) | Primary Phase |
+| :-: | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| 1 | `smp4_futex_uncontended` (`bench_systems`) | 23.43 | 39.00 | 7.09 | **3.30x** vs A15 | `< 6.50` | `P1` |
+| 2 | `smp4_pipe_pingpong` (`bench_systems`) | 319.65 | 110.39 | 124.68 | **2.90x** vs Stk | `< 100.0` | `P1` |
+| 3 | `iouring_read_4k_b8` (`bench_systems`) | 3890.72 | 32470.25 | 1727.97 | **2.25x** vs A15 | `< 1500.0` | `P2` |
+| 4 | `mmap_ro_cold_fault_64k` (`bench_subspan`) | 1984.33 | 1149.08 | 940.19 | **2.11x** vs A15 | `< 850.0` | `P4` |
+| 5 | `create_unlink` (`bench_extended`) | 3892.71 | 1945.60 | 2440.94 | **2.00x** vs Stk | `< 1750.0` | `P5` |
+| 6 | `ext4_seq_write_4k` (`bench_systems`) | 1501.54 | 1306.80 | 786.30 | **1.91x** vs A15 | `< 720.0` | `P5` |
+| 7 | `ext4_create_stat_unlink` (`bench_systems`) | 11961.67 | 7413.54 | 8367.50 | **1.61x** vs Stk | `< 6800.0` | `P5` |
+| 8 | `getrandom_64b` (`bench_systems`) | 361.14 | 227.10 | 341.91 | **1.59x** vs Stk | `< 195.0` | `P6` |
+| 9 | `iouring_nop_batch32` (`bench_systems`) | 1107.19 | 1916.54 | 709.29 | **1.56x** vs A15 | `< 620.0` | `P2` |
+| 10 | `signal_roundtrip` (`bench_extended`) | 944.74 | 626.48 | 613.33 | **1.54x** vs A15 | `< 540.0` | `P6` |
+| 11 | `epoll_128_tcp` (`bench_subspan`) | 246.88 | 170.44 | 172.93 | **1.45x** vs Stk | `< 150.0` | `P2` |
+| 12 | `epoll_16_tcp` (`bench_subspan`) | 247.06 | 171.46 | 187.56 | **1.44x** vs Stk | `< 150.0` | `P2` |
+| 13 | `epoll_64_pipe` (`bench_subspan`) | 244.28 | 183.26 | 177.95 | **1.37x** vs A15 | `< 155.0` | `P2` |
+| 14 | `epoll_256_pipe` (`bench_subspan`) | 235.72 | 176.17 | 180.70 | **1.34x** vs Stk | `< 155.0` | `P2` |
+| 15 | `mmap_file_read` (`bench_deep`) | 3429.29 | 3048.96 | 2569.96 | **1.33x** vs A15 | `< 2300.0` | `P4` |
+| 16 | `epoll_16_pipe` (`bench_subspan`) | 233.00 | 187.99 | 180.53 | **1.29x** vs A15 | `< 155.0` | `P2` |
+| 17 | `epoll_wait_16fd` (`bench_extended`) | 694.60 | 540.95 | 613.36 | **1.28x** vs Stk | `< 490.0` | `P2` |
+| 18 | `smp4_tcp_loopback` (`bench_systems`) | 798.63 | 780.28 | 667.08 | **1.20x** vs A15 | `< 600.0` | `P3` |
+| 19 | `unix_dgram_64` (`bench_extended`) | 590.21 | 495.98 | 503.33 | **1.19x** vs Stk | `< 450.0` | `P3` |
+| 20 | `tcp_loopback_64k` (`bench_subspan`) | 8204.00 | 7060.83 | 6909.17 | **1.19x** vs A15 | `< 6200.0` | `P3` |
+| 21 | `fork_8mb_fork_call` (`bench_subspan`) | 67666.60 | 57578.24 | 59476.60 | **1.18x** vs Stk | `< 52000.0` | `P4` |
+| 22 | `tmpfs_pwrite_3k_unalign` (`bench_subspan`) | 313.55 | 267.73 | 280.60 | **1.17x** vs Stk | `< 240.0` | `P5` |
+| 23 | `tmpfs_pwrite_1k_part` (`bench_subspan`) | 252.34 | 217.38 | 240.58 | **1.16x** vs Stk | `< 195.0` | `P5` |
+| 24 | `sendmsg_scm_rights` (`bench_deep`) | 947.77 | 817.36 | 918.58 | **1.16x** vs Stk | `< 750.0` | `P3` |
+| 25 | `fork_8mb_total` (`bench_subspan`) | 290963.16 | 254483.24 | 272393.28 | **1.14x** vs Stk | `< 230000.0` | `P4` |
+| 26 | `mmap_ro_warm_fault_64k` (`bench_subspan`) | 956.49 | 943.24 | 850.25 | **1.12x** vs A15 | `< 780.0` | `P4` |
+| 27 | `container_fault_memcg` (`bench_systems`) | 33150.42 | 33722.08 | 30242.92 | **1.10x** vs A15 | `< 27500.0` | `P4` |
+| 28 | `select_16fd` (`bench_deep`) | 593.87 | 545.93 | 577.41 | **1.09x** vs Stk | `< 500.0` | `P2` |
+| 29 | `proc_meminfo` (`bench_systems`) | 2252.06 | 2200.10 | 2070.33 | **1.09x** vs A15 | `< 1850.0` | `P6` |
+| 30 | `ext4_rand_pread_4k` (`bench_systems`) | 324.67 | 301.79 | 298.52 | **1.09x** vs A15 | `< 275.0` | `P5` |
+| 31 | `mmap_ro_munmap_only` (`bench_subspan`) | 1466.91 | 1438.72 | 1352.12 | **1.08x** vs A15 | `< 1200.0` | `P4` |
+| 32 | `container_open_inotify` (`bench_systems`) | 960.98 | 922.10 | 1023.30 | **1.04x** vs Stk | `< 820.0` | `P5` |
+
+### 3B. Lagging Tier 2, Tier 3, and Tier 4 Workloads & Sub-Spans
+
+| Tier | Benchmark / Sub-Span | Levia | Stock 6.18 | Android 15 | Target | Primary Phase |
+| :--- | :--- | ---: | ---: | ---: | :--- | :---: |
+| **Tier 2** | `distro_boot_s` (`systemd`) | 6.24s | 4.68s | — (no systemd) | `< 4.20s` | `P2, P5, P7` |
+| **Tier 2** | `distro_hosted.stat_tmp` | 1449.91 ns | 429.39 ns | 447.31 ns | `< 400.0 ns` | `P5` |
+| **Tier 2** | `distro_hosted.open_close_tmp` | 2463.33 ns | 868.42 ns | 1043.18 ns | `< 800.0 ns` | `P5` |
+| **Tier 2** | `distro_hosted.udp_loopback` | 3510.43 ns | 1629.87 ns | 875.42 ns | `< 800.0 ns` | `P3` |
+| **Tier 2** | `distro_hosted.pipe_pingpong` | 353.77 ns | 334.31 ns | 577.52 ns | `< 300.0 ns` | `P1` |
+| **Tier 3** | `app_a.req_per_s` / `p50` / `p95` / `p99` | 1452.49 / 2.416ms / 4.107ms / 6.775ms | 1613.00 / 2.146ms / 3.941ms / 6.048ms | 1699.72 / 2.005ms / 3.699ms / 5.630ms | `> 1780 req/s`, `p99 < 5.30ms` | `P2, P3, P7` |
+| **Tier 3** | `app_b.elapsed_s` / `throughput_mbs` | 0.766s / 31.32 MB/s | 0.500s / 48.00 MB/s | 0.519s / 46.26 MB/s | `< 0.45s` / `> 52.0 MB/s` | `P5` |
+| **Tier 3** | `app_c.p99_us` | 1295.71 us | 676.20 us | 549.88 us | `< 450.0 us` | `P1, P7` |
+| **Tier 3** | `app_c.binder_p95_us` / `p99_us` | 52.67 / 72.96 us | 44.61 / 56.89 us | 35.17 / 41.92 us | `< 32.0 / 39.0 us` | `P7` |
+| **Tier 4A** | `sust_ext4_mix` (`ops/s`, `p99`) | 9977.0 / 480.5us | 11253.7 / 397.5us | 11343.4 / 394.5us | `> 12,000 ops/s`, `p99 < 360us` | `P5` |
+| **Tier 4A** | `sust_mm_workset` (`ops/s`, `p99`) | 13150.8 / 367.5us | 9877.8 / 418.1us | 14747.8 / 292.2us | `> 15,500 ops/s`, `p99 < 270us` | `P4` |
+| **Tier 4A** | `sust_eevdf_interactive` (`p99`) | 13.5us | 12.7us | 15.1us | `p99 < 11.5us` | `P7` |
+| **Tier 4B** | `sust_app_b.req_per_s` / `p99` | 1411.08 / 6.595ms | 1412.88 / 6.327ms | 1509.77 / 5.920ms | `> 1600 req/s`, `p99 < 5.50ms` | `P2, P3, P7` |
+| **Tier 4B** | `sust_app_b.mem_drop_kb` | 160,420 KB | 51,660 KB | 82,948 KB | `< 48,000 KB` | `P4` |
+
+### 3C. Top Profiled Hotspots (`.build/vm/bench_after_profile.json`, `/proc/levia/lockstat`)
+
+- **`bench_sustained` Top Lock Contentions & Hold Times**:
+  1. `mmap_lock`: `13,803,573` acq, `2,676,659` contended, **`22,146.4 ms` wait**, **`8,146.3 ms` hold**
+  2. `proc.cred`: `22,714,724` acq, `392,704` contended, `157.3 ms` wait, `21.2 ms` hold
+  3. `wait_queue`: `17,973,832` acq, `332,272` contended, `132.4 ms` wait
+  4. `proc.mm`: `17,676,014` acq, `262,566` contended, `75.2 ms` wait
+  5. `net_if_net`: `3,472,300` acq, `0.39 ms` wait, **`398.0 ms` hold**
+  6. `hrtimer_bases`: `10,127,484` acq
+- **`distro_app_a` Top Lock Contentions & Hold Times**:
+  1. `tcp_conns`: `205,941` acq, `29.37 ms` wait, **`116.1 ms` hold**, **`748.8 us` max wait**
+  2. `futex_hash`: `2,068,547` acq, `38,940` contended, `17.54 ms` wait
+  3. `mmap_lock`: `66,105` acq, `4.08 ms` wait, **`1,671.2 us` max wait**
+  4. `proc.mm`: `815,436` acq, `2.85 ms` wait
+  5. `cgroup2`: `814,578` acq, **`111.8 ms` hold**
+  6. `process_nsproxy` (`649.8k`), `net_rxq` (`399.4k`), `net_rx_wq` (`190.0k`), `bpf_progs` (`252.8k`), `bpf_attach` (`63.2k`)
 
 ---
 
-## Phase 4 — General 64-Bit Android App Support (Parity or Better)
+## 4. Detailed Optimization Phases (`P1` – `P8`)
 
-Target: modern 64-bit-only (`arm64-v8a`) Android runtimes (Waydroid / AOSP / ART + SurfaceFlinger), matching Snapdragon 8 Gen 3 / 8 Elite and modern Play Store requirements (no legacy `compat32`).
+### Phase P1 — Lock-Free Syscall Hot Path, Futex Fast Path & Pipe Ping-Pong Zero-Wakeup
+**Targets**:
+- `smp4_futex_uncontended` (`23.43 ns` -> `< 6.50 ns`)
+- `smp4_pipe_pingpong` (`319.65 ns` -> `< 100.0 ns`)
+- `distro_hosted.pipe_pingpong` (`353.77 ns` -> `< 300.0 ns`)
+- `app_c.p99_us` (lock-wait tail elimination), plus indirect wins across every Tier 1–4 workload via `proc.cred`, `proc.mm`, `process_nsproxy`, `futex_hash`, and `wait_queue`.
 
-### Kernel Primitives Already Present
-- **ART runtime**: `userfaultfd` including `UFFDIO_MOVE` (`levia_kernel/image/src/uffd.rs`), `memfd_create`, `membarrier`, `mremap`, `seccomp` + `SECCOMP_RET_USER_NOTIF` (`levia_kernel/image/src/seccomp.rs`), `FUTEX_LOCK_PI`/`PI2` (`levia_kernel/image/src/futex.rs`), `io_uring`, `pidfd`, `eventfd`/`timerfd`/`signalfd`.
-- **Doze, memory & verified storage**: `PSI` + `EPOLLPRI`, `zram` + `process_madvise(MADV_PAGEOUT)`, `NO_HZ_IDLE` (`levia_kernel/image/src/time.rs`), `CLOCK_BOOTTIME_ALARM` + `CAP_WAKE_ALARM`, `EPOLLWAKEUP` + `wakeup_count` + `s2idle`, `EROFS` (flat + LZ4), `fs-verity`, `dm-verity`, `overlayfs`/`composefs`, `BPF_CGROUP_INET_{EGRESS,INGRESS}`, `SO_MARK`, `AF_VSOCK`, `/dev/net/tun` (`levia_kernel/image/src/devices.rs`).
-- **Graphics sync foundation**: `dma_buf` (`DMA_BUF_IOCTL_SYNC`, `EXPORT_SYNC_FILE`, `IMPORT_SYNC_FILE`), `sync_file` (`levia_kernel/image/src/drm.rs`), `drm_syncobj`, and virtio-gpu blob/context-init/UUID command declarations (`levia_kernel/image/src/virtio_gpu.rs`).
+**Root Causes Identified from Profiling & Code Inspection**:
+1. Every hot syscall (including `sys_futex`, `pipe` read/write, `epoll`, `io_uring`, `getrandom`) calls `Process::cred()`, `current_mm()`, and `nsproxy` via shared/mutex wrappers generating **22.7M `proc.cred`** and **17.7M `proc.mm`** lock acquisitions in `bench_sustained` plus **649.8k `process_nsproxy`** in `distro_app_a`.
+2. In [`levia_kernel/image/src/syscall.rs`](file:///Users/avikndr/levia/levia_kernel/image/src/syscall.rs) (`sys_futex`, lines 8254–8320) and [`levia_kernel/image/src/futex.rs`](file:///Users/avikndr/levia/levia_kernel/image/src/futex.rs), `FUTEX_WAKE` (`op == 1`, non-contended single-thread/uncontended check) and `FUTEX_WAIT` acquire the bucket lock even when zero waiters exist on that key, whereas Linux/Android return `0` in ~7ns via lock-free atomic waiter-count inspection or hashed atomic counters.
+3. In [`levia_kernel/image/src/process.rs`](file:///Users/avikndr/levia/levia_kernel/image/src/process.rs) (`Pipe` read/write & `wait_queue`), single-byte/short pipe ping-pong takes multiple scheduler wakeups + `wait_queue` locks (`17.97M` acq, `332k` contended) + full `cred`/`mm` borrow overhead per iteration, rather than an inline 1-reader/1-writer fast path with direct waiter handoff (`wake_one` only when reader/writer is actually sleeping, guarded by atomic parked bit).
 
-### Missing Primitives — Ordered by Criticality
+**Implementation Plan**:
+- **P1.1 Lock-free / Wait-free `Process` metadata fast paths** (`levia_kernel/image/src/{process.rs, perm.rs, nsproxy.rs, sched.rs}`):
+  - Cache single-threaded / immutable-epoch fast flags (`euid`/`uid`/`cap_eff` digest & `mm` pointer token or per-CPU `current` fast cache invalidated only on `exec`/`set*id`/`clone(CLONE_THREAD)`/`unshare`), eliminating `proc.cred`, `proc.mm`, and `process_nsproxy` lock acquisitions on read-only syscalls while keeping full lock consistency when mutated.
+- **P1.2 Uncontended `FUTEX_WAKE` & `FUTEX_WAIT` fast path** (`levia_kernel/image/src/{futex.rs, syscall.rs}`):
+  - Maintain a lock-free per-bucket atomic waiter counter (`AtomicU32`) alongside each futex hash bucket (and per-process private futex hint). If `waiters.load(Acquire) == 0` on `FUTEX_WAKE` / `FUTEX_WAKE_OP` / `FUTEX_REQUEUE` (after `validate_uaddr` fast path on aligned user page without holding `mmap_lock` when cached), return `0` immediately without locking `futex_hash`.
+  - Add direct user-word pre-check fast path in `sys_futex` for private aligned `uaddr` (validated against cached executable/stack/RW VMA hint) before touching `futex_hash` or `mmap_lock`.
+- **P1.3 Pipe fast path & direct-handoff `wait_queue`** (`levia_kernel/image/src/{process.rs, sync}`):
+  - Add per-pipe atomic `parked_reader` / `parked_writer` state bits and a lockless 64-byte/page-ring fast check so `pipe` `write` skips `wait_queue.wake_all()` when `parked_reader == 0`, and wakes a single pinned waiter directly onto the local/target CPU runqueue (bypassing full global scheduler search during ping-pong handoff).
+  - Pre-check small inline ring buffer / avoid redundant `Vec` allocations and `cred()` checks on every `read`/`write`.
 
-#### 4A. `PR_SET_VMA` (`PR_SET_VMA_ANON_NAME`, `0x53564d41`)
-- Add optional anonymous VMA naming on `Vma` (`levia_kernel/image/src/usermm.rs`), wire `sys_prctl`, and emit `[anon:<name>]` in `/proc/<pid>/{maps,smaps}` for Bionic, Scudo, ART, and `libmeminfo`.
-
-#### 4B. DMA-BUF Heaps (`/dev/dma_heap/system` + `DMA_HEAP_IOCTL_ALLOC`)
-- Build `/dev/dma_heap/system` (and optional `ashmem`-over-`memfd` compat shim for older APKs) directly atop existing `drm.rs` `dma_buf` + `sync_file` objects for zero-copy Gralloc / SurfaceFlinger / Camera / Codec2 buffers.
-
-#### 4C. Binder IPC (`binderfs`, `/dev/{binder,hwbinder,vndbinder}`) — Mandatory Blocker
-- Implement `binderfs` mount, `BINDER_WRITE_READ`, `BC_TRANSACTION`/`BC_REPLY`/`BC_TRANSACTION_SG`, object/FD translation (`BINDER_TYPE_{BINDER,HANDLE,FD,FDA,PTR}`), per-process 1-copy mmap ring buffer, death notifications, and `BINDER_FREEZE` / `BINDER_GET_FROZEN_INFO` integrated directly with Track B's zero-wakeup freezer.
-- **Performance advantage over stock Linux**: bake **Verus-verified priority + `uclamp` inheritance** directly into Binder transactions from day one and use fine-grained per-process locking to beat stock Linux's contended `binder_proc` lock.
-
-#### 4D. SELinux (`selinuxfs`, `security.selinux` xattrs, `SO_PEERSEC`, `SCM_SECURITY`, `/proc/<pid>/attr/*`) — Mandatory Blocker
-- **Stage 1 (Waydroid / AOSP container bring-up)**: Minimal `selinuxfs` (`/sys/fs/selinux/{enforce,status,policy,access,create,context}`), `security.selinux` xattr persistence, `/proc/<pid>/attr/{current,exec,fscreate,sockcreate}`, and `SO_PEERSEC`/`SCM_SECURITY` on Unix sockets in permissive mode so `init`, `servicemanager`, `zygote`, and `libprocessgroup` boot unmodified.
-- **Stage 2 (Enforcing security parity)**: Real TE/MLS policy engine (or capability/Landlock-backed MAC bridge).
-
-#### 4E. Android Networking (`netd` / VPN / Per-App Routing)
-- Building on existing `/dev/net/tun` (`levia_kernel/image/src/devices.rs`), add:
-  - `BPF_PROG_TYPE_CGROUP_SOCK_ADDR` (`connect`/`bind`/`sendmsg`/`recvmsg`) and `BPF_MAP_TYPE_LPM_TRIE`,
-  - `fwmark`-based policy routing (`ip rule` / multiple FIB tables in `levia_kernel/image/src/net/ip.rs`),
-  - `nftables` support (or an eBPF-native `netd` replacement in `levia_os/`).
-
-#### 4F. Scoped Storage & Encryption
-- **FUSE passthrough** (`FUSE_DEV_IOC_BACKING_OPEN`) so Android 11+ scoped storage avoids 2x context switches per read/write.
-- **`idmapped` mounts** for multi-user / app UID storage views.
-- **`fscrypt`** for File-Based Encryption on bare-metal hardware (deferred past container/Waydroid bring-up).
-
-#### 4G. 60–120 fps Graphics, Input & Audio
-- **Virtio-GPU Venus (Vulkan) + Cross-Domain** for zero-copy Wayland/Vulkan presentation in QEMU / VM-on-M1; native GPU driver (`msm`/`freedreno` equivalent) for bare-metal Snapdragon 8 Elite.
-- **Multitouch (`ABS_MT_*`)** in `levia_kernel/image/src/input.rs`.
-- **Low-latency MMAP PCM** in `levia_kernel/image/src/virtio_snd.rs` for AAudio.
+**Verus & Policy Guardrails**: `check-unsafe-budget.py` untouched (use safe atomics/spinlocks, zero raw `unsafe` additions); update Verus specs only for any pure state helpers if needed while keeping `uncalled_trans <= 255`.
+**Exit Gate**: `smp4_futex_uncontended < 6.50 ns`, `smp4_pipe_pingpong < 100.0 ns`, `distro_hosted.pipe_pingpong < 300.0 ns`, `futex_hash` / `proc.cred` / `wait_queue` lockstat waits reduced by >= 90%.
 
 ---
 
-## Execution Order & Exit Gates
+### Phase P2 — `epoll` / `select` O(1) Ready-List Fast Path & Zero-Allocation `io_uring` Batching
+**Targets**:
+- `epoll_128_tcp` (`246.88 -> < 150 ns`), `epoll_16_tcp` (`247.06 -> < 150 ns`), `epoll_64_pipe` (`244.28 -> < 155 ns`), `epoll_256_pipe` (`235.72 -> < 155 ns`), `epoll_16_pipe` (`233.00 -> < 155 ns`), `epoll_wait_16fd` (`694.60 -> < 490 ns`), `select_16fd` (`593.87 -> < 500 ns`)
+- `iouring_nop_batch32` (`1107.19 -> < 620 ns`), `iouring_read_4k_b8` (`3890.72 -> < 1500 ns`)
+- Tier 2 systemd boot & Tier 3/4 `app_a` / `sust_app_b` HTTP event-loop throughput.
 
-| Phase | Scope | Differential Oracle & Key Verification Gate |
-| --- | --- | --- |
-| **0 (Done)** | Repo split, zero-C isolation, unsafe/TCB cleanup (`14/14`), Track B & C D6 | `bimg`, `bhost` 18/18, `check-verus.py` 0 err, `verify_track_c_d6.py` 6/6, `verify_track_b.py` 7/7 |
-| **1** | gVisor syscall suite + arm64 `kselftest`, standalone `netdiff`/`fsdiff`, optional `levia-host-sim` | Side-by-side pass parity against `stock-linux-6.18-arm64.Image` in HVF QEMU CI |
-| **2** | PMUv3 + PMI stack sampling, lock/syscall histograms, real `rusage`/`schedstat`, wakeup/idle/energy attribution, `levia-trace` Perfetto exporter | Non-zero verified `rusage`/ctxt counters, `perf record` flamegraphs, `< 0.5%` overhead when tracing disabled, valid `.pftrace` output |
-| **3** | Real PELT + `uclamp` + EAS + `schedutil` + ADPF hints (removing `vruntime` `uclamp` hack) | Asymmetric big.LITTLE QEMU topology test proves high-`uclamp_min` tasks steer to big cores & low-`uclamp_max` tasks stay on little cores; Tier-0 p99 wakeup `< 1 ms` |
-| **4A–4D** | `PR_SET_VMA`, `/dev/dma_heap/system`, `binderfs`/Binder (with PI+`uclamp` inheritance + freeze), minimal `selinuxfs` | Linux `kselftest` (`binder`, `dmabuf`, `uffd`) parity vs stock 6.18 + AOSP `servicemanager`/`zygote`/Waydroid boot |
-| **4E–4G** | `BPF_CGROUP_SOCK_ADDR` + LPM + `fwmark` FIB tables, FUSE passthrough + `idmapped` mounts, Venus/Cross-Domain + `ABS_MT_*` + MMAP PCM | End-to-end 64-bit Android APK launch, Binder latency <= stock Linux, 60 fps Venus frame pacing, and zero-wakeup Doze freeze with `BINDER_FREEZE` |
+**Root Causes Identified from Code Inspection**:
+1. In [`levia_kernel/image/src/anon.rs`](file:///Users/avikndr/levia/levia_kernel/image/src/anon.rs) (`EpollCore::poll_ready_into_depth`, lines 1934–2025, and `sys_epoll_pwait`, lines 2218–2355):
+   - Every `epoll_wait` builds/clears temporary `Vec`s (`ready`, `regs`), looks up the `FileDesc` per registered FD via `fd_table`, calls `poll_flags()` on every watched FD or loops with `Arc` clones, then copies `EpollEvent` structs via per-element `copy_to_user`. Even with `ready_Hint` / 1–256 FDs, scanning `Vec<(i32, EpollReg)>` or cloning `Arc<OpenFile>` dominates the 233–247 ns floor vs Linux/Android's 170–187 ns.
+2. In [`levia_kernel/image/src/io_uring.rs`](file:///Users/avikndr/levia/levia_kernel/image/src/io_uring.rs) (`sys_io_uring_enter`, lines 2610–2695, and `drain_sq`):
+   - `drain_sq` extracts `Sqe` entries into a heap `Vec<Sqe>`, looks up ring FD through `FdTable`, takes the ring lock multiple times, and processes `IORING_OP_READ` / `IORING_OP_WRITE` serially through full syscall-style VFS/FD dispatch instead of inline fixed-stack batching + cached file/buffer fast path.
+
+**Implementation Plan**:
+- **P2.1 Zero-allocation `epoll_wait` & ready-set bitmap / inline stack buffer** (`levia_kernel/image/src/anon.rs`):
+  - Replace per-call heap `Vec<EpollEvent>` with a stack-allocated `[MaybeUninit<EpollEvent>; 64]` (falling back to heap only for `maxevents > 64`) and perform a single bulk `copy_to_user_bytes` write.
+  - Maintain a persistent `rdllist` / ready-FD `u64` bitmap (`ready_bits`) for registered FDs (`fd < 1024`) triggered on edge/wake notifications (`notify_fd_watchers`) so `epoll_wait` only polls ready FDs (O(ready) instead of O(registered)) and skips `BTreeMap` lookups when level-triggered readiness is already tracked or unchanged, avoiding `Arc::clone` on non-sleeping fast polls.
+- **P2.2 Stack-batched `select` / `pselect6` bitmask fast path** (`levia_kernel/image/src/syscall_fs.rs`):
+  - Keep `nfds <= 256` on-stack `[u64; 4]` bitmasks, scan only set bits via `trailing_zeros()`, and batch single-copy `copy_to_user`.
+- **P2.3 Zero-alloc `io_uring` SQE/CQE batch pipeline & direct VFS read fast path** (`levia_kernel/image/src/io_uring.rs`):
+  - Process SQEs in fixed on-stack chunks (`[Sqe; 32]`) without `Vec` allocation; keep direct raw/ring tail pointer cache + single lock acquisition for SQ read + CQE publish (batch advancing `cq_tail` once per batch with a single release store).
+  - For `IORING_OP_NOP` batches (`nop_batch32`), bypass dispatch tables completely and emit CQEs in one tight loop into ring memory.
+  - For `IORING_OP_READ` / `READV` (`iouring_read_4k_b8`), keep resolved `OpenFile` / `IORING_REGISTER_FILES` table lookups lock-free per batch and batch-pin/write directly into registered or cached user pages without per-SQE `fd_table` locking or `cred()` re-validation.
+
+**Exit Gate**: All 6 `epoll_*` + `select_16fd` metrics beat both Stock 6.18 & Android 15; `iouring_nop_batch32 < 620 ns` and `iouring_read_4k_b8 < 1500 ns`; `app_a` latency drops by >= 15%.
+
+---
+
+### Phase P3 — Sharded Network State, Lock-Free Loopback TCP/UDP & Helper-Free BPF/Cgroup Bypass
+**Targets**:
+- `smp4_tcp_loopback` (`798.63 -> < 600 ns`), `tcp_loopback_64k` (`8204.00 -> < 6200 ns`)
+- `unix_dgram_64` (`590.21 -> < 450 ns`), `sendmsg_scm_rights` (`947.77 -> < 750 ns`)
+- `distro_hosted.udp_loopback` (`3510.43 -> < 800 ns`)
+- `distro_app_a` lock contention: eliminate `tcp_conns` (`116.1ms hold`, `748.8us max wait`), `cgroup2` (`111.8ms hold`), `bpf_progs`/`bpf_attach` (`316k acq`), `net_rxq`/`net_rx_wq` (`589k acq`).
+
+**Root Causes Identified from Profiling & Code Inspection**:
+1. In `distro_app_a`, `tcp_conns` is a single global lock (`CONNS`) held across payload copy / ACK processing / timer updates (**748.8 us max wait**, **116.1 ms total hold**), creating head-of-line blocking across worker threads and starving `app_a` and `sust_app_b`.
+2. `cgroup2` lock (**814.6k acq, 111.8ms hold**) and `bpf_progs`/`bpf_attach` (**316k acq**) still serialize packet/socket/UDP paths in `distro_app_a` because host distro workloads have some cgroup v2 controllers/BPF hooks active on parent cgroups even when the hot socket/packet hook is empty for that type or target.
+3. In [`levia_kernel/image/src/net/mod.rs`](file:///Users/avikndr/levia/levia_kernel/image/src/net/mod.rs), [`ip.rs`](file:///Users/avikndr/levia/levia_kernel/image/src/net/ip.rs), and [`tcp.rs`](file:///Users/avikndr/levia/levia_kernel/image/src/net/tcp.rs), loopback TCP still pays global `net_if_net` + `net_rxq` / `net_rx_wq` enqueue/dequeue overhead and per-packet `Vec` allocations even for local 127.0.0.1 / `::1` peer-to-peer streams; and `udp_loopback` inside the Nitro/NixOS distro hits non-trivial cgroup/netfilter/routing lookup paths (`3510 ns` vs Android's `875 ns`).
+4. In [`levia_kernel/image/src/net/unix.rs`](file:///Users/avikndr/levia/levia_kernel/image/src/net/unix.rs), `unix_dgram_64` and `sendmsg_scm_rights` allocate transient `VecDeque` buffers / `msghdr` vectors and traverse `cred()`/`fd_table` per right individually.
+
+**Implementation Plan**:
+- **P3.1 Per-connection `Arc<Mutex<TcpConn>>` + sharded `CONNS` lookup table** (`levia_kernel/image/src/net/tcp.rs`):
+  - Replace the monolithic lock guarding all TCP state with a 64-way hashed / `RwLock`-or-sharded connection directory mapping `ConnId` / 4-tuple -> `Arc<SpinLock<TcpConn>>` (plus per-FD cached `Arc<SpinLock<TcpConn>>` inside `OpenFile`/`Socket`), so `send`, `recv`, and loopback ACK delivery only lock **that single connection** (`tcp_conns` global hold drops from 116ms to ~0ms) and zero `net_rx_wq` wakeup bounces occur for loopback segments.
+- **P3.2 Direct loopback TCP zero-copy / ring-splice fast path & `tcp_loopback_64k` TSO-style chunking** (`levia_kernel/image/src/net/{tcp.rs, ip.rs, mod.rs}`):
+  - For established loopback TCP pairs (`peer_conn_id` cached directly on `TcpConn`), validate sequence/window and append up to 64 KiB directly into the peer's receive ring buffer (or fixed slab buffer without re-segmenting 1460-byte IP packets inside the kernel) and trigger a single peer waiter wake — slashing `tcp_loopback_64k` (`8204 ns -> < 6200 ns`) and `smp4_tcp_loopback` (`798 ns -> < 600 ns`).
+- **P3.3 Atomic epoch-cached empty-hook check for `cgroup2` & `bpf_attach` on all net/UDP/TCP paths** (`levia_kernel/image/src/{cgroup.rs, bpf.rs, net/mod.rs}`):
+  - Extend the `CGROUP_BPF_TYPE_BUCKETS` design to cover **every** net hook (`CGROUP_INET_INGRESS`, `EGRESS`, `SOCK_CREATE`, `UDP4_SENDMSG`, `UDP6_SENDMSG`, `UDP4_RECVMSG`, `CONNECT4`, `GETPEERNAME`, etc.) via lock-free atomic counters per hook type (`AtomicU64` global attached-count per `attach_type`): if `HOOK_COUNT[ty].load(Acquire) == 0`, return `Allow` in **1 atomic load** without locking `cgroup2` or `bpf_attach` or reading `Process::cg_v2_raw()`. Also cache UDP loopback route (`dst == 127.0.0.1` / `::1`) without touching `net_if_net` (**398ms hold in `bench_sustained`**).
+- **P3.4 Fast inline `AF_UNIX` datagram & `SCM_RIGHTS` batching** (`levia_kernel/image/src/net/unix.rs`):
+  - Use a small inline `[u8; 128]` fast payload slot in `UnixDgramMsg` (avoiding heap `Vec<u8>` for `<= 128B` datagrams like `unix_dgram_64`) and `[Option<Arc<OpenFile>>; 4]` inline stack/msg storage for `SCM_RIGHTS` with batched `fd_table` install (`alloc_fds_batch`), skipping heap allocs in `sendmsg_scm_rights`.
+
+**Exit Gate**: `smp4_tcp_loopback < 600 ns`, `tcp_loopback_64k < 6200 ns`, `unix_dgram_64 < 450 ns`, `sendmsg_scm_rights < 750 ns`, `distro_hosted.udp_loopback < 800 ns`; `tcp_conns`, `cgroup2`, `net_if_net`, and `bpf_*` lock waits < 5% of baseline.
+
+---
+
+### Phase P4 — Scalable `mmap_lock` (Per-VMA / RwLock + Fast Page Cache), Page Fault Batching & CoW Fork Optimization
+**Targets**:
+- Eliminate the **#1 bottleneck in the entire kernel**: `mmap_lock` (**13.80M acq, 2.68M contended, 22,146 ms wait, 8,146 ms hold** in `bench_sustained`; **1,671 us max wait** in `distro_app_a`).
+- `mmap_ro_cold_fault_64k` (`1984.33 -> < 850 ns`), `mmap_ro_warm_fault_64k` (`956.49 -> < 780 ns`), `mmap_ro_munmap_only` (`1466.91 -> < 1200 ns`)
+- `mmap_file_read` (`3429.29 -> < 2300 ns`)
+- `fork_8mb_fork_call` (`67.67 us -> < 52.0 us`), `fork_8mb_total` (`290.96 us -> < 230.0 us`)
+- `container_fault_memcg` (`33.15 us -> < 27.5 us`)
+- `sust_mm_workset` (`13,150.8 / 367.5us -> > 15,500 / < 270us`) & `sust_app_b.mem_drop_kb` (`160,420 KB -> < 48,000 KB`).
+
+**Root Causes Identified from Profiling & Inspection**:
+1. `mmap_lock` is currently taken exclusively for page faults, `munmap`, `mprotect`, and `uaddr` validation (`check_uaddr`), serializing all threads of every multi-threaded workload (`bench_sustained` loses **22.1 seconds** spinning on `mmap_lock` across 4 CPUs!).
+2. `mmap_ro_cold_fault_64k` (1984 ns vs Android 940 ns) and `mmap_ro_warm_fault_64k` execute single-page fault-around (`1` page per trap or conservative fault-around) and zero pages/bookkeep VMAs individually instead of a **16-page (64 KiB) batched fault-around / zero-fill PTE installation** under shared read-locked VMA lookup.
+3. `fork_8mb_fork_call` (67.67 us) copies PTEs and marks CoW one entry at a time via `BTreeMap` lookups and separate per-page TLB/refcount updates instead of linear leaf-page-table chunk CoW marking with atomic batch refcount updates (`PhysPage` slab/table) and single deferred TLB flush (`tlbi vmalle1is` once at the end of `fork` / `munmap`).
+4. `container_fault_memcg` charges memcg under lock per 4 KiB page instead of per-CPU **32-page (128 KiB) memcg stock charge batch** (matching Linux's `memcg_stock_pcp`), and `sust_app_b.mem_drop_kb` (`160 MB` vs Stock `51 MB`) indicates aggressive page-cache / slab retention without bounded LRU watermark / shrinker pressure during streaming I/O.
+
+**Implementation Plan**:
+- **P4.1 Reader-Writer / Per-VMA speculative page-fault path (`RwLock` + VMA sequence counter)** (`levia_kernel/crates/sync/`, `levia_kernel/image/src/{usermm.rs, syscall_mm.rs, exceptions.rs}`):
+  - Allow read-only and non-splitting anonymous/file page faults to take a **read lock** on `UserMm` (or lock-free `mm_seq` check + per-VMA lock / leaf PT spinlock) while only `mmap`/`munmap`/`mprotect`/`brk` take the write lock. Note: keep within `check-unsafe-budget.py` ceilings using safe `RwLock` / `SpinRwLock` primitives!
+- **P4.2 64 KiB Fault-Around, Pre-zeroed Page Pool & Batched `munmap`** (`levia_kernel/image/src/{usermm.rs, syscall_mm.rs, mm}`):
+  - On anonymous read fault (`mmap_ro_cold_fault_64k`) and shared file fault (`mmap_file_read`), prefault up to `min(16 pages, vma_remaining)` aligned to a 64 KiB boundary in one page-table walk, pulling pre-zeroed frames from a small per-CPU background zeroed-page cache (or batched zeroing) so a 64 KiB sweep faults **once** instead of **16 times** (`1984 ns -> < 850 ns`).
+  - Batch `munmap` PTE unmapping across contiguous 512-entry L3 tables and issue **one** range/ASID TLB invalidation per unmap region rather than per-page `tlbi`.
+- **P4.3 Fast Leaf-Table `fork` CoW & Per-CPU `memcg` Batch Stock** (`levia_kernel/image/src/{usermm.rs, cgroup.rs}`):
+  - In `fork_cow`, walk contiguous mapped L3 descriptor slices (`&mut [u64; 512]`) directly when duplicating a process's user address space, updating AP[2] read-only + incrementing page refcounts in a single linear pass, and flushing TLB once per `fork`.
+  - Add per-CPU `memcg_stock` (32-page pre-charge cache per `(cpu, memcg_id)`): `container_fault_memcg` deducts 1 page via pure per-CPU atomic/no-global-lock arithmetic (`33.15us -> < 27.5us`).
+- **P4.4 Page-cache & SLAB shrinker watermark for sustained streaming** (`levia_kernel/image/src/mm` / `storage.rs`):
+  - Track clean page-cache / ext4 block-cache pages on a drop-behind streaming LRU list and enforce a clean-cache soft cap (`reclaim` drop-behind when free RAM drops or sequential stream advances > 32 MiB) so `sust_app_b.mem_drop_kb` drops below `48,000 KB` (beating both Stock `51,660 KB` and Android `82,948 KB`).
+
+**Exit Gate**: `mmap_lock` contention waits in `bench_sustained` drop from `22,146 ms` to `< 300 ms`; all 5 `mmap_*` / `fork_*` metrics, `container_fault_memcg`, `sust_mm_workset`, and `sust_app_b.mem_drop_kb` beat BOTH Stock 6.18 & Android 15.
+
+---
+
+### Phase P5 — VFS Path Lookup Dcache, Lockless `ramfs`/`tmpfs` Ops & Streaming `ext4` Write/Metadata Fast Path
+**Targets**:
+- `create_unlink` (`3892.71 -> < 1750 ns`), `tmpfs_pwrite_3k_unalign` (`313.55 -> < 240 ns`), `tmpfs_pwrite_1k_part` (`252.34 -> < 195 ns`), `container_open_inotify` (`960.98 -> < 820 ns`)
+- `ext4_seq_write_4k` (`1501.54 -> < 720 ns`), `ext4_create_stat_unlink` (`11961.67 -> < 6800 ns`), `ext4_rand_pread_4k` (`324.67 -> < 275 ns`)
+- `distro_hosted.stat_tmp` (`1449.91 -> < 400 ns`), `distro_hosted.open_close_tmp` (`2463.33 -> < 800 ns`)
+- Tier 3 `app_b` (`0.766s / 31.32 MB/s -> < 0.45s / > 52.0 MB/s`) & Tier 4A `sust_ext4_mix` (`9977 ops/s / p99 480.5us -> > 12,000 / < 360us`).
+
+**Root Causes Identified from Inspection**:
+1. In [`levia_kernel/crates/vfs/ramfs.rs`](file:///Users/avikndr/levia/levia_kernel/crates/vfs/ramfs.rs) (`create`/`unlink` lines 2220–2295) and `MountNs` resolution, every `stat`, `open`, `create`, and `unlink` walks path components parsing `&str` slices, allocating `String` / `Vec` entries, acquiring namespace/mount locks, and rebuilding `InodeStat` structs (`stat_tmp` takes **1449 ns vs Linux 429 ns**; `open_close_tmp` takes **2463 ns vs Linux 868 ns**!).
+2. Partial/unaligned `tmpfs` writes (`tmpfs_pwrite_1k_part` `252 ns`, `tmpfs_pwrite_3k_unalign` `313 ns`) re-fetch `VfsNode` mutexes, resize/copy whole page vectors, and update mtime via full clock/lock calls on every `pwrite`.
+3. `ext4_seq_write_4k` (**1501 ns vs Android 786 ns**), `app_b` (**31.3 MB/s vs Linux 48 MB/s**), `ext4_create_stat_unlink` (**11.96 us vs Linux 7.41 us**), and `sust_ext4_mix` currently flush/update inode metadata, extent trees, and block-bitmap/journal metadata synchronously per 4 KiB syscall instead of coalescing delayed allocation (`delalloc`) & dirty writeback in block-cache pages (`bio` batch merge in `virtio-blk`), while `ext4` directory lookups perform linear or allocating block parses instead of a small per-directory hashed dentry cache.
+4. `container_open_inotify` (`960.98 -> 922.10 ns`, only 39 ns behind Stock) still hits `INOTIFY_INSTANCES` read/lock checks when `INOTIFY_BLOOM` sees zero registered masks if any unrelated directory watch collides or on `d_path`/filename formatting.
+
+**Implementation Plan**:
+- **P5.1 Fast Path Dentry Cache (`Dcache`) + Inline Single-Segment Walk** (`levia_kernel/crates/vfs/runtime.rs`, `ramfs.rs`, `syscall_fs.rs`):
+  - Cache `(dir_ino, hash(name)) -> (VfsNode/Ino, cached_stat)` in a fixed-slot open-addressed per-FS/per-CPU RCU-like dcache (`1024`–`4096` slots, sequence-validated) and fast-path single-component / `/tmp/*` lookups without `Vec<String>` path splitting.
+  - Eliminate `String` heap clones on `create`/`unlink`/`stat`/`open`: hash path slice directly, borrow stack-allocated `InodeStat` for `stat_tmp` (`1449 -> < 400 ns`) and `open_close_tmp` (`2463 -> < 800 ns`), and maintain a small slab pool of `RamFile` nodes so `create_unlink` reuses pre-allocated node storage (`3892 -> < 1750 ns`).
+- **P5.2 `tmpfs` Direct-Page-Slot `pwrite` Fast Path** (`levia_kernel/crates/vfs/ramfs.rs`):
+  - Cache last-written `(page_idx, page_ptr/slice)` or keep fixed-page `Vec<[u8; 4096]>` blocks with fast `copy_from_user` straight into the existing 4 KiB slot and coarse atomic timestamp update (`now_coarse_ns()`), skipping `mtime` lock overhead on overwrites (`tmpfs_pwrite_*` `< 195 / < 240 ns`).
+- **P5.3 `ext4` Delayed-Allocation / Page-Cache Coalesced Writes + Dir Dcache + Multi-Block `virtio-blk` Merge** (`levia_kernel/crates/ext4/{file_write.rs, namespace.rs}`, `levia_kernel/crates/vfs/ext4fs.rs`, `levia_kernel/image/src/storage.rs`):
+  - Write `ext4` file data directly into dirty cached 4 KiB page-cache blocks when overwriting/extending an allocated or pre-reserved extent (deferring on-disk inode `size`/mtime & extent-tree flush until `fsync`/flush watermark or periodic sync, matching Linux/Android `data=writeback`/`delalloc` semantics cleanly).
+  - Add a hashed per-dir `(dir_ino, name_hash) -> child_ino` dentry cache + free-inode/block rover hint in `ext4` so `ext4_create_stat_unlink` stops re-scanning directory blocks and bitmaps (`11.96 us -> < 6.80 us`), and merge contiguous dirty blocks into multi-page `virtio-blk` scatter-gather requests for `app_b` (`31.3 MB/s -> > 52.0 MB/s`).
+  - Keep a lightweight page-cache lookup fast path for aligned 4 KiB cached reads (`ext4_rand_pread_4k`: `324 -> < 275 ns`).
+- **P5.4 Zero-alloc `inotify` mask check on `open`** (`levia_kernel/crates/image_io/anon.rs`, `levia_kernel/image/src/anon.rs`):
+  - Skip parent-path formatting and instance iteration completely unless `(global_event_mask & mask) != 0` AND the exact inode hash hits the 2-hash Bloom filter, saving the last ~45 ns on `container_open_inotify` (`961 -> < 820 ns`).
+
+**Exit Gate**: `stat_tmp < 400 ns`, `open_close_tmp < 800 ns`, `create_unlink < 1750 ns`, `ext4_seq_write_4k < 720 ns`, `ext4_create_stat_unlink < 6800 ns`, `ext4_rand_pread_4k < 275 ns`, `tmpfs_pwrite_* < 195/240 ns`, `container_open_inotify < 820 ns`, `app_b > 52.0 MB/s`, `sust_ext4_mix > 12,000 ops/s` (`p99 < 360 us`).
+
+---
+
+### Phase P6 — Signal Frame Fast Path, Per-CPU ChaCha20 `getrandom`, and Single-Pass `proc_meminfo`
+**Targets**:
+- `signal_roundtrip` (`944.74 -> < 540 ns`)
+- `getrandom_64b` (`361.14 -> < 195 ns`)
+- `proc_meminfo` (`2252.06 -> < 1850 ns`).
+
+**Root Causes Identified from Inspection**:
+1. In [`levia_kernel/image/src/signal.rs`](file:///Users/avikndr/levia/levia_kernel/image/src/signal.rs) (`deliver_signal_loop`, lines 642–715) and `rt_sigreturn`:
+   - `deliver_signal_loop` reads and updates signal masks, FPU/SIMD state (`fpsimd_state` 528B save/restore unconditionally even when dirty-FPU tracking can skip/streamline or when thread hasn't touched NEON since last trap), builds an oversized `ucontext` / `sigframe` via multiple separate `copy_to_user` calls, and takes `cred`/`sig_lock` multiple times across delivery + `rt_sigreturn`.
+2. In [`levia_kernel/image/src/syscall.rs`](file:///Users/avikndr/levia/levia_kernel/image/src/syscall.rs) (`278`, lines 7790–7812) and `levia_kernel/image/src/random.rs` (via `main.rs`):
+   - `getrandom(buf, 64, 0)` locks a global PRNG mutex, advances ChaCha state under lock, copies into a heap/intermediate buffer, then runs `copy_to_user` (`361 ns` vs Stock `227 ns`).
+3. In [`levia_kernel/image/src/storage.rs`](file:///Users/avikndr/levia/levia_kernel/image/src/storage.rs) (`fmt_proc_meminfo`):
+   - Formats dozens of `/proc/meminfo` lines via `alloc::format!` / multiple `String` heap allocations and multiple lock acquisitions (`mm`, `slab`, `page_cache`), costing `2252 ns` vs Android's `2070 ns`.
+
+**Implementation Plan**:
+- **P6.1 Single-copy `rt_sigframe` & fast FPU-dirty / `sigmask` delivery** (`levia_kernel/image/src/{signal.rs, exceptions.rs}`):
+  - Assemble the `RtSigFrame` header + `ucontext` on stack once and write it to user stack via **one** contiguous `copy_to_user` (and restore via **one** `copy_from_user` in `rt_sigreturn`). Track lazy/dirty FPU (`CPACR_EL1` trap or `fpsimd_used` bit) so signal roundtrips that do not touch vector regs in the handler skip redundant full 512-byte NEON save/restore when safe, and coalesce `sig_lock` acquire/release to once per delivery/return.
+- **P6.2 Per-CPU ChaCha20 PRNG cache for `getrandom`** (`levia_kernel/image/src/{syscall.rs, random.rs}`):
+  - Keep a lock-free per-CPU ChaCha20 block state (re-seeded lazily from hardware entropy/global pool every 64 KiB) with a fixed stack buffer `[u8; 64]`, cutting `getrandom_64b` from `361 ns` to `< 195 ns`.
+- **P6.3 Zero-alloc fixed-buffer `/proc/meminfo` formatter** (`levia_kernel/image/src/storage.rs`):
+  - Snapshot frame counts atomically and format lines directly into a pre-sized `Vec::with_capacity(2048)` or static-template byte cursor using fast integer `itoa` formatting (`MemTotal`, `MemFree`, `MemAvailable`, etc.), eliminating per-line `format!` heap allocations (`2252 -> < 1850 ns`).
+
+**Exit Gate**: `signal_roundtrip < 540 ns`, `getrandom_64b < 195 ns`, `proc_meminfo < 1850 ns`.
+
+---
+
+### Phase P7 — Scheduler Tail-Latency Hygiene, Preempt-Safe Binder Fast Handoff & Boot Streamlining
+**Targets**:
+- `app_c.p99_us` (`1295.71 us -> < 450 us`), `app_c.binder_p95_us` (`52.67 -> < 32.0 us`), `app_c.binder_p99_us` (`72.96 -> < 39.0 us`)
+- `sust_eevdf_interactive.p99` (`13.5 us -> < 11.5 us`)
+- `app_a.p99` (`6.775 ms -> < 5.30 ms`), `sust_app_b.p99` (`6.595 ms -> < 5.50 ms`)
+- `distro_boot_s` (`6.24s -> < 4.20s`).
+
+**Root Causes Identified from Profiling**:
+1. While Levia's Binder Tier 1 latency is already 2.1x–2.5x faster than Linux/Android (`11.9us` vs `29.8/27.2us`), **under mixed/hosted load (`app_c`)** `p99` spikes to `1295 us` (and `binder_p95/p99` reaches `52.67/72.96 us`) due to coarse timer/reschedule wake latency, non-preemptive critical sections (`tcp_conns` 748us, `mmap_lock` 1671us), and remote-CPU IPI batch delays.
+2. `distro_boot_s` (`6.24s` vs Stock `4.68s`) reflects cumulative cost of NixOS systemd unit spawning (`fork`/`exec`, `/proc` enumeration, tmpfs/ext4 metadata, `inotify`, `epoll`, `getrandom`) — P1–P6 automatically recover most of it, and removing unnecessary ELF/systemd cold bottlenecks finishes the gap.
+
+**Implementation Plan**:
+- **P7.1 EEVDF interactive preemption & direct Binder thread handoff** (`levia_kernel/image/src/{sched.rs, binder.rs, time.rs}`):
+  - In Binder synchronous `BC_TRANSACTION`/`BC_REPLY` when a target thread is idle on its `todo` wait queue, perform direct handoff wakeup (transferring priority/deadline inheritance cleanly and triggering an immediate target-CPU reschedule IPI without waiting for the next 1ms/tick boundary).
+  - Tighten `hrtimer_bases` (`10.13M` acq in `bench_sustained`) with per-CPU lock-free `next_expiry_ns` atomic so idle/polling ticks do not acquire `hrtimer_bases` unnecessarily, and bound reschedule slack (`sust_eevdf_interactive.p99 < 11.5 us`).
+- **P7.2 Cold-boot micro-optimizations** (`levia_kernel/image/src/{elf.rs, procfs.rs, process.rs}`):
+  - Profile NixOS `systemd` cold boot trace; eliminate redundant `/proc` readdir full-table sorts and pre-map standard `ld-linux`/shared ELF segments cleanly using P4 batched fault-around.
+
+**Exit Gate**: `app_c.p99_us < 450 us`, `app_c.binder_p95_us < 32.0 us`, `app_c.binder_p99_us < 39.0 us`, `sust_eevdf_interactive.p99 < 11.5 us`, `app_a > 1780 req/s`, `sust_app_b > 1600 req/s`, `distro_boot_s < 4.20s`.
+
+---
+
+### Phase P8 — Automated Cross-Kernel Victory Gate, Final 5-Layer Re-Verification & Report Update
+**Targets**: Zero remaining losses across **all 100 Tier-1 metrics**, **Binder**, **Tier 2**, **Tier 3**, and **Tier 4** against **both** Stock Linux 6.18 and Android 15 GKI 6.6.
+
+**Implementation Plan**:
+1. Add `tools/check-bench-victory.py` parsing the 3-kernel `.build/vm/bench_*_results.json` and verifying **strict Levia win** (metric-direction-aware: lower-is-better for latencies/times/memory-drop, higher-is-better for throughput/ops/s) against **both** `stock618` and `android15` on every non-`n/a` metric across Tiers 1–4.
+2. Re-run **all 5 verification layers** on the final `-O2` image (`check-no-c-in-image.py --strict`, `check-crate-graph.py`, `check-unsafe-budget.py`, `check-abi.py`, `check-verus.py --contract-report`, `bhost`, `daemons`, `verify_phase*`, `netdiff.py`, `fsdiff.py`, `diff-suites.py`, `stress-*`, `soak-endurance.sh`, `levia_os/verify-phase.py`, `verify_track_*`).
+3. Re-run the full 3-kernel × 4-tier benchmark + `/proc/levia/lockstat` profiler and run `python3 tools/check-bench-victory.py` expecting **100% victory (`0` losses, `0` ties)**, then refresh the report artifact with final Before / Stage-3B / Final tables.
+
+---
+
+## 5. Execution Order & Verification Cadence
+
+Each phase lands cleanly, builds `-O2` via `./tools/bimg`, passes Layer 1 static + Verus gates immediately, and runs its targeted Tier 1–4 micro/app slice + `/proc/levia/lockstat` before starting the next phase:
+
+| Order | Phase | Target Focus | Immediate Verification Slice |
+| :-: | :---: | :--- | :--- |
+| **1** | `P1` | `proc.cred`/`mm`/`nsproxy` fast paths, `futex` atomic zero-waiter, pipe direct handoff | Layer 1 + Verus + `bench_systems` (`futex`/`pipe`) + `distro_hosted.pipe` + `lockstat` |
+| **2** | `P2` | `epoll` stack-buffer + ready bitmap, `select` bitmask, `io_uring` stack batch + direct read | Layer 1 + Verus + `bench_subspan`/`bench_extended`/`bench_deep`/`bench_systems` (`epoll`/`select`/`iouring`) + `app_a` |
+| **3** | `P3` | Per-conn `TcpConn`, loopback zero-copy splice, atomic empty BPF/cg2 hooks, `AF_UNIX` slab | Layer 1 + Verus + `netdiff.py` + `bench_systems`/`subspan`/`extended`/`deep` + `app_a` + `distro_hosted.udp` |
+| **4** | `P4` | R/W `mmap_lock`, 64 KiB fault-around, leaf-PT `fork` CoW, per-CPU `memcg`, drop-behind LRU | Layer 1 + Verus + `stress-mm-oom.sh` + `bench_subspan`/`deep`/`systems` + `sust_mm_workset` + `sust_app_b` |
+| **5** | `P5` | VFS Dcache, zero-alloc `ramfs`/`tmpfs`, `ext4` delalloc/dir-cache + `virtio-blk` merge, `inotify` | Layer 1 + Verus + `fsdiff.py` + `ext4`/`tmpfs`/`create_unlink`/`inotify` + `distro_hosted` + `app_b` + `sust_ext4_mix` |
+| **6** | `P6` | Single-copy `rt_sigframe` + lazy FPU, per-CPU ChaCha20 `getrandom`, zero-alloc `/proc/meminfo` | Layer 1 + Verus + `debug-smoke.sh` + `signal_roundtrip` + `getrandom_64b` + `proc_meminfo` |
+| **7** | `P7` | Direct Binder wakeup + EEVDF tail hygiene, lockless `hrtimer` check, systemd cold boot trim | Layer 1 + Verus + `app_c` + `sust_eevdf_interactive` + `app_a`/`sust_app_b` `p99` + `distro_boot` |
+| **8** | `P8` | `tools/check-bench-victory.py` + complete Layers 1–5 + full 3-kernel × 4-tier benchmark & profile | **Full 5-layer stack + `check-bench-victory.py` 100% pass across all benchmarks & sub-spans** |

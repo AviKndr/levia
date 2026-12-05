@@ -270,6 +270,7 @@ pub(crate) fn sys_brk(addr: u64) -> R {
             dontdump: false,
             sealed: false,
             hugetlb: false,
+            anon_name: None,
         });
         if lock_fut {
             let _ = g.mlock_range(old_end, new_end, true, onfault, rlim, cap_ipc_lock);
@@ -304,6 +305,7 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
     };
     let (len, is_hugetlb) = validate_mmap_post_fd(len, flags, off, file_is_hugetlb)?;
     let mut may_write = true;
+    let mut binder_chr_dev: Option<vfs::CharDeviceHandle> = None;
     let (file_ref, special) = if let Some(f) = f_opt {
         if !f.readable() {
             return Err(EACCES);
@@ -320,17 +322,27 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
         }
         match &f.kind {
             Kind::Inode { fs, loc, .. } => {
-                if is_shared && prot & PROT_WRITE != 0 && memfd_seals(fs, loc.ino) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
-                    return Err(EPERM);
+                if vfs::vops::str_eq(fs.name(), "selinuxfs") && crate::selinux::is_status_ino(loc.ino) {
+                    if prot & PROT_WRITE != 0 {
+                        return Err(EACCES);
+                    }
+                    let Some(frames) = crate::selinux::status_mmap_frames() else {
+                        return Err(ENODEV);
+                    };
+                    (None, Some(("[selinux-status]", frames, 0)))
+                } else {
+                    if is_shared && prot & PROT_WRITE != 0 && memfd_seals(fs, loc.ino) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                        return Err(EPERM);
+                    }
+                    let path = match &f.path {
+                        Some(p) => p.clone(),
+                        None => match ns().path_of(*loc) {
+                            Ok(p) => p,
+                            Err(_) => String::new(),
+                        },
+                    };
+                    (Some((usermm::FileRef::new(fs.clone(), loc.ino, loc.mnt, path), off)), None)
                 }
-                let path = match &f.path {
-                    Some(p) => p.clone(),
-                    None => match ns().path_of(*loc) {
-                        Ok(p) => p,
-                        Err(_) => String::new(),
-                    },
-                };
-                (Some((usermm::FileRef::new(fs.clone(), loc.ino, loc.mnt, path), off)), None)
             }
             Kind::Chr { ns: chr_ns, loc, dev } => {
                 let rdev = match chr_ns.stat(*loc) {
@@ -361,9 +373,18 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
                 } else {
                     let res = match crate::drm::mmap_chr(dev, off, len) {
                         Some(r) => r,
-                        None => match crate::virtio_snd::mmap_chr(dev, off, len) {
+                        None => match crate::drm::mmap_ashmem_chr(dev, off, len, prot) {
                             Some(r) => r,
-                            None => return Err(ENODEV),
+                            None => match crate::binder::mmap_chr(dev, off, len, prot) {
+                                Some(r) => {
+                                    binder_chr_dev = Some(dev.clone());
+                                    r
+                                }
+                                None => match crate::virtio_snd::mmap_chr(dev, off, len) {
+                                    Some(r) => r,
+                                    None => return Err(ENODEV),
+                                },
+                            },
                         },
                     };
                     (None, Some(res?))
@@ -576,6 +597,7 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
         dontdump: false,
         sealed: false,
         hugetlb: is_hugetlb,
+        anon_name: None,
     };
     if fixed {
         g.insert(new_vma);
@@ -584,6 +606,9 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
     }
     if want_lock {
         g.mlock_range(start, start + len, true, lock_fut && onfault, rlim, cap_ipc_lock)?;
+    }
+    if let Some(ref bdev) = binder_chr_dev {
+        crate::binder::set_mmap_va(bdev, start);
     }
     Ok(start as i64)
 }
@@ -790,6 +815,7 @@ pub(crate) fn sys_remap_file_pages(start: u64, size: u64, prot: u64, pgoff: u64)
         dontdump,
         sealed: false,
         hugetlb: false,
+        anon_name: None,
     });
     Ok(0)
 }

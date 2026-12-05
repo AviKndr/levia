@@ -3,7 +3,13 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-OUT_DIR="${LEVIA_OUT_DIR:-/Users/avikndr/avos/build/distro-nix}"
+if [ -n "${LEVIA_OUT_DIR:-}" ]; then
+  OUT_DIR="$LEVIA_OUT_DIR"
+elif [ -d "$REPO_ROOT/.build/vm" ] || [ ! -d "/Users/avikndr/avos/build/distro-nix" ]; then
+  OUT_DIR="$REPO_ROOT/.build/vm"
+else
+  OUT_DIR="/Users/avikndr/avos/build/distro-nix"
+fi
 QEMU_BIN="${QEMU_BIN:-/Users/avikndr/avos/kernel/avos/distro/qemu/.build/qemu-gpu-runtime/bin/qemu-system-aarch64}"
 QEMU_ROM_DIR="${QEMU_ROM_DIR:-/opt/homebrew/share/qemu}"
 

@@ -444,6 +444,11 @@ pub trait IpiHook: Sync {
     fn handle_ipi(&self, ipi: u32);
 }
 
+pub trait IrqTraceHook: Sync {
+    fn on_irq_entry(&self, irq: u32);
+    fn on_irq_exit(&self, irq: u32, handled: bool);
+}
+
 #[derive(Clone, Copy)]
 struct IrqSlot {
     tag: &'static str,
@@ -552,9 +557,44 @@ exec static V2M_CLASS: LockClass = LockClass::new("gic_v2m");
 exec static V2M: SpinLock<Option<V2m>> = SpinLock::new(&V2M_CLASS, None);
 
 exec static IPI_HOOK: OnceSlot<Option<&'static dyn IpiHook>> = OnceSlot::new(None);
+exec static IRQ_TRACE_HOOK: OnceSlot<Option<&'static dyn IrqTraceHook>> = OnceSlot::new(None);
+
+exec static LAST_IRQ_ID: PerCpu<AtomicU32Cell> = PerCpu::new(
+    AtomicU32Cell::new(SPURIOUS),
+    AtomicU32Cell::new(SPURIOUS),
+    AtomicU32Cell::new(SPURIOUS),
+    AtomicU32Cell::new(SPURIOUS),
+    AtomicU32Cell::new(SPURIOUS),
+    AtomicU32Cell::new(SPURIOUS),
+    AtomicU32Cell::new(SPURIOUS),
+    AtomicU32Cell::new(SPURIOUS),
+);
 
 pub fn set_ipi_hook<H: IpiHook + 'static>(h: &'static H) {
     IPI_HOOK.set(Some(h as &'static dyn IpiHook));
+}
+
+pub fn set_irq_trace_hook<H: IrqTraceHook + 'static>(h: &'static H) {
+    IRQ_TRACE_HOOK.set(Some(h as &'static dyn IrqTraceHook));
+}
+
+pub fn last_irq(cpu: usize) -> u32 {
+    if cpu < MAX_CPUS {
+        LAST_IRQ_ID.on(cpu).load_relaxed()
+    } else {
+        SPURIOUS
+    }
+}
+
+/// 0 = SGI/IPI, 1 = timer PPI, 2 = peripheral/device IRQ.
+pub fn irq_source_kind(intid: u32) -> u8 {
+    if is_sgi(intid) {
+        0
+    } else if (intid as u64) == TIMER_IRQ.load() {
+        1
+    } else {
+        2
+    }
 }
 
 fn current_kind() -> Kind {
@@ -1346,6 +1386,7 @@ pub fn handle_irq() {
             crate::clock::counter() ^ ((intid as u64).rotate_left(13)),
         );
         let cpu = crate::percpu::this_cpu();
+        let _ = LAST_IRQ_ID.on(cpu).store(intid);
         let _ = TOTAL_IRQS.on(cpu).fetch_add(1);
         if !is_sgi(intid) && (intid as u64) != TIMER_IRQ.load() {
             let _ = DEVICE_IRQS.fetch_add(1);
@@ -1355,10 +1396,16 @@ pub fn handle_irq() {
             let mut cg = COUNTS.on(cpu).lock_irqsave();
             cg.vals[idx] = cg.vals[idx].wrapping_add(1);
         }
+        if let Some(th) = IRQ_TRACE_HOOK.get() {
+            th.on_irq_entry(intid);
+        }
         if is_sgi(intid) {
             send_eoi_for(intid);
             if let Some(cb) = IPI_HOOK.get() {
                 cb.handle_ipi(intid);
+            }
+            if let Some(th) = IRQ_TRACE_HOOK.get() {
+                th.on_irq_exit(intid, true);
             }
             continue;
         }
@@ -1384,20 +1431,28 @@ pub fn handle_irq() {
                     hi += 1;
                 }
                 send_eoi_for(intid);
+                if let Some(th) = IRQ_TRACE_HOOK.get() {
+                    th.on_irq_exit(intid, true);
+                }
                 continue;
             }
         }
+        let mut handled = true;
         if (intid as u64) == TIMER_IRQ.load() {
             crate::timer::handle_irq();
         } else if (intid as u64) == UART_IRQ.load() {
             crate::uart::handle_irq(UART_BASE.load());
         } else {
+            handled = false;
             let mut kl = KLine::new();
             kl.push_str("avos-rust: unexpected interrupt ");
             kl.push_dec_u64(intid as u64);
             kl.print_line();
         }
         send_eoi_for(intid);
+        if let Some(th) = IRQ_TRACE_HOOK.get() {
+            th.on_irq_exit(intid, handled);
+        }
     }
 }
 

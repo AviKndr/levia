@@ -574,6 +574,7 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
         && !CHROOT_ACTIVE.load_relaxed()
         && crate::nsproxy::NON_INIT_MNT_NS.load_relaxed() == 0
         && !crate::landlock::is_active()
+        && !crate::selinux::is_enforcing()
         && !crate::anon::has_dnotify_watches()
         && !crate::fanotify::has_marks()
     {
@@ -878,6 +879,18 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
         if ifl & FS_APPEND_FL != 0 && ((flags & O_ACCMODE != O_RDONLY && flags & O_APPEND == 0) || flags & O_TRUNC != 0) { return Err(EPERM); }
         if mask & vfs::MAY_WRITE != 0 && fmt == vfs::S_IFREG && usermm::text_busy(&v.fs(l), l.ino) { return Err(ETXTBSY); }
         if !vfs::is_lnk(a.mode) { crate::perm::check_loc(&v.fs(l), l.ino, &a, mask)?; }
+        if crate::selinux::is_enforcing() && !vfs::is_lnk(a.mode) && !vfs::vops::str_eq(v.fs(l).name(), "selinuxfs") {
+            let mut req_perm = crate::selinux::FILE_PERM_OPEN;
+            if flags & O_ACCMODE != O_WRONLY {
+                req_perm |= crate::selinux::FILE_PERM_READ;
+            }
+            if flags & O_ACCMODE != O_RDONLY {
+                req_perm |= crate::selinux::FILE_PERM_WRITE;
+            }
+            let src_ctx = crate::selinux::current_proc_ctx();
+            let dst_ctx = selinux_inode_ctx(&v, l);
+            crate::selinux::check_access_ctx(src_ctx.as_str(), dst_ctx.as_str(), crate::selinux::SECCLASS_FILE, req_perm)?;
+        }
     }
     if created {
         if crate::pstore_quota::QUOTA_ACTIVE.load() {
@@ -922,6 +935,7 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                 let _ = v.fs(l).setattr(l.ino, &vfs::SetAttr { mode: Some(nm), ..Default::default() });
             }
         }
+        apply_fscreate_xattr(&v, l);
     }
     if existed && flags & O_PATH == 0 && (a.mode & vfs::S_IFMT == vfs::S_IFREG) {
         let want_write = (flags & O_ACCMODE != O_RDONLY) || (flags & O_TRUNC != 0);
@@ -945,7 +959,15 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
     } else if fmt == vfs::S_IFSOCK && flags & O_PATH == 0 {
         return Err(ENXIO);
     } else {
-        Kind::Inode { ns: v.clone(), loc: l, fs: v.fs(l) }
+        if flags & O_PATH == 0 && vfs::vops::str_eq(v.fs(l).name(), "selinuxfs") {
+            if let Some(tx) = crate::selinux::open_tx_ino(l.ino) {
+                Kind::Anon(crate::anon::AnonHandle::SelinuxTx(tx))
+            } else {
+                Kind::Inode { ns: v.clone(), loc: l, fs: v.fs(l) }
+            }
+        } else {
+            Kind::Inode { ns: v.clone(), loc: l, fs: v.fs(l) }
+        }
     };
     let want_inotify = crate::anon::has_inotify_watches();
     let want_dnotify = crate::anon::has_dnotify_watches();
@@ -1307,7 +1329,19 @@ pub(crate) fn do_read_with_nb(f: &File, buf: &mut [u8], at: Option<u64>, nb: boo
         }
         Kind::PipeWrite(_) => Err(EBADF),
         Kind::Socket(_) => { if at.is_some() { return Err(ESPIPE); } crate::net::file_read(f, buf) }
-        Kind::Anon(a) => { if at.is_some() { return Err(ESPIPE); } a.read(buf, nb) }
+        Kind::Anon(a) => {
+            if let Some(tx) = a.as_selinux_tx() {
+                let pos = match at { Some(p) => p, None => *f.off.lock_irqsave() };
+                let n = tx.eval_read(pos, buf);
+                if at.is_none() {
+                    let mut o = f.off.lock_irqsave();
+                    *o = o.saturating_add(n as u64);
+                }
+                return Ok(n as i64);
+            }
+            if at.is_some() { return Err(ESPIPE); }
+            a.read(buf, nb)
+        }
     }
 }
 
@@ -1409,7 +1443,15 @@ pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: 
         }
         Kind::PipeRead(_) => Err(EBADF),
         Kind::Socket(_) => { if at.is_some() { return Err(ESPIPE); } crate::net::file_write(f, buf) }
-        Kind::Anon(a) => { if at.is_some() { return Err(ESPIPE); } a.write(buf, nb) }
+        Kind::Anon(a) => {
+            if let Some(tx) = a.as_selinux_tx() {
+                if at.is_some() { return Err(ESPIPE); }
+                *f.off.lock_irqsave() = 0;
+                return Ok(tx.eval_write(buf)? as i64);
+            }
+            if at.is_some() { return Err(ESPIPE); }
+            a.write(buf, nb)
+        }
     }
 }
 
@@ -3850,6 +3892,7 @@ pub(crate) fn sys_mkdirat(dirfd: i32, path: u64, mode: u32) -> R {
                 crate::perm::apply_default_acl(&v.fs(l), dl.ino, l.ino, vfs::S_IFDIR | (am & 0o7000) | (mode & 0o777));
             }
         }
+        apply_fscreate_xattr(&v, l);
     }
     notify_parent(&v, b, &p, 0x4000_0100); // IN_CREATE | IN_ISDIR
     Ok(0)
@@ -3894,6 +3937,7 @@ pub(crate) fn sys_mknodat(dirfd: i32, path: u64, mode: u32, dev: u32) -> (res: R
                 crate::perm::apply_default_acl(&v.fs(l), dl.ino, l.ino, kind | (am & 0o7000) | (mode & 0o777));
             }
         }
+        apply_fscreate_xattr(&v, l);
     }
     notify_parent(&v, b, &p, 0x100); // IN_CREATE
     Ok(0)
@@ -4387,6 +4431,9 @@ pub(crate) fn sys_faccessat(dirfd: i32, path: u64, mode: u32, flags: u32) -> R {
     if mode == 0 { return Ok(0); } // F_OK: it exists
     let fmt = a.mode & vfs::S_IFMT;
     if mode & 2 != 0 && ns().is_ro(l) && (fmt == vfs::S_IFREG || fmt == vfs::S_IFDIR || fmt == vfs::S_IFLNK) { return Err(EROFS); }
+    if mode & vfs::MAY_EXEC != 0 && fmt == vfs::S_IFREG && (ns().mount_flags(l) & vfs::MNT_NOEXEC != 0) {
+        return Err(EACCES);
+    }
     if let Some(fs) = ns().try_fs(l) {
         if let Ok(vfs::FsOpReply::Bytes(acl_bytes)) = fs.fs_ctl(l.ino, vfs::FsOp::GetXattr("system.posix_acl_access")) {
             if !acl_bytes.is_empty() {
@@ -4541,7 +4588,8 @@ pub(crate) fn do_chown_loc(v: &Arc<Vfs>, l: Loc, par: Option<(Loc, String)>, uid
         if m & 0o010 != 0 { m &= !vfs::S_ISGID; }
         if m != a.mode & 0o7777 { mode = Some(m); }
     }
-    v.fs(l).setattr(l.ino, &vfs::SetAttr { uid: uid_opt, gid: gid_opt, mode, ..Default::default() })?;
+    let (fs_uid, fs_gid) = v.map_ugid_from_user(l, uid_opt, gid_opt)?;
+    v.fs(l).setattr(l.ino, &vfs::SetAttr { uid: fs_uid, gid: fs_gid, mode, ..Default::default() })?;
     notify_attrib(v, &par, l, vfs::is_dir(a.mode), crate::anon::DN_ATTRIB);
     if crate::anon::has_inotify_watches() {
         let (par_k, par_name) = match &par {
@@ -5276,12 +5324,16 @@ pub(crate) fn make_fs(ty: &str, v: &Arc<Vfs>, opts: &str) -> Result<vfs::FsHandl
         Ok(vfs::FsHandle::new(crate::cgroup::fs()))
     } else if vfs::vops::str_eq(ty, "securityfs") {
         Ok(vfs::FsHandle::new(crate::landlock::new_securityfs()))
+    } else if vfs::vops::str_eq(ty, "selinuxfs") {
+        Ok(vfs::FsHandle::new(crate::selinux::new_selinuxfs()))
     } else if vfs::vops::str_eq(ty, "tracefs") {
         Ok(crate::trace::new_tracefs())
     } else if vfs::vops::str_eq(ty, "debugfs") {
         Ok(crate::trace::new_debugfs())
     } else if vfs::vops::str_eq(ty, "bpf") {
         Ok(crate::bpf::new_bpffs())
+    } else if vfs::vops::str_eq(ty, "binder") {
+        Ok(vfs::FsHandle::new(crate::binder::new_binderfs(v.clone())))
     } else if vfs::vops::str_eq(ty, "mqueue") {
         Ok(vfs::FsHandle::new(Arc::new(vfs::ramfs::RamFs::with_clock("mqueue", crate::storage::clock))))
     } else if vfs::vops::str_eq(ty, "hugetlbfs") {
@@ -5464,9 +5516,11 @@ fn is_supported_fsopen_type(ty: &str) -> bool {
         || vfs::vops::str_eq(ty, "cgroup")
         || vfs::vops::str_eq(ty, "cgroup2")
         || vfs::vops::str_eq(ty, "securityfs")
+        || vfs::vops::str_eq(ty, "selinuxfs")
         || vfs::vops::str_eq(ty, "tracefs")
         || vfs::vops::str_eq(ty, "debugfs")
         || vfs::vops::str_eq(ty, "bpf")
+        || vfs::vops::str_eq(ty, "binder")
         || vfs::vops::str_eq(ty, "mqueue")
         || vfs::vops::str_eq(ty, "hugetlbfs")
         || vfs::vops::str_eq(ty, "fusectl")
@@ -5557,6 +5611,17 @@ pub(crate) fn sys_fsconfig(fd: i32, cmd: u32, key_ptr: u64, val_ptr: u64, _aux: 
             if is_forbidden_fsconfig_key(&key) {
                 return Err(EINVAL);
             }
+            // Resolve VFS paths BEFORE taking ctx.st SpinLock (Vfs::resolve sleeps on dcache/fs Mutex).
+            let resolved_loc = if vfs::vops::str_eq(&key, "lowerdir+")
+                || vfs::vops::str_eq(&key, "datadir+")
+                || vfs::vops::str_eq(&key, "upperdir")
+                || vfs::vops::str_eq(&key, "workdir")
+            {
+                let cwd = base(AT_FDCWD)?;
+                Some(ns().resolve(cwd, &val, true)?)
+            } else {
+                None
+            };
             let mut st_lock = ctx.st.lock_irqsave();
             let st = &mut *st_lock;
             let kl = key.as_str().len();
@@ -5591,22 +5656,16 @@ pub(crate) fn sys_fsconfig(fd: i32, cmd: u32, key_ptr: u64, val_ptr: u64, _aux: 
                 st.ro = true;
             } else if vfs::vops::str_eq(&key, "rw") {
                 st.ro = false;
-            } else if vfs::vops::str_eq(&key, "lowerdir+") {
-                let cwd = base(AT_FDCWD)?;
-                let loc = ns().resolve(cwd, &val, true)?;
-                st.lower_locs.push(loc);
-            } else if vfs::vops::str_eq(&key, "datadir+") {
-                let cwd = base(AT_FDCWD)?;
-                let loc = ns().resolve(cwd, &val, true)?;
-                st.data_locs.push(loc);
-            } else if vfs::vops::str_eq(&key, "upperdir") {
-                let cwd = base(AT_FDCWD)?;
-                let loc = ns().resolve(cwd, &val, true)?;
-                st.upper_loc = Some(loc);
-            } else if vfs::vops::str_eq(&key, "workdir") {
-                let cwd = base(AT_FDCWD)?;
-                let loc = ns().resolve(cwd, &val, true)?;
-                st.work_loc = Some(loc);
+            } else if let Some(loc) = resolved_loc {
+                if vfs::vops::str_eq(&key, "lowerdir+") {
+                    st.lower_locs.push(loc);
+                } else if vfs::vops::str_eq(&key, "datadir+") {
+                    st.data_locs.push(loc);
+                } else if vfs::vops::str_eq(&key, "upperdir") {
+                    st.upper_loc = Some(loc);
+                } else if vfs::vops::str_eq(&key, "workdir") {
+                    st.work_loc = Some(loc);
+                }
             } else {
                 if !st.opts.is_empty() { st.opts.push(','); }
                 st.opts.push_str(&key);
@@ -5646,6 +5705,11 @@ pub(crate) fn sys_fsconfig(fd: i32, cmd: u32, key_ptr: u64, val_ptr: u64, _aux: 
                 }
             };
             if let Some(loc) = target_loc {
+                let source_path = if vfs::vops::str_eq(&key, "source") {
+                    ns().path_of(loc).ok()
+                } else {
+                    None
+                };
                 let mut st_lock = ctx.st.lock_irqsave();
                 let st = &mut *st_lock;
                 if vfs::vops::str_eq(&key, "lowerdir+") {
@@ -5656,10 +5720,8 @@ pub(crate) fn sys_fsconfig(fd: i32, cmd: u32, key_ptr: u64, val_ptr: u64, _aux: 
                     st.upper_loc = Some(loc);
                 } else if vfs::vops::str_eq(&key, "workdir") {
                     st.work_loc = Some(loc);
-                } else if vfs::vops::str_eq(&key, "source") {
-                    if let Ok(sp) = ns().path_of(loc) {
-                        st.source = sp;
-                    }
+                } else if let Some(sp) = source_path {
+                    st.source = sp;
                 }
             }
             Ok(0)
@@ -6591,7 +6653,15 @@ pub(crate) fn sys_open_by_handle_at(mount_fd: i32, handle_ptr: u64, flags: i32) 
     } else if fmt == vfs::S_IFSOCK && flags & O_PATH == 0 {
         return Err(ENXIO);
     } else {
-        Kind::Inode { ns: v.clone(), loc: l, fs: v.fs(l) }
+        if flags & O_PATH == 0 && vfs::vops::str_eq(v.fs(l).name(), "selinuxfs") {
+            if let Some(tx) = crate::selinux::open_tx_ino(l.ino) {
+                Kind::Anon(crate::anon::AnonHandle::SelinuxTx(tx))
+            } else {
+                Kind::Inode { ns: v.clone(), loc: l, fs: v.fs(l) }
+            }
+        } else {
+            Kind::Inode { ns: v.clone(), loc: l, fs: v.fs(l) }
+        }
     };
     let f = File::new_with_path(kind, flags & !(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC), Some(path));
     install(f, flags & O_CLOEXEC != 0)
@@ -7103,6 +7173,59 @@ pub(crate) fn check_xattr_ns(name: &str, mode: u32, write: bool) -> Result<(), i
     Err(EOPNOTSUPP)
 }
 
+fn selinux_inode_ctx(v: &Arc<Vfs>, l: Loc) -> String {
+    let raw_opt = match v.fs(l).fs_ctl(l.ino, vfs::FsOp::GetXattr("security.selinux")) {
+        Ok(vfs::FsOpReply::Bytes(b)) => Some(b),
+        _ => {
+            let key = (v.fs_id(l), l.ino);
+            let sk = String::from("security.selinux");
+            let map = XATTRS.lock_irqsave();
+            match map.get(&key) {
+                Some(a) => match a.get(&sk) {
+                    Some(b) => Some(b.clone()),
+                    None => None,
+                },
+                None => None,
+            }
+        }
+    };
+    if let Some(raw) = raw_opt {
+        let mut end = raw.len();
+        while end > 0 && raw[end - 1] == 0
+            invariant 0usize <= end <= raw@.len(),
+            decreases end,
+        {
+            end -= 1;
+        }
+        if let Ok(s) = vfs::vops::bytes_slice_to_utf8_string(&raw[..end]) {
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    String::from(crate::selinux::default_fs_ctx(v.fs(l).name()))
+}
+
+fn apply_fscreate_xattr(v: &Arc<Vfs>, l: Loc) {
+    let Some(fc) = crate::selinux::current_fscreate() else {
+        return;
+    };
+    let mut val = vfs::vops::vec_from_slice(fc.as_str().as_bytes());
+    val.push(0);
+    if v.fs(l).fs_ctl(l.ino, vfs::FsOp::SetXattr { name: "security.selinux", val: &val, flags: 0 }).is_ok() {
+        return;
+    }
+    let key = (v.fs_id(l), l.ino);
+    let mut map = XATTRS.lock_irqsave();
+    XATTRS_ACTIVE.store(true);
+    if !map.contains_key(&key) {
+        map.insert(key, BTreeMap::new());
+    }
+    if let Some(attrs) = map.get_mut(&key) {
+        attrs.insert(String::from("security.selinux"), val);
+    }
+}
+
 pub(crate) fn do_setxattr((v, l, mode): (Arc<Vfs>, Loc, u32), name_ptr: u64, val_ptr: u64, size: usize, flags: u32) -> R {
     const XATTR_CREATE: u32 = 1;
     const XATTR_REPLACE: u32 = 2;
@@ -7118,6 +7241,18 @@ pub(crate) fn do_setxattr((v, l, mode): (Arc<Vfs>, Loc, u32), name_ptr: u64, val
             Ok(_) => {}
             Err(e) => return Err(efault(e)),
         }
+    }
+    if vfs::vops::str_eq(&name, "security.selinux") {
+        let mut trim = val.len();
+        while trim > 0 && val[trim - 1] == 0
+            invariant 0usize <= trim <= val@.len(),
+            decreases trim,
+        {
+            trim -= 1;
+        }
+        let parts = crate::selinux::validate_sec_context(&val[..trim])?;
+        val = vfs::vops::vec_from_slice(parts.canonical.as_str().as_bytes());
+        val.push(0);
     }
     match v.fs(l).fs_ctl(l.ino, vfs::FsOp::SetXattr { name: &name, val: &val, flags }) {
         Ok(_) => return Ok(0),
@@ -7154,23 +7289,47 @@ pub(crate) fn do_getxattr((v, l, mode): (Arc<Vfs>, Loc, u32), name_ptr: u64, val
                 return Err(e);
             }
             let key = (v.fs_id(l), l.ino);
-            let map = XATTRS.lock_irqsave();
-            match map.get(&key) {
-                Some(a) => match a.get(&name) {
-                    Some(b) => b.clone(),
-                    None => return Err(ENODATA),
-                },
+            let stored = {
+                let map = XATTRS.lock_irqsave();
+                match map.get(&key) {
+                    Some(a) => match a.get(&name) {
+                        Some(b) => Some(b.clone()),
+                        None => None,
+                    },
+                    None => None,
+                }
+            };
+            match stored {
+                Some(b) => b,
+                None if vfs::vops::str_eq(&name, "security.selinux") => {
+                    let def = crate::selinux::default_fs_ctx(v.fs(l).name());
+                    let mut dv = vfs::vops::vec_from_slice(def.as_bytes());
+                    dv.push(0);
+                    dv
+                }
                 None => return Err(ENODATA),
             }
         }
         _ => {
             let key = (v.fs_id(l), l.ino);
-            let map = XATTRS.lock_irqsave();
-            match map.get(&key) {
-                Some(a) => match a.get(&name) {
-                    Some(b) => b.clone(),
-                    None => return Err(ENODATA),
-                },
+            let stored = {
+                let map = XATTRS.lock_irqsave();
+                match map.get(&key) {
+                    Some(a) => match a.get(&name) {
+                        Some(b) => Some(b.clone()),
+                        None => None,
+                    },
+                    None => None,
+                }
+            };
+            match stored {
+                Some(b) => b,
+                None if vfs::vops::str_eq(&name, "security.selinux") => {
+                    let def = crate::selinux::default_fs_ctx(v.fs(l).name());
+                    let mut dv = vfs::vops::vec_from_slice(def.as_bytes());
+                    dv.push(0);
+                    dv
+                }
                 None => return Err(ENODATA),
             }
         }

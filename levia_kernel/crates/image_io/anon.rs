@@ -1083,19 +1083,28 @@ pub fn epoll_parent_depth(edges: &[(usize, Vec<usize>)], node: usize, depth: usi
     best
 }
 
-pub fn inotify_bloom_bit(k: (usize, u64)) -> (res: (usize, u64))
-    ensures res.0 < 4usize,
+pub fn inotify_bloom_bits(k: (usize, u64)) -> (res: ((usize, u64), (usize, u64)))
+    ensures
+        res.0.0 < 64usize,
+        res.1.0 < 64usize,
 {
-    let h = (k.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ k.1.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    let bit = ((h ^ (h >> 32)) as usize) & 255;
-    let idx = bit >> 6;
-    let sh = bit & 63;
+    let h1 = (k.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ k.1.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let h2 = (k.0 as u64).wrapping_mul(0x94d0_49bb_1331_11eb) ^ k.1.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (h1 >> 27);
+    let r1 = (h1 ^ (h1 >> 32)) as usize;
+    let b1 = r1 & 4095;
+    let idx1 = b1 >> 6;
+    let sh1 = b1 & 63;
+    let r2 = (h2 ^ (h2 >> 31)) as usize;
+    let b2 = r2 & 4095;
+    let idx2 = b2 >> 6;
+    let sh2 = b2 & 63;
     proof {
-        assert((bit & 63usize) < 64usize) by (bit_vector);
-        assert((((((h ^ (h >> 32)) as usize) & 255usize) >> 6usize) < 4usize)) by (bit_vector);
+        assert((b1 & 63usize) < 64usize) by (bit_vector);
+        assert((((r1 & 4095usize) >> 6usize) < 64usize)) by (bit_vector);
+        assert((b2 & 63usize) < 64usize) by (bit_vector);
+        assert((((r2 & 4095usize) >> 6usize) < 64usize)) by (bit_vector);
     }
-    let mask = 1u64 << (sh as u64);
-    (idx, mask)
+    ((idx1, 1u64 << (sh1 as u64)), (idx2, 1u64 << (sh2 as u64)))
 }
 
 pub const fn epoll_validate_maxevents(max: i32) -> (r: core::result::Result<usize, i32>)
@@ -1131,6 +1140,7 @@ pub const PERF_TYPE_HARDWARE: u32 = 0;
 pub const PERF_TYPE_SOFTWARE: u32 = 1;
 pub const PERF_TYPE_TRACEPOINT: u32 = 2;
 pub const PERF_TYPE_HW_CACHE: u32 = 3;
+pub const PERF_TYPE_RAW: u32 = 4;
 
 pub const PERF_COUNT_HW_CPU_CYCLES: u64 = 0;
 pub const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1;
@@ -1176,8 +1186,10 @@ pub const PERF_SAMPLE_IP: u64 = 1 << 0;
 pub const PERF_SAMPLE_TID: u64 = 1 << 1;
 pub const PERF_SAMPLE_TIME: u64 = 1 << 2;
 pub const PERF_SAMPLE_ADDR: u64 = 1 << 3;
+pub const PERF_SAMPLE_CALLCHAIN: u64 = 1 << 5;
 pub const PERF_SAMPLE_ID: u64 = 1 << 6;
 pub const PERF_SAMPLE_CPU: u64 = 1 << 7;
+pub const PERF_SAMPLE_PERIOD: u64 = 1 << 8;
 pub const PERF_SAMPLE_RAW: u64 = 1 << 10;
 
 pub const PERF_RECORD_SAMPLE: u32 = 9;
@@ -1218,6 +1230,9 @@ pub fn perf_validate_attr_fields(
         PERF_TYPE_TRACEPOINT => Ok(()),
         PERF_TYPE_HW_CACHE => {
             if perf_validate_hw_cache(config) { Ok(()) } else { Err(ENOENT) }
+        }
+        PERF_TYPE_RAW => {
+            if config <= 0xffff_ffff { Ok(()) } else { Err(EINVAL) }
         }
         _ => Err(ENOENT),
     }

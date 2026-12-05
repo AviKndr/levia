@@ -665,16 +665,28 @@ pub const fn validate_openat2_size(size: usize) -> (res: Result<(), i32>)
     }
 }
 
+pub const OPENAT2_VALID_FLAGS_MASK: u64 = 0o3777_7703u64;
+pub const OPENAT2_OPATH_VALID_MASK: u64 =
+    (ABI_O_PATH | ABI_O_DIRECTORY | ABI_O_NOFOLLOW | ABI_O_CLOEXEC) as u64;
+
 pub const fn validate_openat2_how(flags: u64, mode: u64, resolve: u64) -> (res: Result<(), i32>)
     ensures
         res.is_ok() <==> (
             (resolve & !RESOLVE_VALID_MASK) == 0u64
+            && (flags & !OPENAT2_VALID_FLAGS_MASK) == 0u64
+            && ((flags & (ABI_O_PATH as u64)) == 0u64 || (flags & !OPENAT2_OPATH_VALID_MASK) == 0u64)
             && (mode & !0o7777u64) == 0u64
             && (mode == 0u64 || (flags & ((ABI_O_CREAT as u64) | ABI_O_TMPFILE)) != 0u64)
         ),
         res.is_err() ==> res.unwrap_err() == EINVAL,
 {
     if (resolve & !RESOLVE_VALID_MASK) != 0 {
+        return Err(EINVAL);
+    }
+    if (flags & !OPENAT2_VALID_FLAGS_MASK) != 0 {
+        return Err(EINVAL);
+    }
+    if (flags & (ABI_O_PATH as u64)) != 0 && (flags & !OPENAT2_OPATH_VALID_MASK) != 0 {
         return Err(EINVAL);
     }
     if (mode & !0o7777u64) != 0
@@ -3781,8 +3793,10 @@ fn sys_execve(regs: &mut PtRegs, dirfd: i32, path: u64, argv: u64, envp: u64, fl
         return Ok(0);
     }
     let b = base_for(dirfd, &p)?;
-    let l = v.resolve(b, &p, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-    let hint = if vfs::vops::str_starts_with(&p, "/") {
+    let (l, resolved_path) = v.resolve_with_path(b, &p, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+    let hint = if let Some(rp) = resolved_path {
+        rp
+    } else if vfs::vops::str_starts_with(&p, "/") {
         p
     } else {
         let bp = match v.path_of(b) {
@@ -3819,7 +3833,7 @@ fn sys_wait4(pid: i64, status: u64, options: u32, rusage: u64) -> R {
     } else {
         pid
     };
-    let (vpid, st, ut, stime) = process::wait(qpid, options)?;
+    let (vpid, st, ut, stime, cru) = process::wait(qpid, options)?;
     if vpid != 0 {
         if status != 0 {
             require_user_range(status, 4)?;
@@ -3836,9 +3850,13 @@ fn sys_wait4(pid: i64, status: u64, options: u32, rusage: u64) -> R {
             ru[1] = (ut_only % 1_000_000_000) / 1000;
             ru[2] = stime / 1_000_000_000;
             ru[3] = (stime % 1_000_000_000) / 1000;
-            if let Some(me) = current_process() {
-                ru[4] = me.cmaxrss_kb.load();
-            }
+            ru[4] = cru.maxrss_kb;
+            ru[8] = cru.minflt;
+            ru[9] = cru.majflt;
+            ru[11] = cru.inblock;
+            ru[12] = cru.oublock;
+            ru[16] = cru.nvcsw;
+            ru[17] = cru.nivcsw;
             match write_val(rusage, &ru) {
                 Ok(_) => {}
                 Err(e) => return Err(efault(e)),
@@ -3893,7 +3911,7 @@ fn sys_waitid(idtype: u32, id: i32, infop: u64, options: u32, _ru: u64) -> R {
         _ => return Err(EINVAL),
     };
     let wait_flags = (options & (WNOHANG | WSTOPPED | WEXITED | WCONTINUED)) | if pidfd_nb { WNOHANG } else { 0 };
-    let (vpid, st, ut, _, uid) = process::wait_opts(pid, wait_flags, options & WNOWAIT != 0)?;
+    let (vpid, st, ut, _, uid, _) = process::wait_opts(pid, wait_flags, options & WNOWAIT != 0)?;
     if vpid == 0 && pidfd_nb && options & WNOHANG == 0 {
         return Err(EAGAIN);
     }
@@ -4982,20 +5000,53 @@ fn sys_getrusage(who: i32, buf: u64) -> R {
         None => return Err(EINVAL),
     };
     require_user_range(buf, 144)?;
-    let (ut, st, maxrss) = match who {
+    let (ut, st, maxrss, minflt, majflt, inblk, oublk, nvcsw, nivcsw) = match who {
         0 => {
             let total = p.cpu_ns();
             let raw_s = p.stime_ns.load();
             let s = if raw_s < total { raw_s } else { total };
-            (total.saturating_sub(s), s, p.refresh_maxrss())
+            (
+                total.saturating_sub(s),
+                s,
+                p.refresh_maxrss(),
+                p.minflt.load_relaxed(),
+                p.majflt.load_relaxed(),
+                p.inblock.load_relaxed(),
+                p.oublock.load_relaxed(),
+                p.nvcsw.load_relaxed(),
+                p.nivcsw.load_relaxed(),
+            )
         }
         -1 => {
             let total = p.cutime_ns.load();
             let raw_s = p.cstime_ns.load();
             let s = if raw_s < total { raw_s } else { total };
-            (total.saturating_sub(s), s, p.cmaxrss_kb.load())
+            (
+                total.saturating_sub(s),
+                s,
+                p.cmaxrss_kb.load(),
+                p.cminflt.load_relaxed(),
+                p.cmajflt.load_relaxed(),
+                p.cinblock.load_relaxed(),
+                p.coublock.load_relaxed(),
+                p.cnvcsw.load_relaxed(),
+                p.cnivcsw.load_relaxed(),
+            )
         }
-        1 => (sched::current_arc().runtime(), 0, p.refresh_maxrss()), // RUSAGE_THREAD
+        1 => {
+            let cur = sched::current_arc();
+            (
+                cur.runtime(),
+                0,
+                p.refresh_maxrss(),
+                p.minflt.load_relaxed(),
+                p.majflt.load_relaxed(),
+                p.inblock.load_relaxed(),
+                p.oublock.load_relaxed(),
+                cur.nvcsw.load_relaxed(),
+                cur.nivcsw.load_relaxed(),
+            )
+        }
         _ => return Err(EINVAL),
     };
     let mut r = [0i64; 18];
@@ -5004,6 +5055,12 @@ fn sys_getrusage(who: i32, buf: u64) -> R {
     r[2] = (st / 1_000_000_000) as i64;
     r[3] = ((st % 1_000_000_000) / 1000) as i64;
     r[4] = maxrss as i64;
+    r[8] = minflt as i64;
+    r[9] = majflt as i64;
+    r[11] = inblk as i64;
+    r[12] = oublk as i64;
+    r[16] = nvcsw as i64;
+    r[17] = nivcsw as i64;
     match write_val(buf, &r) {
         Ok(_) => Ok(0),
         Err(e) => Err(efault(e)),
@@ -6252,6 +6309,13 @@ fn sys_sched_setattr(pid: i32, uattr: u64, flags: u32) -> R {
             i += 1;
         }
     }
+    if has_uclamp && crate::percpu::is_asymmetric_cpu() {
+        if let Some(cur_p) = crate::process::current_process() {
+            if cur_p.pid == tp.pid {
+                sched::cond_resched();
+            }
+        }
+    }
     Ok(0)
 }
 
@@ -6282,17 +6346,26 @@ fn sys_sched_getattr(pid: i32, uattr: u64, size: u32, flags: u32) -> R {
         Some(k) => k.rt_prio.load(),
         None => tp.sched_prio.load(),
     };
-    let nice = match &th {
-        Some(t) => t.nice.load(),
-        None => tp.nice.load(),
+    let nice = match &tk {
+        Some(k) => k.nice.load(),
+        None => match &th {
+            Some(t) => t.nice.load(),
+            None => tp.nice.load(),
+        },
     };
-    let umin = match &th {
-        Some(t) => t.uclamp_min.load(),
-        None => tp.uclamp_min.load(),
+    let umin = match &tk {
+        Some(k) => k.uclamp_min.load(),
+        None => match &th {
+            Some(t) => t.uclamp_min.load(),
+            None => tp.uclamp_min.load(),
+        },
     };
-    let umax = match &th {
-        Some(t) => t.uclamp_max.load(),
-        None => tp.uclamp_max.load(),
+    let umax = match &tk {
+        Some(k) => k.uclamp_max.load(),
+        None => match &th {
+            Some(t) => t.uclamp_max.load(),
+            None => tp.uclamp_max.load(),
+        },
     };
     let dl = match &tk {
         Some(k) => {
@@ -6769,7 +6842,12 @@ pub fn dispatch(regs: &mut PtRegs) {
         th.cur_syscall_pc.store_relaxed(regs.user_regs.pc);
         th.cur_syscall_nr.store_relaxed(nr as u64);
     }
+    let sys_t0 = if crate::obs::syscall_hist_enabled() { crate::time::now_ns() } else { 0 };
     let x0 = dispatch_inner(regs, nr);
+    if sys_t0 != 0 {
+        let lat = crate::time::now_ns().saturating_sub(sys_t0);
+        crate::obs::record_syscall_lat(nr, lat, (x0 as i64) < 0 && (x0 as i64) >= -4095);
+    }
     if let Some(th) = process::current_thread() {
         th.cur_syscall_nr.store_relaxed(u64::MAX);
     }
@@ -8128,6 +8206,47 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
         }
         55 => crate::numa_mm::prctl_tagged_addr(true, arg),
         56 => crate::numa_mm::prctl_tagged_addr(false, 0),
+        0x5356_4d41 => { // PR_SET_VMA
+            const PR_SET_VMA_ANON_NAME: u64 = 0;
+            if arg != PR_SET_VMA_ANON_NAME {
+                return Err(EINVAL);
+            }
+            let start = arg3;
+            let len = arg4;
+            let name_ptr = arg5;
+            if (start & (crate::usermm::PAGE - 1)) != 0 || start >= crate::usermm::TASK_SIZE {
+                return Err(EINVAL);
+            }
+            let name_opt = if name_ptr == 0 {
+                None
+            } else {
+                let s = match read_cstr(name_ptr, crate::usermm::ANON_VMA_NAME_MAX_LEN) {
+                    Ok(v) => v,
+                    Err(e) => return Err(if e == ENAMETOOLONG { EINVAL } else { e }),
+                };
+                if s.is_empty() {
+                    None
+                } else {
+                    crate::usermm::validate_vma_anon_name(s.as_str().as_bytes())?;
+                    Some(Arc::new(s))
+                }
+            };
+            if len == 0 {
+                return Ok(0);
+            }
+            let aligned_len = match len.checked_add(crate::usermm::PAGE - 1) {
+                Some(v) => v & !(crate::usermm::PAGE - 1),
+                None => return Err(EINVAL),
+            };
+            let end = match start.checked_add(aligned_len) {
+                Some(e) if e > start && e <= crate::usermm::TASK_SIZE => e,
+                _ => return Err(EINVAL),
+            };
+            let mm = p.mm.lock_irqsave().clone();
+            let mut g = mm.lock();
+            g.set_vma_anon_name(start, end, name_opt)?;
+            Ok(0)
+        }
         _ => Err(EINVAL),
     }
 }

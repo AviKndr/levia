@@ -351,6 +351,7 @@ pub struct Common {
     pub no_check: AtomicBoolCell,
     pub passpidfd: AtomicBoolCell,
     pub passrights: AtomicBoolCell,
+    pub passsec: AtomicBoolCell,
     pub zerocopy: AtomicBoolCell,
     pub cookie: u64,
     pub edge_gen: AtomicU64Cell,
@@ -401,6 +402,7 @@ impl Common {
             no_check: AtomicBoolCell::new(false),
             passpidfd: AtomicBoolCell::new(false),
             passrights: AtomicBoolCell::new(true),
+            passsec: AtomicBoolCell::new(false),
             zerocopy: AtomicBoolCell::new(false),
             cookie: SOCK_COOKIE.fetch_add(1),
             edge_gen: AtomicU64Cell::new(1),
@@ -592,6 +594,8 @@ pub trait Socket: Send + Sync {
     fn ioctl(&self, _cmd: u32, _arg: u64) -> Result<i64, i32> { Err(ENOTTY) }
     /// SO_PEERCRED: (pid, uid, gid).
     fn peercred(&self) -> Option<(u32, u32, u32)> { None }
+    fn peersec(&self) -> Option<String> { None }
+    fn recv_secctx(&self) -> Option<String> { None }
     /// Called when the last file referring to it closes.
     fn release(&self) {}
 }
@@ -944,6 +948,32 @@ impl SocketHandle {
             SocketHandle::AfAlg(x) => Socket::peercred(&**x),
         }
     }
+    pub fn peersec(&self) -> Option<String> {
+        match self {
+            SocketHandle::Unix(x) => Socket::peersec(x.get()),
+            SocketHandle::Netlink(x) => Socket::peersec(x.get()),
+            SocketHandle::Raw(x) => Socket::peersec(x.get()),
+            SocketHandle::Raw6(x) => Socket::peersec(x.get()),
+            SocketHandle::Packet(x) => Socket::peersec(x.get()),
+            SocketHandle::Tcp(x) => Socket::peersec(x.get()),
+            SocketHandle::Udp(x) => Socket::peersec(x.get()),
+            SocketHandle::Vsock(x) => Socket::peersec(x.get()),
+            SocketHandle::AfAlg(x) => Socket::peersec(&**x),
+        }
+    }
+    pub fn recv_secctx(&self) -> Option<String> {
+        match self {
+            SocketHandle::Unix(x) => Socket::recv_secctx(x.get()),
+            SocketHandle::Netlink(x) => Socket::recv_secctx(x.get()),
+            SocketHandle::Raw(x) => Socket::recv_secctx(x.get()),
+            SocketHandle::Raw6(x) => Socket::recv_secctx(x.get()),
+            SocketHandle::Packet(x) => Socket::recv_secctx(x.get()),
+            SocketHandle::Tcp(x) => Socket::recv_secctx(x.get()),
+            SocketHandle::Udp(x) => Socket::recv_secctx(x.get()),
+            SocketHandle::Vsock(x) => Socket::recv_secctx(x.get()),
+            SocketHandle::AfAlg(x) => Socket::recv_secctx(&**x),
+        }
+    }
     pub fn release(&self) {
         match self {
             SocketHandle::Unix(x) => Socket::release(x.get()),
@@ -1050,17 +1080,22 @@ pub fn create(family: u16, ty: u32, proto: u32) -> Result<SocketHandle, i32> {
 
 pub fn sys_socket(family: u32, ty: u32, proto: u32) -> R {
     let kind = validate_sock_type(ty)?;
-    if family as u16 == AF_INET || family as u16 == AF_INET6 {
-        let mut ctx = [0u8; 80];
-        vfs::vops::slice_copy(&mut ctx[4..8], &vfs::vops::u32_to_le(family));
-        vfs::vops::slice_copy(&mut ctx[8..12], &vfs::vops::u32_to_le(kind));
-        vfs::vops::slice_copy(&mut ctx[12..16], &vfs::vops::u32_to_le(proto));
-        let cg_id = match crate::process::current_process() {
-            Some(p) => crate::cgroup::cgroup_id_of_pid(p.pid),
-            None => 1,
+    if (family as u16 == AF_INET || family as u16 == AF_INET6)
+        && (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & (1u64 << 2u64)) != 0
+    {
+        let raw_cg = match crate::process::current_process() {
+            Some(p) => p.cg_v2_raw.load_relaxed(),
+            None => 0,
         };
-        if crate::bpf::run_cgroup_bpf_hook(cg_id, 2 /* BPF_CGROUP_INET_SOCK_CREATE */, &mut ctx)? == 0 {
-            return Err(EPERM);
+        if crate::cgroup::v2_raw_has_bpf_type(raw_cg, 2) {
+            let mut ctx = [0u8; 80];
+            vfs::vops::slice_copy(&mut ctx[4..8], &vfs::vops::u32_to_le(family));
+            vfs::vops::slice_copy(&mut ctx[8..12], &vfs::vops::u32_to_le(kind));
+            vfs::vops::slice_copy(&mut ctx[12..16], &vfs::vops::u32_to_le(proto));
+            let cg_id = crate::cgroup::enc_dir_pub(raw_cg);
+            if crate::bpf::run_cgroup_bpf_hook(cg_id, 2 /* BPF_CGROUP_INET_SOCK_CREATE */, &mut ctx)? == 0 {
+                return Err(EPERM);
+            }
         }
     }
     let s = create(family as u16, kind, proto)?;
@@ -1118,12 +1153,100 @@ fn put_addr(a: &[u8], addr: u64, lenp: u64) -> Result<(), i32> {
     }
 }
 
+fn cgroup_sock_addr_hook(attach_type: u32, sock_family: u16, sock_type: u32, addr: &mut [u8]) -> (res: Result<bool, i32>)
+    ensures
+        final(addr)@.len() == old(addr)@.len(),
+{
+    if attach_type >= 64 || (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & (1u64 << (attach_type as u64))) == 0 {
+        return Ok(true);
+    }
+    let raw_cg = match crate::process::current_process() {
+        Some(p) => p.cg_v2_raw.load_relaxed(),
+        None => 0,
+    };
+    if !crate::cgroup::v2_raw_has_bpf_type(raw_cg, attach_type) {
+        return Ok(true);
+    }
+    let cg_id = crate::cgroup::enc_dir_pub(raw_cg);
+    let mut ctx = [0u8; 64];
+    let proto: u32 = if sock_type == SOCK_STREAM { 6 } else if sock_type == SOCK_DGRAM { 17 } else { 0 };
+    if sock_family == AF_INET {
+        if addr.len() < 8 {
+            return Ok(true);
+        }
+        vfs::vops::slice_copy(&mut ctx[0..4], &vfs::vops::u32_to_le(AF_INET as u32));
+        vfs::vops::slice_copy(&mut ctx[4..8], &addr[4..8]);
+        ctx[24] = addr[2];
+        ctx[25] = addr[3];
+    } else if sock_family == AF_INET6 {
+        if addr.len() < 24 {
+            return Ok(true);
+        }
+        vfs::vops::slice_copy(&mut ctx[0..4], &vfs::vops::u32_to_le(AF_INET6 as u32));
+        vfs::vops::slice_copy(&mut ctx[8..24], &addr[8..24]);
+        ctx[24] = addr[2];
+        ctx[25] = addr[3];
+    } else {
+        return Ok(true);
+    }
+    vfs::vops::slice_copy(&mut ctx[28..32], &vfs::vops::u32_to_le(sock_family as u32));
+    vfs::vops::slice_copy(&mut ctx[32..36], &vfs::vops::u32_to_le(sock_type));
+    vfs::vops::slice_copy(&mut ctx[36..40], &vfs::vops::u32_to_le(proto));
+    let allow = crate::bpf::run_cgroup_bpf_hook(cg_id, attach_type, &mut ctx)?;
+    if allow == 0 {
+        return Ok(false);
+    }
+    if sock_family == AF_INET {
+        addr[4] = ctx[4];
+        addr[5] = ctx[5];
+        addr[6] = ctx[6];
+        addr[7] = ctx[7];
+        addr[2] = ctx[24];
+        addr[3] = ctx[25];
+    } else if sock_family == AF_INET6 {
+        vfs::vops::slice_copy(&mut addr[8..24], &ctx[8..24]);
+        addr[2] = ctx[24];
+        addr[3] = ctx[25];
+    }
+    Ok(true)
+}
+
+fn sock_addr_attach_type_bind(fam: u16) -> Option<u32> {
+    if fam == AF_INET { Some(crate::bpf::BPF_CGROUP_INET4_BIND) }
+    else if fam == AF_INET6 { Some(crate::bpf::BPF_CGROUP_INET6_BIND) }
+    else { None }
+}
+
+fn sock_addr_attach_type_connect(fam: u16) -> Option<u32> {
+    if fam == AF_INET { Some(crate::bpf::BPF_CGROUP_INET4_CONNECT) }
+    else if fam == AF_INET6 { Some(crate::bpf::BPF_CGROUP_INET6_CONNECT) }
+    else { None }
+}
+
+fn sock_addr_attach_type_send(fam: u16) -> Option<u32> {
+    if fam == AF_INET { Some(crate::bpf::BPF_CGROUP_UDP4_SENDMSG) }
+    else if fam == AF_INET6 { Some(crate::bpf::BPF_CGROUP_UDP6_SENDMSG) }
+    else { None }
+}
+
+fn sock_addr_attach_type_recv(fam: u16) -> Option<u32> {
+    if fam == AF_INET { Some(crate::bpf::BPF_CGROUP_UDP4_RECVMSG) }
+    else if fam == AF_INET6 { Some(crate::bpf::BPF_CGROUP_UDP6_RECVMSG) }
+    else { None }
+}
+
 pub fn sys_bind(fd: i32, addr: u64, len: u32) -> R {
     let (_, s) = sock_fd(fd)?;
-    let a = read_addr(addr, len)?;
+    let mut a = read_addr(addr, len)?;
+    let sty = s.sock_type();
     if a.len() >= 4 {
         let fam = vfs::vops::u16_from_le([a[0], a[1]]);
-        if fam == AF_INET || fam == AF_INET6 {
+        if let Some(at) = sock_addr_attach_type_bind(fam) {
+            if !cgroup_sock_addr_hook(at, fam, sty, a.as_mut_slice())? {
+                return Err(EPERM);
+            }
+        }
+        if a.len() >= 4 && (fam == AF_INET || fam == AF_INET6) {
             let port = vfs::vops::u16_from_be([a[2], a[3]]);
             if s.is_tcp() {
                 crate::landlock::check_net(port, crate::landlock::LANDLOCK_ACCESS_NET_BIND_TCP)?;
@@ -1165,10 +1288,16 @@ pub fn sys_accept(fd: i32, addr: u64, lenp: u64, flags: u32) -> R {
 
 pub fn sys_connect(fd: i32, addr: u64, len: u32) -> R {
     let (f, s) = sock_fd(fd)?;
-    let a = read_addr(addr, len)?;
+    let mut a = read_addr(addr, len)?;
+    let sty = s.sock_type();
     if a.len() >= 4 {
         let fam = vfs::vops::u16_from_le([a[0], a[1]]);
-        if fam == AF_INET || fam == AF_INET6 {
+        if let Some(at) = sock_addr_attach_type_connect(fam) {
+            if !cgroup_sock_addr_hook(at, fam, sty, a.as_mut_slice())? {
+                return Err(EPERM);
+            }
+        }
+        if a.len() >= 4 && (fam == AF_INET || fam == AF_INET6) {
             let port = vfs::vops::u16_from_be([a[2], a[3]]);
             if s.is_tcp() {
                 crate::landlock::check_net(port, crate::landlock::LANDLOCK_ACCESS_NET_CONNECT_TCP)?;
@@ -1257,6 +1386,14 @@ fn cgroup_skb_allow(family: u16, attach_type: u32, payload_len: usize) -> Result
     if family != AF_INET && family != AF_INET6 {
         return Ok(true);
     }
+    let raw_cg = match crate::process::current_process() {
+        Some(p) => p.cg_v2_raw.load_relaxed(),
+        None => 0,
+    };
+    if !crate::cgroup::v2_raw_has_bpf_type(raw_cg, attach_type) {
+        return Ok(true);
+    }
+    let cg_id = crate::cgroup::enc_dir_pub(raw_cg);
     let mut ctx = [0u8; 256];
     #[verifier::truncate]
     let plen32 = payload_len as u32;
@@ -1264,10 +1401,6 @@ fn cgroup_skb_allow(family: u16, attach_type: u32, payload_len: usize) -> Result
     vfs::vops::slice_copy(&mut ctx[0..4], &le_len);
     let le_fam = vfs::vops::u32_to_le(family as u32);
     vfs::vops::slice_copy(&mut ctx[16..20], &le_fam);
-    let cg_id = match crate::process::current_process() {
-        Some(p) => crate::cgroup::cgroup_id_of_pid(p.pid),
-        None => crate::cgroup::cgroup_id_of_pid(0),
-    };
     let allow = crate::bpf::run_cgroup_bpf_hook(cg_id, attach_type, &mut ctx)?;
     Ok(allow != 0)
 }
@@ -1279,12 +1412,21 @@ pub fn sys_sendto(fd: i32, buf: u64, len: usize, flags: u32, addr: u64, alen: u3
     if len > i32::MAX as usize && s.sock_type() != SOCK_STREAM { return Err(EMSGSIZE); }
     if !cgroup_skb_allow(s.family(), 1, len)? { return Err(EPERM); }
     let nb = f.nonblock() || flags & MSG_DONTWAIT != 0;
+    let sty = s.sock_type();
     if addr == 0 || alen as usize <= 32 {
         let mut addr_small = [0u8; 32];
         let to_slice: Option<&[u8]> = if addr != 0 {
             let al = alen as usize;
             if copy_from_user(&mut addr_small[..al], addr).is_err() {
                 return Err(EFAULT);
+            }
+            if sty == SOCK_DGRAM && al >= 4 {
+                let afam = vfs::vops::u16_from_le([addr_small[0], addr_small[1]]);
+                if let Some(at) = sock_addr_attach_type_send(afam) {
+                    if !cgroup_sock_addr_hook(at, afam, sty, &mut addr_small[..al])? {
+                        return Err(EPERM);
+                    }
+                }
             }
             Some(&addr_small[..al])
         } else {
@@ -1356,6 +1498,14 @@ pub fn sys_sendto(fd: i32, buf: u64, len: usize, flags: u32, addr: u64, alen: u3
     let al = alen as usize;
     if copy_from_user(&mut addr_big[..al], addr).is_err() {
         return Err(EFAULT);
+    }
+    if sty == SOCK_DGRAM && al >= 4 {
+        let afam = vfs::vops::u16_from_le([addr_big[0], addr_big[1]]);
+        if let Some(at) = sock_addr_attach_type_send(afam) {
+            if !cgroup_sock_addr_hook(at, afam, sty, &mut addr_big[..al])? {
+                return Err(EPERM);
+            }
+        }
     }
     let to_slice = Some(&addr_big[..al]);
     if crate::landlock::is_active() && !s.is_tcp() {
@@ -1456,7 +1606,15 @@ pub fn sys_recvfrom(fd: i32, buf: u64, len: usize, flags: u32, addr: u64, lenp: 
         if copy_to_user(buf, &stack[..n]).is_err() {
             return Err(EFAULT);
         }
-        if let Some(a) = from {
+        if let Some(mut a) = from {
+            if s.sock_type() == SOCK_DGRAM && a.len() >= 4 {
+                let afam = vfs::vops::u16_from_le([a[0], a[1]]);
+                if let Some(at) = sock_addr_attach_type_recv(afam) {
+                    if !cgroup_sock_addr_hook(at, afam, SOCK_DGRAM, &mut a)? {
+                        return Err(EPERM);
+                    }
+                }
+            }
             put_addr(&a, addr, lenp)?;
         } else {
             if write_val(lenp, &0u32).is_err() {
@@ -1472,7 +1630,15 @@ pub fn sys_recvfrom(fd: i32, buf: u64, len: usize, flags: u32, addr: u64, lenp: 
     if copy_to_user(buf, &k[..n]).is_err() {
         return Err(EFAULT);
     }
-    if let Some(a) = from {
+    if let Some(mut a) = from {
+        if s.sock_type() == SOCK_DGRAM && a.len() >= 4 {
+            let afam = vfs::vops::u16_from_le([a[0], a[1]]);
+            if let Some(at) = sock_addr_attach_type_recv(afam) {
+                if !cgroup_sock_addr_hook(at, afam, SOCK_DGRAM, &mut a)? {
+                    return Err(EPERM);
+                }
+            }
+        }
         put_addr(&a, addr, lenp)?;
     } else if lenp != 0 && addr != 0 {
         if write_val(lenp, &0u32).is_err() {
@@ -1625,7 +1791,19 @@ pub fn sys_sendmsg(fd: i32, msg: u64, flags: u32) -> R {
         }
         iov_i += 1;
     }
-    let to = if m.name != 0 && m.namelen != 0 { Some(read_addr(m.name, m.namelen)?) } else { None };
+    let mut to = if m.name != 0 && m.namelen != 0 { Some(read_addr(m.name, m.namelen)?) } else { None };
+    if s.sock_type() == SOCK_DGRAM {
+        if let Some(ref mut a) = to {
+            if a.len() >= 4 {
+                let afam = vfs::vops::u16_from_le([a[0], a[1]]);
+                if let Some(at) = sock_addr_attach_type_send(afam) {
+                    if !cgroup_sock_addr_hook(at, afam, SOCK_DGRAM, a)? {
+                        return Err(EPERM);
+                    }
+                }
+            }
+        }
+    }
     let mut rights = Vec::new();
     let mut meta = SendMeta::new();
     if m.control != 0 && m.controllen >= 16 {
@@ -1773,6 +1951,7 @@ pub fn sys_recvmsg(fd: i32, msg: u64, flags: u32) -> R {
         && m.iovlen == 1
         && !s.common().passcred.load_relaxed()
         && !s.common().passpidfd.load_relaxed()
+        && !s.common().passsec.load_relaxed()
         && !s.common().timestampns.load_relaxed()
         && !s.common().timestamp.load_relaxed()
     {
@@ -1905,6 +2084,24 @@ pub fn sys_recvmsg(fd: i32, msg: u64, flags: u32) -> R {
     if flags & MSG_ERRQUEUE_FLAG != 0 { oflags |= MSG_ERRQUEUE_FLAG; }
     if full > n && s.sock_type() != SOCK_STREAM { oflags |= MSG_TRUNC; }
     // msg_name
+    // msg_name
+    let from = if s.sock_type() == SOCK_DGRAM {
+        if let Some(mut a) = from {
+            if a.len() >= 4 {
+                let afam = vfs::vops::u16_from_le([a[0], a[1]]);
+                if let Some(at) = sock_addr_attach_type_recv(afam) {
+                    if !cgroup_sock_addr_hook(at, afam, SOCK_DGRAM, &mut a)? {
+                        return Err(EPERM);
+                    }
+                }
+            }
+            Some(a)
+        } else {
+            None
+        }
+    } else {
+        from
+    };
     if m.name != 0 {
         let a = match from { Some(v) => v, None => Vec::new() };
         let nl = min_usize(m.namelen as usize, a.len());
@@ -1971,6 +2168,26 @@ pub fn sys_recvmsg(fd: i32, msg: u64, flags: u32) -> R {
                 vfs::vops::vec_extend_from_slice(&mut cmsg_buf, &vfs::vops::i32_to_le(fds[fi]));
                 fi += 1;
             }
+            let a8 = match align8(cmsg_buf.len()) { Some(v) => v, None => cmsg_buf.len() };
+            let padded = min_usize(a8, m.controllen);
+            vfs::vops::vec_resize(&mut cmsg_buf, padded, 0);
+        }
+    }
+    if s.common().passsec.load() {
+        let sc = match s.recv_secctx() {
+            Some(v) => v,
+            None => crate::selinux::current_proc_ctx(),
+        };
+        let mut sc_v = vfs::vops::vec_from_slice(sc.as_str().as_bytes());
+        sc_v.push(0);
+        let need = 16usize.saturating_add(sc_v.len());
+        if m.control == 0 || !cmsg_fits(cmsg_buf.len(), need, m.controllen) {
+            oflags |= 8; // MSG_CTRUNC
+        } else {
+            vfs::vops::vec_extend_from_slice(&mut cmsg_buf, &vfs::vops::u64_to_le(need as u64));
+            vfs::vops::vec_extend_from_slice(&mut cmsg_buf, &vfs::vops::u32_to_le(SOL_SOCKET));
+            vfs::vops::vec_extend_from_slice(&mut cmsg_buf, &vfs::vops::u32_to_le(SCM_SECURITY));
+            vfs::vops::vec_extend_from_slice(&mut cmsg_buf, &sc_v);
             let a8 = match align8(cmsg_buf.len()) { Some(v) => v, None => cmsg_buf.len() };
             let padded = min_usize(a8, m.controllen);
             vfs::vops::vec_resize(&mut cmsg_buf, padded, 0);
@@ -2067,9 +2284,11 @@ const SO_ATTACH_FILTER: u32 = 26;
 const SO_DETACH_FILTER: u32 = 27;
 const SO_TIMESTAMP: u32 = 29;
 const SO_ACCEPTCONN: u32 = 30;
+const SO_PEERSEC: u32 = 31;
 const SO_SNDBUFFORCE: u32 = 32;
 const SO_RCVBUFFORCE: u32 = 33;
 const SO_PASSSEC: u32 = 34;
+const SCM_SECURITY: u32 = 3;
 const SO_TIMESTAMPNS: u32 = 35;
 const SO_PROTOCOL: u32 = 38;
 const SO_DOMAIN: u32 = 39;
@@ -2226,7 +2445,7 @@ pub fn sys_setsockopt(fd: i32, level: u32, name: u32, val: u64, len: u32) -> R {
             if x != 0 { c.filter_locked.store(true); }
             Ok(0)
         }
-        SO_PASSSEC => Ok(0),
+        SO_PASSSEC => set_bool_sockopt(&c.passsec, &v),
         SO_PEEK_OFF => {
             let x = packet::decode_sockopt_i32(&v, false)?;
             c.peek_off.store(if x < 0 { -1 } else { x });
@@ -2285,7 +2504,8 @@ pub fn sys_getsockopt(fd: i32, level: u32, name: u32, val: u64, lenp: u64) -> R 
             SO_TIMESTAMPNS => opt_bool(&c.timestampns),
             SO_LOCK_FILTER => opt_bool(&c.filter_locked),
             SO_NO_CHECK => opt_bool(&c.no_check),
-            SO_DEBUG | SO_DONTROUTE | SO_PASSSEC => opt_i32(0),
+            SO_PASSSEC => opt_bool(&c.passsec),
+            SO_DEBUG | SO_DONTROUTE => opt_i32(0),
             SO_PEEK_OFF => opt_i32(c.peek_off.load()),
             SO_SNDBUF => opt_i32(c.sndbuf.load() as i32),
             SO_RCVBUF => opt_i32(c.rcvbuf.load() as i32),
@@ -2310,6 +2530,16 @@ pub fn sys_getsockopt(fd: i32, level: u32, name: u32, val: u64, lenp: u64) -> R 
                 v
             }
             SO_COOKIE => vfs::vops::vec_from_slice(&vfs::vops::u64_to_le(c.cookie)),
+            SO_PEERSEC => {
+                let sc = match s.peersec() { Some(x) => x, None => return Err(ENOPROTOOPT) };
+                let mut out_v = vfs::vops::vec_from_slice(sc.as_str().as_bytes());
+                out_v.push(0);
+                if (len as usize) < out_v.len() {
+                    let _ = write_val(lenp, &(out_v.len() as u32));
+                    return Err(ERANGE);
+                }
+                out_v
+            }
             SO_PEERGROUPS => Vec::new(),
             SO_BINDTODEVICE => {
                 let idx = c.bound_dev.load();
@@ -2730,7 +2960,7 @@ pub fn dev_ioctl_fam(net: &ns::NetNs, fam: u16, cmd: u32, arg: u64) -> Result<i6
                 let dst = dst6 & mask6(dst_len);
                 if cmd == SIOCDELRT {
                     net.del_route6_match(dst, dst_len, gw6, max_i32(ifidx, 0) as u32)?;
-                    netlink::notify_route6(net.id, &Route6 { dst, prefix: dst_len, gw: gw6, ifindex: max_i32(ifidx, 0) as u32, metric, proto: 4, mtu: 0, rtype: 1 }, false);
+                    netlink::notify_route6(net.id, &Route6 { dst, prefix: dst_len, gw: gw6, ifindex: max_i32(ifidx, 0) as u32, metric, proto: 4, mtu: 0, rtype: 1, table: iface::RT_TABLE_MAIN }, false);
                     return Ok(0);
                 }
                 let oif = if ifidx > 0 {
@@ -2738,7 +2968,7 @@ pub fn dev_ioctl_fam(net: &ns::NetNs, fam: u16, cmd: u32, arg: u64) -> Result<i6
                 } else {
                     match net.lookup6(gw6, 0) { Some(x) => x.0.index, None => return Err(ENETUNREACH) }
                 };
-                let r6 = Route6 { dst, prefix: dst_len, gw: gw6, ifindex: oif, metric: if metric == 0 { 1024 } else { metric }, proto: 4, mtu: 0, rtype: 1 };
+                let r6 = Route6 { dst, prefix: dst_len, gw: gw6, ifindex: oif, metric: if metric == 0 { 1024 } else { metric }, proto: 4, mtu: 0, rtype: 1, table: iface::RT_TABLE_MAIN };
                 net.add_route6_opts(r6, false, false)?;
                 netlink::notify_route6(net.id, &r6, true);
                 return Ok(0);
@@ -2766,14 +2996,14 @@ pub fn dev_ioctl_fam(net: &ns::NetNs, fam: u16, cmd: u32, arg: u64) -> Result<i6
                 let d = dst & mask(prefix);
                 let oif = match dev_idx { Some(x) => x, None => 0 };
                 net.del_route_match(d, prefix, gw, oif)?;
-                netlink::notify_route4(net, &Route { dst: d, prefix, gw, ifindex: oif, metric, proto: 4, scope: if gw == 0 { 253 } else { 0 }, prefsrc: 0, mtu, rtype: 1 }, false);
+                netlink::notify_route4(net, &Route { dst: d, prefix, gw, ifindex: oif, metric, proto: 4, scope: if gw == 0 { 253 } else { 0 }, prefsrc: 0, mtu, rtype: 1, table: iface::RT_TABLE_MAIN }, false);
                 return Ok(0);
             }
             let oif = match dev_idx {
                 Some(idx) => idx,
                 None => match net.lookup_oif(gw, 0) { Some(x) => x.0.index, None => return Err(ENETUNREACH) },
             };
-            let r = Route { dst: dst & mask(prefix), prefix, gw, ifindex: oif, metric, proto: 4, scope: if gw == 0 { 253 } else { 0 }, prefsrc: 0, mtu, rtype: 1 };
+            let r = Route { dst: dst & mask(prefix), prefix, gw, ifindex: oif, metric, proto: 4, scope: if gw == 0 { 253 } else { 0 }, prefsrc: 0, mtu, rtype: 1, table: iface::RT_TABLE_MAIN };
             net.add_route_opts(r, false, false)?;
             netlink::notify_route4(net, &r, true);
             Ok(0)
@@ -2882,6 +3112,7 @@ pub fn dev_ioctl_fam(net: &ns::NetNs, fam: u16, cmd: u32, arg: u64) -> Result<i6
                         if fl & IFF_UP == 0 {
                             let mut g = i.addrs.lock_irqsave();
                             retain_addrs_ne_label(&mut g, name.as_str());
+                            i.sync_addr4_hints(g.as_slice());
                         } else {
                             i.set_up(true);
                         }
@@ -2945,6 +3176,7 @@ pub fn dev_ioctl_fam(net: &ns::NetNs, fam: u16, cmd: u32, arg: u64) -> Result<i6
                     let lbl = if is_alias { name.clone() } else { String::new() };
                     if a == 0 {
                         retain_addrs_ne_label(&mut g, lbl.as_str());
+                        i.sync_addr4_hints(g.as_slice());
                         return Ok(0);
                     }
                     let def_p = if a >> 24 < 128 { 8 } else if a >> 24 < 192 { 16 } else { 24 };
@@ -2970,6 +3202,7 @@ pub fn dev_ioctl_fam(net: &ns::NetNs, fam: u16, cmd: u32, arg: u64) -> Result<i6
                     if !updated {
                         g.push(IfAddr4 { addr: a, prefix: def_p, label: lbl, scope: 0 });
                     }
+                    i.sync_addr4_hints(g.as_slice());
                     Ok(0)
                 }
                 SIOCDIFADDR => {
@@ -2985,6 +3218,7 @@ pub fn dev_ioctl_fam(net: &ns::NetNs, fam: u16, cmd: u32, arg: u64) -> Result<i6
                         retain_addrs_ne_addr(&mut g, a);
                     }
                     if g.len() == n { return Err(EADDRNOTAVAIL); }
+                    i.sync_addr4_hints(g.as_slice());
                     Ok(0)
                 }
                 SIOCSIFNETMASK => {
@@ -3046,6 +3280,7 @@ pub fn dev_ioctl_fam(net: &ns::NetNs, fam: u16, cmd: u32, arg: u64) -> Result<i6
                             cur += 1;
                         }
                     }
+                    i.sync_addr4_hints(g.as_slice());
                     Ok(0)
                 }
                 SIOCSIFBRDADDR => { check_net_admin(net)?; Ok(0) }

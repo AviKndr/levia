@@ -77,7 +77,7 @@ exec static TRACEABLE_FUNCS: [&str; 20] = [
 
 const MAX_CPUS: usize = crate::percpu::MAX_CPUS;
 const NUM_TRACEABLE: usize = 20;
-const NUM_EVENTS: usize = 33;
+const NUM_EVENTS: usize = 54;
 
 exec static ROOT_CPU_CLASSES: [LockClass; MAX_CPUS] = [
     LockClass::new("trace_ring_0"),
@@ -122,6 +122,7 @@ pub fn dispatch_trace_bpf_hooks(attach_kind: u32, target_id: u64, ctx: &mut [u8]
 }
 exec static PIPE_WAIT_CLASS: LockClass = LockClass::new("trace_pipe_wq");
 exec static PIPE_WQ: crate::sched::WaitQueue = crate::sched::WaitQueue::with_class(&PIPE_WAIT_CLASS);
+exec static PIPE_WAKE_PENDING: sync::hooks::AtomicBoolCell = sync::hooks::AtomicBoolCell::new(false);
 exec static HAS_INSTANCES: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static TRACE_CLOCK_MODE: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static MAX_GRAPH_DEPTH: AtomicU32Cell = AtomicU32Cell::new(0);
@@ -141,9 +142,10 @@ exec static TRACE_OPT_NAMES: [&str; 24] = [
 struct EvField { ty: &'static str, name: &'static str, off: u16, size: u16, signed: u8 }
 struct EventDef { id: u64, cat: &'static str, name: &'static str, fields: &'static [EvField], fmt_str: &'static str }
 
-exec static EV_CATS: [&str; 15] = [
+exec static EV_CATS: [&str; 22] = [
     "syscalls", "sched", "signal", "exceptions", "kmem", "net", "skb",
     "tcp", "udp", "sock", "fib", "fib6", "icmp", "neigh", "bpf",
+    "irq", "timer", "power", "vmscan", "lock", "ipc", "binder",
 ];
 
 exec static STATIC_EVENTS: [EventDef; NUM_EVENTS] = [
@@ -478,6 +480,179 @@ exec static STATIC_EVENTS: [EventDef; NUM_EVENTS] = [
         ],
         fmt_str: "\"%s\", REC->bpf_string",
     },
+    EventDef {
+        id: 204, cat: "sched", name: "sched_waking",
+        fields: &[
+            EvField { ty: "char", name: "comm[16]", off: 8, size: 16, signed: 0 },
+            EvField { ty: "pid_t", name: "pid", off: 24, size: 4, signed: 1 },
+            EvField { ty: "int", name: "prio", off: 28, size: 4, signed: 1 },
+            EvField { ty: "int", name: "target_cpu", off: 32, size: 4, signed: 1 },
+        ],
+        fmt_str: "\"comm=%s pid=%d prio=%d target_cpu=%03d\", REC->comm, REC->pid, REC->prio, REC->target_cpu",
+    },
+    EventDef {
+        id: 205, cat: "sched", name: "sched_migrate_task",
+        fields: &[
+            EvField { ty: "char", name: "comm[16]", off: 8, size: 16, signed: 0 },
+            EvField { ty: "pid_t", name: "pid", off: 24, size: 4, signed: 1 },
+            EvField { ty: "int", name: "orig_cpu", off: 28, size: 4, signed: 1 },
+            EvField { ty: "int", name: "dest_cpu", off: 32, size: 4, signed: 1 },
+        ],
+        fmt_str: "\"comm=%s pid=%d orig_cpu=%d dest_cpu=%d\", REC->comm, REC->pid, REC->orig_cpu, REC->dest_cpu",
+    },
+    EventDef {
+        id: 206, cat: "sched", name: "sched_stat_runtime",
+        fields: &[
+            EvField { ty: "char", name: "comm[16]", off: 8, size: 16, signed: 0 },
+            EvField { ty: "pid_t", name: "pid", off: 24, size: 4, signed: 1 },
+            EvField { ty: "u64", name: "runtime", off: 32, size: 8, signed: 0 },
+            EvField { ty: "u64", name: "vruntime", off: 40, size: 8, signed: 0 },
+        ],
+        fmt_str: "\"comm=%s pid=%d runtime=%llu vruntime=%llu\", REC->comm, REC->pid, REC->runtime, REC->vruntime",
+    },
+    EventDef {
+        id: 207, cat: "sched", name: "sched_blocked_reason",
+        fields: &[
+            EvField { ty: "pid_t", name: "pid", off: 8, size: 4, signed: 1 },
+            EvField { ty: "u64", name: "caller", off: 16, size: 8, signed: 0 },
+            EvField { ty: "u8", name: "iowait", off: 24, size: 1, signed: 0 },
+        ],
+        fmt_str: "\"pid=%d iowait=%u caller=0x%llx\", REC->pid, REC->iowait, REC->caller",
+    },
+    EventDef {
+        id: 208, cat: "sched", name: "sched_util_clamp",
+        fields: &[
+            EvField { ty: "pid_t", name: "pid", off: 8, size: 4, signed: 1 },
+            EvField { ty: "u32", name: "util_min", off: 12, size: 4, signed: 0 },
+            EvField { ty: "u32", name: "util_max", off: 16, size: 4, signed: 0 },
+        ],
+        fmt_str: "\"pid=%d util_min=%u util_max=%u\", REC->pid, REC->util_min, REC->util_max",
+    },
+    EventDef {
+        id: 209, cat: "sched", name: "sched_pelt_se",
+        fields: &[
+            EvField { ty: "int", name: "cpu", off: 8, size: 4, signed: 1 },
+            EvField { ty: "u64", name: "util_avg", off: 16, size: 8, signed: 0 },
+        ],
+        fmt_str: "\"cpu=%d util_avg=%llu\", REC->cpu, REC->util_avg",
+    },
+    EventDef {
+        id: 600, cat: "irq", name: "irq_handler_entry",
+        fields: &[
+            EvField { ty: "int", name: "irq", off: 8, size: 4, signed: 1 },
+        ],
+        fmt_str: "\"irq=%d\", REC->irq",
+    },
+    EventDef {
+        id: 601, cat: "irq", name: "irq_handler_exit",
+        fields: &[
+            EvField { ty: "int", name: "irq", off: 8, size: 4, signed: 1 },
+            EvField { ty: "int", name: "ret", off: 12, size: 4, signed: 1 },
+        ],
+        fmt_str: "\"irq=%d ret=%d\", REC->irq, REC->ret",
+    },
+    EventDef {
+        id: 610, cat: "timer", name: "hrtimer_expire_entry",
+        fields: &[
+            EvField { ty: "u64", name: "hrtimer", off: 8, size: 8, signed: 0 },
+            EvField { ty: "u64", name: "now", off: 16, size: 8, signed: 0 },
+        ],
+        fmt_str: "\"hrtimer=%llu now=%llu\", REC->hrtimer, REC->now",
+    },
+    EventDef {
+        id: 620, cat: "power", name: "cpu_idle",
+        fields: &[
+            EvField { ty: "u32", name: "state", off: 8, size: 4, signed: 0 },
+            EvField { ty: "u32", name: "cpu_id", off: 12, size: 4, signed: 0 },
+        ],
+        fmt_str: "\"state=%u cpu_id=%u\", REC->state, REC->cpu_id",
+    },
+    EventDef {
+        id: 621, cat: "power", name: "cpu_frequency",
+        fields: &[
+            EvField { ty: "u32", name: "state", off: 8, size: 4, signed: 0 },
+            EvField { ty: "u32", name: "cpu_id", off: 12, size: 4, signed: 0 },
+        ],
+        fmt_str: "\"state=%u cpu_id=%u\", REC->state, REC->cpu_id",
+    },
+    EventDef {
+        id: 622, cat: "power", name: "wakeup_source_activate",
+        fields: &[
+            EvField { ty: "__data_loc char[]", name: "name", off: 8, size: 4, signed: 0 },
+        ],
+        fmt_str: "\"%s\", REC->name",
+    },
+    EventDef {
+        id: 623, cat: "power", name: "wakeup_source_deactivate",
+        fields: &[
+            EvField { ty: "__data_loc char[]", name: "name", off: 8, size: 4, signed: 0 },
+        ],
+        fmt_str: "\"%s\", REC->name",
+    },
+    EventDef {
+        id: 624, cat: "power", name: "wakeup_event",
+        fields: &[
+            EvField { ty: "__data_loc char[]", name: "reason", off: 8, size: 4, signed: 0 },
+            EvField { ty: "u64", name: "irq", off: 16, size: 8, signed: 0 },
+            EvField { ty: "u64", name: "idle_ns", off: 24, size: 8, signed: 0 },
+        ],
+        fmt_str: "\"reason=%s irq=%llu idle_ns=%llu\", REC->reason, REC->irq, REC->idle_ns",
+    },
+    EventDef {
+        id: 630, cat: "vmscan", name: "mm_vmscan_direct_reclaim_begin",
+        fields: &[
+            EvField { ty: "u64", name: "nr_pages", off: 8, size: 8, signed: 0 },
+        ],
+        fmt_str: "\"nr_pages=%llu\", REC->nr_pages",
+    },
+    EventDef {
+        id: 631, cat: "vmscan", name: "mm_vmscan_direct_reclaim_end",
+        fields: &[
+            EvField { ty: "u64", name: "nr_reclaimed", off: 8, size: 8, signed: 0 },
+        ],
+        fmt_str: "\"nr_reclaimed=%llu\", REC->nr_reclaimed",
+    },
+    EventDef {
+        id: 640, cat: "lock", name: "lock_acquire",
+        fields: &[
+            EvField { ty: "u32", name: "class_id", off: 8, size: 4, signed: 0 },
+        ],
+        fmt_str: "\"class_id=%u\", REC->class_id",
+    },
+    EventDef {
+        id: 641, cat: "lock", name: "lock_contended",
+        fields: &[
+            EvField { ty: "u32", name: "class_id", off: 8, size: 4, signed: 0 },
+            EvField { ty: "u64", name: "wait_ns", off: 16, size: 8, signed: 0 },
+        ],
+        fmt_str: "\"class_id=%u wait_ns=%llu\", REC->class_id, REC->wait_ns",
+    },
+    EventDef {
+        id: 650, cat: "ipc", name: "ipc_causal_send",
+        fields: &[
+            EvField { ty: "u64", name: "corr_id", off: 8, size: 8, signed: 0 },
+            EvField { ty: "u32", name: "peer_pid", off: 16, size: 4, signed: 0 },
+            EvField { ty: "u64", name: "bytes", off: 24, size: 8, signed: 0 },
+        ],
+        fmt_str: "\"corr_id=%llu peer_pid=%u bytes=%llu\", REC->corr_id, REC->peer_pid, REC->bytes",
+    },
+    EventDef {
+        id: 651, cat: "ipc", name: "ipc_causal_recv",
+        fields: &[
+            EvField { ty: "u64", name: "corr_id", off: 8, size: 8, signed: 0 },
+            EvField { ty: "u32", name: "peer_pid", off: 16, size: 4, signed: 0 },
+            EvField { ty: "u64", name: "bytes", off: 24, size: 8, signed: 0 },
+        ],
+        fmt_str: "\"corr_id=%llu peer_pid=%u bytes=%llu\", REC->corr_id, REC->peer_pid, REC->bytes",
+    },
+    EventDef {
+        id: 660, cat: "binder", name: "binder_transaction",
+        fields: &[
+            EvField { ty: "u32", name: "debug_id", off: 8, size: 4, signed: 0 },
+            EvField { ty: "int", name: "target_pid", off: 12, size: 4, signed: 1 },
+        ],
+        fmt_str: "\"transaction=%u dest_proc=%d\", REC->debug_id, REC->target_pid",
+    },
 ];
 
 fn make_ev_en_arr() -> (res: [AtomicU32Cell; NUM_EVENTS]) {
@@ -490,7 +665,12 @@ fn make_ev_en_arr() -> (res: [AtomicU32Cell; NUM_EVENTS]) {
         AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
         AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
         AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
-        AtomicU32Cell::new(0),
+        AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+        AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+        AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+        AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+        AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+        AtomicU32Cell::new(0), AtomicU32Cell::new(0),
     ]
 }
 
@@ -503,7 +683,12 @@ exec static EV_ENABLED: [AtomicU32Cell; NUM_EVENTS] = [
     AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
     AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
     AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
-    AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0),
 ];
 
 struct Probe {
@@ -691,7 +876,7 @@ fn find_traceable(name: &str) -> (res: Option<usize>)
 }
 
 fn find_ev_cat(cat: &str) -> (res: Option<usize>)
-    ensures res matches Some(i) ==> i < 15,
+    ensures res matches Some(i) ==> i < 22,
 {
     let cats = &EV_CATS;
     let n = cats.len();
@@ -700,7 +885,7 @@ fn find_ev_cat(cat: &str) -> (res: Option<usize>)
         invariant
             i <= n,
             n == cats@.len(),
-            n == 15,
+            n == 22,
         decreases n - i,
     {
         if str_eq(cats[i], cat) {
@@ -1080,6 +1265,8 @@ fn trace_recompute_mask() {
     } else if inst_on {
         m |= BIT_FUNC | BIT_SYSCALL_OPENAT | BIT_SCHED_SWITCH | BIT_EVENT_ANY;
     }
+    let lock_on = on && (inst_on || EV_ENABLED[49].load() != 0 || EV_ENABLED[50].load() != 0);
+    sync::lockdep::lock_trace_set_enabled(lock_on);
     TRACE_MASK.store(m);
 }
 
@@ -1141,10 +1328,25 @@ fn trace_push_ring(lock: &SpinLock<TraceRing>, kb: u32, opts: u32, seq: u64, byt
     }
 }
 
+fn trace_push_root_only(cpu: usize, seq: u64, bytes: &[u8]) {
+    let c = cpu % MAX_CPUS;
+    if !bytes.is_empty() && (TRACE_CPUMASK.load() & (1u64 << c)) != 0 {
+        trace_push_ring(&ROOT_CPU_RINGS[c], BUFFER_SIZE_KB.load(), TRACE_OPTIONS_BITS.load(), seq, bytes);
+        PIPE_WAKE_PENDING.store_relaxed(true);
+    }
+}
+
+pub fn poll_pipe_wake() {
+    if PIPE_WAKE_PENDING.swap(false) && crate::sched::locks_held() == 0 {
+        PIPE_WQ.wake_all();
+    }
+}
+
 fn trace_emit_root_and_wake(cpu: usize, seq: u64, bytes: &[u8]) {
     let c = cpu % MAX_CPUS;
     if !bytes.is_empty() && (TRACE_CPUMASK.load() & (1u64 << c)) != 0 {
         trace_push_ring(&ROOT_CPU_RINGS[c], BUFFER_SIZE_KB.load(), TRACE_OPTIONS_BITS.load(), seq, bytes);
+        PIPE_WAKE_PENDING.store_relaxed(false);
         if crate::sched::locks_held() == 0 {
             PIPE_WQ.wake_all();
         }
@@ -1709,6 +1911,94 @@ fn run_ev_triggers(trig_s: &str) {
     }
 }
 
+fn prepare_trace_line(
+    ev_idx: usize,
+    comm: &str,
+    pid: u32,
+    cpu: usize,
+    ns: u64,
+    name: &str,
+    fields: &str,
+    buf: &mut [u8; ENTRY_CAP],
+) -> (res: Option<(usize, u64, String, bool)>)
+    requires
+        ev_idx < NUM_EVENTS,
+    ensures
+        res matches Some((p, _, _, _)) ==> p <= ENTRY_CAP,
+{
+    let root_en = EV_ENABLED[ev_idx].load() != 0 && TRACING_ON.load() != 0;
+    let has_inst = HAS_INSTANCES.load() != 0;
+    if !root_en && !has_inst {
+        return None;
+    }
+    let mut pass = true;
+    let mut trig = String::new();
+    if let Some(cfg_g) = CFG.try_lock_irqsave() {
+        let cfg = &*cfg_g;
+        if !cfg.event_pids.is_empty() && !vec_u32_contains(&cfg.event_pids, pid) {
+            pass = false;
+        }
+        if pass && ev_idx < cfg.ev_filters.len() && !cfg.ev_filters[ev_idx].is_empty() {
+            pass = eval_ev_filter_expr(
+                cfg.ev_filters[ev_idx].as_str().as_bytes(),
+                fields.as_bytes(),
+                comm.as_bytes(),
+                pid,
+            );
+        }
+        if pass && ev_idx < cfg.ev_triggers.len() && !cfg.ev_triggers[ev_idx].is_empty() {
+            trig = String::from(cfg.ev_triggers[ev_idx].as_str());
+        }
+    }
+    if !pass {
+        return None;
+    }
+    let mut p = lb_push_ftrace_hdr(buf, comm.as_bytes(), pid, cpu % MAX_CPUS, ns);
+    p = lb_push_bytes(buf, p, name.as_bytes());
+    p = lb_push_bytes(buf, p, b": ");
+    p = lb_push_bytes(buf, p, fields.as_bytes());
+    p = lb_push_bytes(buf, p, b"\n");
+    let seq = TRACE_SEQ.fetch_add(1);
+    if has_inst && p <= ENTRY_CAP {
+        let c = cpu % MAX_CPUS;
+        if let Some(insts) = INSTANCES.try_lock_irqsave() {
+            let insts_ref: &Vec<Option<Box<TraceInstance>>> = &*insts;
+            let mut ii: usize = 0;
+            while ii < insts_ref.len()
+                invariant
+                    ii <= insts_ref@.len(),
+                    c < MAX_CPUS,
+                    c < 64,
+                    p <= ENTRY_CAP,
+                    ev_idx < NUM_EVENTS,
+                decreases insts_ref@.len() - ii,
+            {
+                if let Some(ref slot) = insts_ref[ii] {
+                    if ev_idx < slot.ev_en.len() && slot.ev_en[ev_idx].load() != 0
+                        && slot.tracing_on.load() != 0
+                        && (slot.cpumask.load() & (1u64 << c)) != 0
+                        && c < slot.rings.len()
+                    {
+                        trace_push_ring(
+                            &slot.rings[c],
+                            slot.buffer_kb.load(),
+                            slot.options_bits.load(),
+                            seq,
+                            &buf[..p],
+                        );
+                    }
+                }
+                ii += 1;
+            }
+        }
+    }
+    if p <= ENTRY_CAP {
+        Some((p, seq, trig, root_en))
+    } else {
+        None
+    }
+}
+
 pub fn emit_trace_event(cat: &str, name: &str, fields: &str) {
     let ev_idx = match find_static_event(cat, name) {
         Some(v) => v,
@@ -1719,77 +2009,12 @@ pub fn emit_trace_event(cat: &str, name: &str, fields: &str) {
     if ev_id == 400 || ev_id == 401 || ev_id == 402 {
         crate::anon::perf_record_event(crate::anon::PERF_TYPE_SOFTWARE, crate::anon::PERF_COUNT_SW_PAGE_FAULTS, cpu, pid, &[]);
     }
-    let root_en = EV_ENABLED[ev_idx].load() != 0 && TRACING_ON.load() != 0;
-    let has_inst = HAS_INSTANCES.load() != 0;
-    if root_en || has_inst {
-        let mut pass = true;
-        let mut trig = String::new();
-        if let Some(cfg_g) = CFG.try_lock_irqsave() {
-            let cfg = &*cfg_g;
-            if !cfg.event_pids.is_empty() && !vec_u32_contains(&cfg.event_pids, pid) {
-                pass = false;
-            }
-            if pass && ev_idx < cfg.ev_filters.len() && !cfg.ev_filters[ev_idx].is_empty() {
-                pass = eval_ev_filter_expr(
-                    cfg.ev_filters[ev_idx].as_str().as_bytes(),
-                    fields.as_bytes(),
-                    comm.as_bytes(),
-                    pid,
-                );
-            }
-            if pass && ev_idx < cfg.ev_triggers.len() && !cfg.ev_triggers[ev_idx].is_empty() {
-                trig = String::from(cfg.ev_triggers[ev_idx].as_str());
-            }
-        }
-        if pass {
-            let mut buf = [0u8; ENTRY_CAP];
-            let mut p = lb_push_ftrace_hdr(&mut buf, comm.as_bytes(), pid, cpu % MAX_CPUS, ns);
-            p = lb_push_bytes(&mut buf, p, name.as_bytes());
-            p = lb_push_bytes(&mut buf, p, b": ");
-            p = lb_push_bytes(&mut buf, p, fields.as_bytes());
-            p = lb_push_bytes(&mut buf, p, b"\n");
-            let seq = TRACE_SEQ.fetch_add(1);
-            if root_en {
-                if p <= ENTRY_CAP {
-                    trace_emit_root_and_wake(cpu, seq, &buf[..p]);
-                }
-                if !trig.is_empty() {
-                    run_ev_triggers(trig.as_str());
-                }
-            }
-            if has_inst {
-                let c = cpu % MAX_CPUS;
-                if let Some(insts) = INSTANCES.try_lock_irqsave() {
-                    let insts_ref: &Vec<Option<Box<TraceInstance>>> = &*insts;
-                    let mut ii: usize = 0;
-                    while ii < insts_ref.len()
-                        invariant
-                            ii <= insts_ref@.len(),
-                            c < MAX_CPUS,
-                            c < 64,
-                            p <= ENTRY_CAP,
-                            ev_idx < NUM_EVENTS,
-                        decreases insts_ref@.len() - ii,
-                    {
-                        if let Some(ref slot) = insts_ref[ii] {
-                            if ev_idx < slot.ev_en.len() && slot.ev_en[ev_idx].load() != 0
-                                && slot.tracing_on.load() != 0
-                                && (slot.cpumask.load() & (1u64 << c)) != 0
-                                && p <= ENTRY_CAP
-                                && c < slot.rings.len()
-                            {
-                                trace_push_ring(
-                                    &slot.rings[c],
-                                    slot.buffer_kb.load(),
-                                    slot.options_bits.load(),
-                                    seq,
-                                    &buf[..p],
-                                );
-                            }
-                        }
-                        ii += 1;
-                    }
-                }
+    let mut buf = [0u8; ENTRY_CAP];
+    if let Some((p, seq, trig, root_en)) = prepare_trace_line(ev_idx, comm, pid, cpu, ns, name, fields, &mut buf) {
+        if root_en {
+            trace_emit_root_and_wake(cpu, seq, &buf[..p]);
+            if !trig.is_empty() {
+                run_ev_triggers(trig.as_str());
             }
         }
     }
@@ -1807,6 +2032,20 @@ pub fn emit_trace_event(cat: &str, name: &str, fields: &str) {
             ci += 1;
         }
         dispatch_trace_bpf_hooks(crate::bpf::BPF_PROG_TYPE_TRACEPOINT, ev_id, &mut ctx);
+    }
+}
+
+fn emit_trace_event_nowake(cat: &str, name: &str, fields: &str) {
+    let ev_idx = match find_static_event(cat, name) {
+        Some(v) => v,
+        None => return,
+    };
+    let (comm, pid, cpu, ns) = trace_task_info();
+    let mut buf = [0u8; ENTRY_CAP];
+    if let Some((p, seq, _, root_en)) = prepare_trace_line(ev_idx, comm, pid, cpu, ns, name, fields, &mut buf) {
+        if root_en {
+            trace_push_root_only(cpu, seq, &buf[..p]);
+        }
     }
 }
 
@@ -2024,6 +2263,253 @@ pub fn on_signal_generate(sig: u32, errno: i32, code: i32, comm_fn: impl FnOnce(
     fields.push_str(" res=");
     push_dec_i64(&mut fields, res as i64);
     emit_trace_event("signal", "signal_generate", fields.as_str());
+}
+
+#[inline(always)]
+fn fast_ev_active(idx: usize) -> bool {
+    if (TRACE_MASK.load_relaxed() & BIT_EVENT_ANY) == 0 {
+        return false;
+    }
+    if idx < NUM_EVENTS && EV_ENABLED[idx].load_relaxed() != 0 {
+        return true;
+    }
+    HAS_INSTANCES.load_relaxed() != 0
+}
+
+#[inline(always)]
+pub fn on_sched_waking(comm: &str, pid: u32, prio: i32, target_cpu: usize) {
+    if !fast_ev_active(33) { return; }
+    let mut f = String::from("comm=");
+    f.push_str(comm);
+    f.push_str(" pid=");
+    push_dec_u64(&mut f, pid as u64);
+    f.push_str(" prio=");
+    push_dec_i64(&mut f, prio as i64);
+    f.push_str(" target_cpu=");
+    push_dec_u64(&mut f, target_cpu as u64);
+    emit_trace_event_nowake("sched", "sched_waking", f.as_str());
+}
+
+#[inline(always)]
+pub fn on_sched_migrate_task(comm: &str, pid: u32, orig_cpu: usize, dest_cpu: usize) {
+    if !fast_ev_active(34) { return; }
+    let mut f = String::from("comm=");
+    f.push_str(comm);
+    f.push_str(" pid=");
+    push_dec_u64(&mut f, pid as u64);
+    f.push_str(" orig_cpu=");
+    push_dec_u64(&mut f, orig_cpu as u64);
+    f.push_str(" dest_cpu=");
+    push_dec_u64(&mut f, dest_cpu as u64);
+    emit_trace_event_nowake("sched", "sched_migrate_task", f.as_str());
+}
+
+#[inline(always)]
+pub fn on_sched_stat_runtime(comm: &str, pid: u32, runtime_ns: u64, vruntime: u64) {
+    if !fast_ev_active(35) { return; }
+    let mut f = String::from("comm=");
+    f.push_str(comm);
+    f.push_str(" pid=");
+    push_dec_u64(&mut f, pid as u64);
+    f.push_str(" runtime=");
+    push_dec_u64(&mut f, runtime_ns);
+    f.push_str(" vruntime=");
+    push_dec_u64(&mut f, vruntime);
+    emit_trace_event_nowake("sched", "sched_stat_runtime", f.as_str());
+}
+
+#[inline(always)]
+pub fn on_sched_blocked_reason(pid: u32, caller_pc: u64, iowait: bool) {
+    if !fast_ev_active(36) { return; }
+    let mut f = String::from("pid=");
+    push_dec_u64(&mut f, pid as u64);
+    f.push_str(" iowait=");
+    f.push(if iowait { '1' } else { '0' });
+    f.push_str(" caller=0x");
+    push_hex_u64(&mut f, caller_pc);
+    emit_trace_event_nowake("sched", "sched_blocked_reason", f.as_str());
+}
+
+#[inline(always)]
+pub fn on_sched_util_clamp(pid: u32, umin: u32, umax: u32) {
+    if !fast_ev_active(37) { return; }
+    let mut f = String::from("pid=");
+    push_dec_u64(&mut f, pid as u64);
+    f.push_str(" util_min=");
+    push_dec_u64(&mut f, umin as u64);
+    f.push_str(" util_max=");
+    push_dec_u64(&mut f, umax as u64);
+    emit_trace_event_nowake("sched", "sched_util_clamp", f.as_str());
+}
+
+#[inline(always)]
+pub fn on_sched_pelt_se(pid: u32, util_avg: u32, util_est: u32, cpu_id: usize) {
+    if !fast_ev_active(38) { return; }
+    let mut f = String::from("cpu=");
+    push_dec_u64(&mut f, cpu_id as u64);
+    f.push_str(" util_avg=");
+    push_dec_u64(&mut f, util_avg as u64);
+    f.push_str(" util_est=");
+    push_dec_u64(&mut f, util_est as u64);
+    f.push_str(" pid=");
+    push_dec_u64(&mut f, pid as u64);
+    emit_trace_event_nowake("sched", "sched_pelt_se", f.as_str());
+}
+
+#[inline(always)]
+pub fn on_irq_entry(irq: u32) {
+    if !fast_ev_active(39) { return; }
+    let mut f = String::from("irq=");
+    push_dec_u64(&mut f, irq as u64);
+    emit_trace_event("irq", "irq_handler_entry", f.as_str());
+}
+
+#[inline(always)]
+pub fn on_irq_exit(irq: u32, handled: bool) {
+    if !fast_ev_active(40) { return; }
+    let mut f = String::from("irq=");
+    push_dec_u64(&mut f, irq as u64);
+    f.push_str(" ret=");
+    f.push(if handled { '1' } else { '0' });
+    emit_trace_event("irq", "irq_handler_exit", f.as_str());
+}
+
+#[inline(always)]
+pub fn on_hrtimer_expire(seq: u64, now_ns: u64) {
+    if !fast_ev_active(41) { return; }
+    let mut f = String::from("hrtimer=");
+    push_dec_u64(&mut f, seq);
+    f.push_str(" now=");
+    push_dec_u64(&mut f, now_ns);
+    emit_trace_event("timer", "hrtimer_expire_entry", f.as_str());
+}
+
+#[inline(always)]
+pub fn on_cpu_idle(state: u32, cpu_id: usize) {
+    if !fast_ev_active(42) { return; }
+    let mut f = String::from("state=");
+    push_dec_u64(&mut f, state as u64);
+    f.push_str(" cpu_id=");
+    push_dec_u64(&mut f, cpu_id as u64);
+    emit_trace_event("power", "cpu_idle", f.as_str());
+}
+
+#[inline(always)]
+pub fn on_cpu_frequency(state_khz: u64, cpu_id: usize) {
+    if !fast_ev_active(43) { return; }
+    let mut f = String::from("state=");
+    push_dec_u64(&mut f, state_khz);
+    f.push_str(" cpu_id=");
+    push_dec_u64(&mut f, cpu_id as u64);
+    emit_trace_event_nowake("power", "cpu_frequency", f.as_str());
+}
+
+#[inline(always)]
+pub fn on_wakeup_source(activate: bool, name: &str) {
+    let idx = if activate { 44 } else { 45 };
+    if !fast_ev_active(idx) { return; }
+    let mut f = String::from("name=");
+    f.push_str(name);
+    emit_trace_event("power", if activate { "wakeup_source_activate" } else { "wakeup_source_deactivate" }, f.as_str());
+}
+
+#[inline(always)]
+pub fn on_wakeup_event(reason: &str, irq: u64, idle_ns: u64) {
+    if !fast_ev_active(46) { return; }
+    let mut f = String::from("reason=");
+    f.push_str(reason);
+    f.push_str(" irq=");
+    push_dec_u64(&mut f, irq);
+    f.push_str(" idle_ns=");
+    push_dec_u64(&mut f, idle_ns);
+    emit_trace_event("power", "wakeup_event", f.as_str());
+}
+
+#[inline(always)]
+pub fn on_direct_reclaim(begin: bool, pages: u64) {
+    let idx = if begin { 47 } else { 48 };
+    if !fast_ev_active(idx) { return; }
+    let mut f = String::from(if begin { "nr_pages=" } else { "nr_reclaimed=" });
+    push_dec_u64(&mut f, pages);
+    emit_trace_event(
+        "vmscan",
+        if begin { "mm_vmscan_direct_reclaim_begin" } else { "mm_vmscan_direct_reclaim_end" },
+        f.as_str(),
+    );
+}
+
+exec static IN_LOCK_TRACE: crate::percpu::PerCpu<sync::hooks::AtomicBoolCell> = crate::percpu::PerCpu::new(
+    sync::hooks::AtomicBoolCell::new(false), sync::hooks::AtomicBoolCell::new(false),
+    sync::hooks::AtomicBoolCell::new(false), sync::hooks::AtomicBoolCell::new(false),
+    sync::hooks::AtomicBoolCell::new(false), sync::hooks::AtomicBoolCell::new(false),
+    sync::hooks::AtomicBoolCell::new(false), sync::hooks::AtomicBoolCell::new(false),
+);
+
+#[inline(always)]
+pub fn on_lock_event(contended: bool, class_id: u32, wait_ns: u64) {
+    let idx = if contended { 50 } else { 49 };
+    if !fast_ev_active(idx) { return; }
+    let guard = IN_LOCK_TRACE.this();
+    if guard.swap(true) {
+        return;
+    }
+    let mut f = String::from("class_id=");
+    push_dec_u64(&mut f, class_id as u64);
+    if contended {
+        f.push_str(" wait_ns=");
+        push_dec_u64(&mut f, wait_ns);
+        emit_trace_event_nowake("lock", "lock_contended", f.as_str());
+    } else {
+        emit_trace_event_nowake("lock", "lock_acquire", f.as_str());
+    }
+    guard.store(false);
+}
+
+#[inline(always)]
+pub fn on_ipc_causal(is_send: bool, kind: &str, corr_id: u64, peer_pid: u32, bytes: u64) {
+    let idx = if is_send { 51 } else { 52 };
+    if !fast_ev_active(idx) { return; }
+    let mut f = String::from("kind=");
+    f.push_str(kind);
+    f.push_str(" corr_id=");
+    push_dec_u64(&mut f, corr_id);
+    f.push_str(" peer_pid=");
+    push_dec_u64(&mut f, peer_pid as u64);
+    f.push_str(" bytes=");
+    push_dec_u64(&mut f, bytes);
+    emit_trace_event("ipc", if is_send { "ipc_causal_send" } else { "ipc_causal_recv" }, f.as_str());
+}
+
+#[inline(always)]
+pub fn on_binder_transaction(debug_id: u32, target_pid: i32) {
+    if !fast_ev_active(53) { return; }
+    let mut f = String::from("transaction=");
+    push_dec_u64(&mut f, debug_id as u64);
+    f.push_str(" dest_proc=");
+    if target_pid < 0 {
+        f.push('-');
+        let neg: i64 = -(target_pid as i64);
+        push_dec_u64(&mut f, neg as u64);
+    } else {
+        push_dec_u64(&mut f, target_pid as u64);
+    }
+    emit_trace_event("binder", "binder_transaction", f.as_str());
+}
+
+struct TraceIrqHook;
+exec static TRACE_IRQ_HOOK: TraceIrqHook = TraceIrqHook;
+
+impl crate::gic::IrqTraceHook for TraceIrqHook {
+    fn on_irq_entry(&self, irq: u32) {
+        on_irq_entry(irq);
+    }
+    fn on_irq_exit(&self, irq: u32, handled: bool) {
+        on_irq_exit(irq, handled);
+    }
+}
+
+pub fn register_irq_hook() {
+    crate::gic::set_irq_trace_hook(&TRACE_IRQ_HOOK);
 }
 
 #[inline(always)]

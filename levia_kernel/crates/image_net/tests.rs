@@ -1241,3 +1241,50 @@ fn test_xfrm_netlink_and_engine_v4_v6() {
     assert_eq!(xfrm::XFRMA_REPLAY_ESN_VAL, 23);
 }
 
+
+#[test]
+fn fib_policy_routing_and_multi_table_selection() {
+    use crate::iface::{
+        default_fib_rules, fib_rule_matches, insert_fib_rule_sorted, select_best_route4_table,
+        FibRule, Route, FR_ACT_TO_TBL, RT_TABLE_MAIN,
+    };
+
+    let routes = [
+        Route { dst: 0, prefix: 0, gw: 0x0a00_0001, ifindex: 2, metric: 10, proto: 4, scope: 0, prefsrc: 0, mtu: 0, rtype: 1, table: RT_TABLE_MAIN },
+        Route { dst: 0, prefix: 0, gw: 0x0a0a_0001, ifindex: 3, metric: 5, proto: 4, scope: 0, prefsrc: 0, mtu: 0, rtype: 1, table: 100 },
+        Route { dst: 0x0a14_0000, prefix: 16, gw: 0, ifindex: 4, metric: 1, proto: 4, scope: 253, prefsrc: 0, mtu: 0, rtype: 1, table: 200 },
+    ];
+    assert_eq!(select_best_route4_table(&routes, 0x0808_0808, 0, RT_TABLE_MAIN).unwrap().ifindex, 2);
+    assert_eq!(select_best_route4_table(&routes, 0x0808_0808, 0, 100).unwrap().ifindex, 3);
+    assert_eq!(select_best_route4_table(&routes, 0x0a14_0102, 0, 200).unwrap().ifindex, 4);
+    assert!(select_best_route4_table(&routes, 0x0808_0808, 0, 200).is_none());
+
+    let mut rules = default_fib_rules();
+    assert_eq!(rules.len(), 6);
+    let r_mark = FibRule {
+        family: 2,
+        priority: 100,
+        table: 100,
+        action: FR_ACT_TO_TBL,
+        fwmark: 0x10,
+        fwmask: 0xff,
+        dst_prefix: 0,
+        src_prefix: 0,
+        dst4: 0,
+        src4: 0,
+        dst6: 0,
+        src6: 0,
+        uid_start: 1000,
+        uid_end: 2000,
+        has_uid_range: true,
+        invert: false,
+        oif_idx: 0,
+        suppress_prefixlen: -1,
+        permanent: false,
+    };
+    insert_fib_rule_sorted(&mut rules, r_mark);
+    assert_eq!(rules[2].priority, 100);
+    assert!(fib_rule_matches(&r_mark, 2, 0x0808_0808, 0, 0x110, 1500, 0));
+    assert!(!fib_rule_matches(&r_mark, 2, 0x0808_0808, 0, 0x110, 2500, 0));
+    assert!(!fib_rule_matches(&r_mark, 2, 0x0808_0808, 0, 0x001, 1500, 0));
+}

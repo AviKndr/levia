@@ -1753,6 +1753,32 @@ impl Vfs {
         }
     }
 
+    pub fn map_ugid_from_user(&self, l: Loc, uid: Option<u32>, gid: Option<u32>) -> Result<(Option<u32>, Option<u32>)> {
+        let idmap = {
+            let tbl = self.table.read();
+            let m = tbl.ns(self.ns_id);
+            if l.mnt < m.aux.len() { clone_opt_idmap(&m.aux[l.mnt].idmap) } else { None }
+        };
+        let Some(ref map) = idmap else {
+            return Ok((uid, gid));
+        };
+        let u = match uid {
+            Some(v) => match idmap_from_user(&map.uids, v) {
+                Some(fv) => Some(fv),
+                None => return Err(EOVERFLOW),
+            },
+            None => None,
+        };
+        let g = match gid {
+            Some(v) => match idmap_from_user(&map.gids, v) {
+                Some(fv) => Some(fv),
+                None => return Err(EOVERFLOW),
+            },
+            None => None,
+        };
+        Ok((u, g))
+    }
+
     pub fn ctl(&self, op: VfsCtl) -> Result<VfsCtlReply> {
         match op {
             VfsCtl::DropDcache => {

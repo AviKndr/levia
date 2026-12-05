@@ -241,6 +241,7 @@ pub fn sys_io_setup(nr_events: u32, ctxp: u64) -> R {
             dontdump: false,
             sealed: false,
             hugetlb: false,
+            anon_name: None,
         });
         let _ = g.madvise(va, ring_end, 10);
         (va, ring_end)

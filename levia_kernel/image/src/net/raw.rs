@@ -324,10 +324,12 @@ impl Socket for Raw {
         if self.common.ns.is_broadcast(dst) && !self.common.broadcast.load() {
             return Err(EACCES);
         }
+        let fwmark = match meta.mark { Some(m) => m, None => self.common.mark.load() };
+        let uid = crate::perm::current().uid;
         if self.ip.hdrincl.load() {
             let (proto, src, payload_off, ttl, tos, df) = raw_hdrincl_parse(data)?;
             let eff_proto = match meta.proto { Some(p) => p, None => proto };
-            ip::output_opts_full(&self.common.ns, if src != 0 { src } else { msrc }, dst, eff_proto, &data[payload_off..], ttl, tos, df, df, oif, self.ip.mc_loop.load(), &[])?;
+            ip::output_opts_full_mark(&self.common.ns, if src != 0 { src } else { msrc }, dst, eff_proto, &data[payload_off..], ttl, tos, df, df, oif, self.ip.mc_loop.load(), &[], fwmark, uid)?;
             super::ip::drain_rx_now();
             return Ok(data.len());
         }
@@ -350,13 +352,13 @@ impl Socket for Raw {
             let c = ip::csum_fold(ip::csum_add(0, &m));
             vfs::vops::slice_copy(&mut m.as_mut_slice()[2..4], &vfs::vops::u16_to_be(c));
             let src = if msrc != 0 { msrc } else { self.bound.lock_irqsave().0 };
-            ip::output_opts_full(&self.common.ns, src, dst, ip::PROTO_ICMP, &m, ttl, tos, set_df, forbid_frag, oif, self.ip.mc_loop.load(), ip_opts)?;
+            ip::output_opts_full_mark(&self.common.ns, src, dst, ip::PROTO_ICMP, &m, ttl, tos, set_df, forbid_frag, oif, self.ip.mc_loop.load(), ip_opts, fwmark, uid)?;
             super::ip::drain_rx_now();
             return Ok(data.len());
         }
         let src = if msrc != 0 { msrc } else { self.bound.lock_irqsave().0 };
         let eff_proto = match meta.proto { Some(p) => p, None => self.proto };
-        ip::output_opts_full(&self.common.ns, src, dst, eff_proto, data, ttl, tos, set_df, forbid_frag, oif, self.ip.mc_loop.load(), ip_opts)?;
+        ip::output_opts_full_mark(&self.common.ns, src, dst, eff_proto, data, ttl, tos, set_df, forbid_frag, oif, self.ip.mc_loop.load(), ip_opts, fwmark, uid)?;
         super::ip::drain_rx_now();
         Ok(data.len())
     }

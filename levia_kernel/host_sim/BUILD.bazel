@@ -1,0 +1,53 @@
+# Deterministic host-side simulation harness (`levia-host-sim`) for sub-second iteration
+# on VFS, ext4, overlayfs, MM, scheduler, cgroup/PSI, and Sans-IO networking logic.
+load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+HOST_DEPS = [
+    "//levia_kernel/crates/collections:collections_host",
+    "//levia_kernel/crates/dt:dt_host",
+    "//levia_kernel/crates/ext4:ext4_host",
+    "//levia_kernel/crates/image_bpf:image_bpf_host",
+    "//levia_kernel/crates/image_fs:image_fs_host",
+    "//levia_kernel/crates/image_io:image_io_host",
+    "//levia_kernel/crates/image_mm_sched:image_mm_sched_host",
+    "//levia_kernel/crates/image_net:image_net_host",
+    "//levia_kernel/crates/image_proc:image_proc_host",
+    "//levia_kernel/crates/image_sec:image_sec_host",
+    "//levia_kernel/crates/image_tty:image_tty_host",
+    "//levia_kernel/crates/mm:mm_host",
+    "//levia_kernel/crates/sync:sync_host",
+    "//levia_kernel/crates/uapi:uapi_host",
+    "//levia_kernel/crates/vfs:vfs_host",
+]
+
+rust_library(
+    name = "levia_host_sim",
+    srcs = [
+        "src/lib.rs",
+        "src/tests.rs",
+    ],
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+    deps = HOST_DEPS,
+)
+
+rust_test(
+    name = "host_sim_test",
+    crate = ":levia_host_sim",
+    data = ["//levia_kernel/crates/ext4:testdata/small.ext4"],
+    edition = "2021",
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)
+
+rust_binary(
+    name = "sim_cli",
+    srcs = ["src/main.rs"],
+    crate_root = "src/main.rs",
+    edition = "2021",
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+    deps = [":levia_host_sim"],
+)

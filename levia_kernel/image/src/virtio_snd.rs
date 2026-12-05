@@ -98,6 +98,8 @@ pub struct SndStreamRt {
     pub params: ChosenPcmParams,
     pub ring: Option<PcmRingState>,
     pub pages: Option<Arc<Vec<Shared<Frame>>>>,
+    pub status_page: Option<Arc<Vec<Shared<Frame>>>>,
+    pub control_page: Option<Arc<Vec<Shared<Frame>>>>,
     pub dma_slots: Vec<SndDmaSlot>,
     pub free_slots: Vec<usize>,
     pub inflight: BTreeMap<u16, (usize, u32)>,
@@ -638,6 +640,74 @@ fn submit_ready_capture_periods(stream_id: u32, rt: &mut SndStreamRt)
     rt.ring = Some(ring);
 }
 
+fn sync_mmap_status_and_control(rt: &SndStreamRt, now_ns: u64, write_ctrl: bool)
+    requires
+        rt.ring.is_some() ==> rt.ring.unwrap().spec_wf(),
+{
+    let Some(ring) = rt.ring else { return };
+    if let Some(ref sp) = rt.status_page {
+        if !sp.is_empty() {
+            let mut st_buf = [0u8; 56];
+            let sec = now_ns / 1_000_000_000u64;
+            let nsec = now_ns % 1_000_000_000u64;
+            let hw_u = ring.hw_ptr % ring.boundary;
+            snd_w32(&mut st_buf, 0, ring.state);
+            snd_w32(&mut st_buf, 4, 0);
+            snd_w64(&mut st_buf, 8, hw_u);
+            snd_w64(&mut st_buf, 16, sec);
+            snd_w64(&mut st_buf, 24, nsec);
+            snd_w32(&mut st_buf, 32, ring.state);
+            snd_w32(&mut st_buf, 36, 0);
+            snd_w64(&mut st_buf, 40, sec);
+            snd_w64(&mut st_buf, 48, nsec);
+            sp[0].write_bytes(0, &st_buf);
+        }
+    }
+    if write_ctrl {
+        if let Some(ref cp) = rt.control_page {
+            if !cp.is_empty() {
+                let mut ctrl_buf = [0u8; 16];
+                let appl_u = ring.appl_ptr % ring.boundary;
+                snd_w64(&mut ctrl_buf, 0, appl_u);
+                snd_w64(&mut ctrl_buf, 8, ring.avail_min);
+                cp[0].write_bytes(0, &ctrl_buf);
+            }
+        }
+    }
+}
+
+fn ingest_mmap_control(rt: &mut SndStreamRt)
+    requires
+        old(rt).vq.spec_wf(),
+        old(rt).ring.is_some() ==> old(rt).ring.unwrap().spec_wf(),
+    ensures
+        final(rt).vq.spec_wf(),
+        final(rt).ring.is_some() ==> final(rt).ring.unwrap().spec_wf(),
+{
+    if rt.params.access != SNDRV_PCM_ACCESS_MMAP_INTERLEAVED {
+        return;
+    }
+    let Some(ref cp) = rt.control_page else { return };
+    if cp.is_empty() {
+        return;
+    }
+    let mut ctrl_buf = [0u8; 16];
+    cp[0].read_bytes(0, &mut ctrl_buf);
+    if let Some(mut ring) = rt.ring {
+        let user_appl = snd_r64(&ctrl_buf, 0);
+        let user_avail_min = snd_r64(&ctrl_buf, 8);
+        ring.appl_ptr = sync_user_appl_ptr(ring.appl_ptr, user_appl, ring.boundary);
+        if user_avail_min > 0 {
+            ring.avail_min = if user_avail_min > ring.buffer_frames {
+                ring.buffer_frames
+            } else {
+                user_avail_min
+            };
+        }
+        rt.ring = Some(ring);
+    }
+}
+
 fn reap_stream_vq(stream_id: u32, is_capture: bool, rt: &mut SndStreamRt) -> (woke: bool)
     requires
         old(rt).vq.spec_wf(),
@@ -689,8 +759,10 @@ fn reap_stream_vq(stream_id: u32, is_capture: bool, rt: &mut SndStreamRt) -> (wo
     if is_capture {
         submit_ready_capture_periods(stream_id, rt);
     } else {
+        ingest_mmap_control(rt);
         submit_ready_playback_periods(stream_id, rt);
     }
+    sync_mmap_status_and_control(rt, crate::time::now_ns(), false);
     true
 }
 
@@ -724,6 +796,8 @@ fn new_stream_obj(stream_id: u32, is_capture: bool, enabled: bool, vq: Queue, ca
                 params: ChosenPcmParams::default_pcm(),
                 ring: None,
                 pages: None,
+                status_page: None,
+                control_page: None,
                 dma_slots: Vec::new(),
                 free_slots: Vec::new(),
                 inflight: BTreeMap::new(),
@@ -1257,7 +1331,7 @@ impl SndPcmFile {
             let _ = self.snd.pcm_cmd(VIRTIO_SND_R_PCM_RELEASE, sid);
         }
 
-        let (old_pages, mut old_slots) = {
+        let (old_pages, old_status, old_control, mut old_slots) = {
             let mut rg = self.stream.rt.lock_irqsave_inv();
             let rt = rg.borrow_mut();
             let _ = reap_stream_vq(sid, self.is_capture, rt);
@@ -1269,20 +1343,25 @@ impl SndPcmFile {
                 rt.free_slots.clear();
                 rt.inflight.clear();
                 let p = rt.pages.take();
+                let sp = rt.status_page.take();
+                let cp = rt.control_page.take();
                 let sl = vfs::vops::mem_replace(&mut rt.dma_slots, Vec::new());
                 rg.unlock();
-                (p, sl)
+                (p, sp, cp, sl)
             } else {
                 if let Some(mut r) = rt.ring {
                     r.reset_ptrs(SNDRV_PCM_STATE_SETUP);
                     rt.ring = Some(r);
                 }
+                sync_mmap_status_and_control(rt, crate::time::now_ns(), true);
                 rg.unlock();
-                (None, Vec::new())
+                (None, None, None, Vec::new())
             }
         };
         free_dma_slots_vec(&mut old_slots);
         vfs::vops::drop_val(old_pages);
+        vfs::vops::drop_val(old_status);
+        vfs::vops::drop_val(old_control);
         self.stream.wq.wake_all();
         global_poll_hub().notify();
     }
@@ -1330,6 +1409,7 @@ impl SndPcmFile {
                     r.reset_ptrs(SNDRV_PCM_STATE_PREPARED);
                     rt.ring = Some(r);
                 }
+                sync_mmap_status_and_control(rt, crate::time::now_ns(), true);
             }
             rg.unlock();
         }
@@ -1379,11 +1459,13 @@ impl SndPcmFile {
                     r.state = SNDRV_PCM_STATE_RUNNING;
                     rt.ring = Some(r);
                 }
+                ingest_mmap_control(rt);
                 if self.is_capture {
                     submit_ready_capture_periods(sid, rt);
                 } else {
                     submit_ready_playback_periods(sid, rt);
                 }
+                sync_mmap_status_and_control(rt, now, false);
             }
             rg.unlock();
         }
@@ -1407,6 +1489,7 @@ impl SndPcmFile {
                 rg.unlock();
                 return Err(EBADFD_ERR);
             }
+            ingest_mmap_control(rt);
             let Some(mut ring) = rt.ring else {
                 rg.unlock();
                 return Ok(());
@@ -1436,6 +1519,7 @@ impl SndPcmFile {
             }
             ring.state = SNDRV_PCM_STATE_DRAINING;
             rt.ring = Some(ring);
+            sync_mmap_status_and_control(rt, crate::time::now_ns(), false);
             let ns = !rt.virtio_started;
             rg.unlock();
             ns
@@ -1755,6 +1839,11 @@ impl SndPcmFile {
         let mut rg = self.stream.rt.lock_irqsave_inv();
         let rt = rg.borrow_mut();
         let _ = reap_stream_vq(sid, self.is_capture, rt);
+        ingest_mmap_control(rt);
+        if !self.is_capture && rt.virtio_started {
+            submit_ready_playback_periods(sid, rt);
+        }
+        sync_mmap_status_and_control(rt, crate::time::now_ns(), false);
         let mask = if let Some(ring) = rt.ring {
             if ring.state == SNDRV_PCM_STATE_XRUN {
                 POLLERR
@@ -1856,6 +1945,14 @@ impl SndPcmFile {
                     pi += 1;
                 }
                 let pages = Arc::new(pages_vec);
+                let Some(st_fr) = Frame::new_zeroed() else { return Err(ENOMEM); };
+                let Some(ct_fr) = Frame::new_zeroed() else { return Err(ENOMEM); };
+                let mut sp_vec: Vec<Shared<Frame>> = Vec::with_capacity(1);
+                sp_vec.push(Shared::new(st_fr));
+                let mut cp_vec: Vec<Shared<Frame>> = Vec::with_capacity(1);
+                cp_vec.push(Shared::new(ct_fr));
+                let status_page = Arc::new(sp_vec);
+                let control_page = Arc::new(cp_vec);
                 let nslots = chosen.periods as usize;
                 let mut slots = alloc_dma_slots(nslots, chosen.period_bytes as usize);
                 if slots.len() < nslots {
@@ -1879,12 +1976,15 @@ impl SndPcmFile {
                     rt.params = chosen;
                     rt.ring = Some(ring);
                     rt.pages = Some(pages);
+                    rt.status_page = Some(status_page);
+                    rt.control_page = Some(control_page);
                     rt.dma_slots = slots;
                     rt.free_slots = free_q;
                     rt.inflight.clear();
                     rt.virtio_prepared = false;
                     rt.virtio_started = false;
                     rt.xrun_seen = false;
+                    sync_mmap_status_and_control(rt, crate::time::now_ns(), true);
                     rg.unlock();
                 }
                 copy_to_user(arg, buf.as_slice()).map_err(|_| EFAULT)?;
@@ -1931,6 +2031,7 @@ impl SndPcmFile {
                     ring.stop_threshold = if stop_th_raw == 0 { ring.buffer_frames } else { stop_th_raw };
                     let b = ring.boundary;
                     rt.ring = Some(ring);
+                    sync_mmap_status_and_control(rt, crate::time::now_ns(), true);
                     rg.unlock();
                     b
                 };
@@ -1974,6 +2075,7 @@ impl SndPcmFile {
                     r.reset_ptrs(st);
                     rt.ring = Some(r);
                 }
+                sync_mmap_status_and_control(rt, crate::time::now_ns(), true);
                 rg.unlock();
                 Ok(0)
             }
@@ -2008,6 +2110,7 @@ impl SndPcmFile {
                         r.state = if enable != 0 { SNDRV_PCM_STATE_PAUSED } else { SNDRV_PCM_STATE_RUNNING };
                         rt.ring = Some(r);
                     }
+                    sync_mmap_status_and_control(rt, crate::time::now_ns(), false);
                 }
                 rg.unlock();
                 Ok(0)
@@ -2019,7 +2122,13 @@ impl SndPcmFile {
             }
             SNDRV_PCM_IOCTL_HWSYNC => {
                 let mut rg = self.stream.rt.lock_irqsave_inv();
-                let _ = reap_stream_vq(sid, self.is_capture, rg.borrow_mut());
+                let rt = rg.borrow_mut();
+                let _ = reap_stream_vq(sid, self.is_capture, rt);
+                ingest_mmap_control(rt);
+                if !self.is_capture && rt.virtio_started {
+                    submit_ready_playback_periods(sid, rt);
+                }
+                sync_mmap_status_and_control(rt, crate::time::now_ns(), false);
                 rg.unlock();
                 Ok(0)
             }
@@ -2027,6 +2136,11 @@ impl SndPcmFile {
                 let mut rg = self.stream.rt.lock_irqsave_inv();
                 let rt = rg.borrow_mut();
                 let _ = reap_stream_vq(sid, self.is_capture, rt);
+                ingest_mmap_control(rt);
+                if !self.is_capture && rt.virtio_started {
+                    submit_ready_playback_periods(sid, rt);
+                }
+                sync_mmap_status_and_control(rt, crate::time::now_ns(), false);
                 let delay: i64 = match rt.ring {
                     Some(r) => {
                         let d_u64 = if self.is_capture {
@@ -2058,6 +2172,7 @@ impl SndPcmFile {
                     }
                     rt.ring = Some(r);
                 }
+                sync_mmap_status_and_control(rt, crate::time::now_ns(), true);
                 rg.unlock();
                 Ok(0)
             }
@@ -2068,6 +2183,11 @@ impl SndPcmFile {
                 let mut rg = self.stream.rt.lock_irqsave_inv();
                 let rt = rg.borrow_mut();
                 let _ = reap_stream_vq(sid, self.is_capture, rt);
+                ingest_mmap_control(rt);
+                if !self.is_capture && rt.virtio_started {
+                    submit_ready_playback_periods(sid, rt);
+                }
+                sync_mmap_status_and_control(rt, now, false);
                 if let Some(r) = rt.ring {
                     fill_pcm_status_buf(&mut sb, r, self.is_capture, now, rt.trigger_ns);
                 }
@@ -2087,6 +2207,9 @@ impl SndPcmFile {
                     let mut rg = self.stream.rt.lock_irqsave_inv();
                     let rt = rg.borrow_mut();
                     let _ = reap_stream_vq(sid, self.is_capture, rt);
+                    if (flags & SNDRV_PCM_SYNC_PTR_APPL) != 0 {
+                        ingest_mmap_control(rt);
+                    }
                     let res = if let Some(mut r) = rt.ring {
                         if (flags & SNDRV_PCM_SYNC_PTR_APPL) == 0 {
                             r.appl_ptr = sync_user_appl_ptr(r.appl_ptr, user_appl, r.boundary);
@@ -2106,6 +2229,9 @@ impl SndPcmFile {
                         if !auto && !self.is_capture {
                             submit_ready_playback_periods(sid, rt);
                         }
+                        let write_ctrl = (flags & SNDRV_PCM_SYNC_PTR_APPL) == 0
+                            || (flags & SNDRV_PCM_SYNC_PTR_AVAIL_MIN) == 0;
+                        sync_mmap_status_and_control(rt, now, write_ctrl);
                         (Some(r), rt.trigger_ns, auto)
                     } else {
                         (None, rt.trigger_ns, false)
@@ -2196,15 +2322,24 @@ pub fn mmap_chr(
             None => None,
         }
     }?;
-    let pages_opt = {
+    let (pages_opt, status_opt, control_opt) = {
         let rg = f.stream.rt.lock_irqsave_inv();
-        let p = rg.borrow().pages.clone();
+        let rt = rg.borrow();
+        let res = (rt.pages.clone(), rt.status_page.clone(), rt.control_page.clone());
         rg.unlock();
-        p
+        res
     };
     let Some(pages) = pages_opt else { return Some(Err(EINVAL)); };
     Some(match validate_pcm_mmap(off, len, pages.len()) {
-        Ok(start_page) => Ok(("[snd-pcm]", pages, start_page)),
+        Ok(PcmMmapKind::Data(start_page)) => Ok(("[snd-pcm]", pages, start_page)),
+        Ok(PcmMmapKind::Status) => match status_opt {
+            Some(p) => Ok(("[snd-pcm-status]", p, 0)),
+            None => Err(EINVAL),
+        },
+        Ok(PcmMmapKind::Control) => match control_opt {
+            Some(p) => Ok(("[snd-pcm-control]", p, 0)),
+            None => Err(EINVAL),
+        },
         Err(e) => Err(e),
     })
 }

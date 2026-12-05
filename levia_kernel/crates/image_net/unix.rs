@@ -42,11 +42,11 @@ pub fn parse_sockaddr_un_kind(addr: &[u8]) -> (res: Result<UnAddrKind, i32>)
         },
 {
     let n = addr.len();
-    if n < 2 || un_le16(addr, 0) != AF_UNIX {
+    let max_end = 2usize + SUN_PATH;
+    if n < 2 || n > max_end || un_le16(addr, 0) != AF_UNIX {
         return Err(EINVAL);
     }
-    let max_end = 2usize + SUN_PATH;
-    let end = if n < max_end { n } else { max_end };
+    let end = n;
     if end == 2 {
         return Ok(UnAddrKind::Unnamed);
     }

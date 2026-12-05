@@ -352,6 +352,7 @@ impl<'a, T, I: LockInv<T>> hooks::WaitPred for MutexReady<'a, T, I> {
 #[verifier::reject_recursive_types_in_ground_variants(T)]
 pub struct MutexGuard<'a, T> {
     m: &'a Mutex<T, TrueInv>,
+    acq_ns: u64,
     tok: Tracked<mutex_proto::holder<T, TrueInv>>,
     perm: Tracked<PointsTo<T>>,
 }
@@ -492,8 +493,13 @@ impl<T> Mutex<T, TrueInv> {
     pub fn lock(&self) -> (g: MutexGuard<'_, T>) {
         proof { use_type_invariant(self); }
         lockdep::mutex_enter(self.class, &self.id);
+        let lstat = lockdep::lockstat_enabled();
+        let t0 = if lstat { hooks::call_op(HookOp::NowNs) as u64 } else { 0 };
         if let Some((tok, perm)) = self.raw.try_take() {
-            return MutexGuard { m: self, tok, perm };
+            if lstat {
+                lockdep::lockstat_record_acquire(self.class, 0, false);
+            }
+            return MutexGuard { m: self, acq_ns: t0, tok, perm };
         }
         let mut spins: usize = 0;
         while spins < 32
@@ -505,7 +511,14 @@ impl<T> Mutex<T, TrueInv> {
             #[cfg(not(verus_keep_ghost))]
             core::hint::spin_loop();
             if let Some((tok, perm)) = self.raw.try_take() {
-                return MutexGuard { m: self, tok, perm };
+                let acq_ns = if lstat {
+                    let t1 = hooks::call_op(HookOp::NowNs) as u64;
+                    lockdep::lockstat_record_acquire(self.class, t1.saturating_sub(t0), true);
+                    t1
+                } else {
+                    0
+                };
+                return MutexGuard { m: self, acq_ns, tok, perm };
             }
             spins += 1;
         }
@@ -519,7 +532,14 @@ impl<T> Mutex<T, TrueInv> {
         {
             if let Some((tok, perm)) = self.raw.try_take() {
                 let _ = self.waiters.fetch_sub(1);
-                return MutexGuard { m: self, tok, perm };
+                let acq_ns = if lstat {
+                    let t1 = hooks::call_op(HookOp::NowNs) as u64;
+                    lockdep::lockstat_record_acquire(self.class, t1.saturating_sub(t0), true);
+                    t1
+                } else {
+                    0
+                };
+                return MutexGuard { m: self, acq_ns, tok, perm };
             }
             hooks::wait(lid, &pred);
         }
@@ -531,7 +551,14 @@ impl<T> Mutex<T, TrueInv> {
         if let Some((tok, perm)) = self.raw.try_take() {
             let lid = hooks::lock_id_of(&self.id);
             lockdep::acquire_trylock(self.class, lockdep::Kind::Mutex, lid);
-            Some(MutexGuard { m: self, tok, perm })
+            let acq_ns = if lockdep::lockstat_enabled() {
+                let t = hooks::call_op(HookOp::NowNs) as u64;
+                lockdep::lockstat_record_acquire(self.class, 0, false);
+                t
+            } else {
+                0
+            };
+            Some(MutexGuard { m: self, acq_ns, tok, perm })
         } else {
             None
         }
@@ -569,6 +596,7 @@ impl<'a, T> MutexGuard<'a, T> {
     #[cfg_attr(not(verus_keep_ghost), inline)]
     fn release_parts(
         m: &'a Mutex<T, TrueInv>,
+        acq_ns: u64,
         tok: Tracked<mutex_proto::holder<T, TrueInv>>,
         perm: Tracked<PointsTo<T>>,
     )
@@ -577,6 +605,10 @@ impl<'a, T> MutexGuard<'a, T> {
             perm@.id() == m.spec_cell_id(),
     {
         proof { use_type_invariant(m); }
+        if acq_ns != 0 && lockdep::lockstat_enabled() {
+            let now = hooks::call_op(HookOp::NowNs) as u64;
+            lockdep::lockstat_record_release(m.class, now.saturating_sub(acq_ns));
+        }
         lockdep::mutex_exit(m.class, &m.id);
         m.raw.unlock(tok, perm);
         if m.waiters.load_seq_cst() != 0 {
@@ -665,7 +697,7 @@ impl<T> DerefMut for MutexGuard<'_, T> {
 #[cfg(not(verus_keep_ghost))]
 impl<T> Drop for MutexGuard<'_, T> {
     fn drop(&mut self) {
-        Self::release_parts(self.m, self.tok, self.perm);
+        Self::release_parts(self.m, self.acq_ns, self.tok, self.perm);
     }
 }
 

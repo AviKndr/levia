@@ -38,7 +38,9 @@ static uint64_t now_ns(void) {
 static void fail_bench(const char *name) {
     printf("BENCH_ERR %s %d\n", name, errno);
     fflush(stdout);
-    syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_POWER_OFF, 0);
+    if (!getenv("LEVIA_NO_REBOOT")) {
+        syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_POWER_OFF, 0);
+    }
     _exit(1);
 }
 
@@ -534,6 +536,8 @@ int main(void) {
 
     printf("BENCH_DONE\n");
     fflush(stdout);
-    syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_POWER_OFF, 0);
+    if (!getenv("LEVIA_NO_REBOOT")) {
+        syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_POWER_OFF, 0);
+    }
     return 0;
 }

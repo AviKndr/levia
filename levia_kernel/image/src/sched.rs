@@ -38,6 +38,7 @@ use sync::hooks::{
 };
 use sync::lockdep::{HeldLocks, LockClass};
 use sync::spin::SpinLock;
+use vfs::errno::EINVAL;
 use vfs::vops;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -52,6 +53,7 @@ pub exec static SYS_UCLAMP_MIN: AtomicU32Cell = AtomicU32Cell::new(UCLAMP_MAX_VA
 pub exec static SYS_UCLAMP_MAX: AtomicU32Cell = AtomicU32Cell::new(UCLAMP_MAX_VAL);
 pub exec static SYS_UCLAMP_MIN_RT_DEFAULT: AtomicU32Cell = AtomicU32Cell::new(UCLAMP_MAX_VAL);
 pub exec static CPU_STALL_PENDING_NS: AtomicU64Cell = AtomicU64Cell::new(0);
+pub exec static ADPF_LOCK: LockClass = LockClass::new("adpf_sessions");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct AgEntry {
@@ -1854,6 +1856,12 @@ pub struct Task {
     pub nice: AtomicI32Cell,
     pub uclamp_min: AtomicU32Cell,
     pub uclamp_max: AtomicU32Cell,
+    pub pelt_util_avg: AtomicU32Cell,
+    pub pelt_util_est: AtomicU32Cell,
+    pub pelt_last_ns: AtomicU64Cell,
+    pub pelt_period_ns: AtomicU32Cell,
+    pub eas_dirty: AtomicBoolCell,
+    pub adpf_boost_min: AtomicU32Cell,
     pub queued_ns: AtomicU64Cell,
     pub(crate) slice_ticks: AtomicU32Cell,
     pub policy: AtomicU32Cell,
@@ -1879,6 +1887,15 @@ pub struct Task {
     pub switches: AtomicU64Cell,
     pub(crate) started_ns: AtomicU64Cell,
     pub cpus_run: AtomicU64Cell, // mask of CPUs this task has run on
+    pub nvcsw: AtomicU64Cell,
+    pub nivcsw: AtomicU64Cell,
+    pub wait_on_rq_ns: AtomicU64Cell,
+    pub sleep_ns: AtomicU64Cell,
+    pub iowait_ns: AtomicU64Cell,
+    pub nr_migrations: AtomicU64Cell,
+    pub last_waker_pid: AtomicU32Cell,
+    pub last_blocked_pc: AtomicU64Cell,
+    pub trace_corr_id: AtomicU64Cell,
     pub(crate) entry: SpinLock<Option<Box<dyn TaskClosure>>>,
     /// Raw cached `*const Thread` while owned by `self.thread` (updated only on
     /// spawn/exec/exit with the task off-CPU or self-exiting), enabling lockless
@@ -2037,8 +2054,18 @@ pub fn spawn_user(t: Arc<crate::process::Thread>, regs: uapi::PtRegs) -> Arc<Tas
     };
     task.allowed.store(mask);
     task.set_nice(t.nice.load());
-    task.uclamp_min.store(t.uclamp_min.load());
-    task.uclamp_max.store(t.uclamp_max.load());
+    let cg_id = crate::cgroup::current_v2_id();
+    let (cg_min, cg_max) = crate::cgroup::v2_uclamp_bounds(cg_id);
+    let (eff_min, eff_max) = effective_uclamp(
+        t.uclamp_min.load(),
+        t.uclamp_max.load(),
+        cg_min,
+        cg_max,
+        SYS_UCLAMP_MIN.load_relaxed(),
+        SYS_UCLAMP_MAX.load_relaxed(),
+    );
+    task.uclamp_min.store(eff_min);
+    task.uclamp_max.store(eff_max);
     let raw_pol = t.process.sched_policy.load();
     let pol = policy_base(raw_pol);
     let prio = t.process.sched_prio.load();
@@ -2123,6 +2150,9 @@ pub struct CpuSched {
     pub(crate) rt_used_ns: AtomicU64Cell,
     pub(crate) rt_throttled: AtomicBoolCell,
     pub(crate) balance_ticks: AtomicU64Cell,
+    pub(crate) rq_util_avg: AtomicU32Cell,
+    pub(crate) rq_uclamp_min: AtomicU32Cell,
+    pub(crate) rq_uclamp_max: AtomicU32Cell,
     pub watchdog_touch_ns: AtomicU64Cell,
     /// Tasks woken while their CPU was offline, run when it returns.
     pub parked: SpinLock<VecDeque<Arc<Task>>>,
@@ -2156,6 +2186,9 @@ const fn new_cpu_sched(rq_class: &'static LockClass, parked_class: &'static Lock
         rt_used_ns: AtomicU64Cell::new(0),
         rt_throttled: AtomicBoolCell::new(false),
         balance_ticks: AtomicU64Cell::new(0),
+        rq_util_avg: AtomicU32Cell::new(0),
+        rq_uclamp_min: AtomicU32Cell::new(0),
+        rq_uclamp_max: AtomicU32Cell::new(UCLAMP_MAX_VAL),
         watchdog_touch_ns: AtomicU64Cell::new(0),
         parked: SpinLock::new(parked_class, VecDeque::new()),
         dying: AtomicBoolCell::new(false),
@@ -2486,6 +2519,11 @@ impl sync::hooks::SyncHooks for KernelHooks {
                 crate::sysreg::wfe();
                 0
             }
+            NowNs => crate::time::now_ns() as usize,
+            LockTrace { class_id, wait_ns, contended } => {
+                crate::trace::on_lock_event(contended, class_id, wait_ns);
+                0
+            }
         }
     }
 
@@ -2630,6 +2668,231 @@ impl Task {
 exec static TASK_ENTRY_CLASS: LockClass = LockClass::new("task_entry");
 exec static TASK_THREAD_CLASS: LockClass = LockClass::new("task_thread");
 
+fn sched_caller_pc(stack_base: u64) -> u64 {
+    let fp = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadFp, 0);
+    if stack_base != 0 {
+        let stack_top = stack_base.wrapping_add(STACK_SIZE as u64);
+        if fp >= stack_base && fp.saturating_add(16) <= stack_top && (fp & 7) == 0 {
+            let (_next_fp, lr) = crate::module::arch_exec_op(
+                crate::module::ArchExecOp::TraceReadFpPair,
+                fp,
+                0,
+                0,
+                &mut [],
+                &[],
+            );
+            if lr != 0 {
+                return lr;
+            }
+        }
+    }
+    crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadCurrentPc, 0)
+}
+
+pub fn task_sched_stats(task_id: u64) -> Option<(u64, u64, u64, u64, u64, u64, u64, u32, u64)> {
+    find_task(task_id).map(|t| {
+        (
+            t.runtime_ns.load_relaxed(),
+            t.wait_on_rq_ns.load_relaxed(),
+            t.sleep_ns.load_relaxed(),
+            t.switches.load_relaxed(),
+            t.nvcsw.load_relaxed(),
+            t.nivcsw.load_relaxed(),
+            t.nr_migrations.load_relaxed(),
+            t.last_waker_pid.load_relaxed(),
+            t.last_blocked_pc.load_relaxed(),
+        )
+    })
+}
+
+pub fn task_pelt_stats(task_id: u64) -> Option<(u32, u32, u32, u32, usize, u32)> {
+    find_task(task_id).map(|t| {
+        let (umin, umax) = effective_task_uclamp(&t);
+        (
+            t.pelt_util_avg.load_relaxed(),
+            t.pelt_util_est.load_relaxed(),
+            umin,
+            umax,
+            t.cpu.load_relaxed(),
+            t.adpf_boost_min.load_relaxed(),
+        )
+    })
+}
+
+pub fn cpu_rq_eas_stats(cpu: usize) -> (u32, u32, u32) {
+    if cpu >= MAX_CPUS {
+        return (0, 0, UCLAMP_MAX_VAL);
+    }
+    let c = CPUS.on(cpu);
+    (
+        c.rq_util_avg.load_relaxed(),
+        c.rq_uclamp_min.load_relaxed(),
+        c.rq_uclamp_max.load_relaxed(),
+    )
+}
+
+fn effective_task_uclamp(t: &Task) -> (res: (u32, u32))
+    ensures
+        res.0 <= res.1,
+        res.1 <= UCLAMP_MAX_VAL,
+{
+    let um0 = t.uclamp_min.load_relaxed();
+    let ab = t.adpf_boost_min.load_relaxed();
+    let umax0 = t.uclamp_max.load_relaxed();
+    let umax = if umax0 > UCLAMP_MAX_VAL { UCLAMP_MAX_VAL } else { umax0 };
+    let umin0 = if ab > um0 { ab } else { um0 };
+    let umin = if umin0 > umax { umax } else { umin0 };
+    (umin, umax)
+}
+
+fn task_eff_util(t: &Task) -> (u: u32)
+    ensures u <= PELT_MAX_UTIL,
+{
+    let (umin, umax) = effective_task_uclamp(t);
+    pelt_effective_util(
+        t.pelt_util_avg.load_relaxed(),
+        t.pelt_util_est.load_relaxed(),
+        umin,
+        umax,
+    )
+}
+
+fn update_task_pelt(t: &Task, now: u64, running: bool, cpu: usize) {
+    if t.idle {
+        return;
+    }
+    let ua0 = t.pelt_util_avg.load_relaxed();
+    let ua = if ua0 > PELT_MAX_UTIL { PELT_MAX_UTIL } else { ua0 };
+    let ue0 = t.pelt_util_est.load_relaxed();
+    let ue = if ue0 > PELT_MAX_UTIL { PELT_MAX_UTIL } else { ue0 };
+    let per0 = t.pelt_period_ns.load_relaxed();
+    let per = if (per0 as u64) >= PELT_PERIOD_NS { 0u32 } else { per0 };
+    let cap0 = crate::percpu::cpu_capacity(cpu);
+    let cap = if cap0 == 0 {
+        1u32
+    } else if cap0 > SCHED_CAPACITY_SCALE {
+        SCHED_CAPACITY_SCALE
+    } else {
+        cap0
+    };
+    let fsc = crate::obs::cpu_freq_scale(cpu);
+    let mut st = PeltState::new();
+    st.util_avg = ua;
+    st.util_est = ue;
+    st.last_update_ns = t.pelt_last_ns.load_relaxed();
+    st.period_contrib_ns = per;
+    let nxt = pelt_update(st, now, running, cap, fsc);
+    t.pelt_util_avg.store_relaxed(nxt.util_avg);
+    t.pelt_last_ns.store_relaxed(nxt.last_update_ns);
+    t.pelt_period_ns.store_relaxed(nxt.period_contrib_ns);
+    crate::trace::on_sched_pelt_se(t.id as u32, nxt.util_avg, ue, cpu);
+}
+
+fn sync_rq_eas_meta(c: &CpuSched, rq: &LiveRunQueue, running: Option<&Task>) {
+    let mut sum_u: u32 = 0;
+    let mut max_umin: u32 = 0;
+    let mut max_umax: u32 = 0;
+    let mut has_task = false;
+    if let Some(rt) = running {
+        if !rt.idle {
+            has_task = true;
+            let (umin, umax) = effective_task_uclamp(rt);
+            let ua = rt.pelt_util_avg.load_relaxed();
+            let ue = rt.pelt_util_est.load_relaxed();
+            let raw_u = if ue > ua { ue } else { ua };
+            sum_u = sum_u.saturating_add(raw_u);
+            if umin > max_umin { max_umin = umin; }
+            if umax > max_umax { max_umax = umax; }
+        }
+    }
+    let n = rq.tasks.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant i <= n == rq.tasks@.len(),
+        decreases n - i,
+    {
+        let tk = &rq.tasks[i];
+        if !tk.idle {
+            has_task = true;
+            let (umin, umax) = effective_task_uclamp(tk);
+            let ua = tk.pelt_util_avg.load_relaxed();
+            let ue = tk.pelt_util_est.load_relaxed();
+            let raw_u = if ue > ua { ue } else { ua };
+            sum_u = sum_u.saturating_add(raw_u);
+            if umin > max_umin { max_umin = umin; }
+            if umax > max_umax { max_umax = umax; }
+        }
+        i += 1;
+    }
+    if !has_task {
+        c.rq_util_avg.store_relaxed(0);
+        c.rq_uclamp_min.store_relaxed(0);
+        c.rq_uclamp_max.store_relaxed(UCLAMP_MAX_VAL);
+    } else {
+        c.rq_util_avg.store_relaxed(if sum_u > PELT_MAX_UTIL { PELT_MAX_UTIL } else { sum_u });
+        c.rq_uclamp_min.store_relaxed(max_umin);
+        c.rq_uclamp_max.store_relaxed(if max_umax > UCLAMP_MAX_VAL { UCLAMP_MAX_VAL } else { max_umax });
+    }
+}
+
+fn schedutil_update_cluster(cpu: usize) {
+    if cpu >= MAX_CPUS || !STARTED.load_relaxed() {
+        return;
+    }
+    let cl = crate::obs::cpu_cluster(cpu);
+    let mask = crate::obs::cluster_cpu_mask(cl);
+    let online = crate::smp::online_mask();
+    let mut max_u: u32 = 0;
+    let mut max_umin: u32 = 0;
+    let mut max_umax: u32 = 0;
+    let mut any_runnable = false;
+    let mut rt_boost = false;
+    let mut ci: usize = 0;
+    while ci < MAX_CPUS
+        invariant ci <= MAX_CPUS,
+        decreases MAX_CPUS - ci,
+    {
+        let bit = 1u64 << (ci as u64);
+        if (mask & online & bit) != 0 {
+            let cs = CPUS.on(ci);
+            let cls = cs.cur_class.load();
+            if cls < SCHED_CLASS_FAIR || cs.rq_max_rt_prio.load_relaxed() > 0 {
+                rt_boost = true;
+            }
+            if cs.cur_busy.load_relaxed() || cs.rq_len.load_relaxed() > 0 {
+                any_runnable = true;
+                let u = cs.rq_util_avg.load_relaxed();
+                let umin = cs.rq_uclamp_min.load_relaxed();
+                let umax = cs.rq_uclamp_max.load_relaxed();
+                if u > max_u { max_u = u; }
+                if umin > max_umin { max_umin = umin; }
+                if umax > max_umax { max_umax = umax; }
+            }
+        }
+        ci += 1;
+    }
+    let eff_umax = if any_runnable {
+        if max_umax > UCLAMP_MAX_VAL { UCLAMP_MAX_VAL } else { max_umax }
+    } else {
+        UCLAMP_MAX_VAL
+    };
+    let (nc, _, cls_em) = crate::obs::snapshot_energy_model();
+    if cl < nc && cl < EM_MAX_CLUSTERS {
+        let em = &cls_em[cl];
+        if em.n_opps >= 1 && em.n_opps <= EM_MAX_OPPS {
+            let idx = schedutil_target_freq(
+                em,
+                max_u,
+                max_umin,
+                eff_umax,
+                rt_boost,
+                SYS_UCLAMP_MIN_RT_DEFAULT.load_relaxed(),
+            );
+            crate::obs::schedutil_apply_cluster(cl, idx, cpu);
+        }
+    }
+}
+
 fn new_task(name: &'static str, idle: bool, stack: u64) -> Task {
     Task {
         ctx: Context::new(),
@@ -2644,6 +2907,12 @@ fn new_task(name: &'static str, idle: bool, stack: u64) -> Task {
         nice: AtomicI32Cell::new(0),
         uclamp_min: AtomicU32Cell::new(0),
         uclamp_max: AtomicU32Cell::new(UCLAMP_MAX_VAL),
+        pelt_util_avg: AtomicU32Cell::new(0),
+        pelt_util_est: AtomicU32Cell::new(0),
+        pelt_last_ns: AtomicU64Cell::new(0),
+        pelt_period_ns: AtomicU32Cell::new(0),
+        eas_dirty: AtomicBoolCell::new(false),
+        adpf_boost_min: AtomicU32Cell::new(0),
         queued_ns: AtomicU64Cell::new(0),
         slice_ticks: AtomicU32Cell::new(nice_quantum(0)),
         policy: AtomicU32Cell::new(SCHED_NORMAL),
@@ -2669,6 +2938,15 @@ fn new_task(name: &'static str, idle: bool, stack: u64) -> Task {
         switches: AtomicU64Cell::new(0),
         started_ns: AtomicU64Cell::new(0),
         cpus_run: AtomicU64Cell::new(0),
+        nvcsw: AtomicU64Cell::new(0),
+        nivcsw: AtomicU64Cell::new(0),
+        wait_on_rq_ns: AtomicU64Cell::new(0),
+        sleep_ns: AtomicU64Cell::new(0),
+        iowait_ns: AtomicU64Cell::new(0),
+        nr_migrations: AtomicU64Cell::new(0),
+        last_waker_pid: AtomicU32Cell::new(0),
+        last_blocked_pc: AtomicU64Cell::new(0),
+        trace_corr_id: AtomicU64Cell::new(0),
         entry: SpinLock::new(&TASK_ENTRY_CLASS, None),
         thread_ptr: AtomicU64Cell::new(0),
         thread: SpinLock::new(&TASK_THREAD_CLASS, None),
@@ -2826,10 +3104,28 @@ fn select_cpu_ex(t: &Task, prefer: Option<usize>, sync: bool) -> (cpu: usize)
     let pi = t.pi_prio.load();
     let cand_cls = effective_sched_class(pol, pi);
     let cand_rt = effective_rt_prio(pol, t.rt_prio.load(), pi);
+    let asym = crate::percpu::is_asymmetric_cpu();
+    let mut caps = [SCHED_CAPACITY_SCALE; MAX_CPUS];
+    let mut cpu_utils = [0u32; MAX_CPUS];
+    let mut ci_prep: usize = 0;
+    while ci_prep < MAX_CPUS
+        invariant
+            0 <= ci_prep <= MAX_CPUS,
+            caps@.len() == MAX_CPUS,
+            cpu_utils@.len() == MAX_CPUS,
+        decreases MAX_CPUS - ci_prep,
+    {
+        caps[ci_prep] = crate::percpu::cpu_capacity(ci_prep);
+        cpu_utils[ci_prep] = CPUS.on(ci_prep).rq_util_avg.load_relaxed();
+        ci_prep += 1;
+    }
+    let (eff_umin, eff_umax) = effective_task_uclamp(t);
+    let eff_u = task_eff_util(t);
     if sync && cand_cls >= SCHED_CLASS_FAIR && !has_rt {
         let avail = mask & online & !dying & VALID_CPU_MASK;
         let me = this_cpu();
-        if valid_cpu(me) && (avail & (1u64 << (me as u64))) != 0 {
+        let misfit_on_me = asym && eas_is_misfit(me, eff_u, eff_umin, eff_umax, mask, online, dying, &caps);
+        if !misfit_on_me && valid_cpu(me) && (avail & (1u64 << (me as u64))) != 0 {
             let mut min_l = usize::MAX;
             let mut ci: usize = 0;
             while ci < MAX_CPUS
@@ -2848,19 +3144,71 @@ fn select_cpu_ex(t: &Task, prefer: Option<usize>, sync: bool) -> (cpu: usize)
             }
         }
     }
+    if asym && cand_cls < SCHED_CLASS_FAIR {
+        let avail = mask & online & !dying & VALID_CPU_MASK;
+        let mut best_rt_cpu: Option<usize> = None;
+        let mut best_rt_idle = false;
+        let mut best_rt_cap: u32 = 0;
+        let mut ci: usize = 0;
+        while ci < MAX_CPUS
+            invariant
+                0 <= ci <= MAX_CPUS,
+                best_rt_cpu.is_some() ==> best_rt_cpu.unwrap() < MAX_CPUS,
+            decreases MAX_CPUS - ci,
+        {
+            if (avail & (1u64 << (ci as u64))) != 0 {
+                let is_idle = loads[ci] == 0;
+                let preemptable = is_idle || classes[ci] > cand_cls || (classes[ci] == cand_cls && rt_prios[ci] < cand_rt);
+                if preemptable {
+                    let ccap = caps[ci];
+                    let fits = ccap >= eff_umin;
+                    let best_fits = best_rt_cap >= eff_umin;
+                    let better = match best_rt_cpu {
+                        None => true,
+                        Some(bc) => {
+                            (fits && !best_fits)
+                                || (fits == best_fits && is_idle && !best_rt_idle)
+                                || (fits == best_fits && is_idle == best_rt_idle && ccap > best_rt_cap)
+                                || (fits == best_fits && is_idle == best_rt_idle && ccap == best_rt_cap && ci == last && bc != last)
+                        }
+                    };
+                    if better {
+                        best_rt_cpu = Some(ci);
+                        best_rt_idle = is_idle;
+                        best_rt_cap = ccap;
+                    }
+                }
+            }
+            ci += 1;
+        }
+        if let Some(bc) = best_rt_cpu {
+            return bc;
+        }
+    }
     if cand_cls >= SCHED_CLASS_FAIR && !has_rt && valid_cpu(last) {
         let seed = WAKE_SEED.fetch_add(1);
-        if crate::percpu::is_asymmetric_cpu() {
-            let mut caps = [SCHED_CAPACITY_SCALE; MAX_CPUS];
-            let mut ci: usize = 0;
-            while ci < MAX_CPUS
-                invariant 0 <= ci <= MAX_CPUS,
-                decreases MAX_CPUS - ci,
-            {
-                caps[ci] = crate::percpu::cpu_capacity(ci);
-                ci += 1;
-            }
-            select_cpu_capacity_aware_seeded(mask, online, dying, last, &loads, &caps, seed)
+        if asym {
+            let (nc, cpu_cl, clusters) = crate::obs::snapshot_energy_model();
+            let tu0 = t.pelt_util_avg.load_relaxed();
+            let tu1 = t.pelt_util_est.load_relaxed();
+            let raw_u = if tu1 > tu0 { tu1 } else { tu0 };
+            crate::obs::record_eas_placement();
+            select_cpu_eas(
+                mask,
+                online,
+                dying,
+                last,
+                &loads,
+                &caps,
+                &cpu_utils,
+                &cpu_cl,
+                &clusters,
+                nc,
+                raw_u,
+                eff_umin,
+                eff_umax,
+                seed,
+            )
         } else {
             select_cpu_pure_seeded(mask, online, dying, last, &loads, seed)
         }
@@ -3101,8 +3449,20 @@ fn wake_up_ex(t: &Arc<Task>, sync: bool) -> bool {
             rq1.unlock();
             return false;
         }
-        let sleep_start = t.sleep_start_ns.load();
-        t.sleep_start_ns.store(0);
+        let sleep_start = t.sleep_start_ns.swap(0);
+        if sleep_start != 0 {
+            let s_dt = crate::time::now_ns().saturating_sub(sleep_start);
+            t.sleep_ns.fetch_add(s_dt);
+        }
+        let waker_pid = if STARTED.load_relaxed() {
+            match current_process_fast() {
+                Some(p) => p.pid,
+                None => 0,
+            }
+        } else {
+            0
+        };
+        t.last_waker_pid.store_relaxed(waker_pid);
         let short_burst = sync || sleep_start != 0;
         t.state.store(RUNNING);
         let pol = t.policy.load();
@@ -3146,6 +3506,10 @@ fn wake_up_ex(t: &Arc<Task>, sync: bool) -> bool {
                     c.cur_dl_deadline.load(), c.cur_vruntime.load(),
                 );
             rq1.unlock();
+            crate::trace::on_sched_waking(t.name, t.id as u32, cand_rt, cpu);
+            if let Some(th) = t.thread() {
+                crate::cgroup::account_wakeup_pid(th.process.pid);
+            }
             if beats && !(sync && cpu == this_cpu() && cand_cls >= SCHED_CLASS_FAIR) {
                 resched_cpu(cpu);
             }
@@ -3175,10 +3539,15 @@ fn wake_up_ex(t: &Arc<Task>, sync: bool) -> bool {
             }
         }
         let cand_vr = t.vruntime.load();
-        t.cpu.store(target);
+        let old_wake_cpu = t.cpu.swap(target);
+        let migrated = old_wake_cpu != target && t.switches.load() > 0;
+        if migrated {
+            t.nr_migrations.fetch_add(1);
+        }
         t.on_rq.store(true);
         rq_enqueue(rq2.borrow_mut(), t.clone(), false, false);
         sync_rq_meta(tc, rq2.borrow());
+        sync_rq_eas_meta(tc, rq2.borrow(), None);
         let need_kick = tc.cur_class.load() == SCHED_CLASS_IDLE
             || task_beats(
                 cand_cls, cand_rt, cand_dl, cand_vr,
@@ -3186,6 +3555,14 @@ fn wake_up_ex(t: &Arc<Task>, sync: bool) -> bool {
                 tc.cur_dl_deadline.load(), tc.cur_vruntime.load(),
             );
         rq2.unlock();
+        schedutil_update_cluster(target);
+        crate::trace::on_sched_waking(t.name, t.id as u32, cand_rt, target);
+        if migrated {
+            crate::trace::on_sched_migrate_task(t.name, t.id as u32, old_wake_cpu, target);
+        }
+        if let Some(th) = t.thread() {
+            crate::cgroup::account_wakeup_pid(th.process.pid);
+        }
         if need_kick && !(sync && target == this_cpu() && cand_cls >= SCHED_CLASS_FAIR) {
             resched_cpu(target);
         }
@@ -3224,6 +3601,8 @@ fn rq_steal(cpu: usize, now: u64) -> Option<Arc<Task>> {
     if !valid_cpu(cpu) {
         return None;
     }
+    let asym = crate::percpu::is_asymmetric_cpu();
+    let my_cap = crate::percpu::cpu_capacity(cpu);
     let my_throttled = CPUS.on(cpu).rt_throttled.load();
     let mut k: usize = 1;
     while k < MAX_CPUS
@@ -3239,11 +3618,35 @@ fn rq_steal(cpu: usize, now: u64) -> Option<Arc<Task>> {
                 rq_refresh(rq.borrow_mut(), now);
                 if let Some(moved) = rq.borrow_mut().core.rebalance(cpu, my_throttled, -1) {
                     let t_opt = rq_take_task(rq.borrow_mut(), moved.task_id);
-                    sync_rq_meta(v, rq.borrow());
-                    rq.unlock();
                     if let Some(t) = t_opt {
-                        t.cpu.store(cpu);
-                        return Some(t);
+                        let reject_asym = if asym {
+                            let v_cap = crate::percpu::cpu_capacity(victim);
+                            let (umin, umax) = effective_task_uclamp(&t);
+                            let eu = task_eff_util(&t);
+                            if my_cap < v_cap {
+                                umin > my_cap || ((eu as u64) * 5u64 > (my_cap as u64) * 4u64 && umax > my_cap)
+                            } else if my_cap > v_cap {
+                                umax < my_cap && v_cap >= umax
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if reject_asym {
+                            rq_enqueue(rq.borrow_mut(), t, true, false);
+                            sync_rq_meta(v, rq.borrow());
+                            rq.unlock();
+                        } else {
+                            sync_rq_meta(v, rq.borrow());
+                            sync_rq_eas_meta(v, rq.borrow(), None);
+                            rq.unlock();
+                            t.cpu.store(cpu);
+                            return Some(t);
+                        }
+                    } else {
+                        sync_rq_meta(v, rq.borrow());
+                        rq.unlock();
                     }
                 } else {
                     rq.unlock();
@@ -3293,12 +3696,16 @@ pub fn schedule() {
     prev.runtime_ns.fetch_add(ran);
     if !prev.idle {
         c.busy_ns.fetch_add(ran);
+        if ran > 0 {
+            let _ = crate::obs::account_opp_busy(cpu, ran);
+        }
     }
 
     let prev_pol = prev.policy.load();
     let prev_pi = prev.pi_prio.load();
     let prev_cls = effective_sched_class(prev_pol, prev_pi);
     if !prev.idle {
+        update_task_pelt(&prev, now, true, cpu);
         if prev_cls == SCHED_CLASS_DL {
             let st = DlRuntime {
                 runtime_ns: prev.dl_runtime.load(),
@@ -3321,23 +3728,13 @@ pub fn schedule() {
             }
         } else if prev_cls == SCHED_CLASS_FAIR {
             let ag_en = SCHED_AUTOGROUP_ENABLED.load() != 0;
-            let dv0 = autogroup_weighted_delta(
+            let dv = autogroup_weighted_delta(
                 ran,
                 prev.nice.load(),
                 prev.autogroup_nice.load(),
                 ag_en,
                 1,
             );
-            let um = prev.uclamp_min.load_relaxed();
-            let ux = prev.uclamp_max.load_relaxed();
-            let dv = if um > 0 || ux < UCLAMP_MAX_VAL {
-                let eff_u = if ux < um { ux } else if um > 0 { um } else { ux };
-                let u_clamped = if eff_u < 64 { 64 } else { eff_u };
-                let scaled = dv0.saturating_mul(UCLAMP_MAX_VAL as u64) / (u_clamped as u64);
-                if scaled == 0 { 1 } else { scaled }
-            } else {
-                dv0
-            };
             let next_vr = advance_vruntime(prev.vruntime.load(), dv, 0);
             prev.vruntime.store(next_vr);
         }
@@ -3362,7 +3759,49 @@ pub fn schedule() {
     let mut rq = c.rq.lock_inv();
     let was_preempt = c.need_resched.swap(false);
     let prev_state = prev.state.load();
-    let need_migrate = c.dying.load() || !mask_has_cpu(&[prev.allowed.load()], cpu);
+    if !prev.idle && prev_state != RUNNING {
+        let new_est = pelt_util_est_on_sleep(
+            prev.pelt_util_est.load_relaxed(),
+            prev.pelt_util_avg.load_relaxed(),
+        );
+        prev.pelt_util_est.store_relaxed(new_est);
+    }
+    let mut need_migrate = c.dying.load() || !mask_has_cpu(&[prev.allowed.load()], cpu);
+    if !prev.idle && prev_state == RUNNING && !need_migrate
+        && (prev_cls == SCHED_CLASS_FAIR || prev.eas_dirty.load_relaxed())
+        && crate::percpu::is_asymmetric_cpu()
+    {
+        let _ = prev.eas_dirty.swap(false);
+        let online = crate::smp::online_mask();
+        let dying_mask = if c.dying.load() { 1u64 << (cpu as u64) } else { 0u64 };
+        let mut caps_chk = [SCHED_CAPACITY_SCALE; MAX_CPUS];
+        let mut ci_m: usize = 0;
+        while ci_m < MAX_CPUS
+            invariant
+                0 <= ci_m <= MAX_CPUS,
+                caps_chk@.len() == MAX_CPUS,
+            decreases MAX_CPUS - ci_m,
+        {
+            caps_chk[ci_m] = crate::percpu::cpu_capacity(ci_m);
+            ci_m += 1;
+        }
+        let (p_umin, p_umax) = effective_task_uclamp(&prev);
+        let p_eff = task_eff_util(&prev);
+        let check_misfit = if prev_cls < SCHED_CLASS_FAIR {
+            caps_chk[cpu] < p_umin
+        } else {
+            eas_is_misfit(cpu, p_eff, p_umin, p_umax, prev.allowed.load(), online, dying_mask, &caps_chk)
+        };
+        if check_misfit {
+            rq.unlock();
+            let dst_chk = select_cpu_ex(&prev, Some(cpu), false);
+            rq = c.rq.lock_inv();
+            if dst_chk != cpu {
+                need_migrate = true;
+                crate::obs::record_eas_misfit();
+            }
+        }
+    }
     let prev_yielded = prev.yielded.swap(false);
     if !prev.idle {
         if prev_state == RUNNING && !need_migrate {
@@ -3436,7 +3875,9 @@ pub fn schedule() {
                 rq_refresh(vrq.borrow_mut(), now);
                 if let Some(moved) = vrq.borrow_mut().core.rebalance(cpu, next_rt_st.throttled, local_rt_score) {
                     if let Some(t) = rq_take_task(vrq.borrow_mut(), moved.task_id) {
-                        t.cpu.store(cpu);
+                        if t.cpu.swap(cpu) != cpu && t.switches.load() > 0 {
+                            t.nr_migrations.fetch_add(1);
+                        }
                         t.on_rq.store(true);
                         next = Some(t);
                     }
@@ -3486,7 +3927,9 @@ pub fn schedule() {
     if !next.idle && next.id != prev.id {
         let qn = next.queued_ns.swap(0);
         if qn != 0 && now > qn {
-            let _ = CPU_STALL_PENDING_NS.fetch_add(now - qn);
+            let wait_dt = now - qn;
+            let _ = next.wait_on_rq_ns.fetch_add(wait_dt);
+            let _ = CPU_STALL_PENDING_NS.fetch_add(wait_dt);
         }
     }
 
@@ -3565,6 +4008,28 @@ pub fn schedule() {
     c.cur_rt_prio.store(next_rt);
     c.cur_dl_deadline.store(next_dl);
     c.cur_vruntime.store(next.vruntime.load());
+    if !next.idle {
+        if next.id != prev.id {
+            update_task_pelt(&next, now, false, cpu);
+        }
+        let (n_umin, n_umax) = effective_task_uclamp(&next);
+        let ua = next.pelt_util_avg.load_relaxed();
+        let ue = next.pelt_util_est.load_relaxed();
+        let nu = if ue > ua { ue } else { ua };
+        let rq_u = c.rq_util_avg.load_relaxed().saturating_add(nu);
+        c.rq_util_avg.store_relaxed(if rq_u > PELT_MAX_UTIL { PELT_MAX_UTIL } else { rq_u });
+        let cur_rq_min = c.rq_uclamp_min.load_relaxed();
+        if n_umin > cur_rq_min { c.rq_uclamp_min.store_relaxed(n_umin); }
+        let cur_rq_max = c.rq_uclamp_max.load_relaxed();
+        if n_umax > cur_rq_max || c.rq_len.load_relaxed() == 0 {
+            c.rq_uclamp_max.store_relaxed(n_umax);
+        }
+    } else if c.rq_len.load_relaxed() == 0 {
+        c.rq_util_avg.store_relaxed(0);
+        c.rq_uclamp_min.store_relaxed(0);
+        c.rq_uclamp_max.store_relaxed(UCLAMP_MAX_VAL);
+    }
+    schedutil_update_cluster(cpu);
 
     if next.id == prev.id {
         let _ = arch_sched_op(ArchSchedOp::CurPreemptSub);
@@ -3577,6 +4042,28 @@ pub fn schedule() {
     }
     c.switches.fetch_add(1);
     prev.switches.fetch_add(1);
+    if !prev.idle {
+        if ran > 0 {
+            crate::trace::on_sched_stat_runtime(prev.name, prev.id as u32, ran, prev.vruntime.load_relaxed());
+        }
+        if prev_state == RUNNING {
+            prev.nivcsw.fetch_add(1);
+            if !need_migrate {
+                prev.queued_ns.store(now);
+            }
+            if let Some(th) = prev.thread() {
+                th.process.nivcsw.fetch_add(1);
+            }
+        } else {
+            let bpc = sched_caller_pc(prev.stack.load());
+            prev.nvcsw.fetch_add(1);
+            prev.last_blocked_pc.store_relaxed(bpc);
+            crate::trace::on_sched_blocked_reason(prev.id as u32, bpc, false);
+            if let Some(th) = prev.thread() {
+                th.process.nvcsw.fetch_add(1);
+            }
+        }
+    }
     if next.on_cpu.swap(true) {
         let mut l = KLine::new();
         l.push_str("BUG: scheduling ");
@@ -3589,11 +4076,15 @@ pub fn schedule() {
         l.push_dec_u64(next.cpu.load() as u64);
         l.print_line();
     }
-    next.cpu.store(cpu);
+    let old_next_cpu = next.cpu.swap(cpu);
+    if old_next_cpu != cpu && next.switches.load() > 0 {
+        next.nr_migrations.fetch_add(1);
+    }
     next.cpus_run.fetch_or(1u64 << (cpu as u64));
     let prev_ptr = arch_sched_op(ArchSchedOp::TaskAsPtr { t: &prev });
     let next_ptr = arch_sched_op(ArchSchedOp::TaskAsPtr { t: &next });
     crate::trace::on_sched_switch(prev.name, prev.id as u32, next.name, next.id as u32);
+    crate::pmu::on_context_switch(prev.id, next.id);
     if let Some(t) = prev.thread() {
         save_fp_now(&t);
     }
@@ -3733,6 +4224,10 @@ pub fn tick() {
         if c.rq_len.load() > 0 {
             c.need_resched.store(true);
         } else {
+            c.rq_util_avg.store_relaxed(0);
+            c.rq_uclamp_min.store_relaxed(0);
+            c.rq_uclamp_max.store_relaxed(UCLAMP_MAX_VAL);
+            schedutil_update_cluster(cpu);
             let bt = c.balance_ticks.fetch_add(1);
             if bt & 15 == (cpu as u64 & 15) {
                 let online = crate::smp::online_mask();
@@ -3782,6 +4277,41 @@ pub fn tick() {
     }
 
     let rq_rt = c.rq_max_rt_prio.load();
+    if !cur.idle {
+        update_task_pelt(cur, now, true, cpu);
+        let (c_umin, c_umax) = effective_task_uclamp(cur);
+        let ua = cur.pelt_util_avg.load_relaxed();
+        let ue = cur.pelt_util_est.load_relaxed();
+        let cu = if ue > ua { ue } else { ua };
+        if c.rq_len.load_relaxed() == 0 {
+            c.rq_util_avg.store_relaxed(if cu > PELT_MAX_UTIL { PELT_MAX_UTIL } else { cu });
+            c.rq_uclamp_min.store_relaxed(c_umin);
+            c.rq_uclamp_max.store_relaxed(c_umax);
+        } else {
+            let cur_u = c.rq_util_avg.load_relaxed();
+            if cu > cur_u { c.rq_util_avg.store_relaxed(cu); }
+            let rmin = c.rq_uclamp_min.load_relaxed();
+            if c_umin > rmin { c.rq_uclamp_min.store_relaxed(c_umin); }
+        }
+        schedutil_update_cluster(cpu);
+        if cur_cls == SCHED_CLASS_FAIR && crate::percpu::is_asymmetric_cpu() {
+            let mut caps_t = [SCHED_CAPACITY_SCALE; MAX_CPUS];
+            let mut ci_t: usize = 0;
+            while ci_t < MAX_CPUS
+                invariant
+                    0 <= ci_t <= MAX_CPUS,
+                    caps_t@.len() == MAX_CPUS,
+                decreases MAX_CPUS - ci_t,
+            {
+                caps_t[ci_t] = crate::percpu::cpu_capacity(ci_t);
+                ci_t += 1;
+            }
+            if eas_is_misfit(cpu, task_eff_util(cur), c_umin, c_umax, cur.allowed.load_relaxed(), crate::smp::online_mask(), 0, &caps_t) {
+                cur.eas_dirty.store_relaxed(true);
+                c.need_resched.store(true);
+            }
+        }
+    }
     if cur_cls == SCHED_CLASS_DL {
         let st = DlRuntime {
             runtime_ns: cur.dl_runtime.load(),
@@ -3908,13 +4438,17 @@ pub fn idle_loop() -> ! {
         };
         let work = c.need_resched.load() || !empty;
         if !work {
+            let t_idle0 = crate::time::now_ns();
             let stopped = crate::time::tick_nohz_idle_enter();
+            let mut cstate: usize = 0;
             if stopped {
                 // Guard against irq_exit_preempt() switching away inside irq_restore(f)
                 // before tick_nohz_idle_exit() clears tick_stopped and re-arms the 4 ms tick.
                 preempt_disable();
             }
             if idle_streak >= 64u32 && crate::psci::has_dt_standby_idle() {
+                cstate = 1;
+                crate::trace::on_cpu_idle(1, cpu);
                 let t0 = crate::clock::counter();
                 let rc = crate::psci::cpu_suspend_standby(crate::psci::dt_idle_standby_param());
                 let dt = crate::clock::counter().wrapping_sub(t0);
@@ -3924,11 +4458,23 @@ pub fn idle_loop() -> ! {
                 }
             } else {
                 idle_streak = idle_streak.saturating_add(1);
+                crate::trace::on_cpu_idle(0, cpu);
                 crate::sysreg::wfi();
             }
             // Restore IRQs BEFORE tick_nohz_idle_exit() so any pending level-triggered
             // arch timer PPI fires immediately before CNTV_CVAL_EL0 is reprogrammed.
             irq_restore(f);
+            crate::trace::on_cpu_idle(u32::MAX, cpu);
+            let idle_dur = crate::time::now_ns().saturating_sub(t_idle0);
+            crate::obs::record_cstate(cpu, cstate, idle_dur);
+            let last_irq = crate::gic::last_irq(cpu);
+            let (wreason, rname) = match crate::gic::irq_source_kind(last_irq) {
+                0 => (crate::obs::WAKE_IPI, "ipi"),
+                1 => (crate::obs::WAKE_TIMER, "timer"),
+                _ => (crate::obs::WAKE_IRQ, "irq"),
+            };
+            crate::obs::record_wakeup_reason(wreason, if stopped { idle_dur } else { 0 });
+            crate::trace::on_wakeup_event(rname, last_irq as u64, idle_dur);
             if stopped {
                 let f2 = irq_save();
                 crate::time::tick_nohz_idle_exit();
@@ -4291,6 +4837,11 @@ pub fn set_task_scheduler(t: &Arc<Task>, policy: u32, rt_prio: i32, dl: [u64; 3]
         c.cur_dl_deadline.store(t.dl_abs_deadline.load());
         if c.rq_max_rt_prio.load() > rt || (cls >= SCHED_CLASS_FAIR && c.rq_max_rt_prio.load() > 0) {
             schedule();
+        } else if cls < SCHED_CLASS_FAIR && crate::percpu::is_asymmetric_cpu()
+            && crate::percpu::cpu_capacity(this_cpu()) < SCHED_CAPACITY_SCALE
+        {
+            t.eas_dirty.store(true);
+            schedule();
         }
     }
 }
@@ -4307,6 +4858,457 @@ pub fn set_task_uclamp(t: &Arc<Task>, umin: u32, umax: u32, cg_id: u64) {
     );
     t.uclamp_min.store(eff_min);
     t.uclamp_max.store(eff_max);
+    t.eas_dirty.store(true);
+    crate::trace::on_sched_util_clamp(t.id as u32, eff_min, eff_max);
+    let cpu = t.cpu.load();
+    if cpu < MAX_CPUS {
+        let c = CPUS.on(cpu);
+        let cur_min = c.rq_uclamp_min.load_relaxed();
+        let (tot_min, tot_max) = effective_task_uclamp(t);
+        if tot_min > cur_min {
+            c.rq_uclamp_min.store_relaxed(tot_min);
+        }
+        if c.rq_len.load_relaxed() == 0 {
+            c.rq_uclamp_max.store_relaxed(tot_max);
+        }
+        schedutil_update_cluster(cpu);
+        if crate::percpu::is_asymmetric_cpu() {
+            let mut caps = [SCHED_CAPACITY_SCALE; MAX_CPUS];
+            let mut ci: usize = 0;
+            while ci < MAX_CPUS
+                invariant 0 <= ci <= MAX_CPUS, caps@.len() == MAX_CPUS,
+                decreases MAX_CPUS - ci,
+            {
+                caps[ci] = crate::percpu::cpu_capacity(ci);
+                ci += 1;
+            }
+            if eas_is_misfit(cpu, task_eff_util(t), tot_min, tot_max, t.allowed.load(), crate::smp::online_mask(), 0, &caps) {
+                resched_cpu(cpu);
+            }
+        }
+    }
+}
+
+pub fn snapshot_task_sched(t: &Arc<Task>) -> image_io::binder::BinderSchedState {
+    let (umin, umax) = effective_task_uclamp(t);
+    image_io::binder::BinderSchedState {
+        policy: t.policy.load(),
+        rt_prio: t.rt_prio.load(),
+        pi_prio: t.pi_prio.load(),
+        nice: t.nice.load(),
+        uclamp_min: umin,
+        uclamp_max: umax,
+    }
+}
+
+pub fn apply_binder_boost(t: &Arc<Task>, st: image_io::binder::BinderSchedState) {
+    let eff_min = if st.uclamp_min > UCLAMP_MAX_VAL { UCLAMP_MAX_VAL } else { st.uclamp_min };
+    let eff_max = if st.uclamp_max > UCLAMP_MAX_VAL {
+        UCLAMP_MAX_VAL
+    } else if st.uclamp_max < eff_min {
+        eff_min
+    } else {
+        st.uclamp_max
+    };
+    t.set_nice(st.nice);
+    t.uclamp_min.store(eff_min);
+    t.uclamp_max.store(eff_max);
+    t.eas_dirty.store(true);
+    t.set_pi_prio(st.pi_prio);
+    crate::trace::on_sched_util_clamp(t.id as u32, eff_min, eff_max);
+    let cpu = t.cpu.load();
+    if cpu < MAX_CPUS {
+        let c = CPUS.on(cpu);
+        let (tot_min, tot_max) = effective_task_uclamp(t);
+        if tot_min > c.rq_uclamp_min.load_relaxed() {
+            c.rq_uclamp_min.store_relaxed(tot_min);
+        }
+        if c.rq_len.load_relaxed() == 0 {
+            c.rq_uclamp_max.store_relaxed(tot_max);
+        }
+        schedutil_update_cluster(cpu);
+        if crate::percpu::is_asymmetric_cpu() {
+            let mut caps = [SCHED_CAPACITY_SCALE; MAX_CPUS];
+            let mut ci: usize = 0;
+            while ci < MAX_CPUS
+                invariant 0 <= ci <= MAX_CPUS, caps@.len() == MAX_CPUS,
+                decreases MAX_CPUS - ci,
+            {
+                caps[ci] = crate::percpu::cpu_capacity(ci);
+                ci += 1;
+            }
+            if eas_is_misfit(cpu, task_eff_util(t), tot_min, tot_max, t.allowed.load(), crate::smp::online_mask(), 0, &caps) {
+                resched_cpu(cpu);
+            }
+        }
+    }
+}
+
+// ---- Phase 3: ADPF (Android Dynamic Performance Framework) Session Manager ----
+
+const ADPF_MAX_SESSIONS: usize = 16;
+
+struct AdpfSession {
+    active: bool,
+    id: u32,
+    st: AdpfHintState,
+    tids: Vec<u32>,
+}
+
+impl AdpfSession {
+    const fn empty() -> (s: Self) {
+        AdpfSession {
+            active: false,
+            id: 0,
+            st: AdpfHintState::new(16_666_667),
+            tids: Vec::new(),
+        }
+    }
+}
+
+struct AdpfTable {
+    sessions: [AdpfSession; ADPF_MAX_SESSIONS],
+}
+
+impl AdpfTable {
+    const fn new() -> (t: Self) {
+        AdpfTable {
+            sessions: [
+                AdpfSession::empty(), AdpfSession::empty(), AdpfSession::empty(), AdpfSession::empty(),
+                AdpfSession::empty(), AdpfSession::empty(), AdpfSession::empty(), AdpfSession::empty(),
+                AdpfSession::empty(), AdpfSession::empty(), AdpfSession::empty(), AdpfSession::empty(),
+                AdpfSession::empty(), AdpfSession::empty(), AdpfSession::empty(), AdpfSession::empty(),
+            ],
+        }
+    }
+}
+
+exec static ADPF_SESSIONS: SpinLock<AdpfTable> = SpinLock::new(&ADPF_LOCK, AdpfTable::new());
+
+fn adpf_resolve_tasks(tids: &[u32]) -> Vec<Arc<Task>> {
+    let mut out: Vec<Arc<Task>> = Vec::new();
+    let mut threads: Vec<Arc<crate::process::Thread>> = Vec::new();
+    {
+        let tbl = crate::process::TIDS.lock_irqsave();
+        let mut i: usize = 0;
+        while i < tids.len()
+            invariant i <= tids@.len(),
+            decreases tids@.len() - i,
+        {
+            if let Some(th) = tbl.get(&tids[i]) {
+                threads.push(th.clone());
+            }
+            i += 1;
+        }
+    }
+    let mut j: usize = 0;
+    while j < threads.len()
+        invariant j <= threads@.len(),
+        decreases threads@.len() - j,
+    {
+        if let Some(k) = threads[j].task_get() {
+            out.push(k);
+        }
+        j += 1;
+    }
+    out
+}
+
+fn adpf_apply_boost_to_tasks(tids: &[u32], boost_min: u32) {
+    let tasks = adpf_resolve_tasks(tids);
+    let mut caps = [SCHED_CAPACITY_SCALE; MAX_CPUS];
+    let mut ci: usize = 0;
+    while ci < MAX_CPUS
+        invariant ci <= MAX_CPUS, caps@.len() == MAX_CPUS,
+        decreases MAX_CPUS - ci,
+    {
+        caps[ci] = crate::percpu::cpu_capacity(ci);
+        ci += 1;
+    }
+    let asym = crate::percpu::is_asymmetric_cpu();
+    let online = crate::smp::online_mask();
+    let mut cur_touched = false;
+    let cur_id = arch_sched_op(ArchSchedOp::CurrentId);
+    let mut i: usize = 0;
+    while i < tasks.len()
+        invariant i <= tasks@.len(),
+        decreases tasks@.len() - i,
+    {
+        let t = &tasks[i];
+        t.adpf_boost_min.store(boost_min);
+        t.eas_dirty.store(true);
+        let (tot_min, tot_max) = effective_task_uclamp(t);
+        crate::trace::on_sched_util_clamp(t.id as u32, tot_min, tot_max);
+        let cpu = t.cpu.load();
+        if cpu < MAX_CPUS {
+            let cs = CPUS.on(cpu);
+            if tot_min > cs.rq_uclamp_min.load_relaxed() {
+                cs.rq_uclamp_min.store_relaxed(tot_min);
+            }
+            schedutil_update_cluster(cpu);
+            if asym && eas_is_misfit(cpu, task_eff_util(t), tot_min, tot_max, t.allowed.load(), online, 0, &caps) {
+                if t.id == cur_id {
+                    cur_touched = true;
+                } else {
+                    resched_cpu(cpu);
+                }
+            }
+        }
+        i += 1;
+    }
+    if cur_touched {
+        schedule();
+    }
+}
+
+pub fn proc_adpf_read() -> String {
+    let g = ADPF_SESSIONS.lock_irqsave();
+    let mut s = String::from("# adpf sessions\n");
+    let mut i: usize = 0;
+    while i < ADPF_MAX_SESSIONS
+        invariant i <= ADPF_MAX_SESSIONS,
+        decreases ADPF_MAX_SESSIONS - i,
+    {
+        let sess = &g.sessions[i];
+        if sess.active {
+            s.push_str("session=");
+            vops::push_dec_u64(&mut s, sess.id as u64);
+            s.push_str(" target_ns=");
+            vops::push_dec_u64(&mut s, sess.st.target_ns);
+            s.push_str(" boost_uclamp_min=");
+            vops::push_dec_u64(&mut s, sess.st.boost_uclamp_min as u64);
+            s.push_str(" frames=");
+            vops::push_dec_u64(&mut s, sess.st.frames_reported);
+            s.push_str(" misses=");
+            vops::push_dec_u64(&mut s, sess.st.deadline_misses);
+            s.push_str(" tids=");
+            let mut ti: usize = 0;
+            while ti < sess.tids.len()
+                invariant ti <= sess.tids@.len(),
+                decreases sess.tids@.len() - ti,
+            {
+                if ti > 0 { s.push(','); }
+                vops::push_dec_u64(&mut s, sess.tids[ti] as u64);
+                ti += 1;
+            }
+            s.push('\n');
+        }
+        i += 1;
+    }
+    s
+}
+
+pub fn proc_adpf_write(b: &[u8]) -> Result<usize, i32> {
+    let trimmed = vops::bytes_trim(b);
+    if trimmed.is_empty() {
+        return Err(EINVAL);
+    }
+    // Split up to 16 whitespace tokens on trimmed command
+    let mut toks: Vec<&[u8]> = Vec::new();
+    let mut tok_start: Option<usize> = None;
+    let mut pos: usize = 0;
+    while pos < trimmed.len() && toks.len() < 16
+        invariant
+            pos <= trimmed@.len(),
+            tok_start.is_some() ==> tok_start.unwrap() < pos,
+        decreases trimmed@.len() - pos,
+    {
+        if trimmed[pos] == b' ' || trimmed[pos] == b'\t' {
+            if let Some(st) = tok_start {
+                toks.push(&trimmed[st..pos]);
+                tok_start = None;
+            }
+        } else if tok_start.is_none() {
+            tok_start = Some(pos);
+        }
+        pos += 1;
+    }
+    if let Some(st) = tok_start {
+        if toks.len() < 16 {
+            toks.push(&trimmed[st..pos]);
+        }
+    }
+    if toks.len() < 2 {
+        return Err(EINVAL);
+    }
+    let cmd = toks[0];
+    let sid_u64 = vops::parse_u64_dec(toks[1]).ok_or(EINVAL)?;
+    if sid_u64 > u32::MAX as u64 {
+        return Err(EINVAL);
+    }
+    let sid = sid_u64 as u32;
+
+    if vops::bytes_eq(cmd, b"create") {
+        if toks.len() < 4 {
+            return Err(EINVAL);
+        }
+        let target_ns = vops::parse_u64_dec(toks[2]).ok_or(EINVAL)?;
+        if target_ns == 0 {
+            return Err(EINVAL);
+        }
+        let mut tids: Vec<u32> = Vec::new();
+        let mut ti: usize = 3;
+        while ti < toks.len()
+            invariant 3 <= ti <= toks@.len(),
+            decreases toks@.len() - ti,
+        {
+            let tv = vops::parse_u64_dec(toks[ti]).ok_or(EINVAL)?;
+            if tv == 0 || tv > u32::MAX as u64 {
+                return Err(EINVAL);
+            }
+            tids.push(tv as u32);
+            ti += 1;
+        }
+        let mut g = ADPF_SESSIONS.lock_irqsave();
+        let mut slot: Option<usize> = None;
+        let mut free_slot: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < ADPF_MAX_SESSIONS
+            invariant
+                i <= ADPF_MAX_SESSIONS,
+                slot.is_some() ==> slot.unwrap() < ADPF_MAX_SESSIONS,
+                free_slot.is_some() ==> free_slot.unwrap() < ADPF_MAX_SESSIONS,
+            decreases ADPF_MAX_SESSIONS - i,
+        {
+            if g.sessions[i].active && g.sessions[i].id == sid {
+                slot = Some(i);
+                break;
+            }
+            if !g.sessions[i].active && free_slot.is_none() {
+                free_slot = Some(i);
+            }
+            i += 1;
+        }
+        let idx = match slot {
+            Some(x) => x,
+            None => match free_slot {
+                Some(x) => x,
+                None => return Err(vfs::errno::ENOSPC),
+            },
+        };
+        g.sessions[idx].active = true;
+        g.sessions[idx].id = sid;
+        g.sessions[idx].st = AdpfHintState::new(target_ns);
+        g.sessions[idx].tids = tids;
+        Ok(b.len())
+    } else if vops::bytes_eq(cmd, b"actual") {
+        if toks.len() < 3 {
+            return Err(EINVAL);
+        }
+        let actual_ns = vops::parse_u64_dec(toks[2]).ok_or(EINVAL)?;
+        let (tids, new_boost) = {
+            let mut g = ADPF_SESSIONS.lock_irqsave();
+            let mut found: Option<usize> = None;
+            let mut i: usize = 0;
+            while i < ADPF_MAX_SESSIONS
+                invariant i <= ADPF_MAX_SESSIONS, found.is_some() ==> found.unwrap() < ADPF_MAX_SESSIONS,
+                decreases ADPF_MAX_SESSIONS - i,
+            {
+                if g.sessions[i].active && g.sessions[i].id == sid {
+                    found = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let idx = found.ok_or(vfs::errno::ENOENT)?;
+            let tgt = g.sessions[idx].st.target_ns;
+            let nxt = adpf_report_actual_duration(g.sessions[idx].st, actual_ns, tgt, 512);
+            g.sessions[idx].st = nxt;
+            (g.sessions[idx].tids.clone(), nxt.boost_uclamp_min)
+        };
+        adpf_apply_boost_to_tasks(tids.as_slice(), new_boost);
+        Ok(b.len())
+    } else if vops::bytes_eq(cmd, b"boost") {
+        if toks.len() < 3 {
+            return Err(EINVAL);
+        }
+        let bv = vops::parse_u64_dec(toks[2]).ok_or(EINVAL)?;
+        if bv > UCLAMP_MAX_VAL as u64 {
+            return Err(EINVAL);
+        }
+        let boost = bv as u32;
+        let tids = {
+            let mut g = ADPF_SESSIONS.lock_irqsave();
+            let mut found: Option<usize> = None;
+            let mut i: usize = 0;
+            while i < ADPF_MAX_SESSIONS
+                invariant i <= ADPF_MAX_SESSIONS, found.is_some() ==> found.unwrap() < ADPF_MAX_SESSIONS,
+                decreases ADPF_MAX_SESSIONS - i,
+            {
+                if g.sessions[i].active && g.sessions[i].id == sid {
+                    found = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let idx = found.ok_or(vfs::errno::ENOENT)?;
+            g.sessions[idx].st.boost_uclamp_min = boost;
+            g.sessions[idx].tids.clone()
+        };
+        adpf_apply_boost_to_tasks(tids.as_slice(), boost);
+        Ok(b.len())
+    } else if vops::bytes_eq(cmd, b"deadline") {
+        if toks.len() < 4 {
+            return Err(EINVAL);
+        }
+        let fps_u64 = vops::parse_u64_dec(toks[2]).ok_or(EINVAL)?;
+        let duty_u64 = vops::parse_u64_dec(toks[3]).ok_or(EINVAL)?;
+        let fps: u32 = if fps_u64 > 240u64 { 240u32 } else { fps_u64 as u32 };
+        let duty: u32 = if duty_u64 > 80u64 { 80u32 } else { duty_u64 as u32 };
+        let (rt, dl, per) = adpf_deadline_params_for_fps(fps, duty);
+        let tids = {
+            let g = ADPF_SESSIONS.lock_irqsave();
+            let mut found: Option<usize> = None;
+            let mut i: usize = 0;
+            while i < ADPF_MAX_SESSIONS
+                invariant i <= ADPF_MAX_SESSIONS, found.is_some() ==> found.unwrap() < ADPF_MAX_SESSIONS,
+                decreases ADPF_MAX_SESSIONS - i,
+            {
+                if g.sessions[i].active && g.sessions[i].id == sid {
+                    found = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let idx = found.ok_or(vfs::errno::ENOENT)?;
+            g.sessions[idx].tids.clone()
+        };
+        let tasks = adpf_resolve_tasks(tids.as_slice());
+        let mut ti: usize = 0;
+        while ti < tasks.len()
+            invariant ti <= tasks@.len(),
+            decreases tasks@.len() - ti,
+        {
+            set_task_scheduler(&tasks[ti], SCHED_DEADLINE, 0, [rt, dl, per]);
+            ti += 1;
+        }
+        Ok(b.len())
+    } else if vops::bytes_eq(cmd, b"close") {
+        let tids = {
+            let mut g = ADPF_SESSIONS.lock_irqsave();
+            let mut found: Option<usize> = None;
+            let mut i: usize = 0;
+            while i < ADPF_MAX_SESSIONS
+                invariant i <= ADPF_MAX_SESSIONS, found.is_some() ==> found.unwrap() < ADPF_MAX_SESSIONS,
+                decreases ADPF_MAX_SESSIONS - i,
+            {
+                if g.sessions[i].active && g.sessions[i].id == sid {
+                    found = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            let idx = found.ok_or(vfs::errno::ENOENT)?;
+            let old_tids = g.sessions[idx].tids.clone();
+            g.sessions[idx].active = false;
+            g.sessions[idx].tids = Vec::new();
+            old_tids
+        };
+        adpf_apply_boost_to_tasks(tids.as_slice(), 0);
+        Ok(b.len())
+    } else {
+        Err(EINVAL)
+    }
 }
 
 /// Update `t.allowed` cpumask strictly and migrate off disallowed CPUs immediately.

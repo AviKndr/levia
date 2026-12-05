@@ -1643,6 +1643,11 @@ pub fn register(ns: &Vfs) {
     ns.register_chrdev(mkdev(10, 229), vfs::CharDeviceNodeHandle::new(Arc::new(crate::fuse::FuseDev)));
     ns.register_chrdev(mkdev(10, 231), crate::kexec_pm::snapshot_dev());
     ns.register_chrdev(mkdev(10, 62), crate::pstore_quota::pmsg_cdev_node());
+    ns.register_chrdev(mkdev(10, 61), vfs::CharDeviceNodeHandle::new(Arc::new(crate::drm::AshmemDev)));
+    ns.register_chrdev(mkdev(248, 1), vfs::CharDeviceNodeHandle::new(crate::binder::BinderDev::new_shared()));
+    ns.register_chrdev(mkdev(248, 2), vfs::CharDeviceNodeHandle::new(crate::binder::BinderDev::new_shared()));
+    ns.register_chrdev(mkdev(248, 3), vfs::CharDeviceNodeHandle::new(crate::binder::BinderDev::new_shared()));
+    ns.register_chrdev(mkdev(249, 0), vfs::CharDeviceNodeHandle::new(Arc::new(crate::drm::DmaHeapSystemDev)));
     ns.register_chrdev(mkdev(252, 0) | 0x8000_0000, vfs::CharDeviceNodeHandle::new(Arc::new(crate::zram::ZramDev)));
     crate::platform_devs::register_chrdevs(ns);
     crate::loopdev::register(ns);
@@ -1653,7 +1658,7 @@ pub fn register(ns: &Vfs) {
 }
 
 /// The nodes devtmpfs creates.
-pub const NODES: [(&str, u32, u32, u32); 64] = [
+pub const NODES: [(&str, u32, u32, u32); 68] = [
     ("console", S_IFCHR, 5, 1), ("tty", S_IFCHR, 5, 0), ("ttyAMA0", S_IFCHR, 204, 64),
     ("tty0", S_IFCHR, 4, 0), ("tty1", S_IFCHR, 4, 1), ("tty2", S_IFCHR, 4, 2),
     ("tty3", S_IFCHR, 4, 3), ("tty4", S_IFCHR, 4, 4), ("tty5", S_IFCHR, 4, 5), ("tty6", S_IFCHR, 4, 6),
@@ -1670,7 +1675,7 @@ pub const NODES: [(&str, u32, u32, u32); 64] = [
     ("ptmx", S_IFCHR, 5, 2),
     ("null", S_IFCHR, 1, 3), ("zero", S_IFCHR, 1, 5), ("full", S_IFCHR, 1, 7),
     ("random", S_IFCHR, 1, 8), ("urandom", S_IFCHR, 1, 9), ("kmsg", S_IFCHR, 1, 11),
-    ("vsock", S_IFCHR, 10, 125), ("userfaultfd", S_IFCHR, 10, 126), ("fuse", S_IFCHR, 10, 229), ("snapshot", S_IFCHR, 10, 231), ("pmsg0", S_IFCHR, 10, 62), ("zram0", S_IFBLK, 252, 0),
+    ("vsock", S_IFCHR, 10, 125), ("userfaultfd", S_IFCHR, 10, 126), ("fuse", S_IFCHR, 10, 229), ("snapshot", S_IFCHR, 10, 231), ("ashmem", S_IFCHR, 10, 61), ("pmsg0", S_IFCHR, 10, 62), ("binder", S_IFCHR, 248, 1), ("hwbinder", S_IFCHR, 248, 2), ("vndbinder", S_IFCHR, 248, 3), ("zram0", S_IFBLK, 252, 0),
     ("loop-control", S_IFCHR, 10, 237),
     ("loop0", S_IFBLK, 7, 0), ("loop1", S_IFBLK, 7, 1), ("loop2", S_IFBLK, 7, 2), ("loop3", S_IFBLK, 7, 3),
     ("loop4", S_IFBLK, 7, 4), ("loop5", S_IFBLK, 7, 5), ("loop6", S_IFBLK, 7, 6), ("loop7", S_IFBLK, 7, 7),
@@ -1773,6 +1778,9 @@ pub fn populate(fs: &vfs::FsHandle) {
     let _ = fs.mkdir(root, "pts", 0o755);
     if let Ok(net_ino) = mkdir_or_lookup_res(fs, root, "net", 0o755) {
         let _ = fs.create(net_ino, "tun", S_IFCHR | 0o666, mkdev(10, 200));
+    }
+    if let Ok(dh_ino) = mkdir_or_lookup_res(fs, root, "dma_heap", 0o755) {
+        let _ = fs.create(dh_ino, "system", S_IFCHR | 0o666, mkdev(249, 0));
     }
     let _ = fs.symlink(root, "fd", "/proc/self/fd");
     let _ = fs.symlink(root, "stdin", "/proc/self/fd/0");

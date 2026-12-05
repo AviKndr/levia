@@ -1,4 +1,4 @@
-use crate::{bpf, crypto, keys, landlock, perm, seccomp};
+use crate::{bpf, crypto, keys, landlock, perm, seccomp, selinux};
 
 #[test]
 fn test_perm_dac_and_signal() {
@@ -1063,5 +1063,40 @@ fn test_apply_capset_cred_child_userns_setpcap() {
         perm::apply_capset_cred(&mut without_setpcap, 0, 0, 0, want_inh),
         Err(vfs::errno::EPERM)
     );
+}
+
+#[test]
+fn test_selinux_policy_context_and_avc() {
+    use selinux::*;
+    let p = validate_sec_context(b"u:r:shell:s0\0").expect("valid ctx");
+    assert_eq!(p.user, "u");
+    assert_eq!(p.role, "r");
+    assert_eq!(p.ty, "shell");
+    assert_eq!(p.mls.as_deref(), Some("s0"));
+    assert_eq!(p.canonical, "u:r:shell:s0");
+    assert!(validate_sec_context(b"invalid").is_err());
+    assert!(validate_sec_context(b"").is_err());
+
+    // Binary policydb magic blob.
+    let mut blob = alloc::vec![0u8; 20];
+    blob[0..4].copy_from_slice(&SELINUX_POLICYDB_MAGIC.to_le_bytes());
+    blob[4..8].copy_from_slice(&8u32.to_le_bytes());
+    blob[8..16].copy_from_slice(b"SE Linux");
+    blob[16..20].copy_from_slice(&33u32.to_le_bytes());
+    let bin_pol = parse_policy_load(&blob).expect("bin policydb");
+    assert_eq!(bin_pol.version, 33);
+
+    // Compact text TE policy + enforcing AVC + type_transition.
+    let te = b"allow shell app_data:file { read write };\ndeny shell secret:file write;\ntype_transition shell tmp_t:file shell_tmp_t;\n";
+    let pol = parse_policy_load(te).expect("te policy");
+    let perm_av = compute_access(&pol, false, false, "shell", "secret", SECCLASS_FILE, FILE_PERM_WRITE, 1);
+    assert_eq!(perm_av.allowed, u32::MAX);
+    let enf_ok = compute_access(&pol, true, true, "shell", "app_data", SECCLASS_FILE, FILE_PERM_READ, 2);
+    assert_ne!(enf_ok.allowed & FILE_PERM_READ, 0);
+    let enf_deny = compute_access(&pol, true, true, "shell", "secret", SECCLASS_FILE, FILE_PERM_WRITE, 3);
+    assert_eq!(enf_deny.allowed & FILE_PERM_WRITE, 0);
+
+    let new_ctx = compute_create_context(&pol, "u:r:shell:s0", "u:object_r:tmp_t:s0", SECCLASS_FILE).expect("trans");
+    assert_eq!(new_ctx, "u:object_r:shell_tmp_t:s0");
 }
 

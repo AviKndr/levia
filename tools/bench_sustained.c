@@ -53,7 +53,9 @@ static long read_mem_free_kb(void) {
 static void fail_sust(const char *name) {
     fprintf(stderr, "SUST_ERR %s errno=%d (%s)\n", name, errno, strerror(errno));
     fflush(stderr);
-    reboot(RB_POWER_OFF);
+    if (!getenv("LEVIA_NO_REBOOT")) {
+        reboot(RB_POWER_OFF);
+    }
     _exit(1);
 }
 
@@ -89,7 +91,7 @@ static void setup_env(void) {
     (void)mount("proc", "/proc", "proc", 0, NULL);
     (void)mount("sysfs", "/sys", "sysfs", 0, NULL);
     (void)mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
-    if (mount("/dev/vda", "/mnt/ext4", "ext4", 0, NULL) == 0) {
+    if (mount("/dev/vda", "/mnt/ext4", "ext4", 0, NULL) == 0 || errno == EBUSY) {
         g_ext4_ready = 1;
     }
     bring_up_loopback();
@@ -637,6 +639,8 @@ int main(void) {
     printf("SUST_DONE\n");
     fflush(stdout);
     sync();
-    reboot(RB_POWER_OFF);
+    if (!getenv("LEVIA_NO_REBOOT")) {
+        reboot(RB_POWER_OFF);
+    }
     return 0;
 }

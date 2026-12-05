@@ -47,6 +47,7 @@ pub enum AnonHandle {
     IoUring(Arc<crate::io_uring::IoUring>),
     Bpf(Arc<crate::bpf::BpfAnon>),
     Landlock(Arc<crate::landlock::LandlockRuleset>),
+    SelinuxTx(Arc<crate::selinux::SelinuxTx>),
 }
 
 impl Clone for AnonHandle {
@@ -70,6 +71,7 @@ impl Clone for AnonHandle {
             AnonHandle::IoUring(x) => AnonHandle::IoUring(x.clone()),
             AnonHandle::Bpf(x) => AnonHandle::Bpf(x.clone()),
             AnonHandle::Landlock(x) => AnonHandle::Landlock(x.clone()),
+            AnonHandle::SelinuxTx(x) => AnonHandle::SelinuxTx(x.clone()),
         }
     }
 }
@@ -95,6 +97,7 @@ impl AnonHandle {
             AnonHandle::IoUring(x) => AnonFile::name(&**x),
             AnonHandle::Bpf(x) => AnonFile::name(&**x),
             AnonHandle::Landlock(x) => AnonFile::name(&**x),
+            AnonHandle::SelinuxTx(x) => AnonFile::name(&**x),
         }
     }
     pub fn anon_id(&self) -> u64 {
@@ -117,6 +120,7 @@ impl AnonHandle {
             AnonHandle::IoUring(x) => AnonFile::anon_id(&**x),
             AnonHandle::Bpf(x) => AnonFile::anon_id(&**x),
             AnonHandle::Landlock(x) => AnonFile::anon_id(&**x),
+            AnonHandle::SelinuxTx(x) => AnonFile::anon_id(&**x),
         }
     }
     pub fn read(&self, buf: &mut [u8], nonblock: bool) -> R {
@@ -139,6 +143,7 @@ impl AnonHandle {
             AnonHandle::IoUring(x) => AnonFile::read(&**x, buf, nonblock),
             AnonHandle::Bpf(x) => AnonFile::read(&**x, buf, nonblock),
             AnonHandle::Landlock(x) => AnonFile::read(&**x, buf, nonblock),
+            AnonHandle::SelinuxTx(x) => AnonFile::read(&**x, buf, nonblock),
         }
     }
     pub fn write(&self, buf: &[u8], nonblock: bool) -> R {
@@ -161,6 +166,7 @@ impl AnonHandle {
             AnonHandle::IoUring(x) => AnonFile::write(&**x, buf, nonblock),
             AnonHandle::Bpf(x) => AnonFile::write(&**x, buf, nonblock),
             AnonHandle::Landlock(x) => AnonFile::write(&**x, buf, nonblock),
+            AnonHandle::SelinuxTx(x) => AnonFile::write(&**x, buf, nonblock),
         }
     }
     pub fn poll(&self) -> u16 {
@@ -189,6 +195,7 @@ impl AnonHandle {
             AnonHandle::IoUring(x) => AnonFile::poll(&**x),
             AnonHandle::Bpf(x) => AnonFile::poll(&**x),
             AnonHandle::Landlock(x) => AnonFile::poll(&**x),
+            AnonHandle::SelinuxTx(x) => AnonFile::poll(&**x),
         }
     }
     pub fn ioctl(&self, cmd: u32, arg: u64) -> R {
@@ -211,6 +218,7 @@ impl AnonHandle {
             AnonHandle::IoUring(x) => AnonFile::ioctl(&**x, cmd, arg),
             AnonHandle::Bpf(x) => AnonFile::ioctl(&**x, cmd, arg),
             AnonHandle::Landlock(x) => AnonFile::ioctl(&**x, cmd, arg),
+            AnonHandle::SelinuxTx(x) => AnonFile::ioctl(&**x, cmd, arg),
         }
     }
     pub fn seek_size(&self) -> Option<u64> {
@@ -233,6 +241,7 @@ impl AnonHandle {
             AnonHandle::IoUring(x) => AnonFile::seek_size(&**x),
             AnonHandle::Bpf(x) => AnonFile::seek_size(&**x),
             AnonHandle::Landlock(x) => AnonFile::seek_size(&**x),
+            AnonHandle::SelinuxTx(x) => AnonFile::seek_size(&**x),
         }
     }
     pub fn as_epoll(&self) -> Option<&Epoll> { match self { AnonHandle::Epoll(x) => Some(&**x), _ => None } }
@@ -261,6 +270,7 @@ impl AnonHandle {
     pub fn as_perf_event(&self) -> Option<&PerfEventFd> { match self { AnonHandle::PerfEventFd(x) => Some(&**x), _ => None } }
     pub fn as_io_uring(&self) -> Option<&crate::io_uring::IoUring> { match self { AnonHandle::IoUring(x) => Some(&**x), _ => None } }
     pub fn as_mqueue(&self) -> Option<&crate::mqueue::MqueueFd> { match self { AnonHandle::Mqueue(x) => Some(&**x), _ => None } }
+    pub fn as_selinux_tx(&self) -> Option<&crate::selinux::SelinuxTx> { match self { AnonHandle::SelinuxTx(x) => Some(&**x), _ => None } }
 }
 
 exec static NEXT_ANON_ID: AtomicU64Cell = AtomicU64Cell::new(1);
@@ -2202,7 +2212,22 @@ exec static INOTIFY_FDS: SpinLock<Vec<WeakShared<InotifyCore>>> = SpinLock::new(
 pub exec static INOTIFY_MAX_QUEUED_EVENTS: AtomicU32Cell = AtomicU32Cell::new(16384);
 exec static INOTIFY_WATCH_COUNT: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static INOTIFY_ACTIVE_MASK: AtomicU32Cell = AtomicU32Cell::new(0);
-exec static INOTIFY_BLOOM: [AtomicU64Cell; 4] = [
+exec static INOTIFY_BLOOM: [AtomicU64Cell; 64] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
     AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
 ];
 
@@ -2226,35 +2251,95 @@ fn collect_live_inotifies() -> Vec<Shared<InotifyCore>> {
     out
 }
 
+fn inotify_bloom_hit4(
+    bloom: &[AtomicU64Cell; 4],
+    i1: usize,
+    b1: u64,
+    i2: usize,
+    b2: u64,
+) -> bool {
+    let ii1 = i1 & 3usize;
+    let ii2 = i2 & 3usize;
+    proof {
+        assert((i1 & 3usize) < 4usize) by (bit_vector);
+        assert((i2 & 3usize) < 4usize) by (bit_vector);
+    }
+    (bloom[ii1].load_relaxed() & b1) != 0 && (bloom[ii2].load_relaxed() & b2) != 0
+}
+
 fn rebuild_inotify_idx() {
     let fds = collect_live_inotifies();
     let mut count = 0u32;
     let mut mask = 0u32;
-    let mut bloom = [0u64; 4];
+    let mut bloom = [0u64; 64];
     let mut fi: usize = 0;
     while fi < fds.len()
         decreases fds.len() - fi,
     {
-        let g = fds[fi].st.lock_irqsave();
-        let wds = vfs::vops::btree_keys(&g.watches);
-        let mut wi: usize = 0;
-        while wi < wds.len()
-            invariant 0 <= wi <= wds@.len(),
-            decreases wds@.len() - wi,
+        let mut imask = 0u32;
+        let mut ibloom = [0u64; 4];
         {
-            if let Some(&(wl, _, wm)) = g.watches.get(&wds[wi]) {
-                count = count.saturating_add(1);
-                mask |= wm & IN_ALL_EVENTS_MASK;
-                let (idx, bit) = inotify_bloom_bit(wl);
-                bloom[idx] = bloom[idx] | bit;
+            let g = fds[fi].st.lock_irqsave();
+            #[cfg(not(verus_keep_ghost))]
+            {
+                for (_, &(wl, _, wm)) in g.watches.iter() {
+                    count = count.saturating_add(1);
+                    let evm = wm & IN_ALL_EVENTS_MASK;
+                    imask |= evm;
+                    mask |= evm;
+                    let ((i1, b1), (i2, b2)) = inotify_bloom_bits(wl);
+                    bloom[i1] = bloom[i1] | b1;
+                    bloom[i2] = bloom[i2] | b2;
+                    let ii1 = i1 & 3usize;
+                    let ii2 = i2 & 3usize;
+                    ibloom[ii1] = ibloom[ii1] | b1;
+                    ibloom[ii2] = ibloom[ii2] | b2;
+                }
             }
-            wi += 1;
+            #[cfg(verus_keep_ghost)]
+            {
+                let wds = vfs::vops::btree_keys(&g.watches);
+                let mut wi: usize = 0;
+                while wi < wds.len()
+                    invariant 0 <= wi <= wds@.len(),
+                    decreases wds@.len() - wi,
+                {
+                    if let Some(&(wl, _, wm)) = g.watches.get(&wds[wi]) {
+                        count = count.saturating_add(1);
+                        let evm = wm & IN_ALL_EVENTS_MASK;
+                        imask |= evm;
+                        mask |= evm;
+                        let ((i1, b1), (i2, b2)) = inotify_bloom_bits(wl);
+                        bloom[i1] = bloom[i1] | b1;
+                        bloom[i2] = bloom[i2] | b2;
+                        let ii1 = i1 & 3usize;
+                        let ii2 = i2 & 3usize;
+                        proof {
+                            assert((i1 & 3usize) < 4usize) by (bit_vector);
+                            assert((i2 & 3usize) < 4usize) by (bit_vector);
+                        }
+                        ibloom[ii1] = ibloom[ii1] | b1;
+                        ibloom[ii2] = ibloom[ii2] | b2;
+                    }
+                    wi += 1;
+                }
+            }
         }
+        let f = &fds[fi];
+        let mut bi: usize = 0;
+        while bi < 4
+            invariant 0 <= bi <= 4usize,
+            decreases 4usize - bi,
+        {
+            f.bloom[bi].store_relaxed(ibloom[bi]);
+            bi += 1;
+        }
+        f.active_mask.store_relaxed(imask);
         fi += 1;
     }
     let mut i: usize = 0;
-    while i < 4
-        decreases 4usize - i,
+    while i < 64
+        decreases 64usize - i,
     {
         INOTIFY_BLOOM[i].store(bloom[i]);
         i += 1;
@@ -2277,13 +2362,13 @@ pub fn inotify_may_match(target: (usize, u64), dir: Option<(usize, u64)>, mask: 
     if !has_inotify_mask(mask) {
         return false;
     }
-    let (i1, b1) = inotify_bloom_bit(target);
-    if (INOTIFY_BLOOM[i1].load() & b1) != 0 {
+    let ((i1, b1), (i2, b2)) = inotify_bloom_bits(target);
+    if (INOTIFY_BLOOM[i1].load_relaxed() & b1) != 0 && (INOTIFY_BLOOM[i2].load_relaxed() & b2) != 0 {
         return true;
     }
     if let Some(dk) = dir {
-        let (i2, b2) = inotify_bloom_bit(dk);
-        if (INOTIFY_BLOOM[i2].load() & b2) != 0 {
+        let ((di1, db1), (di2, db2)) = inotify_bloom_bits(dk);
+        if (INOTIFY_BLOOM[di1].load_relaxed() & db1) != 0 && (INOTIFY_BLOOM[di2].load_relaxed() & db2) != 0 {
             return true;
         }
     }
@@ -2334,6 +2419,8 @@ struct InotifyCore {
     wq: WaitQueue,
     edge_gen: AtomicU64Cell,
     hub: PollHub,
+    active_mask: AtomicU32Cell,
+    bloom: [AtomicU64Cell; 4],
 }
 
 pub struct Inotify {
@@ -2520,6 +2607,11 @@ pub fn sys_inotify_init1(flags: u32) -> R {
         wq: WaitQueue::with_class(&INOTIFY_WQ_CLASS),
         edge_gen: AtomicU64Cell::new(0),
         hub: PollHub::new(),
+        active_mask: AtomicU32Cell::new(0),
+        bloom: [
+            AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+            AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+        ],
     });
     {
         let mut g = INOTIFY_FDS.lock_irqsave();
@@ -2652,6 +2744,19 @@ fn inotify_eval_match(m: &InotifyMatch<'_>, wl: (usize, u64), _wp: &str, wm: u32
 }
 
 fn deliver_inotify_ex(m: InotifyMatch<'_>, mask: u32, cookie: u32) {
+    let ev_bits = mask & IN_ALL_EVENTS_MASK;
+    if ev_bits == 0 {
+        return;
+    }
+    let (k1, k2_opt) = match &m {
+        InotifyMatch::ByKey { key, .. } => (*key, None),
+        InotifyMatch::ByPair { dir_key, target_key, .. } => (*target_key, *dir_key),
+    };
+    let ((p1_i1, p1_b1), (p1_i2, p1_b2)) = inotify_bloom_bits(k1);
+    let p2_opt = match k2_opt {
+        Some(k2) => Some(inotify_bloom_bits(k2)),
+        None => None,
+    };
     let fds = collect_live_inotifies();
     let mut any_removed = false;
     let mut fi: usize = 0;
@@ -2659,26 +2764,53 @@ fn deliver_inotify_ex(m: InotifyMatch<'_>, mask: u32, cookie: u32) {
         decreases fds.len() - fi,
     {
         let f = &fds[fi];
+        if (f.active_mask.load_relaxed() & ev_bits) == 0 {
+            fi += 1;
+            continue;
+        }
+        let mut bloom_hit = inotify_bloom_hit4(&f.bloom, p1_i1, p1_b1, p1_i2, p1_b2);
+        if !bloom_hit {
+            if let Some(((p2_i1, p2_b1), (p2_i2, p2_b2))) = p2_opt {
+                bloom_hit = inotify_bloom_hit4(&f.bloom, p2_i1, p2_b1, p2_i2, p2_b2);
+            }
+        }
+        if !bloom_hit {
+            fi += 1;
+            continue;
+        }
         let mut matched = false;
         let mut oneshot_wds = Vec::new();
         {
             let mut g = f.st.lock_irqsave();
             let mut hits: Vec<(i32, String, bool)> = Vec::new();
-            let wds = vfs::vops::btree_keys(&g.watches);
-            let mut wi: usize = 0;
-            while wi < wds.len()
-                invariant 0 <= wi <= wds@.len(),
-                decreases wds@.len() - wi,
+            #[cfg(not(verus_keep_ghost))]
             {
-                let wd = wds[wi];
-                if let Some((wl, wp, wm)) = g.watches.get(&wd) {
-                    if (*wm & (mask & IN_ALL_EVENTS_MASK)) != 0 {
+                for (&wd, (wl, wp, wm)) in g.watches.iter() {
+                    if (*wm & ev_bits) != 0 {
                         if let Some((nm, is_dir)) = inotify_eval_match(&m, *wl, wp, *wm) {
                             hits.push((wd, nm, is_dir));
                         }
                     }
                 }
-                wi += 1;
+            }
+            #[cfg(verus_keep_ghost)]
+            {
+                let wds = vfs::vops::btree_keys(&g.watches);
+                let mut wi: usize = 0;
+                while wi < wds.len()
+                    invariant 0 <= wi <= wds@.len(),
+                    decreases wds@.len() - wi,
+                {
+                    let wd = wds[wi];
+                    if let Some((wl, wp, wm)) = g.watches.get(&wd) {
+                        if (*wm & ev_bits) != 0 {
+                            if let Some((nm, is_dir)) = inotify_eval_match(&m, *wl, wp, *wm) {
+                                hits.push((wd, nm, is_dir));
+                            }
+                        }
+                    }
+                    wi += 1;
+                }
             }
             let hi: usize = 0;
             while hi < hits.len()
@@ -2765,8 +2897,10 @@ pub fn inotify_notify_pair_unlinked(
 
 pub fn inotify_notify_delete_self(target_key: (usize, u64)) {
     if !has_inotify_watches() { return; }
-    let (i1, b1) = inotify_bloom_bit(target_key);
-    if (INOTIFY_BLOOM[i1].load() & b1) == 0 { return; }
+    let ((i1, b1), (i2, b2)) = inotify_bloom_bits(target_key);
+    if (INOTIFY_BLOOM[i1].load_relaxed() & b1) == 0 || (INOTIFY_BLOOM[i2].load_relaxed() & b2) == 0 {
+        return;
+    }
     let mut any_removed = false;
     let fds = collect_live_inotifies();
     let mut fi: usize = 0;
@@ -2774,6 +2908,10 @@ pub fn inotify_notify_delete_self(target_key: (usize, u64)) {
         decreases fds.len() - fi,
     {
         let f = &fds[fi];
+        if !inotify_bloom_hit4(&f.bloom, i1, b1, i2, b2) {
+            fi += 1;
+            continue;
+        }
         let mut matched = false;
         let mut wds: Vec<(i32, u32)> = Vec::new();
         {
@@ -3351,6 +3489,7 @@ exec static PERF_CLASS: LockClass = LockClass::new("perf_event");
 exec static PERF_LIST_CLASS: LockClass = LockClass::new("perf_events_list");
 exec static NEXT_PERF_ID: AtomicU64Cell = AtomicU64Cell::new(1);
 exec static PERF_ACTIVE: AtomicU32Cell = AtomicU32Cell::new(0);
+exec static PERF_SAMPLING_COUNT: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static PMU_INIT: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static SW_COUNTERS: [AtomicU64Cell; 11] = [
     AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
@@ -3358,6 +3497,10 @@ exec static SW_COUNTERS: [AtomicU64Cell; 11] = [
     AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
 ];
 exec static PERF_EVENTS: SpinLock<Vec<WeakShared<PerfEventCore>>> = SpinLock::new(&PERF_LIST_CLASS, Vec::new());
+
+pub fn perf_sampling_active() -> bool {
+    PERF_SAMPLING_COUNT.load_relaxed() != 0
+}
 
 struct PerfState {
     enabled: bool,
@@ -3367,6 +3510,7 @@ struct PerfState {
     accum_val: u64,
     start_raw: u64,
     sample_period: u64,
+    sample_ticks: u64,
     refresh: i32,
     lost: u64,
     children: Vec<WeakShared<PerfEventCore>>,
@@ -3383,10 +3527,11 @@ pub(crate) struct PerfEventCore {
     sample_type: u64,
     #[allow(dead_code)]
     read_format: u64,
-    #[allow(dead_code)]
     pid: i32,
     cpu: i32,
     leader_id: u64,
+    hw_slot: AtomicU32Cell,
+    has_sampling: AtomicBoolCell,
     hub: PollHub,
     st: SpinLock<PerfState>,
 }
@@ -3400,15 +3545,19 @@ pub struct PerfEventFd {
     pub(crate) core: Shared<PerfEventCore>,
 }
 
-fn perf_cur_raw(ty: u32, config: u64, now: u64, dfr0: u64) -> u64 {
+fn perf_cur_raw(ty: u32, config: u64, hw_slot: u8, now: u64, dfr0: u64) -> u64 {
     match ty {
-        PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE => {
-            let cyc = if perf_pmuver_supported(dfr0) {
-                crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadPmccntrEl0, 0)
+        PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE | PERF_TYPE_RAW => {
+            if hw_slot != 0xff {
+                crate::pmu::read_hw_slot(hw_slot)
             } else {
-                crate::clock::counter().saturating_mul(16)
-            };
-            if config == PERF_COUNT_HW_INSTRUCTIONS { cyc / 2 } else { cyc }
+                let cyc = if perf_pmuver_supported(dfr0) {
+                    crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadPmccntrEl0, 0)
+                } else {
+                    crate::clock::counter().saturating_mul(16)
+                };
+                if ty == PERF_TYPE_HARDWARE && config == PERF_COUNT_HW_INSTRUCTIONS { cyc / 2 } else { cyc }
+            }
         }
         PERF_TYPE_SOFTWARE => match config {
             PERF_COUNT_SW_CPU_CLOCK | PERF_COUNT_SW_TASK_CLOCK => now,
@@ -3421,6 +3570,7 @@ fn perf_cur_raw(ty: u32, config: u64, now: u64, dfr0: u64) -> u64 {
 
 impl PerfEventCore {
     fn snap(&self, now: u64, dfr0: u64) -> (u64, u64, u64, u64, u64) {
+        let slot = self.hw_slot.load_relaxed() as u8;
         let st = self.st.lock_irqsave();
         let mut val = st.accum_val;
         let mut en = st.accum_enabled_ns;
@@ -3429,10 +3579,10 @@ impl PerfEventCore {
             let dt = now.saturating_sub(st.start_ns);
             en = en.saturating_add(dt);
             run = run.saturating_add(dt);
-            if matches!(self.ty, PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE)
+            if matches!(self.ty, PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE | PERF_TYPE_RAW)
                 || (self.ty == PERF_TYPE_SOFTWARE && self.config <= 8)
             {
-                let cr = perf_cur_raw(self.ty, self.config, now, dfr0);
+                let cr = perf_cur_raw(self.ty, self.config, slot, now, dfr0);
                 val = val.saturating_add(cr.saturating_sub(st.start_raw));
             }
         }
@@ -3443,21 +3593,22 @@ impl PerfEventCore {
         const PERF_EVENT_IOC_ENABLE: u32 = 0x2400;
         const PERF_EVENT_IOC_DISABLE: u32 = 0x2401;
         const PERF_EVENT_IOC_RESET: u32 = 0x2403;
+        let slot = self.hw_slot.load_relaxed() as u8;
         let mut st = self.st.lock_irqsave();
         match op {
             PERF_EVENT_IOC_ENABLE => if !st.enabled {
                 st.enabled = true;
                 st.start_ns = now;
-                st.start_raw = perf_cur_raw(self.ty, self.config, now, dfr0);
+                st.start_raw = perf_cur_raw(self.ty, self.config, slot, now, dfr0);
             },
             PERF_EVENT_IOC_DISABLE => if st.enabled {
                 let dt = now.saturating_sub(st.start_ns);
                 st.accum_enabled_ns = st.accum_enabled_ns.saturating_add(dt);
                 st.accum_running_ns = st.accum_running_ns.saturating_add(dt);
-                if matches!(self.ty, PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE)
+                if matches!(self.ty, PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE | PERF_TYPE_RAW)
                     || (self.ty == PERF_TYPE_SOFTWARE && self.config <= 8)
                 {
-                    let cr = perf_cur_raw(self.ty, self.config, now, dfr0);
+                    let cr = perf_cur_raw(self.ty, self.config, slot, now, dfr0);
                     st.accum_val = st.accum_val.saturating_add(cr.saturating_sub(st.start_raw));
                 }
                 st.enabled = false;
@@ -3468,7 +3619,7 @@ impl PerfEventCore {
                 st.accum_running_ns = 0;
                 if st.enabled {
                     st.start_ns = now;
-                    st.start_raw = perf_cur_raw(self.ty, self.config, now, dfr0);
+                    st.start_raw = perf_cur_raw(self.ty, self.config, slot, now, dfr0);
                 }
             }
             _ => {}
@@ -3491,7 +3642,8 @@ pub fn sys_perf_event_open(attr_ptr: u64, pid: i32, cpu: i32, group_fd: i32, fla
 
     perf_validate_attr_fields(ty, size, config, read_format, pid, cpu, flags)?;
     let disabled = (bitfield & 1) != 0;
-    let exclude_kernel = (bitfield & (1 << 6)) != 0;
+    let exclude_user = (bitfield & (1 << 4)) != 0;
+    let exclude_kernel = (bitfield & ((1 << 5) | (1 << 6))) != 0;
     let has_cap = crate::perm::has(image_sec::perm::CAP_PERFMON)
         || crate::perm::has(image_sec::perm::CAP_SYS_ADMIN);
     let paranoid = crate::storage::PERF_EVENT_PARANOID.load();
@@ -3528,8 +3680,9 @@ pub fn sys_perf_event_open(attr_ptr: u64, pid: i32, cpu: i32, group_fd: i32, fla
 
     let now = crate::time::now_ns();
     let dfr0 = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadIdAa64Dfr0El1, 0);
+    let mut alloc_slot: u8 = 0xff;
     let raw_start = match ty {
-        PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE => {
+        PERF_TYPE_HARDWARE | PERF_TYPE_HW_CACHE | PERF_TYPE_RAW => {
             if !perf_pmuver_supported(dfr0) {
                 return Err(ENOENT);
             }
@@ -3539,12 +3692,16 @@ pub fn sys_perf_event_open(attr_ptr: u64, pid: i32, cpu: i32, group_fd: i32, fla
                 return Err(ENOENT);
             }
             if !PMU_INIT.swap(true) {
-                let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WritePmcrEl0, pmcr | 1);
-                let en = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadPmcntensetEl0, 0);
-                let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WritePmcntensetEl0, en | (1u64 << 31));
+                crate::pmu::init_cpu();
             }
-            let cyc = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadPmccntrEl0, 0);
-            if config == PERF_COUNT_HW_INSTRUCTIONS { cyc / 2 } else { cyc }
+            let target_tid = if pid > 0 { pid as u64 } else { 0 };
+            if let Some(s) = crate::pmu::alloc_hw_slot(ty, config, exclude_kernel, exclude_user, target_tid) {
+                alloc_slot = s;
+                crate::pmu::read_hw_slot(s)
+            } else {
+                let cyc = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadPmccntrEl0, 0);
+                if ty == PERF_TYPE_HARDWARE && config == PERF_COUNT_HW_INSTRUCTIONS { cyc / 2 } else { cyc }
+            }
         }
         PERF_TYPE_SOFTWARE => match config {
             PERF_COUNT_SW_CPU_CLOCK | PERF_COUNT_SW_TASK_CLOCK => now,
@@ -3554,6 +3711,10 @@ pub fn sys_perf_event_open(attr_ptr: u64, pid: i32, cpu: i32, group_fd: i32, fla
         _ => 0,
     };
 
+    let is_sampling = sample_period > 0;
+    if is_sampling {
+        let _ = PERF_SAMPLING_COUNT.fetch_add(1);
+    }
     let pe_core = Shared::new(PerfEventCore {
         id,
         ty,
@@ -3563,6 +3724,8 @@ pub fn sys_perf_event_open(attr_ptr: u64, pid: i32, cpu: i32, group_fd: i32, fla
         pid,
         cpu,
         leader_id,
+        hw_slot: AtomicU32Cell::new(alloc_slot as u32),
+        has_sampling: AtomicBoolCell::new(is_sampling),
         hub: PollHub::new(),
         st: SpinLock::new(&PERF_CLASS, PerfState {
             enabled: !disabled,
@@ -3572,6 +3735,7 @@ pub fn sys_perf_event_open(attr_ptr: u64, pid: i32, cpu: i32, group_fd: i32, fla
             accum_val: 0,
             start_raw: raw_start,
             sample_period,
+            sample_ticks: 0,
             refresh: -1,
             lost: 0,
             children: Vec::new(),
@@ -3661,6 +3825,199 @@ pub fn mmap_perf(p: &PerfEventFd, off: u64, len: u64) -> Result<(&'static str, A
     Ok(("perf_event", arc_frames, 0))
 }
 
+fn write_perf_sample_to_frames(
+    frames: &Arc<Vec<Shared<crate::usermm::Frame>>>,
+    ds: usize,
+    sample_type: u64,
+    pe_id: u64,
+    ty: u32,
+    ip: u64,
+    pid: u32,
+    tid: u32,
+    now: u64,
+    cpu: usize,
+    period: u64,
+    callchain: &[u64],
+    data: &[u8],
+) -> bool {
+    let npg = ds / 4096;
+    if ds < 4096 || npg == 0 || ds > (1usize << 30) || frames.len() < 1 + npg {
+        return false;
+    }
+    let mut hb = [0u8; 8];
+    frames[0].read_bytes(1024, &mut hb);
+    let head = vfs::vops::u64_from_le(hb);
+    frames[0].read_bytes(1032, &mut hb);
+    let tail = vfs::vops::u64_from_le(hb);
+    let mut rec = vfs::vops::vec_zeroed(8);
+    if (sample_type & PERF_SAMPLE_IP) != 0 {
+        vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u64_to_le(ip));
+    }
+    if (sample_type & PERF_SAMPLE_TID) != 0 {
+        vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u32_to_le(pid));
+        vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u32_to_le(tid));
+    }
+    if (sample_type & PERF_SAMPLE_TIME) != 0 {
+        vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u64_to_le(now));
+    }
+    if (sample_type & PERF_SAMPLE_ADDR) != 0 {
+        vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u64_to_le(0u64));
+    }
+    if (sample_type & PERF_SAMPLE_ID) != 0 {
+        vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u64_to_le(pe_id));
+    }
+    if (sample_type & PERF_SAMPLE_CPU) != 0 {
+        vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u32_to_le(cpu as u32));
+        vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u32_to_le(0u32));
+    }
+    if (sample_type & PERF_SAMPLE_CALLCHAIN) != 0 {
+        let nr = callchain.len().min(64);
+        vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u64_to_le(nr as u64));
+        let mut ci: usize = 0;
+        while ci < nr
+            invariant 0 <= ci <= nr <= callchain@.len(),
+            decreases nr - ci,
+        {
+            vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u64_to_le(callchain[ci]));
+            ci += 1;
+        }
+    }
+    if (sample_type & PERF_SAMPLE_PERIOD) != 0 {
+        vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u64_to_le(period));
+    }
+    if ((sample_type & PERF_SAMPLE_RAW) != 0 || ty == u32::MAX) && data.len() <= 65536 {
+        let padded = (data.len() + 4 + 7) & !7;
+        vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u32_to_le(padded.saturating_sub(4) as u32));
+        vfs::vops::vec_extend_from_slice(&mut rec, data);
+        let target_len = rec.len().saturating_add(padded.saturating_sub(4 + data.len()));
+        vfs::vops::vec_resize(&mut rec, target_len, 0u8);
+    }
+    let rlen = rec.len();
+    let rmod = rlen & 7usize;
+    proof {
+        assert(rmod <= 7usize) by (bit_vector)
+            requires rmod == (rlen & 7usize);
+    }
+    let pad = (8usize - rmod) & 7usize;
+    let mut p: usize = 0;
+    while p < pad
+        invariant 0 <= p <= pad,
+        decreases pad - p,
+    {
+        rec.push(0);
+        p += 1;
+    }
+    if rec.len() < 8 {
+        return false;
+    }
+    #[verifier::truncate]
+    let sz = rec.len() as u16;
+    anon_put_u32_le(&mut rec, 0, PERF_RECORD_SAMPLE);
+    anon_put_u16_le(&mut rec, 4, 0u16);
+    anon_put_u16_le(&mut rec, 6, sz);
+    if perf_ring_free(head, tail, ds) < rec.len() {
+        return false;
+    }
+    let mask = ds - 1;
+    #[verifier::truncate]
+    let mut pos = perf_mask_idx(head as usize, mask);
+    let mut off = 0usize;
+    while off < rec.len()
+        invariant
+            0 <= off <= rec@.len(),
+            npg > 0,
+            frames@.len() >= 1 + npg,
+            ds <= (1usize << 30),
+            mask == ds - 1,
+            pos <= mask,
+        decreases rec.len() - off,
+    {
+        let pg = (pos / 4096) % npg;
+        let pgoff = pos % 4096;
+        let chunk = (rec.len() - off).min(4096 - pgoff);
+        frames[1 + pg].write_bytes(pgoff, &rec[off..off + chunk]);
+        off += chunk;
+        pos = perf_mask_idx(pos.wrapping_add(chunk), mask);
+    }
+    let new_head = head.wrapping_add(rec.len() as u64);
+    frames[0].write_bytes(1024, &vfs::vops::u64_to_le(new_head));
+    true
+}
+
+pub fn perf_on_sample_tick(cpu: usize, ip: u64, callchain: &[u64]) {
+    if !perf_sampling_active() {
+        return;
+    }
+    let live: Vec<Shared<PerfEventCore>> = {
+        let mut g = match PERF_EVENTS.try_lock_irqsave() {
+            Some(guard) => guard,
+            None => return,
+        };
+        let g_v = &mut *g;
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < g_v.len()
+            decreases g_v.len() - i,
+        {
+            if g_v[i].strong_count() == 0 {
+                let _ = g_v.remove(i);
+            } else {
+                if let Some(pe) = g_v[i].upgrade() {
+                    if pe.has_sampling.load_relaxed() {
+                        out.push(pe);
+                    }
+                }
+                i += 1;
+            }
+        }
+        out
+    };
+    if live.is_empty() {
+        return;
+    }
+    let cur_pid = (crate::sched::current_syscall_fast_flags() >> 32) as u32;
+    let now = crate::time::now_ns();
+    let tick_ns = 1_000_000_000u64 / (crate::time::HZ as u64);
+    let mut pi: usize = 0;
+    while pi < live.len()
+        invariant 0 <= pi <= live@.len(),
+        decreases live@.len() - pi,
+    {
+        let pe = &live[pi];
+        pi += 1;
+        if pe.cpu != -1 && pe.cpu != (cpu as i32) {
+            continue;
+        }
+        if pe.pid > 0 && (pe.pid as u32) != cur_pid {
+            continue;
+        }
+        let mut notify = false;
+        if let Some(mut st_g) = pe.st.try_lock_irqsave() {
+            let st = &mut *st_g;
+            if st.enabled && st.sample_period > 0 {
+                st.sample_ticks = st.sample_ticks.saturating_add(tick_ns);
+                if st.sample_ticks >= st.sample_period || pe.ty == PERF_TYPE_SOFTWARE {
+                    let per = st.sample_period;
+                    st.sample_ticks = 0;
+                    if let Some(ref frames) = st.mmap_frames {
+                        let ds = st.mmap_data_size;
+                        if write_perf_sample_to_frames(
+                            frames, ds, pe.sample_type, pe.id, pe.ty, ip, cur_pid, cur_pid, now, cpu, per, callchain, &[],
+                        ) {
+                            notify = true;
+                        } else {
+                            st.lost = st.lost.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+        if notify && crate::sched::locks_held() == 0 {
+            pe.hub.notify();
+        }
+    }
+}
+
 pub fn perf_record_event(ty: u32, id_or_cfg: u64, cpu: usize, pid: u32, data: &[u8]) {
     if ty == PERF_TYPE_SOFTWARE && (id_or_cfg as usize) < 11 {
         let _ = SW_COUNTERS[id_or_cfg as usize].fetch_add(1);
@@ -3733,92 +4090,12 @@ pub fn perf_record_event(ty: u32, id_or_cfg: u64, cpu: usize, pid: u32, data: &[
             if out_pe.is_none() && st.mmap_frames.is_some() {
                 if let Some(ref frames) = st.mmap_frames {
                     let ds = st.mmap_data_size;
-                    let npg = ds / 4096;
-                    if ds >= 4096 && npg > 0 && ds <= (1usize << 30) && frames.len() >= 1 + npg {
-                        let mut hb = [0u8; 8];
-                        frames[0].read_bytes(1024, &mut hb);
-                        let head = vfs::vops::u64_from_le(hb);
-                        frames[0].read_bytes(1032, &mut hb);
-                        let tail = vfs::vops::u64_from_le(hb);
-                        let mut rec = vfs::vops::vec_zeroed(8);
-                        if (pe.sample_type & PERF_SAMPLE_IP) != 0 {
-                            vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u64_to_le(0u64));
-                        }
-                        if (pe.sample_type & PERF_SAMPLE_TID) != 0 {
-                            vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u32_to_le(pid));
-                            vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u32_to_le(pid));
-                        }
-                        if (pe.sample_type & PERF_SAMPLE_TIME) != 0 {
-                            vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u64_to_le(now));
-                        }
-                        if (pe.sample_type & PERF_SAMPLE_ADDR) != 0 {
-                            vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u64_to_le(0u64));
-                        }
-                        if (pe.sample_type & PERF_SAMPLE_ID) != 0 {
-                            vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u64_to_le(pe.id));
-                        }
-                        if (pe.sample_type & PERF_SAMPLE_CPU) != 0 {
-                            vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u32_to_le(cpu as u32));
-                            vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u32_to_le(0u32));
-                        }
-                        if ((pe.sample_type & PERF_SAMPLE_RAW) != 0 || ty == u32::MAX) && data.len() <= 65536 {
-                            let padded = (data.len() + 4 + 7) & !7;
-                            vfs::vops::vec_extend_from_slice(&mut rec, &vfs::vops::u32_to_le(padded.saturating_sub(4) as u32));
-                            vfs::vops::vec_extend_from_slice(&mut rec, data);
-                            let target_len = rec.len().saturating_add(padded.saturating_sub(4 + data.len()));
-                            vfs::vops::vec_resize(&mut rec, target_len, 0u8);
-                        }
-                        let rlen = rec.len();
-                        let rmod = rlen & 7usize;
-                        proof {
-                            assert(rmod <= 7usize) by (bit_vector)
-                                requires rmod == (rlen & 7usize);
-                        }
-                        let pad = (8usize - rmod) & 7usize;
-                        let mut p: usize = 0;
-                        while p < pad
-                            invariant
-                                0 <= p <= pad,
-                            decreases pad - p,
-                        {
-                            rec.push(0);
-                            p += 1;
-                        }
-                        if rec.len() >= 8 {
-                            #[verifier::truncate]
-                            let sz = rec.len() as u16;
-                            anon_put_u32_le(&mut rec, 0, PERF_RECORD_SAMPLE);
-                            anon_put_u16_le(&mut rec, 4, 0u16);
-                            anon_put_u16_le(&mut rec, 6, sz);
-                            if perf_ring_free(head, tail, ds) >= rec.len() {
-                                let mask = ds - 1;
-                                #[verifier::truncate]
-                                let mut pos = perf_mask_idx(head as usize, mask);
-                                let mut off = 0usize;
-                                while off < rec.len()
-                                    invariant
-                                        0 <= off <= rec@.len(),
-                                        npg > 0,
-                                        frames@.len() >= 1 + npg,
-                                        ds <= (1usize << 30),
-                                        mask == ds - 1,
-                                        pos <= mask,
-                                    decreases rec.len() - off,
-                                {
-                                    let pg = (pos / 4096) % npg;
-                                    let pgoff = pos % 4096;
-                                    let chunk = (rec.len() - off).min(4096 - pgoff);
-                                    frames[1 + pg].write_bytes(pgoff, &rec[off..off + chunk]);
-                                    off += chunk;
-                                    pos = perf_mask_idx(pos.wrapping_add(chunk), mask);
-                                }
-                                let new_head = head.wrapping_add(rec.len() as u64);
-                                frames[0].write_bytes(1024, &vfs::vops::u64_to_le(new_head));
-                                notify = true;
-                            } else {
-                                st.lost = st.lost.saturating_add(1);
-                            }
-                        }
+                    if write_perf_sample_to_frames(
+                        frames, ds, pe.sample_type, pe.id, ty, 0u64, pid, pid, now, cpu, 1u64, &[], data,
+                    ) {
+                        notify = true;
+                    } else {
+                        st.lost = st.lost.saturating_add(1);
                     }
                 }
             }
@@ -3909,6 +4186,13 @@ pub fn perf_record_event(ty: u32, id_or_cfg: u64, cpu: usize, pid: u32, data: &[
 
 impl PerfEventFd {
     fn drop_inner(&mut self) {
+        let slot = self.core.hw_slot.swap(0xff);
+        if slot != 0xff {
+            crate::pmu::release_hw_slot(slot as u8);
+        }
+        if self.core.has_sampling.swap(false) {
+            let _ = PERF_SAMPLING_COUNT.fetch_sub(1);
+        }
         let my_id = Shared::id(&self.core);
         let mut g = PERF_EVENTS.lock_irqsave();
         let g_v = &mut *g;
@@ -4066,17 +4350,23 @@ impl AnonFile for PerfEventFd {
             PERF_EVENT_IOC_REFRESH => {
                 let count = arg as i32;
                 if count <= 0 { return Err(EINVAL); }
+                let slot = self.core.hw_slot.load_relaxed() as u8;
                 let mut st = self.core.st.lock_irqsave();
                 st.refresh = count;
                 if !st.enabled {
                     st.enabled = true;
                     st.start_ns = now;
-                    st.start_raw = perf_cur_raw(self.ty, self.config, now, dfr0);
+                    st.start_raw = perf_cur_raw(self.ty, self.config, slot, now, dfr0);
                 }
                 Ok(0)
             }
             PERF_EVENT_IOC_PERIOD => {
                 let p: u64 = match read_val(arg) { Ok(v) => v, Err(_) => return Err(EFAULT) };
+                if p > 0 && !self.core.has_sampling.swap(true) {
+                    let _ = PERF_SAMPLING_COUNT.fetch_add(1);
+                } else if p == 0 && self.core.has_sampling.swap(false) {
+                    let _ = PERF_SAMPLING_COUNT.fetch_sub(1);
+                }
                 self.core.st.lock_irqsave().sample_period = p;
                 Ok(0)
             }

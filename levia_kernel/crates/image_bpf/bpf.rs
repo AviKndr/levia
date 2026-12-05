@@ -2313,6 +2313,7 @@ pub open spec fn spec_mem_access_safe(
                         || prog_type == BPF_PROG_TYPE_SCHED_ACT
                         || prog_type == BPF_PROG_TYPE_CGROUP_SKB
                         || prog_type == BPF_PROG_TYPE_SOCK_OPS
+                        || prog_type == BPF_PROG_TYPE_CGROUP_SOCK_ADDR
                     ))
             }
             RegVal::MapVal { map_idx, off_min, off_max } => {
@@ -2450,7 +2451,7 @@ fn step_mem_insn(
                     return Err(EACCES);
                 }
                 if ins.class() != BPF_LDX {
-                    if !matches!(prog_type, BPF_PROG_TYPE_SCHED_CLS | BPF_PROG_TYPE_SCHED_ACT | BPF_PROG_TYPE_CGROUP_SKB | BPF_PROG_TYPE_SOCK_OPS) {
+                    if !matches!(prog_type, BPF_PROG_TYPE_SCHED_CLS | BPF_PROG_TYPE_SCHED_ACT | BPF_PROG_TYPE_CGROUP_SKB | BPF_PROG_TYPE_SOCK_OPS | BPF_PROG_TYPE_CGROUP_SOCK_ADDR) {
                         return Err(EACCES);
                     }
                 } else if prog_type == BPF_PROG_TYPE_XDP || prog_type == BPF_PROG_TYPE_SK_MSG {

@@ -1,4 +1,4 @@
-use crate::{aio, anon, blk, drm, fanotify, fuse, io_uring, storage, trace, uffd, virtio_snd, zram};
+use crate::{aio, anon, binder, blk, drm, fanotify, fuse, io_uring, storage, trace, uffd, virtio_snd, zram};
 
 #[test]
 fn anon_and_blk_and_zram_basics() {
@@ -169,7 +169,101 @@ fn virtio_snd_codecs_hw_params_and_ring() {
     assert_eq!(ring.in_flight_periods(), 0);
     assert_eq!(ring.playback_avail(), ring.buffer_frames);
 
-    assert_eq!(validate_pcm_mmap(0, 4096, 4), Ok(0));
-    assert_eq!(validate_pcm_mmap(0x8000_0000, 4096, 4), Err(vfs::errno::ENXIO));
-    assert_eq!(validate_pcm_mmap(0x8100_0000, 4096, 4), Err(vfs::errno::ENXIO));
+    assert_eq!(validate_pcm_mmap(0, 4096, 4), Ok(PcmMmapKind::Data(0)));
+    assert_eq!(validate_pcm_mmap(0x8000_0000, 4096, 4), Ok(PcmMmapKind::Status));
+    assert_eq!(validate_pcm_mmap(0x8100_0000, 4096, 4), Ok(PcmMmapKind::Control));
+    assert_eq!(validate_pcm_mmap(0x8000_0000, 8192, 4), Err(vfs::errno::EINVAL));
+    assert_eq!(validate_pcm_mmap(0x8200_0000, 4096, 4), Err(vfs::errno::ENXIO));
+    assert_ne!(SNDRV_PCM_INFO_FLAGS & SNDRV_PCM_INFO_NO_PERIOD_WAKEUP, 0);
+}
+
+#[test]
+fn fuse_passthrough_init_and_codecs() {
+    use fuse::*;
+    let init_in = build_init_in();
+    assert_eq!(read_u32_le_at(&init_in, 0), FUSE_KERNEL_VERSION);
+    assert_eq!(read_u32_le_at(&init_in, 4), FUSE_KERNEL_MINOR_VERSION);
+    assert_ne!(read_u32_le_at(&init_in, 16) & FUSE_PASSTHROUGH_FLAGS2, 0);
+
+    let mut init_out = [0u8; 40];
+    write_u32_le_at(&mut init_out, 0, FUSE_KERNEL_VERSION);
+    write_u32_le_at(&mut init_out, 4, 40);
+    write_u32_le_at(&mut init_out, 20, 65536);
+    write_u32_le_at(&mut init_out, 32, FUSE_PASSTHROUGH_FLAGS2);
+    write_u32_le_at(&mut init_out, 36, FUSE_MAX_STACK_DEPTH);
+    let negotiated = negotiate_fuse_init(&init_out).expect("negotiate");
+    assert_eq!(negotiated.minor, 40);
+    assert_ne!(negotiated.flags2 & FUSE_PASSTHROUGH_FLAGS2, 0);
+    assert_eq!(negotiated.max_stack_depth, FUSE_MAX_STACK_DEPTH);
+
+    let mut bmap = [0u8; 16];
+    write_u32_le_at(&mut bmap, 0, 12);
+    assert_eq!(decode_fuse_backing_map(&bmap), Ok(12));
+    write_u32_le_at(&mut bmap, 4, 1);
+    assert_eq!(decode_fuse_backing_map(&bmap), Err(vfs::errno::EINVAL));
+
+    let mut open_out = [0u8; 16];
+    write_u32_le_at(&mut open_out, 0, 0x55);
+    write_u32_le_at(&mut open_out, 8, FOPEN_PASSTHROUGH);
+    write_u32_le_at(&mut open_out, 12, 7);
+    assert_eq!(decode_fuse_open_out(&open_out, 0), (0x55, FOPEN_PASSTHROUGH, 7));
+}
+
+#[test]
+fn binder_alloc_inheritance_offsets_and_names() {
+    use binder::*;
+    let mut a = BinderAlloc::new(4096);
+    assert_eq!(a.async_free, 2048);
+
+    // One-way allocations cannot consume more than async_free (capacity / 2).
+    let ow1 = a.alloc(1024, 0, 0, true, false).expect("oneway 1");
+    assert_eq!(ow1.offset, 0);
+    assert!(a.alloc(1500, 0, 0, true, false).is_err());
+
+    // Sync allocation uses remaining space.
+    let s1 = a.alloc(1500, 16, 8, false, true).expect("sync 1");
+    assert_eq!(s1.offset, 1024);
+    assert_eq!(s1.offsets_off, 1504);
+    assert_eq!(s1.extra_off, 1520);
+    assert_eq!(s1.total_len, 1528);
+
+    // Free and coalesce.
+    assert_eq!(a.free(ow1.offset), Ok((0, 1024, false)));
+    assert_eq!(a.async_free, 2048);
+    assert_eq!(a.free(s1.offset), Ok((1024, 1528, true)));
+    assert_eq!(a.spans.len(), 1);
+    assert_eq!(a.spans[0].len, 4096);
+
+    // Priority + uclamp inheritance across synchronous transactions.
+    let caller_rt = BinderSchedState {
+        policy: 1,
+        rt_prio: 20,
+        pi_prio: 0,
+        nice: -8,
+        uclamp_min: 900,
+        uclamp_max: 1024,
+    };
+    let target_bg = BinderSchedState {
+        policy: 0,
+        rt_prio: 0,
+        pi_prio: 0,
+        nice: 10,
+        uclamp_min: 0,
+        uclamp_max: 200,
+    };
+    let boosted = compute_binder_inherited_boost(caller_rt, target_bg, 0, true);
+    assert_eq!(boosted.pi_prio, 20);
+    assert_eq!(boosted.nice, -8);
+    assert_eq!(boosted.uclamp_min, 900);
+    assert_eq!(boosted.uclamp_max, 1024);
+
+    // Offset validation & binderfs name validation.
+    assert!(validate_binder_offsets(64, &[0, 24]).is_ok());
+    assert!(validate_binder_offsets(64, &[0, 8]).is_err());
+    assert!(validate_binder_offsets(40, &[24]).is_err());
+    assert!(validate_binder_offsets(64, &[4]).is_err());
+    assert!(validate_binderfs_name(b"my-binder\0").is_ok());
+    assert!(validate_binderfs_name(b"binder-control\0").is_err());
+    assert!(validate_binderfs_name(b"bad/name\0").is_err());
+    assert!(validate_binderfs_name(b"\0").is_err());
 }

@@ -1273,6 +1273,12 @@ impl ext4::Disk for BlkDisk {
         }
         self.0.reads.fetch_add(1);
         self.0.stats.record(BlkOp::Read, buf.len() as u64, true);
+        if crate::sched::STARTED.load_relaxed() {
+            if let Some(p) = crate::sched::current_process_fast() {
+                p.inblock.fetch_add(1);
+                p.read_bytes.fetch_add(buf.len() as u64);
+            }
+        }
         Ok(())
     }
 
@@ -1358,6 +1364,12 @@ impl ext4::Disk for BlkDisk {
         }
         self.0.writes.fetch_add(1);
         self.0.stats.record(BlkOp::Write, buf.len() as u64, true);
+        if crate::sched::STARTED.load_relaxed() {
+            if let Some(p) = crate::sched::current_process_fast() {
+                p.oublock.fetch_add(1);
+                p.write_bytes.fetch_add(buf.len() as u64);
+            }
+        }
         Ok(())
     }
 

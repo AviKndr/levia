@@ -423,6 +423,22 @@ pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
     let Some(verified_insns) = sc.filters.pop() else {
         return Err(EINVAL);
     };
+    {
+        let g = p.seccomp_filters.lock_irqsave();
+        let existing: &Vec<Shared<Vec<SockFilter>>> = &**g;
+        let mut total_insns: usize = 0;
+        let mut ei: usize = 0;
+        while ei < existing.len()
+            invariant
+                0 <= ei <= existing@.len(),
+            decreases existing@.len() - ei,
+        {
+            let f: &Vec<SockFilter> = &*existing[ei];
+            total_insns = total_insns.saturating_add(f.len().saturating_add(SECCOMP_FILTER_PENALTY));
+            ei += 1;
+        }
+        let _ = check_filter_chain_budget(total_insns, verified_insns.len())?;
+    }
     let shared_filter = Shared::new(verified_insns);
     let key = Shared::id(&shared_filter);
     let weak_listener = if (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0 {
@@ -466,6 +482,19 @@ pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
     {
         let mut g = p.seccomp_filters.lock_irqsave();
         let old: &Vec<Shared<Vec<SockFilter>>> = &**g;
+        let mut total_insns: usize = 0;
+        let mut ti: usize = 0;
+        while ti < old.len()
+            invariant
+                0 <= ti <= old@.len(),
+            decreases old@.len() - ti,
+        {
+            let f: &Vec<SockFilter> = &*old[ti];
+            total_insns = total_insns.saturating_add(f.len().saturating_add(SECCOMP_FILTER_PENALTY));
+            ti += 1;
+        }
+        let sf_insns: &Vec<SockFilter> = &*shared_filter;
+        let _ = check_filter_chain_budget(total_insns, sf_insns.len())?;
         let mut next: Vec<Shared<Vec<SockFilter>>> = Vec::with_capacity(old.len().saturating_add(1));
         let mut oi: usize = 0;
         while oi < old.len()

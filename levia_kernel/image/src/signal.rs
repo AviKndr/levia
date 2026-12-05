@@ -779,38 +779,18 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
                         let comm = p.comm.lock_irqsave().clone();
                         let path = expand_core_pattern(&pat, vpid, &comm);
                         let _ = cfilter;
-                        let blob = crate::elf::build_core_dump(&p, sig, Some(regs), max_bytes);
-                        if blob.is_empty() {
-                            false
-                        } else {
-                            let (cwd, root) = { let f = p.fs.lock_irqsave(); (f.cwd, f.root) };
-                            let base = if vfs::vops::str_starts_with(&path, "/") { root } else { cwd };
-                            let ns = crate::storage::ns();
-                            if let Ok(l) = ns.open(base, &path, Some(0o600), false, true) {
-                                let fs = ns.fs(l);
-                                if fs.setattr(l.ino, &vfs::SetAttr { size: Some(0), ..core::default::Default::default() }).is_ok() {
-                                    let mut off = 0usize;
-                                    while off < blob.len()
-                                        decreases blob.len() - off,
-                                    {
-                                        match fs.write(l.ino, off as u64, &blob[off..]) {
-                                            Ok(0) | Err(_) => break,
-                                            Ok(n) => {
-                                                if n > blob.len() - off {
-                                                    off = blob.len();
-                                                } else {
-                                                    off += n;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    off > 0
-                                } else {
-                                    false
-                                }
+                        let (cwd, root) = { let f = p.fs.lock_irqsave(); (f.cwd, f.root) };
+                        let base = if vfs::vops::str_starts_with(&path, "/") { root } else { cwd };
+                        let ns = crate::storage::ns();
+                        if let Ok(l) = ns.open(base, &path, Some(0o600), false, true) {
+                            let fs = ns.fs(l);
+                            if fs.setattr(l.ino, &vfs::SetAttr { size: Some(0), ..core::default::Default::default() }).is_ok() {
+                                crate::elf::write_core_dump(&p, sig, Some(regs), max_bytes, &fs, l.ino)
                             } else {
                                 false
                             }
+                        } else {
+                            false
                         }
                     } else {
                         false

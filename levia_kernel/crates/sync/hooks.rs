@@ -948,6 +948,10 @@ pub enum HookOp {
     MutexExit { class: u32, instance: usize },
     /// Low-power wait hint for sustained spinlock contention (ARM64 `WFE` + timer event stream).
     SpinWait,
+    /// Monotonic timestamp in nanoseconds since boot (must be lock-free).
+    NowNs,
+    /// Trace lock acquisition / contention event (must be recursion-guarded in implementer).
+    LockTrace { class_id: u32, wait_ns: u64, contended: bool },
 }
 
 pub trait SyncHooks: Sync {

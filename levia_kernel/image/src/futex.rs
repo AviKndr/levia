@@ -6,7 +6,7 @@ use crate::sched::{self, Task};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::{AtomicBoolCell, AtomicI32Cell, AtomicU32Cell, AtomicUsizeCell};
+use sync::hooks::{AtomicBoolCell, AtomicI32Cell, AtomicU32Cell, AtomicU64Cell, AtomicUsizeCell};
 use sync::lockdep::LockClass;
 use sync::shared::Shared;
 use sync::spin::SpinLock;
@@ -43,6 +43,15 @@ struct PiState {
 }
 
 exec static FUTEX_REQUEUE_CLASS: LockClass = LockClass::new("futex_requeue");
+exec static NEXT_FUTEX_CORR: AtomicU64Cell = AtomicU64Cell::new(1);
+
+fn wake_task_causal(task: &Arc<Task>) {
+    let corr = NEXT_FUTEX_CORR.fetch_add(1);
+    task.trace_corr_id.store_relaxed(corr);
+    crate::obs::record_wakeup_reason(crate::obs::WAKE_FUTEX, 0);
+    crate::trace::on_ipc_causal(true, "futex", corr, task.id as u32, 0);
+    sched::wake_up(task);
+}
 exec static FUTEX_PI_CLASS: LockClass = LockClass::new("futex_pi");
 exec static FUTEX_CLASS: LockClass = LockClass::new("futex_hash");
 exec static FUTEX_TRANSIT_CLASS: LockClass = LockClass::new("futex_transit");
@@ -205,6 +214,10 @@ fn sleep_until_woken_or_stop(woken: &Shared<AtomicBoolCell>, deadline: Option<u6
     loop
     {
         if woken.load() {
+            let corr = sched::current().trace_corr_id.swap(0);
+            if corr != 0 {
+                crate::trace::on_ipc_causal(false, "futex", corr, 0, 0);
+            }
             break;
         }
         if sched::locks_held() == 0 {
@@ -256,7 +269,7 @@ fn wake_waiter_list(out: Vec<Waiter>) {
             let _ = wi.compare_exchange(-1, out[i].idx);
         }
         out[i].woken.store(true);
-        sched::wake_up(&out[i].task);
+        wake_task_causal(&out[i].task);
         i += 1;
     }
 }
@@ -1690,7 +1703,7 @@ pub fn cmp_requeue_pi(
     }
     let woken = if let Some(wt) = direct_wake_res {
         wt.woken.store(true);
-        sched::wake_up(&wt.task);
+        wake_task_causal(&wt.task);
         if nr_wake > 0 { 1u32 } else { 0u32 }
     } else {
         0u32
@@ -1863,7 +1876,7 @@ pub fn exit_robust_list(tid: u32, head_addr: u64, head_len: u64) {
             decreases to_wake.len() - wi,
         {
             to_wake[wi].woken.store(true);
-            sched::wake_up(&to_wake[wi].task);
+            wake_task_causal(&to_wake[wi].task);
             wi += 1;
         }
         oki += 1;

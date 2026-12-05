@@ -41,6 +41,42 @@ pub const EVDEV_BUF_SIZE: usize = 256;
 pub const EVDEV_BUF_MASK: u32 = 255;
 pub const EVIOC_MAX_SIZE: usize = 0x3fff;
 
+pub const EV_ABS: u16 = 3;
+pub const INPUT_PROP_DIRECT: u8 = 1;
+pub const ABS_MT_SLOT: u16 = 0x2f;
+pub const ABS_MT_TOUCH_MAJOR: u16 = 0x30;
+pub const ABS_MT_POSITION_X: u16 = 0x35;
+#[allow(dead_code)]
+pub const ABS_MT_POSITION_Y: u16 = 0x36;
+pub const ABS_MT_TRACKING_ID: u16 = 0x39;
+#[allow(dead_code)]
+pub const ABS_MT_PRESSURE: u16 = 0x3a;
+pub const MT_AXIS_BASE: u16 = ABS_MT_TOUCH_MAJOR;
+pub const MT_AXIS_COUNT: usize = 16;
+pub const MAX_MT_SLOTS: usize = 16;
+
+#[derive(Clone, Copy)]
+pub struct MtState {
+    pub num_slots: usize,
+    pub current_slot: usize,
+    pub values: [[i32; MT_AXIS_COUNT]; MAX_MT_SLOTS],
+}
+
+impl MtState {
+    pub fn new(num_slots: usize) -> Self {
+        let mut values = [[0i32; MT_AXIS_COUNT]; MAX_MT_SLOTS];
+        let mut s: usize = 0;
+        while s < MAX_MT_SLOTS
+            invariant 0 <= s <= MAX_MT_SLOTS,
+            decreases MAX_MT_SLOTS - s,
+        {
+            values[s][(ABS_MT_TRACKING_ID - MT_AXIS_BASE) as usize] = -1;
+            s += 1;
+        }
+        MtState { num_slots, current_slot: 0, values }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct AbsInfo {
@@ -501,6 +537,8 @@ pub struct VirtioInput {
     pub(crate) key_state: SpinLock<[u8; 96]>,
     pub(crate) led_state: SpinLock<[u8; 4]>,
     pub(crate) sw_state: SpinLock<[u8; 4]>,
+    pub(crate) abs_values: SpinLock<[i32; 64]>,
+    pub(crate) mt_state: SpinLock<MtState>,
     pub(crate) rep: SpinLock<[u32; 2]>,
     pub(crate) keymap: SpinLock<BTreeMap<u32, u32>>,
     pub(crate) grabbed_by: SpinLock<Option<u64>>,
@@ -738,6 +776,19 @@ impl VirtioInput {
         let mut phys = String::new();
         phys.push_str(virt_dp);
         phys.push_str("/input0");
+        let mt_slots: usize = if let Some(si) = abs_info.get(&(ABS_MT_SLOT as u8)) {
+            let span = (si.maximum as i64) - (si.minimum as i64) + 1;
+            if span < 1 { 1 } else if span > (MAX_MT_SLOTS as i64) { MAX_MT_SLOTS } else { span as usize }
+        } else if test_bitset_bit(&abs_bits, ABS_MT_POSITION_X as u8)
+            || test_bitset_bit(&abs_bits, ABS_MT_TRACKING_ID as u8)
+        {
+            MAX_MT_SLOTS
+        } else {
+            0
+        };
+        if mt_slots > 0 && !test_bitset_bit(&prop_bits, INPUT_PROP_DIRECT) {
+            set_bitset_bit(&mut prop_bits, INPUT_PROP_DIRECT);
+        }
         let dev = Arc::new(VirtioInput {
             idx,
             name,
@@ -760,6 +811,8 @@ impl VirtioInput {
             key_state: SpinLock::new(&INPUT_STATE_CLASS, [0u8; 96]),
             led_state: SpinLock::new(&INPUT_STATE_CLASS, [0u8; 4]),
             sw_state: SpinLock::new(&INPUT_STATE_CLASS, [0u8; 4]),
+            abs_values: SpinLock::new(&INPUT_STATE_CLASS, [0i32; 64]),
+            mt_state: SpinLock::new(&INPUT_STATE_CLASS, MtState::new(mt_slots)),
             rep: SpinLock::new(&INPUT_STATE_CLASS, [250, 33]),
             keymap: SpinLock::new(&INPUT_STATE_CLASS, BTreeMap::new()),
             grabbed_by: SpinLock::new(&INPUT_GRAB_CLASS, None),
@@ -830,6 +883,11 @@ impl VirtioInput {
         }
         g.unlock();
         if raw_evs.is_empty() { return; }
+        self.dispatch_events(raw_evs.as_slice(), mono_ns, real_ns);
+    }
+
+    fn dispatch_events(&self, raw_evs: &[(u16, u16, i32)], mono_ns: u64, real_ns: u64) {
+        if raw_evs.is_empty() { return; }
 
         let mut parsed: Vec<(u16, u16, i32)> = Vec::with_capacity(raw_evs.len());
         let mut ri: usize = 0;
@@ -871,6 +929,25 @@ impl VirtioInput {
                     let mask = 1u8 << ((bit % 8) as u8);
                     let mut ls = self.led_state.lock_irqsave();
                     if value != 0 { ls[byte_i] |= mask; } else { ls[byte_i] &= !mask; }
+                }
+            } else if ty == EV_ABS {
+                let ax = code as usize;
+                if ax < 64 {
+                    self.abs_values.lock_irqsave()[ax] = value;
+                }
+                let mut mt = self.mt_state.lock_irqsave();
+                if mt.num_slots > 0 {
+                    if code == ABS_MT_SLOT {
+                        if value >= 0 && (value as usize) < mt.num_slots && (value as usize) < MAX_MT_SLOTS {
+                            mt.current_slot = value as usize;
+                        }
+                    } else if code >= MT_AXIS_BASE {
+                        let mt_off = (code - MT_AXIS_BASE) as usize;
+                        let slot = mt.current_slot;
+                        if mt_off < MT_AXIS_COUNT && slot < MAX_MT_SLOTS {
+                            mt.values[slot][mt_off] = value;
+                        }
+                    }
                 }
             }
             parsed.push((ty, code, value));
@@ -1120,6 +1197,33 @@ impl Evdev {
             (_, 0x07) => copy_evdev_str(arg, dev.phys.as_str().as_bytes(), size),
             (_, 0x08) => copy_evdev_str(arg, dev.uniq.as_str().as_bytes(), size),
             (_, 0x09) => copy_evdev_bits(arg, &dev.prop_bits, size),
+            (_, 0x0a) => {
+                // EVIOCGMTSLOTS(len): struct input_mt_request_layout { __u32 code; __s32 values[num_slots]; }
+                if size < 4 || size > EVIOC_MAX_SIZE { return Err(EINVAL); }
+                let Ok(code) = crate::uaccess::read_val::<u32>(arg) else { return Err(EFAULT); };
+                if code < (MT_AXIS_BASE as u32) || code >= ((MT_AXIS_BASE as u32) + (MT_AXIS_COUNT as u32)) {
+                    return Err(EINVAL);
+                }
+                let mt_off = (code - (MT_AXIS_BASE as u32)) as usize;
+                let mt = dev.mt_state.lock_irqsave();
+                if mt.num_slots == 0 { return Err(EINVAL); }
+                let max_slots = (size - 4) / 4;
+                let n = if max_slots < mt.num_slots { max_slots } else { mt.num_slots };
+                let n = if n < MAX_MT_SLOTS { n } else { MAX_MT_SLOTS };
+                let mut si: usize = 0;
+                while si < n
+                    invariant 0 <= si <= n <= MAX_MT_SLOTS, mt_off < MT_AXIS_COUNT,
+                    decreases n - si,
+                {
+                    let val = mt.values[si][mt_off];
+                    let off_bytes = 4u64.wrapping_add((si as u64) * 4u64);
+                    if crate::uaccess::write_val(arg.wrapping_add(off_bytes), &val).is_err() {
+                        return Err(EFAULT);
+                    }
+                    si += 1;
+                }
+                Ok(0)
+            }
             (_, 0x18) => { let ks = *dev.key_state.lock_irqsave(); copy_evdev_bits(arg, &ks, size) }
             (_, 0x19) => { let ls = *dev.led_state.lock_irqsave(); copy_evdev_bits(arg, &ls, size) }
             (_, 0x1b) => { let ss = *dev.sw_state.lock_irqsave(); copy_evdev_bits(arg, &ss, size) }
@@ -1135,10 +1239,19 @@ impl Evdev {
             },
             (_, 0x40..=0x7f) => {
                 let axis = nr - 0x40;
-                let info = match dev.abs_info.get(&axis) {
+                let mut info = match dev.abs_info.get(&axis) {
                     Some(v) => *v,
                     None => AbsInfo::default(),
                 };
+                if (axis as usize) < 64 {
+                    info.value = dev.abs_values.lock_irqsave()[axis as usize];
+                }
+                if (axis as u16) >= MT_AXIS_BASE && ((axis as u16) - MT_AXIS_BASE) < (MT_AXIS_COUNT as u16) {
+                    let mt = *dev.mt_state.lock_irqsave();
+                    if mt.num_slots > 0 && mt.current_slot < MAX_MT_SLOTS {
+                        info.value = mt.values[mt.current_slot][((axis as u16) - MT_AXIS_BASE) as usize];
+                    }
+                }
                 if crate::uaccess::write_val(arg, &info).is_err() { return Err(EFAULT); }
                 Ok(0)
             }
@@ -1266,6 +1379,7 @@ impl EvdevClient {
         if self.revoked.load() { return Err(ENODEV); }
         let ev_sz = EVDEV_INPUT_EVENT_SIZE;
         let _blen = buf.len();
+        let mut injected: Vec<(u16, u16, i32)> = Vec::new();
         let mut off = 0usize;
         while buf.len() - off >= ev_sz
             invariant
@@ -1286,6 +1400,8 @@ impl EvdevClient {
                     let mut ls = self.dev.led_state.lock_irqsave();
                     if val != 0 { ls[byte_i] |= mask; } else { ls[byte_i] &= !mask; }
                 }
+            } else {
+                injected.push((ty, code, val));
             }
             let b0 = vfs::vops::u16_to_le(ty);
             let b1 = vfs::vops::u16_to_le(code);
@@ -1321,6 +1437,9 @@ impl EvdevClient {
             }
             sg.unlock();
             off += ev_sz;
+        }
+        if !injected.is_empty() {
+            self.dev.dispatch_events(injected.as_slice(), crate::time::now_ns(), crate::time::realtime_ns());
         }
         Ok(buf.len())
     }

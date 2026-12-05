@@ -80,6 +80,10 @@ enum E {
     FdTarget,
     Syscall,
     Mem,
+    Sched,
+    Schedstat,
+    AttrDir,
+    AttrFile,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,6 +136,10 @@ spec fn spec_e_to_u8(e: E) -> u8 {
         E::FdTarget => 39u8,
         E::Syscall => 40u8,
         E::Mem => 41u8,
+        E::Sched => 42u8,
+        E::Schedstat => 43u8,
+        E::AttrDir => 44u8,
+        E::AttrFile => 45u8,
     }
 }
 
@@ -178,6 +186,10 @@ spec fn spec_u8_to_e(v: u8) -> Option<E> {
         39u8 => Some(E::FdTarget),
         40u8 => Some(E::Syscall),
         41u8 => Some(E::Mem),
+        42u8 => Some(E::Sched),
+        43u8 => Some(E::Schedstat),
+        44u8 => Some(E::AttrDir),
+        45u8 => Some(E::AttrFile),
         _ => None,
     }
 }
@@ -185,7 +197,7 @@ spec fn spec_u8_to_e(v: u8) -> Option<E> {
 fn e_to_u8(e: E) -> (r: u8)
     ensures
         r == spec_e_to_u8(e),
-        1 <= r && r <= 41,
+        1 <= r && r <= 45,
 {
     match e {
         E::PidDir => 1,
@@ -229,13 +241,17 @@ fn e_to_u8(e: E) -> (r: u8)
         E::FdTarget => 39,
         E::Syscall => 40,
         E::Mem => 41,
+        E::Sched => 42,
+        E::Schedstat => 43,
+        E::AttrDir => 44,
+        E::AttrFile => 45,
     }
 }
 
 fn u8_to_e(v: u8) -> (r: Option<E>)
     ensures
         r == spec_u8_to_e(v),
-        r.is_some() <==> (1 <= v && v <= 41),
+        r.is_some() <==> (1 <= v && v <= 45),
 {
     match v {
         1 => Some(E::PidDir),
@@ -279,20 +295,24 @@ fn u8_to_e(v: u8) -> (r: Option<E>)
         39 => Some(E::FdTarget),
         40 => Some(E::Syscall),
         41 => Some(E::Mem),
+        42 => Some(E::Sched),
+        43 => Some(E::Schedstat),
+        44 => Some(E::AttrDir),
+        45 => Some(E::AttrFile),
         _ => None,
     }
 }
 
 proof fn lemma_e_u8_roundtrip(e: E)
     ensures
-        1 <= spec_e_to_u8(e) <= 41,
+        1 <= spec_e_to_u8(e) <= 45,
         spec_u8_to_e(spec_e_to_u8(e)) == Some(e),
 {
 }
 
 proof fn lemma_u8_e_roundtrip(v: u8)
     requires
-        1 <= v && v <= 41,
+        1 <= v && v <= 45,
     ensures
         spec_u8_to_e(v).is_some(),
         spec_e_to_u8(spec_u8_to_e(v).unwrap()) == v,
@@ -322,7 +342,7 @@ spec fn spec_dec(ino: Ino) -> Option<(u32, E, u32)> {
 proof fn lemma_enc_bv_props(pid: u32, e_u8: u8, idx: u32)
     requires
         pid <= PROC_PID_MAX,
-        1 <= e_u8 && e_u8 <= 41,
+        1 <= e_u8 && e_u8 <= 45,
         idx <= 0xffffu32,
     ensures
         (((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) & (1u64 << 62)) != 0,
@@ -333,7 +353,7 @@ proof fn lemma_enc_bv_props(pid: u32, e_u8: u8, idx: u32)
         ((((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) & (1u64 << 61)) == 0),
 {
     assert(
-        (pid <= 0x3f_ffffu32 && 1u8 <= e_u8 && e_u8 <= 41u8 && idx <= 0xffffu32) ==> (
+        (pid <= 0x3f_ffffu32 && 1u8 <= e_u8 && e_u8 <= 45u8 && idx <= 0xffffu32) ==> (
             (((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) & (1u64 << 62)) != 0u64
             && (((((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) >> 16) & 0xffu64) as u8) == e_u8
             && (((((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) >> 24) & 0x3f_ffffu64) as u32) == pid
@@ -987,13 +1007,14 @@ fn fmt_mnt_opts(flags: u32) -> String {
 exec static NET_PATHS_CLASS: LockClass = LockClass::new("proc_sys_net");
 exec static MAPS_CUR_CLASS: LockClass = LockClass::new("proc_maps_cur");
 
-const FILES: [(&str, E); 34] = [
-    ("autogroup", E::Autogroup), ("cgroup", E::Cgroup), ("cmdline", E::Cmdline), ("comm", E::Comm), ("coredump_filter", E::CoredumpFilter), ("cwd", E::Cwd), ("environ", E::Environ), ("exe", E::Exe),
+const FILES: [(&str, E); 37] = [
+    ("attr", E::AttrDir), ("autogroup", E::Autogroup), ("cgroup", E::Cgroup), ("cmdline", E::Cmdline), ("comm", E::Comm), ("coredump_filter", E::CoredumpFilter), ("cwd", E::Cwd), ("environ", E::Environ), ("exe", E::Exe),
     ("fd", E::FdDir), ("fdinfo", E::FdInfoDir), ("io", E::Io), ("limits", E::Limits), ("map_files", E::MapFiles), ("maps", E::Maps), ("mem", E::Mem),
     ("gid_map", E::GidMap), ("mountinfo", E::Mountinfo), ("mounts", E::Mounts), ("ns", E::NsDir), ("numa_maps", E::NumaMaps), ("oom_score", E::OomScore), ("oom_score_adj", E::OomScoreAdj),
-    ("pagemap", E::Pagemap), ("root", E::Root), ("setgroups", E::Setgroups), ("smaps", E::Smaps), ("stat", E::Stat), ("statm", E::Statm),
+    ("pagemap", E::Pagemap), ("root", E::Root), ("sched", E::Sched), ("schedstat", E::Schedstat), ("setgroups", E::Setgroups), ("smaps", E::Smaps), ("stat", E::Stat), ("statm", E::Statm),
     ("status", E::Status), ("syscall", E::Syscall), ("task", E::TaskDir), ("timens_offsets", E::TimensOffsets), ("timerslack_ns", E::TimerslackNs), ("uid_map", E::UidMap),
 ];
+const ATTR_FILES: [&str; 6] = ["current", "exec", "fscreate", "keycreate", "prev", "sockcreate"];
 const NS: [&str; 10] = ["cgroup", "ipc", "mnt", "net", "pid", "pid_for_children", "time", "time_for_children", "user", "uts"];
 const FLAT_NET: [&str; 33] = [
     "arp", "dev", "dev_mcast", "fib_trie", "fib_triestat", "icmp", "icmp6",
@@ -1002,6 +1023,27 @@ const FLAT_NET: [&str; 33] = [
     "rt_cache", "snmp", "snmp6", "sockstat", "sockstat6", "tcp", "tcp6",
     "udp", "udp6", "udplite", "udplite6", "unix", "xfrm_stat",
 ];
+
+fn vma_format_anon_name(v: &crate::usermm::Vma) -> Option<String> {
+    let Some(ref nm) = v.anon_name else { return None; };
+    if v.special.is_some() || v.sysv.is_some() {
+        return None;
+    }
+    let mut s = vfs::vops::string_with_capacity(nm.as_str().len().saturating_add(16));
+    if let Some((ref f, _)) = v.file {
+        if crate::usermm::is_anon_shmem_file(f) {
+            s.push_str("[anon_shmem:");
+            s.push_str(nm.as_str());
+            s.push(']');
+            return Some(s);
+        }
+        return None;
+    }
+    s.push_str("[anon:");
+    s.push_str(nm.as_str());
+    s.push(']');
+    Some(s)
+}
 
 fn proc_usize_min(a: usize, b: usize) -> (r: usize)
     ensures
@@ -1161,6 +1203,21 @@ fn proc_lookup_ns(name: &str) -> Option<usize> {
         decreases NS@.len() - i,
     {
         if vfs::vops::str_eq(NS[i], name) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+fn proc_lookup_attr(name: &str) -> (res: Option<usize>)
+    ensures
+        res.is_some() ==> res.unwrap() < ATTR_FILES@.len(),
+{
+    let mut i: usize = 0;
+    while i < ATTR_FILES.len()
+        invariant 0 <= i <= ATTR_FILES@.len(),
+        decreases ATTR_FILES@.len() - i,
+    {
+        if vfs::vops::str_eq(ATTR_FILES[i], name) { return Some(i); }
         i += 1;
     }
     None
@@ -1655,7 +1712,20 @@ impl ProcFs {
                 s.push_str("\nSeccomp:\t"); vfs::vops::push_dec_u64(&mut s, seccomp_mode as u64);
                 s.push_str("\nCpus_allowed:\t"); vfs::vops::push_hex_u64(&mut s, crate::smp::online_mask());
                 s.push_str("\nCpus_allowed_list:\t0-"); vfs::vops::push_dec_u64(&mut s, (crate::smp::possible().saturating_sub(1)) as u64);
-                s.push_str("\nvoluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n");
+                let (vcsw, nvcsw) = if idx != 0 {
+                    let th_opt = process::TIDS.lock_irqsave().get(&idx).cloned();
+                    match th_opt.and_then(|t| crate::sched::task_sched_stats(t.task_id.load())) {
+                        Some(st) => (st.4, st.5),
+                        None => (p.nvcsw.load_relaxed(), p.nivcsw.load_relaxed()),
+                    }
+                } else {
+                    (p.nvcsw.load_relaxed(), p.nivcsw.load_relaxed())
+                };
+                s.push_str("\nvoluntary_ctxt_switches:\t");
+                vfs::vops::push_dec_u64(&mut s, vcsw);
+                s.push_str("\nnonvoluntary_ctxt_switches:\t");
+                vfs::vops::push_dec_u64(&mut s, nvcsw);
+                s.push('\n');
                 vfs::vops::vec_from_slice(s.as_str().as_bytes())
             }
             E::Statm => {
@@ -1833,7 +1903,92 @@ impl ProcFs {
                 let txt: &[u8] = if u.setgroups_allowed.load() { b"allow\n" } else { b"deny\n" };
                 vfs::vops::vec_from_slice(txt)
             }
-            E::Io => vfs::vops::vec_from_slice(b"rchar: 0\nwchar: 0\nsyscr: 0\nsyscw: 0\nread_bytes: 0\nwrite_bytes: 0\ncancelled_write_bytes: 0\n"),
+            E::Io => {
+                let mut s = String::from("rchar: ");
+                vfs::vops::push_dec_u64(&mut s, p.rchar.load_relaxed());
+                s.push_str("\nwchar: ");
+                vfs::vops::push_dec_u64(&mut s, p.wchar.load_relaxed());
+                s.push_str("\nsyscr: ");
+                vfs::vops::push_dec_u64(&mut s, p.syscr.load_relaxed());
+                s.push_str("\nsyscw: ");
+                vfs::vops::push_dec_u64(&mut s, p.syscw.load_relaxed());
+                s.push_str("\nread_bytes: ");
+                vfs::vops::push_dec_u64(&mut s, p.read_bytes.load_relaxed());
+                s.push_str("\nwrite_bytes: ");
+                vfs::vops::push_dec_u64(&mut s, p.write_bytes.load_relaxed());
+                s.push_str("\ncancelled_write_bytes: 0\n");
+                vfs::vops::vec_from_slice(s.as_str().as_bytes())
+            }
+            E::Sched | E::Schedstat => {
+                let task_id = if idx != 0 {
+                    process::TIDS.lock_irqsave().get(&idx).map(|t| t.task_id.load()).unwrap_or(0)
+                } else {
+                    let thsg = p.threads.lock_irqsave();
+                    let ths = thsg.borrow();
+                    if ths.is_empty() { 0 } else { ths[0].task_id.load() }
+                };
+                let (rt_ns, wait_ns, sleep_ns, sw, nvcsw, nivcsw, mig, waker_pid, blk_pc) =
+                    crate::sched::task_sched_stats(task_id).unwrap_or((
+                        Self::cpu_ns(&p),
+                        0,
+                        0,
+                        p.nvcsw.load_relaxed().saturating_add(p.nivcsw.load_relaxed()),
+                        p.nvcsw.load_relaxed(),
+                        p.nivcsw.load_relaxed(),
+                        0,
+                        0,
+                        0,
+                    ));
+                let mut s = String::new();
+                if e == E::Schedstat {
+                    vfs::vops::push_dec_u64(&mut s, rt_ns);
+                    s.push(' ');
+                    vfs::vops::push_dec_u64(&mut s, wait_ns);
+                    s.push(' ');
+                    vfs::vops::push_dec_u64(&mut s, sw);
+                    s.push('\n');
+                } else {
+                    s.push_str(comm.as_str());
+                    s.push_str(" (");
+                    vfs::vops::push_dec_u64(&mut s, if idx != 0 { idx } else { pid } as u64);
+                    s.push_str(", #threads: ");
+                    vfs::vops::push_dec_u64(&mut s, nthreads as u64);
+                    s.push_str(")\n-------------------------------------------------------------------\nse.sum_exec_runtime\t:\t");
+                    vfs::vops::push_dec_u64(&mut s, rt_ns);
+                    s.push_str("\nse.wait_sum\t:\t");
+                    vfs::vops::push_dec_u64(&mut s, wait_ns);
+                    s.push_str("\nse.sleep_sum\t:\t");
+                    vfs::vops::push_dec_u64(&mut s, sleep_ns);
+                    s.push_str("\nse.nr_migrations\t:\t");
+                    vfs::vops::push_dec_u64(&mut s, mig);
+                    s.push_str("\nnr_switches\t:\t");
+                    vfs::vops::push_dec_u64(&mut s, sw);
+                    s.push_str("\nnr_voluntary_switches\t:\t");
+                    vfs::vops::push_dec_u64(&mut s, nvcsw);
+                    s.push_str("\nnr_involuntary_switches\t:\t");
+                    vfs::vops::push_dec_u64(&mut s, nivcsw);
+                    s.push_str("\nlast_waker_pid\t:\t");
+                    vfs::vops::push_dec_u64(&mut s, waker_pid as u64);
+                    s.push_str("\nlast_blocked_pc\t:\t0x");
+                    vfs::vops::push_hex_u64(&mut s, blk_pc);
+                    if let Some((ua, ue, umin, umax, cur_cpu, adpf_b)) = crate::sched::task_pelt_stats(task_id) {
+                        s.push_str("\nse.avg.util_avg\t:\t");
+                        vfs::vops::push_dec_u64(&mut s, ua as u64);
+                        s.push_str("\nse.avg.util_est\t:\t");
+                        vfs::vops::push_dec_u64(&mut s, ue as u64);
+                        s.push_str("\nuclamp.min\t:\t");
+                        vfs::vops::push_dec_u64(&mut s, umin as u64);
+                        s.push_str("\nuclamp.max\t:\t");
+                        vfs::vops::push_dec_u64(&mut s, umax as u64);
+                        s.push_str("\ncpu\t:\t");
+                        vfs::vops::push_dec_u64(&mut s, cur_cpu as u64);
+                        s.push_str("\nadpf.boost_min\t:\t");
+                        vfs::vops::push_dec_u64(&mut s, adpf_b as u64);
+                    }
+                    s.push('\n');
+                }
+                vfs::vops::vec_from_slice(s.as_str().as_bytes())
+            }
             E::Limits => {
                 let rl = *p.rlimits.lock_irqsave();
                 let mut s = String::from("Limit                     Soft Limit           Hard Limit           Units     \n");
@@ -1927,6 +2082,19 @@ impl ProcFs {
                 let s = crate::nsproxy::show_timens_offsets(&p);
                 vfs::vops::vec_from_slice(s.as_str().as_bytes())
             }
+            E::AttrFile => {
+                if (idx as usize) >= ATTR_FILES.len() { return Err(ENOENT); }
+                let Some(s) = crate::selinux::proc_attr_read(pid, ATTR_FILES[idx as usize]) else {
+                    return Err(ENOENT);
+                };
+                if s.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut v = vfs::vops::vec_from_slice(s.as_str().as_bytes());
+                    v.push(0);
+                    v
+                }
+            }
             _ => return Err(EINVAL),
         })
     }
@@ -1988,7 +2156,7 @@ impl ProcFs {
 
     fn is_dir(e: E) -> bool {
         match e {
-            E::PidDir | E::FdDir | E::FdInfoDir | E::TaskDir | E::Task | E::MapFiles | E::NsDir => true,
+            E::PidDir | E::FdDir | E::FdInfoDir | E::TaskDir | E::Task | E::MapFiles | E::NsDir | E::AttrDir => true,
             _ => false,
         }
     }
@@ -2298,6 +2466,10 @@ impl FileSystem for ProcFs {
                 Some(i) => Ok(enc(pid, E::Ns, i as u32)),
                 None => Err(ENOENT),
             },
+            (E::AttrDir, n) => match proc_lookup_attr(n) {
+                Some(i) => Ok(enc(pid, E::AttrFile, i as u32)),
+                None => Err(ENOENT),
+            },
             _ => Err(ENOTDIR),
         }
     }
@@ -2367,6 +2539,7 @@ impl FileSystem for ProcFs {
         };
         let mode = if Self::is_dir(e) { S_IFDIR | 0o555 } else if Self::is_link(e) { S_IFLNK | 0o777 }
                    else if e == E::Mem { S_IFREG | 0o600 }
+                   else if e == E::AttrFile { S_IFREG | if idx == 4 { 0o444 } else { 0o666 } }
                    else if is_wr { S_IFREG | 0o644 } else { S_IFREG | 0o444 };
         let t = (crate::time::realtime_ns() / 1_000_000_000).saturating_sub(crate::time::now_ns().saturating_sub(p.start_ns) / 1_000_000_000);
         Ok(proc_attr(ino, mode, if Self::is_dir(e) { 2 } else { 1 }, uid, gid, 1024, t))
@@ -2500,10 +2673,16 @@ impl FileSystem for ProcFs {
                         continue;
                     };
                     let v_start_off = cur_off;
-                    let (voff, dev, ino_num, path_str): (u64, usize, u64, &str) = match (&v.file, &v.special) {
-                        (Some((f, o)), _) => (*o, f.dev, f.ino, f.path.as_str()),
-                        (None, Some((name, _, pgoff))) => ((*pgoff as u64).saturating_mul(4096), 0, 0, *name),
-                        (None, None) => (0, 0, 0, if v.grows_down { "[stack]" } else if v.is_brk { "[heap]" } else { "" }),
+                    let anon_label = vma_format_anon_name(v);
+                    let (voff, dev, ino_num, path_str): (u64, usize, u64, &str) = if let Some(ref al) = anon_label {
+                        let vo = match &v.file { Some((_, o)) => *o, None => 0 };
+                        (vo, 0, 0, al.as_str())
+                    } else {
+                        match (&v.file, &v.special) {
+                            (Some((f, o)), _) => (*o, f.dev, f.ino, f.path.as_str()),
+                            (None, Some((name, _, pgoff))) => ((*pgoff as u64).saturating_mul(4096), 0, 0, *name),
+                            (None, None) => (0, 0, 0, if v.grows_down { "[stack]" } else if v.is_brk { "[heap]" } else { "" }),
+                        }
                     };
                     if e == E::Maps {
                         let base_len = proc_hex_len(v.start, 8)
@@ -2613,10 +2792,16 @@ impl FileSystem for ProcFs {
                 let mut stack_line = [0u8; 192];
                 for (&v_key, v) in g.vmas.range(start_va..) {
                     let v_start_off = cur_off;
-                    let (voff, dev, ino_num, path_str): (u64, usize, u64, &str) = match (&v.file, &v.special) {
-                        (Some((f, o)), _) => (*o, f.dev, f.ino, f.path.as_str()),
-                        (None, Some((name, _, pgoff))) => ((*pgoff as u64).saturating_mul(4096), 0, 0, *name),
-                        (None, None) => (0, 0, 0, if v.grows_down { "[stack]" } else if v.is_brk { "[heap]" } else { "" }),
+                    let anon_label = vma_format_anon_name(v);
+                    let (voff, dev, ino_num, path_str): (u64, usize, u64, &str) = if let Some(ref al) = anon_label {
+                        let vo = match &v.file { Some((_, o)) => *o, None => 0 };
+                        (vo, 0, 0, al.as_str())
+                    } else {
+                        match (&v.file, &v.special) {
+                            (Some((f, o)), _) => (*o, f.dev, f.ino, f.path.as_str()),
+                            (None, Some((name, _, pgoff))) => ((*pgoff as u64).saturating_mul(4096), 0, 0, *name),
+                            (None, None) => (0, 0, 0, if v.grows_down { "[stack]" } else if v.is_brk { "[heap]" } else { "" }),
+                        }
                     };
                     if e == E::Maps && cur_off < off {
                         let base_len = proc_hex_len(v.start, 8)
@@ -3013,6 +3198,16 @@ impl FileSystem for ProcFs {
                     ni += 1;
                 }
             }
+            E::AttrDir => {
+                let mut ai: usize = 0;
+                while ai < ATTR_FILES.len()
+                    invariant 0 <= ai <= ATTR_FILES@.len(),
+                    decreases ATTR_FILES@.len() - ai,
+                {
+                    v.push(DirEntry { ino: enc(pid, E::AttrFile, ai as u32), name: String::from(ATTR_FILES[ai]), dtype: 8 });
+                    ai += 1;
+                }
+            }
             E::MapFiles => {}
             _ => return Err(ENOTDIR),
         }
@@ -3053,10 +3248,17 @@ impl FileSystem for ProcFs {
             },
             E::Exe => {
                 let p = process::find_process(pid)?;
+                let loc_opt = *p.exe_loc.lock_irqsave();
                 let path = p.exe.lock_irqsave().clone();
+                if let Some(l) = loc_opt {
+                    return Some(vfs::Magic::LocPath(l, path));
+                }
+                if path.is_empty() || vfs::vops::str_starts_with(&path, "/proc/") {
+                    return None;
+                }
                 let v = self.vfs_of(&p);
                 match v.resolve(v.root(), &path, true) {
-                    Ok(l) => Some(vfs::Magic::Loc(l)),
+                    Ok(l) => Some(vfs::Magic::LocPath(l, path)),
                     Err(_) => None,
                 }
             }
@@ -3205,6 +3407,10 @@ impl FileSystem for ProcFs {
             Some((pid, E::Autogroup, _)) => {
                 let p = self.proc_of(pid)?;
                 crate::sched::proc_sched_autogroup_write(&p, b)
+            }
+            Some((pid, E::AttrFile, idx)) => {
+                if (idx as usize) >= ATTR_FILES.len() { return Err(ENOENT); }
+                crate::selinux::proc_attr_write(pid, ATTR_FILES[idx as usize], b)
             }
             Some(_) => Err(EACCES),
             None => self.base.write(ino, 0, b),

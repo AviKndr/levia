@@ -422,6 +422,9 @@ exec static DRM_RESV_CLASS: LockClass = LockClass::new("drm_dmabuf_resv");
 exec static DRM_VBLANKS_CLASS: LockClass = LockClass::new("drm_vblanks");
 exec static DRM_CLIENT_META_CLASS: LockClass = LockClass::new("drm_client_meta");
 exec static DRM_UEVENT_CLASS: LockClass = LockClass::new("drm_uevent_hook");
+exec static ASHMEM_FILES_CLASS: LockClass = LockClass::new("ashmem_files");
+exec static ASHMEM_STATE_CLASS: LockClass = LockClass::new("ashmem_state");
+exec static HEAP_NAME_CLASS: LockClass = LockClass::new("dmabuf_heap_name");
 
 pub trait DrmUeventHook: Send + Sync {
     fn call(&self, prop: &str);
@@ -429,8 +432,11 @@ pub trait DrmUeventHook: Send + Sync {
 
 exec static CARD: SpinLock<Option<Shared<DrmCard>>> = SpinLock::new(&DRM_CARD_CLASS, None);
 exec static DRM_FILES: Mutex<BTreeMap<usize, WeakShared<DrmFile>>> = Mutex::new(&DRM_FILES_CLASS, BTreeMap::new());
+exec static ASHMEM_FILES: Mutex<BTreeMap<usize, WeakShared<AshmemState>>> = Mutex::new(&ASHMEM_FILES_CLASS, BTreeMap::new());
 exec static SYNC_FILES: Mutex<BTreeMap<usize, WeakShared<SyncFile>>> = Mutex::new(&DRM_SYNCFILES_CLASS, BTreeMap::new());
 exec static SYNC_OBJ_FDS: Mutex<BTreeMap<usize, WeakShared<SyncObjFd>>> = Mutex::new(&DRM_SYNCFILES_CLASS, BTreeMap::new());
+exec static NEXT_ASHMEM_ID: AtomicU64Cell = AtomicU64Cell::new(1);
+exec static NEXT_DMABUF_HEAP_ID: AtomicU64Cell = AtomicU64Cell::new(1);
 exec static DRM_UEVENT_HOOK: SpinLock<Option<&'static dyn DrmUeventHook>> = SpinLock::new(&DRM_UEVENT_CLASS, None);
 exec static PENDING_VBLANKS: SpinLock<Vec<PendingVblank>> = SpinLock::new(&DRM_VBLANKS_CLASS, Vec::new());
 
@@ -2560,15 +2566,82 @@ fn vec_has_fence(v: &Vec<Shared<DmaFence>>, target: &Shared<DmaFence>) -> bool {
     false
 }
 
+pub struct HeapBuf {
+    pub size: u64,
+    pub pages: Arc<Vec<Shared<Frame>>>,
+    pub cg_pid: u32,
+    resv: SpinLock<(Vec<Shared<DmaFence>>, Vec<Shared<DmaFence>>)>,
+    name: Mutex<String>,
+}
+
+impl HeapBuf {
+    fn drop_inner(&mut self) {
+        if self.cg_pid != 0 && self.size > 0 {
+            crate::cgroup::uncharge_anon(self.cg_pid, self.size);
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Drop for HeapBuf {
+    fn drop(&mut self) {
+        self.drop_inner();
+    }
+}
+
+enum DmaBufInner {
+    Gem(Shared<GemObj>),
+    Heap(Shared<HeapBuf>),
+}
+
 pub struct DmaBuf {
-    gem: Shared<GemObj>,
+    inner: DmaBufInner,
+}
+
+impl DmaBuf {
+    pub fn from_gem(gem: Shared<GemObj>) -> DmaBuf {
+        DmaBuf { inner: DmaBufInner::Gem(gem) }
+    }
+
+    fn as_gem(&self) -> Option<&Shared<GemObj>> {
+        match &self.inner {
+            DmaBufInner::Gem(g) => Some(g),
+            DmaBufInner::Heap(_) => None,
+        }
+    }
+
+    fn resv_lock(&self) -> &SpinLock<(Vec<Shared<DmaFence>>, Vec<Shared<DmaFence>>)> {
+        match &self.inner {
+            DmaBufInner::Gem(g) => &g.resv,
+            DmaBufInner::Heap(h) => &h.resv,
+        }
+    }
+
+    fn raw_size(&self) -> u64 {
+        match &self.inner {
+            DmaBufInner::Gem(g) => g.size,
+            DmaBufInner::Heap(h) => h.size,
+        }
+    }
+
+    fn raw_pages(&self) -> &Arc<Vec<Shared<Frame>>> {
+        match &self.inner {
+            DmaBufInner::Gem(g) => &g.pages,
+            DmaBufInner::Heap(h) => &h.pages,
+        }
+    }
 }
 
 impl AnonFile for DmaBuf {
     fn name(&self) -> &'static str { "dmabuf" }
-    fn anon_id(&self) -> u64 { Shared::id(&self.gem) }
+    fn anon_id(&self) -> u64 {
+        match &self.inner {
+            DmaBufInner::Gem(g) => Shared::id(g),
+            DmaBufInner::Heap(h) => Shared::id(h),
+        }
+    }
     fn poll(&self) -> u16 {
-        let g = self.gem.resv.lock_irqsave();
+        let g = self.resv_lock().lock_irqsave();
         let w_done = fences_all_signaled(&g.0);
         let r_done = fences_all_signaled(&g.1);
         let mut ev = 0u16;
@@ -2591,7 +2664,7 @@ impl AnonFile for DmaBuf {
                 if (flags & !7) != 0 || (flags & 3) == 0 { return Err(EINVAL); }
                 if (flags & 4) == 0 {
                     let wait_list: Vec<Shared<DmaFence>> = {
-                        let g = self.gem.resv.lock_irqsave();
+                        let g = self.resv_lock().lock_irqsave();
                         let mut v = Vec::new();
                         clone_fences_into(&mut v, &g.0);
                         if (flags & 2) != 0 {
@@ -2611,7 +2684,17 @@ impl AnonFile for DmaBuf {
                 }
                 Ok(0)
             }
-            1 => Ok(0), // DMA_BUF_SET_NAME
+            1 => {
+                // DMA_BUF_SET_NAME_A / _B
+                if arg != 0 {
+                    if let Ok(s) = crate::uaccess::read_cstr(arg, 32) {
+                        if let DmaBufInner::Heap(ref h) = self.inner {
+                            *h.name.lock() = s;
+                        }
+                    }
+                }
+                Ok(0)
+            }
             2 => {
                 // DMA_BUF_IOCTL_EXPORT_SYNC_FILE: flags(u32), fd(i32)
                 let mut req = [0u8; 8];
@@ -2619,7 +2702,7 @@ impl AnonFile for DmaBuf {
                 let flags = r32(&req, 0);
                 if flags == 0 || (flags & !3) != 0 { return Err(EINVAL); }
                 let mut fences = {
-                    let mut g = self.gem.resv.lock_irqsave();
+                    let mut g = self.resv_lock().lock_irqsave();
                     filter_active_fences(&mut g.0);
                     filter_active_fences(&mut g.1);
                     let mut out = Vec::new();
@@ -2630,7 +2713,7 @@ impl AnonFile for DmaBuf {
                     out
                 };
                 if fences.is_empty() {
-                    fences.push(DmaFence::new(true, "dmabuf", "virtio_gpu"));
+                    fences.push(DmaFence::new(true, "dmabuf", "dma_heap"));
                 }
                 let mut nm = [0u8; 32];
                 copy_bytes_at(&mut nm, 0, b"dmabuf\0", 7);
@@ -2649,7 +2732,7 @@ impl AnonFile for DmaBuf {
                 let f = crate::syscall::file(fd)?;
                 let crate::process::Kind::Anon(a) = &f.kind else { return Err(EINVAL) };
                 let Some(sf) = lookup_sync_file_from_anon(a) else { return Err(EINVAL) };
-                let mut g = self.gem.resv.lock_irqsave();
+                let mut g = self.resv_lock().lock_irqsave();
                 filter_active_fences(&mut g.0);
                 filter_active_fences(&mut g.1);
                 let sf_fences = &sf.fences;
@@ -2674,15 +2757,457 @@ impl AnonFile for DmaBuf {
 
 impl DmaBuf {
     pub fn size_aligned(&self) -> u64 {
-        let count = match dmabuf_frame_bounds(self.gem.size, self.gem.pages.len()) {
+        let count = match dmabuf_frame_bounds(self.raw_size(), self.raw_pages().len()) {
             Some(c) => c,
             None => 0,
         };
         (count as u64) * PAGE
     }
     pub fn frames(&self) -> Arc<Vec<Shared<Frame>>> {
-        self.gem.pages.clone()
+        self.raw_pages().clone()
     }
+}
+
+fn alloc_zeroed_buf_pages(aligned: u64) -> Result<(Arc<Vec<Shared<Frame>>>, u32), i32> {
+    if aligned == 0 || (aligned & (PAGE - 1)) != 0 || aligned > MAX_GEM_SIZE {
+        return Err(EINVAL);
+    }
+    let cg_pid = match crate::process::current_process() {
+        Some(p) => {
+            crate::cgroup::charge_anon(p.pid, aligned)?;
+            p.pid
+        }
+        None => 0u32,
+    };
+    let npages = (aligned / PAGE) as usize;
+    let mut pages = Vec::with_capacity(npages);
+    let mut pi: usize = 0;
+    while pi < npages
+        invariant
+            0usize <= pi <= npages,
+            pages@.len() == pi,
+        decreases npages - pi,
+    {
+        let f = match Frame::new_zeroed() {
+            Some(fr) => fr,
+            None => {
+                if cg_pid != 0 {
+                    crate::cgroup::uncharge_anon(cg_pid, aligned);
+                }
+                return Err(ENOMEM);
+            }
+        };
+        pages.push(Shared::new(f));
+        pi += 1;
+    }
+    Ok((Arc::new(pages), cg_pid))
+}
+
+/// Allocate a system heap DMA-BUF FD (`/dev/dma_heap/system`).
+pub fn alloc_system_dmabuf(len: u64, fd_flags: u32) -> Result<i32, i32> {
+    if len == 0 {
+        return Err(EINVAL);
+    }
+    if (fd_flags & !(crate::process::O_CLOEXEC | crate::process::O_ACCMODE)) != 0 {
+        return Err(EINVAL);
+    }
+    let aligned = match checked_page_up(len) {
+        Some(s) => s,
+        None => return Err(ENOMEM),
+    };
+    if aligned > MAX_GEM_SIZE {
+        return Err(ENOMEM);
+    }
+    let (pages, cg_pid) = alloc_zeroed_buf_pages(aligned)?;
+    let _hid = NEXT_DMABUF_HEAP_ID.fetch_add(1);
+    let hb = Shared::new(HeapBuf {
+        size: aligned,
+        pages,
+        cg_pid,
+        resv: SpinLock::new(&DRM_RESV_CLASS, (Vec::new(), Vec::new())),
+        name: Mutex::new(&HEAP_NAME_CLASS, String::from("system")),
+    });
+    let db = Arc::new(DmaBuf { inner: DmaBufInner::Heap(hb) });
+    Ok(install_anon(AnonHandle::DmaBuf(db), fd_flags)? as i32)
+}
+
+/// `/dev/dma_heap/system` character device (`DMA_HEAP_IOCTL_ALLOC`).
+pub struct DmaHeapSystemDev;
+impl CharDeviceNode for DmaHeapSystemDev {}
+impl CharDevice for DmaHeapSystemDev {
+    fn read(&self, _: u64, _: &mut [u8], _: bool) -> vfs::Result<usize> { Err(EINVAL) }
+    fn write(&self, _: u64, _: &[u8]) -> vfs::Result<usize> { Err(EINVAL) }
+    fn ioctl(&self, cmd: u32, arg: u64) -> vfs::Result<i64> {
+        const DMA_HEAP_IOCTL_ALLOC: u32 = 0xc018_4800;
+        if cmd != DMA_HEAP_IOCTL_ALLOC {
+            return Err(ENOTTY);
+        }
+        let mut req = [0u8; 24];
+        drm_copy_from_user(&mut req, arg)?;
+        let len = r64(&req, 0);
+        let fd_flags = r32(&req, 12);
+        let heap_flags = r64(&req, 16);
+        if heap_flags != 0 {
+            return Err(EINVAL);
+        }
+        let fd = alloc_system_dmabuf(len, fd_flags)?;
+        w32(&mut req, 8, fd as u32);
+        drm_copy_to_user(arg, &req)?;
+        Ok(0)
+    }
+}
+
+const ASHMEM_DEV_ID_TAG: u64 = 1u64 << 61;
+
+struct AshmemInner {
+    name: [u8; 256],
+    size: u64,
+    prot_mask: u32,
+    pages: Option<Arc<Vec<Shared<Frame>>>>,
+    cg_pid: u32,
+    unpinned: Vec<(u32, u32)>,
+}
+
+struct AshmemState {
+    id: u64,
+    st: Mutex<AshmemInner>,
+}
+
+impl AshmemState {
+    fn drop_inner(&mut self) {
+        let mut g = self.st.lock();
+        if g.pages.is_some() && g.cg_pid != 0 && g.size > 0 {
+            if let Some(aligned) = checked_page_up(g.size) {
+                crate::cgroup::uncharge_anon(g.cg_pid, aligned);
+            }
+        }
+        g.pages = None;
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Drop for AshmemState {
+    fn drop(&mut self) {
+        self.drop_inner();
+    }
+}
+
+struct AshmemFile {
+    state: Shared<AshmemState>,
+}
+
+fn ashmem_ensure_pages(state: &Shared<AshmemState>) -> Result<Arc<Vec<Shared<Frame>>>, i32> {
+    let sz = {
+        let g = state.st.lock();
+        if let Some(ref p) = g.pages {
+            return Ok(p.clone());
+        }
+        g.size
+    };
+    if sz == 0 {
+        return Err(EINVAL);
+    }
+    let aligned = match checked_page_up(sz) {
+        Some(s) => s,
+        None => return Err(ENOMEM),
+    };
+    let (pages, cg_pid) = alloc_zeroed_buf_pages(aligned)?;
+    let mut g = state.st.lock();
+    if let Some(ref existing) = g.pages {
+        if cg_pid != 0 {
+            crate::cgroup::uncharge_anon(cg_pid, aligned);
+        }
+        return Ok(existing.clone());
+    }
+    g.pages = Some(pages.clone());
+    g.cg_pid = cg_pid;
+    Ok(pages)
+}
+
+fn ashmem_ranges_overlap(a0: u32, a1: u32, b0: u32, b1: u32) -> bool {
+    a0 < b1 && b0 < a1
+}
+
+fn ashmem_update_unpinned(ranges: &mut Vec<(u32, u32)>, p0: u32, p1: u32, pin: bool) {
+    let old = vfs::vops::mem_replace(ranges, Vec::new());
+    let mut i: usize = 0;
+    while i < old.len()
+        invariant 0usize <= i <= old@.len(),
+        decreases old@.len() - i,
+    {
+        let (s, e) = old[i];
+        if pin {
+            if !ashmem_ranges_overlap(s, e, p0, p1) {
+                ranges.push((s, e));
+            } else {
+                if s < p0 { ranges.push((s, p0)); }
+                if p1 < e { ranges.push((p1, e)); }
+            }
+        } else {
+            ranges.push((s, e));
+        }
+        i += 1;
+    }
+    if !pin && p0 < p1 {
+        ranges.push((p0, p1));
+    }
+}
+
+/// `/dev/ashmem`: Android shared memory compatibility device.
+pub struct AshmemDev;
+impl CharDeviceNode for AshmemDev {
+    fn open(&self, _flags: u32) -> vfs::Result<Option<vfs::CharDeviceHandle>> {
+        let id = NEXT_ASHMEM_ID.fetch_add(1);
+        let mut nm = [0u8; 256];
+        copy_bytes_at(&mut nm, 0, b"dev/ashmem\0", 11);
+        let state = Shared::new(AshmemState {
+            id,
+            st: Mutex::new(&ASHMEM_STATE_CLASS, AshmemInner {
+                name: nm,
+                size: 0,
+                prot_mask: 7,
+                pages: None,
+                cg_pid: 0,
+                unpinned: Vec::new(),
+            }),
+        });
+        {
+            let mut m = ASHMEM_FILES.lock();
+            let keys = vfs::vops::btree_keys(&*m);
+            let mut dead = Vec::new();
+            let mut ki: usize = 0;
+            while ki < keys.len()
+                invariant 0usize <= ki <= keys@.len(),
+                decreases keys@.len() - ki,
+            {
+                let k = keys[ki];
+                if let Some(w) = m.get(&k) {
+                    if w.strong_count() == 0 { dead.push(k); }
+                }
+                ki += 1;
+            }
+            let mut di: usize = 0;
+            while di < dead.len()
+                invariant 0usize <= di <= dead@.len(),
+                decreases dead@.len() - di,
+            {
+                m.remove(&dead[di]);
+                di += 1;
+            }
+            m.insert(id as usize, Shared::downgrade(&state));
+        }
+        Ok(Some(vfs::CharDeviceHandle::new(Arc::new(AshmemFile { state }))))
+    }
+}
+
+impl CharDevice for AshmemDev {
+    fn read(&self, _: u64, _: &mut [u8], _: bool) -> vfs::Result<usize> { Err(EINVAL) }
+    fn write(&self, _: u64, _: &[u8]) -> vfs::Result<usize> { Err(EINVAL) }
+}
+
+impl CharDevice for AshmemFile {
+    fn close(&self) {
+        let mut m = ASHMEM_FILES.lock();
+        m.remove(&(self.state.id as usize));
+    }
+    fn dev_id(&self) -> Option<u64> {
+        Some(ASHMEM_DEV_ID_TAG | (self.state.id & 0x0fff_ffff_ffff_ffffu64))
+    }
+    fn seekable(&self) -> bool { true }
+    fn seek_size(&self) -> Option<u64> { Some(self.state.st.lock().size) }
+    fn read(&self, off: u64, buf: &mut [u8], _nonblock: bool) -> vfs::Result<usize> {
+        let sz = self.state.st.lock().size;
+        if sz == 0 || off >= sz || buf.is_empty() {
+            return Ok(0);
+        }
+        let pages = ashmem_ensure_pages(&self.state)?;
+        let avail = sz - off;
+        let to_read = if (buf.len() as u64) < avail { buf.len() } else { avail as usize };
+        let mut done: usize = 0;
+        while done < to_read
+            invariant
+                0usize <= done <= to_read,
+                to_read <= buf@.len(),
+            decreases to_read - done,
+        {
+            let cur = off.saturating_add(done as u64);
+            let pgoff = (cur / PAGE) as usize;
+            if pgoff >= pages.len() { break; }
+            let in_pg = (cur % PAGE) as usize;
+            let room = (PAGE as usize) - in_pg;
+            let take = if to_read - done < room { to_read - done } else { room };
+            pages[pgoff].read_bytes(in_pg, &mut buf[done..done + take]);
+            done += take;
+        }
+        Ok(done)
+    }
+    fn write(&self, off: u64, buf: &[u8]) -> vfs::Result<usize> {
+        let sz = self.state.st.lock().size;
+        if sz == 0 || off >= sz {
+            return Err(EINVAL);
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let pages = ashmem_ensure_pages(&self.state)?;
+        let avail = sz - off;
+        let to_write = if (buf.len() as u64) < avail { buf.len() } else { avail as usize };
+        let mut done: usize = 0;
+        while done < to_write
+            invariant
+                0usize <= done <= to_write,
+                to_write <= buf@.len(),
+            decreases to_write - done,
+        {
+            let cur = off.saturating_add(done as u64);
+            let pgoff = (cur / PAGE) as usize;
+            if pgoff >= pages.len() { break; }
+            let in_pg = (cur % PAGE) as usize;
+            let room = (PAGE as usize) - in_pg;
+            let take = if to_write - done < room { to_write - done } else { room };
+            pages[pgoff].write_bytes(in_pg, &buf[done..done + take]);
+            done += take;
+        }
+        Ok(done)
+    }
+    fn ioctl(&self, cmd: u32, arg: u64) -> vfs::Result<i64> {
+        let ioc_type = (cmd >> 8) & 0xff;
+        let nr = cmd & 0xff;
+        if ioc_type != 0x77 {
+            return Err(ENOTTY);
+        }
+        match nr {
+            1 => { // ASHMEM_SET_NAME
+                let mut tmp = [0u8; 256];
+                drm_copy_from_user(&mut tmp, arg)?;
+                tmp[255] = 0;
+                let mut g = self.state.st.lock();
+                if g.pages.is_some() { return Err(EINVAL); }
+                g.name = tmp;
+                Ok(0)
+            }
+            2 => { // ASHMEM_GET_NAME
+                let nm = self.state.st.lock().name;
+                drm_copy_to_user(arg, &nm)?;
+                Ok(0)
+            }
+            3 => { // ASHMEM_SET_SIZE
+                if arg == 0 || checked_page_up(arg).is_none() || arg > MAX_GEM_SIZE {
+                    return Err(EINVAL);
+                }
+                let mut g = self.state.st.lock();
+                if g.pages.is_some() { return Err(EINVAL); }
+                g.size = arg;
+                Ok(0)
+            }
+            4 => { // ASHMEM_GET_SIZE
+                Ok(self.state.st.lock().size as i64)
+            }
+            5 => { // ASHMEM_SET_PROT_MASK
+                let pm = (arg & 0xffff_ffffu64) as u32;
+                let mut g = self.state.st.lock();
+                if (pm & !7) != 0 || (pm & !g.prot_mask) != 0 {
+                    return Err(EINVAL);
+                }
+                g.prot_mask = pm;
+                Ok(0)
+            }
+            6 => { // ASHMEM_GET_PROT_MASK
+                Ok(self.state.st.lock().prot_mask as i64)
+            }
+            7 | 8 | 9 => { // ASHMEM_PIN / ASHMEM_UNPIN / ASHMEM_GET_PIN_STATUS
+                let g_sz = self.state.st.lock().size;
+                if g_sz == 0 { return Err(EINVAL); }
+                let aligned = match checked_page_up(g_sz) {
+                    Some(s) => s,
+                    None => return Err(EINVAL),
+                };
+                if nr == 9 && arg == 0 {
+                    let g = self.state.st.lock();
+                    return Ok(if g.unpinned.is_empty() { 1 } else { 0 });
+                }
+                let mut pin = [0u8; 8];
+                drm_copy_from_user(&mut pin, arg)?;
+                let po = r32(&pin, 0) as u64;
+                let plen = r32(&pin, 4) as u64;
+                if (po & (PAGE - 1)) != 0 || (plen & (PAGE - 1)) != 0 {
+                    return Err(EINVAL);
+                }
+                let (s_pg, e_pg) = if po == 0 && plen == 0 {
+                    (0u32, (aligned / PAGE) as u32)
+                } else {
+                    let end = match po.checked_add(plen) {
+                        Some(v) if v <= aligned => v,
+                        _ => return Err(EINVAL),
+                    };
+                    ((po / PAGE) as u32, (end / PAGE) as u32)
+                };
+                let mut g = self.state.st.lock();
+                if nr == 9 {
+                    let unp = &g.unpinned;
+                    let n_unp = unp.len();
+                    let mut i: usize = 0;
+                    while i < n_unp
+                        invariant
+                            0usize <= i <= n_unp,
+                            n_unp == unp@.len(),
+                        decreases n_unp - i,
+                    {
+                        let (us, ue) = unp[i];
+                        if ashmem_ranges_overlap(us, ue, s_pg, e_pg) {
+                            return Ok(0); // ASHMEM_IS_UNPINNED
+                        }
+                        i += 1;
+                    }
+                    return Ok(1); // ASHMEM_IS_PINNED
+                }
+                ashmem_update_unpinned(&mut g.unpinned, s_pg, e_pg, nr == 7);
+                Ok(0) // ASHMEM_NOT_PURGED
+            }
+            10 => Ok(0), // ASHMEM_PURGE_ALL_CACHES
+            _ => Err(ENOTTY),
+        }
+    }
+}
+
+pub fn mmap_ashmem_chr(
+    dev: &vfs::CharDeviceHandle,
+    off: u64,
+    len: u64,
+    prot: u32,
+) -> Option<Result<(&'static str, Arc<Vec<Shared<Frame>>>, usize), i32>> {
+    let id = dev.dev_id()?;
+    if (id & (0xfu64 << 60)) != ASHMEM_DEV_ID_TAG {
+        return None;
+    }
+    let key = (id & 0x0fff_ffff_ffff_ffffu64) as usize;
+    let state = {
+        let m = ASHMEM_FILES.lock();
+        match m.get(&key) {
+            Some(w) => w.upgrade(),
+            None => None,
+        }
+    }?;
+    let (sz, pm) = {
+        let g = state.st.lock();
+        (g.size, g.prot_mask)
+    };
+    if sz == 0 || len == 0 || (off & (PAGE - 1)) != 0 {
+        return Some(Err(EINVAL));
+    }
+    if (prot & !pm) != 0 {
+        return Some(Err(EPERM));
+    }
+    let Some(aligned) = checked_page_up(sz) else { return Some(Err(EINVAL)); };
+    let Some(end) = off.checked_add(len) else { return Some(Err(EINVAL)); };
+    if end > aligned {
+        return Some(Err(EINVAL));
+    }
+    let pages = match ashmem_ensure_pages(&state) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(Ok(("[ashmem]", pages, (off / PAGE) as usize)))
 }
 
 struct SyncFile {
@@ -3118,6 +3643,7 @@ struct Framebuffer {
     width: u32,
     height: u32,
     pitch: u32,
+    offset: u32,
     fourcc: u32,
     modifier: u64,
 }
@@ -3518,6 +4044,9 @@ pub struct DrmFile {
     next_syncobj: AtomicU32Cell,
     owned_fbs: Mutex<BTreeMap<u32, ()>>,
     ctx_id: Mutex<Option<u32>>,
+    capset_id: AtomicU32Cell,
+    num_rings: AtomicU32Cell,
+    poll_rings_mask: AtomicU64Cell,
     client_caps: AtomicU32Cell,
     events: SpinLock<VecDeque<Vec<u8>>>,
     wq: WaitQueue,
@@ -3610,6 +4139,9 @@ impl DrmFile {
             next_syncobj: AtomicU32Cell::new(1),
             owned_fbs: Mutex::new(&DRM_HANDLES_CLASS, BTreeMap::new()),
             ctx_id: Mutex::new(&DRM_CTX_CLASS, None),
+            capset_id: AtomicU32Cell::new(0),
+            num_rings: AtomicU32Cell::new(1),
+            poll_rings_mask: AtomicU64Cell::new(0),
             client_caps: AtomicU32Cell::new(0),
             events: SpinLock::new(&DRM_EV_CLASS, VecDeque::new()),
             wq: WaitQueue::with_class(&DRM_WQ_CLASS),
@@ -4092,7 +4624,7 @@ impl DrmFile {
                 };
                 if req[1] & !(crate::process::O_CLOEXEC | crate::process::O_RDWR) != 0 { return Err(EINVAL); }
                 let (_, gem) = self.lookup_gem(req[0])?;
-                req[2] = install_anon(AnonHandle::DmaBuf(Arc::new(DmaBuf { gem })), req[1])? as u32;
+                req[2] = install_anon(AnonHandle::DmaBuf(Arc::new(DmaBuf::from_gem(gem))), req[1])? as u32;
                 if write_val(arg, &req).is_err() { return Err(EFAULT); }
                 Ok(0)
             }
@@ -4104,13 +4636,14 @@ impl DrmFile {
                 let f = crate::syscall::file(req[2] as i32)?;
                 let crate::process::Kind::Anon(a) = &f.kind else { return Err(EINVAL) };
                 let Some(db) = a.as_dmabuf() else { return Err(EINVAL) };
-                let target_obj_id = db.gem.meta.obj_id;
+                let Some(gem) = db.as_gem() else { return Err(EINVAL) };
+                let target_obj_id = gem.meta.obj_id;
                 let g = self.handles.lock_inv();
                 let existing = g.borrow().find_by_obj(target_obj_id);
                 g.unlock();
                 req[0] = match existing {
                     Some(h) => h,
-                    None => self.install_handle(db.gem.clone())?,
+                    None => self.install_handle(gem.clone())?,
                 };
                 if write_val(arg, &req).is_err() { return Err(EFAULT); }
                 Ok(0)
@@ -4740,7 +5273,7 @@ impl DrmFile {
             }
             0x02 => {
                 // VIRTGPU_EXECBUFFER
-                if !gpu.has_virgl { return Err(ENOSYS); }
+                if !gpu.has_virgl && !gpu.has_context_init { return Err(ENOSYS); }
                 let mut b = [0u8; 64];
                 drm_copy_from_user(&mut b, arg)?;
                 let flags = r32(&b, 0);
@@ -4749,9 +5282,23 @@ impl DrmFile {
                 let handles_ptr = r64(&b, 16);
                 let num_handles = r32(&b, 24) as usize;
                 let in_fd = r32(&b, 28) as i32;
+                let ring_idx = r32(&b, 32);
                 let (syncobj_stride, out_cnt) =
                     validate_execbuffer_args(num_handles, size, r32(&b, 36), r32(&b, 44) as usize)?;
+                let in_cnt = r32(&b, 40) as usize;
+                let in_syncobjs_ptr = r64(&b, 48);
                 let out_syncobjs_ptr = r64(&b, 56);
+                let use_ring_idx = (flags & 0x04) != 0;
+                if use_ring_idx {
+                    let nr = self.num_rings.load();
+                    let lim = if nr == 0 { 1 } else { nr };
+                    if ring_idx >= 64 || ring_idx >= lim {
+                        return Err(EINVAL);
+                    }
+                }
+                if in_cnt > 64 {
+                    return Err(EINVAL);
+                }
 
                 if flags & 0x01 != 0 && in_fd >= 0 {
                     let f = crate::syscall::file(in_fd)?;
@@ -4772,7 +5319,45 @@ impl DrmFile {
                         }
                     }
                 }
-                let ctx_id = self.ensure_ctx_res(None, 0, "mesa")?;
+                if in_cnt > 0 && in_syncobjs_ptr != 0 {
+                    let mut in_objs: Vec<(Shared<SyncObj>, u64)> = Vec::with_capacity(in_cnt);
+                    {
+                        let s = self.syncobjs.lock();
+                        let mut ii: usize = 0;
+                        while ii < in_cnt
+                            invariant 0usize <= ii <= in_cnt,
+                            decreases in_cnt - ii,
+                        {
+                            let Some(off) = (ii as u64).checked_mul(syncobj_stride as u64) else { return Err(EFAULT) };
+                            let Some(base) = in_syncobjs_ptr.checked_add(off) else { return Err(EFAULT) };
+                            let Some(base8) = base.checked_add(8) else { return Err(EFAULT) };
+                            let h = match read_val::<u32>(base) { Ok(v) => v, Err(_) => return Err(EFAULT) };
+                            let pt = match read_val::<u64>(base8) { Ok(v) => v, Err(_) => return Err(EFAULT) };
+                            if let Some(o) = s.get(&h) {
+                                in_objs.push((o.clone(), pt));
+                            } else {
+                                return Err(ENOENT);
+                            }
+                            ii += 1;
+                        }
+                    }
+                    let mut ii: usize = 0;
+                    while ii < in_objs.len()
+                        invariant 0usize <= ii <= in_objs@.len(),
+                        decreases in_objs@.len() - ii,
+                    {
+                        let f_opt = {
+                            let g = in_objs[ii].0.inner.lock_irqsave();
+                            syncobj_pick_fence(&g, in_objs[ii].1)
+                        };
+                        if let Some(f) = f_opt {
+                            f.wait(None, true)?;
+                        }
+                        ii += 1;
+                    }
+                }
+                let ctx_init = self.capset_id.load() & 0xff;
+                let ctx_id = self.ensure_ctx_res(None, ctx_init, "mesa")?;
                 let mut hi: usize = 0;
                 while hi < num_handles
                     invariant
@@ -4786,12 +5371,12 @@ impl DrmFile {
                         Err(_) => return Err(EFAULT),
                     };
                     let (_, gem) = self.lookup_gem(h)?;
-                    self.ensure_ctx_res(Some(gem.res_id), 0, "mesa")?;
+                    self.ensure_ctx_res(Some(gem.res_id), ctx_init, "mesa")?;
                     hi += 1;
                 }
                 let mut cmd = vfs::vops::vec_zeroed(size);
                 if size > 0 { drm_copy_from_user(&mut cmd, cmd_ptr)?; }
-                gpu.submit_3d(ctx_id, &cmd)?;
+                gpu.submit_3d_ring(ctx_id, ring_idx as u8, use_ring_idx, &cmd)?;
                 if flags & 0x02 != 0 {
                     let mut nm = [0u8; 32];
                     copy_bytes_at(&mut nm, 0, b"virgl3d\0", 8);
@@ -4832,7 +5417,8 @@ impl DrmFile {
                     1 => gpu.has_virgl as i32,
                     2 => 1,
                     3 => gpu.has_blob as i32,
-                    4 | 5 => 0,
+                    4 => 0,
+                    5 => gpu.has_uuid as i32,
                     6 => gpu.has_context_init as i32,
                     7 => gpu.capset_mask() as i32,
                     8 => gpu.has_context_init as i32,
@@ -4967,7 +5553,7 @@ impl DrmFile {
                 if cmd_size > 0 {
                     let mut cmd = vfs::vops::vec_zeroed(cmd_size as usize);
                     drm_copy_from_user(&mut cmd, cmd_ptr)?;
-                    gpu.submit_3d(ctx_id, &cmd)?;
+                    gpu.submit_3d_ring(ctx_id, 0, false, &cmd)?;
                 }
                 let gem = DrmCard::alloc_gem(&self.card, 1, 1, 0, aligned, blob_mem != tdrm::VIRTGPU_BLOB_MEM_GUEST)?;
                 let pgs = if blob_mem == tdrm::VIRTGPU_BLOB_MEM_HOST3D { None } else { Some(gem.pages.as_slice()) };
@@ -4986,7 +5572,7 @@ impl DrmFile {
             }
             0x0b => {
                 // VIRTGPU_CONTEXT_INIT
-                if !gpu.has_context_init || !gpu.has_virgl { return Err(EINVAL); }
+                if !gpu.has_context_init { return Err(EINVAL); }
                 let b: [u64; 2] = match read_val(arg) {
                     Ok(v) => v,
                     Err(_) => return Err(EFAULT),
@@ -4995,6 +5581,8 @@ impl DrmFile {
                 if n > 4 { return Err(EINVAL); }
                 if self.ctx_id.lock().is_some() { return Err(EEXIST); }
                 let mut capset_id = 0u32;
+                let mut num_rings = 1u32;
+                let mut poll_mask = 0u64;
                 let mut dbg_name = String::from("mesa");
                 let mut i: usize = 0;
                 while i < n
@@ -5012,7 +5600,13 @@ impl DrmFile {
                             if kv[1] >= 64 || gpu.capset_mask() & (1u64 << kv[1]) == 0 { return Err(EINVAL); }
                             capset_id = kv[1] as u32;
                         }
-                        2 | 3 => {}
+                        2 => {
+                            if kv[1] == 0 || kv[1] > 64 { return Err(EINVAL); }
+                            num_rings = kv[1] as u32;
+                        }
+                        3 => {
+                            poll_mask = kv[1];
+                        }
                         4 => {
                             if let Ok(s) = crate::uaccess::read_cstr(kv[1], 64) { dbg_name = s; }
                         }
@@ -5020,7 +5614,10 @@ impl DrmFile {
                     }
                     i += 1;
                 }
-                self.ensure_ctx_res(None, capset_id, dbg_name.as_str())?;
+                self.capset_id.store(capset_id);
+                self.num_rings.store(num_rings);
+                self.poll_rings_mask.store(poll_mask);
+                self.ensure_ctx_res(None, capset_id & 0xff, dbg_name.as_str())?;
                 Ok(0)
             }
             _ => Err(EINVAL),
@@ -5048,13 +5645,28 @@ impl DrmFile {
         } else {
             (0, 0, max_w, max_h)
         };
-        if !fb.gem.is_3d {
+        let is_blob = fb.gem.is_blob.load();
+        if !fb.gem.is_3d && !is_blob {
             fb.gem.ensure_2d_host(fb.fourcc)?;
             let off = (fy as u64).saturating_mul(fb.pitch as u64).saturating_add((fx as u64) * 4);
             self.card.gpu.transfer_to_host_2d(fb.gem.res_id, fx, fy, fw, fh, off)?;
         }
         if do_scanout {
-            self.card.gpu.set_scanout(scanout_id, fb.gem.res_id, 0, 0, max_w, max_h)?;
+            if is_blob && self.card.gpu.has_blob {
+                if self.card.gpu.set_scanout_blob(
+                    scanout_id,
+                    fb.gem.res_id,
+                    max_w,
+                    max_h,
+                    fourcc_to_vg(fb.fourcc),
+                    fb.pitch,
+                    fb.offset,
+                ).is_err() {
+                    self.card.gpu.set_scanout(scanout_id, fb.gem.res_id, 0, 0, max_w, max_h)?;
+                }
+            } else {
+                self.card.gpu.set_scanout(scanout_id, fb.gem.res_id, 0, 0, max_w, max_h)?;
+            }
         }
         self.card.gpu.resource_flush(fb.gem.res_id, fx, fy, fw, fh)?;
         Ok(())
@@ -5601,7 +6213,7 @@ impl DrmFile {
                 validate_addfb_bounds(w, h, pitch, 0, meta.size)?;
                 let id = alloc_global_nonzero_id(&NEXT_FB_ID, FB_ID_MIN);
                 let fourcc = if depth == 32 { DRM_FORMAT_ARGB8888 } else { DRM_FORMAT_XRGB8888 };
-                self.card.kms.lock_inv().borrow_mut().fbs.insert(id, Arc::new(Framebuffer { id, gem, width: w, height: h, pitch, fourcc, modifier: 0 }));
+                self.card.kms.lock_inv().borrow_mut().fbs.insert(id, Arc::new(Framebuffer { id, gem, width: w, height: h, pitch, offset: 0, fourcc, modifier: 0 }));
                 self.owned_fbs.lock().insert(id, ());
                 w32(&mut b, 0, id);
                 drm_copy_to_user(arg, &b)?;
@@ -5857,7 +6469,7 @@ impl DrmFile {
                 let (meta, gem) = self.lookup_gem(handle)?;
                 validate_addfb_bounds(w, h, pitch, offset, meta.size)?;
                 let id = alloc_global_nonzero_id(&NEXT_FB_ID, FB_ID_MIN);
-                self.card.kms.lock_inv().borrow_mut().fbs.insert(id, Arc::new(Framebuffer { id, gem, width: w, height: h, pitch, fourcc, modifier }));
+                self.card.kms.lock_inv().borrow_mut().fbs.insert(id, Arc::new(Framebuffer { id, gem, width: w, height: h, pitch, offset, fourcc, modifier }));
                 self.owned_fbs.lock().insert(id, ());
                 w32(&mut b, 0, id);
                 drm_copy_to_user(arg, &b)?;

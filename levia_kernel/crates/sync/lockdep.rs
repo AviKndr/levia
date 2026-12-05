@@ -1561,6 +1561,20 @@ use crate::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicU64Cell, HookOp};
             res
         }
 
+        fn class_name(&self, id: u32) -> (name: &'static str) {
+            if !is_valid_class(id) {
+                return "";
+            }
+            let (flags, _perm) = self.acquire();
+            let tracked p = _perm.get();
+            let nm = {
+                let gd = self.data.borrow(Tracked(&p));
+                gd.names[id as usize]
+            };
+            self.release(flags, Tracked(p));
+            nm
+        }
+
         fn bad_unlock_names(&self, held: &HeldLocks, limit: usize) -> (out: [(&'static str, usize); 4])
             requires
                 limit <= MAX_HELD,
@@ -2184,6 +2198,211 @@ pub fn edges() -> (cnt: u32) {
 /// Total lockdep reports emitted since boot.
 pub fn reports() -> (cnt: u32) {
     REPORTS.load()
+}
+
+/// Per-class lock statistics row (`acq`, `contend`, wait/hold cumulative + max ns).
+pub struct LockStatClass {
+    pub acq: AtomicU64Cell,
+    pub contend: AtomicU64Cell,
+    pub wait_ns: AtomicU64Cell,
+    pub max_wait_ns: AtomicU64Cell,
+    pub hold_ns: AtomicU64Cell,
+    pub max_hold_ns: AtomicU64Cell,
+}
+
+impl LockStatClass {
+    pub const fn new() -> (c: Self) {
+        LockStatClass {
+            acq: AtomicU64Cell::new(0),
+            contend: AtomicU64Cell::new(0),
+            wait_ns: AtomicU64Cell::new(0),
+            max_wait_ns: AtomicU64Cell::new(0),
+            hold_ns: AtomicU64Cell::new(0),
+            max_hold_ns: AtomicU64Cell::new(0),
+        }
+    }
+
+    fn reset(&self) {
+        self.acq.store(0);
+        self.contend.store(0);
+        self.wait_ns.store(0);
+        self.max_wait_ns.store(0);
+        self.hold_ns.store(0);
+        self.max_hold_ns.store(0);
+    }
+}
+
+struct LockStatBlock16 {
+    rows: [LockStatClass; 16],
+}
+
+impl LockStatBlock16 {
+    const fn new() -> (b: Self) {
+        LockStatBlock16 {
+            rows: [
+                LockStatClass::new(), LockStatClass::new(), LockStatClass::new(), LockStatClass::new(),
+                LockStatClass::new(), LockStatClass::new(), LockStatClass::new(), LockStatClass::new(),
+                LockStatClass::new(), LockStatClass::new(), LockStatClass::new(), LockStatClass::new(),
+                LockStatClass::new(), LockStatClass::new(), LockStatClass::new(), LockStatClass::new(),
+            ],
+        }
+    }
+}
+
+struct LockStatTable {
+    blocks: [LockStatBlock16; 32],
+    extra: LockStatClass,
+}
+
+impl LockStatTable {
+    const fn new() -> (t: Self) {
+        LockStatTable {
+            blocks: [
+                LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(),
+                LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(),
+                LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(),
+                LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(),
+                LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(),
+                LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(),
+                LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(),
+                LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(), LockStatBlock16::new(),
+            ],
+            extra: LockStatClass::new(),
+        }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    fn row(&self, cid: u32) -> (r: &LockStatClass)
+        requires
+            spec_valid_class(cid),
+    {
+        let idx = (cid as usize) - 1;
+        if idx < 512 {
+            let b = idx / 16;
+            let r = idx % 16;
+            &self.blocks[b].rows[r]
+        } else {
+            &self.extra
+        }
+    }
+}
+
+exec static LOCKSTAT_ENABLED: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static LOCK_TRACE_ENABLED: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static LOCKSTAT: LockStatTable = LockStatTable::new();
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+fn atomic_update_max(cell: &AtomicU64Cell, val: u64) {
+    let mut i: usize = 0;
+    while i < 8
+        invariant
+            i <= 8,
+        decreases 8usize - i,
+    {
+        let cur = cell.load_relaxed();
+        if val <= cur {
+            return;
+        }
+        if cell.compare_exchange(cur, val).is_ok() {
+            return;
+        }
+        i += 1;
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn lockstat_enabled() -> (on: bool) {
+    LOCKSTAT_ENABLED.load_relaxed() || LOCK_TRACE_ENABLED.load_relaxed()
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn lockstat_counters_enabled() -> (on: bool) {
+    LOCKSTAT_ENABLED.load_relaxed()
+}
+
+pub fn lockstat_set_enabled(on: bool) {
+    LOCKSTAT_ENABLED.store(on);
+}
+
+pub fn lock_trace_set_enabled(on: bool) {
+    LOCK_TRACE_ENABLED.store(on);
+}
+
+pub fn lockstat_reset() {
+    let mut b: usize = 0;
+    while b < 32
+        invariant
+            b <= 32,
+        decreases 32usize - b,
+    {
+        let mut r: usize = 0;
+        while r < 16
+            invariant
+                b < 32,
+                r <= 16,
+            decreases 16usize - r,
+        {
+            LOCKSTAT.blocks[b].rows[r].reset();
+            r += 1;
+        }
+        b += 1;
+    }
+    LOCKSTAT.extra.reset();
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+pub fn lockstat_record_acquire(c: &'static LockClass, wait_ns: u64, contended: bool) {
+    let mut cid = c.id.load_relaxed();
+    if cid == 0 {
+        cid = match GRAPH_LOCK.alloc_class(c) {
+            Some(id) => id,
+            None => 0,
+        };
+    }
+    if !is_valid_class(cid) {
+        return;
+    }
+    if LOCKSTAT_ENABLED.load_relaxed() {
+        let row = LOCKSTAT.row(cid);
+        let _ = row.acq.fetch_add(1);
+        if contended {
+            let _ = row.contend.fetch_add(1);
+            let _ = row.wait_ns.fetch_add(wait_ns);
+            atomic_update_max(&row.max_wait_ns, wait_ns);
+        }
+    }
+    if LOCK_TRACE_ENABLED.load_relaxed() {
+        let _ = hooks::call_op(HookOp::LockTrace { class_id: cid, wait_ns, contended });
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+pub fn lockstat_record_release(c: &'static LockClass, hold_ns: u64) {
+    if !LOCKSTAT_ENABLED.load_relaxed() {
+        return;
+    }
+    let cid = c.id.load_relaxed();
+    if !is_valid_class(cid) {
+        return;
+    }
+    let row = LOCKSTAT.row(cid);
+    let _ = row.hold_ns.fetch_add(hold_ns);
+    atomic_update_max(&row.max_hold_ns, hold_ns);
+}
+
+pub fn lockstat_read_class(cid: u32) -> (res: (&'static str, u64, u64, u64, u64, u64, u64)) {
+    if !is_valid_class(cid) {
+        return ("", 0, 0, 0, 0, 0, 0);
+    }
+    let row = LOCKSTAT.row(cid);
+    let acq = row.acq.load_relaxed();
+    let contend = row.contend.load_relaxed();
+    let wait_ns = row.wait_ns.load_relaxed();
+    let max_wait_ns = row.max_wait_ns.load_relaxed();
+    let hold_ns = row.hold_ns.load_relaxed();
+    let max_hold_ns = row.max_hold_ns.load_relaxed();
+    let name = if acq == 0 { "" } else { GRAPH_LOCK.class_name(cid) };
+    (name, acq, contend, wait_ns, max_wait_ns, hold_ns, max_hold_ns)
 }
 
 } // verus!

@@ -7,18 +7,16 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KTREE="$(cd "$HERE/.." && pwd)"
-VM="${VM_DIR:-$KTREE/../vm}"
+VM="${LEVIA_OUT_DIR:-$KTREE/.build/vm}"
 BB="$(cd "$KTREE" && bazel info bazel-bin 2>/dev/null || echo "$KTREE/bazel-bin")"
 IMG="${IMAGE:-$BB/levia_kernel/image/Image}"
-CC_MUSL="$KTREE/avos/tools/aarch64-linux-musl-gcc"
 MKE2FS="${MKE2FS:-/opt/homebrew/opt/e2fsprogs/sbin/mke2fs}"
 TIMEOUT_S="${TIMEOUT:-180}"
 OUT="${OUT_DIR:-$(mktemp -d /tmp/avos_track4_storage.XXXXXX)}"
 trap 'rm -rf "$OUT"' EXIT
 
-if pgrep -a qemu >/dev/null 2>&1; then
-  echo "test-track4-storage: ERROR: stray qemu process running:" >&2
-  pgrep -a qemu >&2
+if [ "${LEVIA_SKIP_QEMU_GUARD:-0}" != "1" ] && pgrep -f "qemu-system-aarch64.*${KTREE}" >/dev/null 2>&1; then
+  echo "test-track4-storage: ERROR: stray levia qemu process running" >&2
   exit 1
 fi
 
@@ -36,16 +34,11 @@ PY
 cat "$OUT/mbr.bin" "$OUT/part1.ext4" > "$OUT/partdisk.img"
 rm -f "$OUT/mbr.bin" "$OUT/part1.ext4"
 
-WORK="$OUT/initrd_root"
-mkdir -p "$WORK"
-if [ -f "$VM/initramfs.cpio" ]; then
-  (cd "$WORK" && cpio -id --quiet < "$VM/initramfs.cpio" 2>/dev/null || true)
-elif [ -f "$VM/initramfs.cpio.gz" ]; then
-  (cd "$WORK" && gzip -dc "$VM/initramfs.cpio.gz" | cpio -id --quiet 2>/dev/null || true)
-else
-  echo "test-track4-storage: ERROR: initramfs not found in $VM" >&2
-  exit 1
-fi
+# Scratch primary disk (/dev/vda)
+"$MKE2FS" -q -t ext4 -b 4096 "$OUT/scratch.ext4" 8192
+
+OVL="$OUT/ovl"
+mkdir -p "$OVL/bin"
 
 cat > "$OUT/track4_probe.c" <<'EOF'
 #define _GNU_SOURCE
@@ -463,32 +456,26 @@ int main(void) {
 }
 EOF
 
-"$CC_MUSL" -O2 -static -o "$WORK/bin/track4_probe" "$OUT/track4_probe.c"
+"$HERE/aarch64-cc.sh" -O2 -o "$OVL/bin/track4_probe" "$OUT/track4_probe.c"
 
-cat > "$WORK/t4.sh" <<'EOF'
+cat > "$OVL/autorun.sh" <<'EOF'
 #!/bin/sh
-/bin/busybox --install -s /bin 2>/dev/null
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-mount -t tmpfs tmpfs /tmp
 /bin/track4_probe
 rc=$?
 echo "TRACK4_EXIT rc=$rc"
 dmesg | grep -E "PANIC|Oops:|BUG:|WARNING:|Unable to handle" || echo "TRACK4_DMESG_CLEAN"
-sync
-poweroff -f
 EOF
-chmod +x "$WORK/t4.sh"
-(cd "$WORK" && find . | cpio -o -H newc --quiet | gzip -9) > "$OUT/t4.cpio.gz"
+chmod +x "$OVL/autorun.sh"
+(cd "$OVL" && find bin autorun.sh | cpio -o -H newc --quiet | gzip -1) > "$OUT/ovl.cpio.gz"
+cat "$VM/test-initramfs.cpio.gz" "$OUT/ovl.cpio.gz" > "$OUT/t4.cpio.gz"
 
 LOGF="$OUT/track4_storage.log"
 rc=0
 timeout "$TIMEOUT_S" qemu-system-aarch64 \
   -M virt,accel=hvf -cpu host -smp 4 -m 2048 \
   -kernel "$IMG" -initrd "$OUT/t4.cpio.gz" \
-  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/t4.sh panic=-1 loglevel=7" \
-  -drive "file=$VM/disk.ext4,format=raw,if=none,id=d0" -device virtio-blk-pci,drive=d0 \
+  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1 loglevel=7" \
+  -drive "file=$OUT/scratch.ext4,format=raw,if=none,id=d0" -device virtio-blk-pci,drive=d0 \
   -drive "file=$OUT/partdisk.img,format=raw,if=none,id=d1" -device virtio-blk-pci,drive=d1 \
   -netdev user,id=n0 -device virtio-net-pci,netdev=n0 \
   -nographic -no-reboot -snapshot </dev/null > "$LOGF" 2>&1 || rc=$?

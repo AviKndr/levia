@@ -80,6 +80,14 @@ pub const BPF_CGROUP_DEVICE: u32 = 6;
 pub const BPF_SK_MSG_VERDICT: u32 = 7;
 pub const BPF_SK_SKB_STREAM_PARSER: u32 = 8;
 pub const BPF_SK_SKB_STREAM_VERDICT: u32 = 9;
+pub const BPF_CGROUP_INET4_BIND: u32 = 8;
+pub const BPF_CGROUP_INET6_BIND: u32 = 9;
+pub const BPF_CGROUP_INET4_CONNECT: u32 = 10;
+pub const BPF_CGROUP_INET6_CONNECT: u32 = 11;
+pub const BPF_CGROUP_UDP4_SENDMSG: u32 = 14;
+pub const BPF_CGROUP_UDP6_SENDMSG: u32 = 15;
+pub const BPF_CGROUP_UDP4_RECVMSG: u32 = 19;
+pub const BPF_CGROUP_UDP6_RECVMSG: u32 = 20;
 pub const BPF_PERF_EVENT: u32 = 41;
 
 pub const BPF_ANY: u64 = 0;
@@ -2780,7 +2788,7 @@ fn step_mem_insn(
                     return Err(EACCES);
                 }
                 if ins.class() != BPF_LDX {
-                    if !matches!(prog_type, BPF_PROG_TYPE_SCHED_CLS | BPF_PROG_TYPE_SCHED_ACT | BPF_PROG_TYPE_CGROUP_SKB | BPF_PROG_TYPE_SOCK_OPS) {
+                    if !matches!(prog_type, BPF_PROG_TYPE_SCHED_CLS | BPF_PROG_TYPE_SCHED_ACT | BPF_PROG_TYPE_CGROUP_SKB | BPF_PROG_TYPE_SOCK_OPS | BPF_PROG_TYPE_CGROUP_SOCK_ADDR) {
                         return Err(EACCES);
                     }
                 } else if prog_type == BPF_PROG_TYPE_XDP || prog_type == BPF_PROG_TYPE_SK_MSG {

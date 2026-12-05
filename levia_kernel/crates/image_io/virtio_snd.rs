@@ -70,12 +70,14 @@ pub const SNDRV_PCM_SUBFORMAT_STD: u32 = 0;
 
 pub const SNDRV_PCM_INFO_MMAP: u32 = 0x0000_0001;
 pub const SNDRV_PCM_INFO_MMAP_VALID: u32 = 0x0000_0002;
+pub const SNDRV_PCM_INFO_NO_PERIOD_WAKEUP: u32 = 0x0000_0080;
 pub const SNDRV_PCM_INFO_INTERLEAVED: u32 = 0x0000_0100;
 pub const SNDRV_PCM_INFO_BLOCK_TRANSFER: u32 = 0x0001_0000;
 pub const SNDRV_PCM_INFO_RESUME: u32 = 0x0004_0000;
 pub const SNDRV_PCM_INFO_PAUSE: u32 = 0x0008_0000;
 pub const SNDRV_PCM_INFO_FLAGS: u32 = SNDRV_PCM_INFO_MMAP
     | SNDRV_PCM_INFO_MMAP_VALID
+    | SNDRV_PCM_INFO_NO_PERIOD_WAKEUP
     | SNDRV_PCM_INFO_INTERLEAVED
     | SNDRV_PCM_INFO_BLOCK_TRANSFER
     | SNDRV_PCM_INFO_RESUME
@@ -94,6 +96,8 @@ pub const SNDRV_PCM_SYNC_PTR_APPL: u32 = 2;
 pub const SNDRV_PCM_SYNC_PTR_AVAIL_MIN: u32 = 4;
 
 pub const SNDRV_PCM_MMAP_OFFSET_DATA: u64 = 0x0;
+pub const SNDRV_PCM_MMAP_OFFSET_STATUS: u64 = 0x8000_0000;
+pub const SNDRV_PCM_MMAP_OFFSET_CONTROL: u64 = 0x8100_0000;
 pub const SNDRV_PCM_MMAP_OFFSET_STATUS_THRESHOLD: u64 = 0x8000_0000;
 
 // Exact aarch64-linux-gnu ioctl numbers.
@@ -1503,14 +1507,39 @@ impl PcmRingState {
     }
 }
 
-/// Validate `mmap()` on `/dev/snd/pcmC*D*`: reject status/ctrl mmap (`off >= 0x8000_0000`)
-/// with `-ENXIO` so ALSA/PipeWire cleanly uses `SNDRV_PCM_IOCTL_SYNC_PTR`, and validate
-/// DATA mmap (`off == 0`) against the allocated PCM ring pages.
-pub fn validate_pcm_mmap(off: u64, len: u64, n_pages: usize) -> (res: Result<usize, i32>)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PcmMmapKind {
+    Data(usize),
+    Status,
+    Control,
+}
+
+/// Validate `mmap()` on `/dev/snd/pcmC*D*`: support DATA (`off == 0`), STATUS
+/// (`off == 0x8000_0000`, 4 KiB), and CONTROL (`off == 0x8100_0000`, 4 KiB)
+/// pages for low-latency AAudio/PipeWire MMAP streaming.
+pub fn validate_pcm_mmap(off: u64, len: u64, n_pages: usize) -> (res: Result<PcmMmapKind, i32>)
     ensures
-        off >= SNDRV_PCM_MMAP_OFFSET_STATUS_THRESHOLD ==> res == Err::<usize, i32>(ENXIO),
-        res.is_ok() ==> res.unwrap() < n_pages,
+        off == SNDRV_PCM_MMAP_OFFSET_STATUS && len == 4096u64
+            ==> res == Ok::<PcmMmapKind, i32>(PcmMmapKind::Status),
+        off == SNDRV_PCM_MMAP_OFFSET_CONTROL && len == 4096u64
+            ==> res == Ok::<PcmMmapKind, i32>(PcmMmapKind::Control),
+        match res {
+            Ok(PcmMmapKind::Data(p)) => p < n_pages,
+            _ => true,
+        },
 {
+    if off == SNDRV_PCM_MMAP_OFFSET_STATUS {
+        if len != 4096u64 {
+            return Err(EINVAL);
+        }
+        return Ok(PcmMmapKind::Status);
+    }
+    if off == SNDRV_PCM_MMAP_OFFSET_CONTROL {
+        if len != 4096u64 {
+            return Err(EINVAL);
+        }
+        return Ok(PcmMmapKind::Control);
+    }
     if off >= SNDRV_PCM_MMAP_OFFSET_STATUS_THRESHOLD {
         return Err(ENXIO);
     }
@@ -1529,7 +1558,7 @@ pub fn validate_pcm_mmap(off: u64, len: u64, n_pages: usize) -> (res: Result<usi
     if start_page >= n_pages {
         return Err(EINVAL);
     }
-    Ok(start_page)
+    Ok(PcmMmapKind::Data(start_page))
 }
 
 } // verus!

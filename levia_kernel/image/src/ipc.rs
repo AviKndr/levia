@@ -1703,6 +1703,7 @@ pub fn sys_shmat(id: i32, addr: u64, flg: u32) -> R {
         dontdump: false,
         sealed: false,
         hugetlb: is_hugetlb,
+        anon_name: None,
     });
     Ok(start as i64)
 }

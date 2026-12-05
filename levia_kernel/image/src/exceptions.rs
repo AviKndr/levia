@@ -215,7 +215,7 @@ pub fn emulate_arm64_mrs(esr: u64, ids: &Arm64IdRegs) -> (res: Option<(usize, u6
     } else if key == esr_sysreg_key(3, 0, 0, 6, 1) {
         ids.isar1 & 0xf0ff_ffff_ffff_ffff
     } else if key == esr_sysreg_key(3, 0, 0, 6, 2) {
-        ids.isar2 & 0x0ff0_0000_f0ff_ffff
+        ids.isar2 & 0x0ff0_0000_f0f0_ffff
     } else if key == esr_sysreg_key(3, 0, 0, 6, 3) {
         ids.isar3 & 0x0000_0000_0000_ffff
     } else if key == esr_sysreg_key(3, 0, 0, 7, 0) {
@@ -304,7 +304,7 @@ pub fn compute_arm64_hwcaps(ids: &Arm64IdRegs) -> (caps: (u64, u64)) {
         c1 |= 1u64 << 31; // HWCAP_PACG
     }
     if nibble(ids.pfr1, 8) >= 2 { c2 |= 1u64 << 18; } // HWCAP2_MTE
-    if nibble(ids.isar2, 16) >= 1 { c2 |= 1u64 << 43; } // HWCAP2_MOPS
+    // Omit HWCAP2_MOPS until SCTLR_EL1.MSCEn (bit 33) and EC=0x1e MOPS fixups are enabled.
     if nibble(ids.isar2, 20) >= 1 { c2 |= 1u64 << 44; } // HWCAP2_HBC
     if nibble(ids.isar2, 52) >= 1 { c2 |= 1u64 << 34; } // HWCAP2_CSSC
     (c1, c2)
@@ -554,6 +554,12 @@ pub extern "C" fn el0_exception(regs: &mut PtRegs, kind: u64) {
     regs.syscallno = -1; // until dispatch says otherwise: nothing to restart
     match kind {
         9 => {
+            crate::pmu::note_el0_irq_regs(
+                crate::percpu::this_cpu(),
+                regs.user_regs.pc,
+                regs.user_regs.regs[29],
+                regs.user_regs.regs[30],
+            );
             let c = crate::sched::CPUS.this();
             let _ = c.in_irq.fetch_add(1);
             gic::handle_irq();

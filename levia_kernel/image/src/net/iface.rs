@@ -549,6 +549,8 @@ pub struct Iface {
     pub ifalias: SpinLock<String>,
     /// IPv4 addresses (host order), prefix lengths, and optional alias label.
     pub addrs: SpinLock<Vec<IfAddr4>>,
+    /// Lock-free hint: `true` iff `addrs` has an IPv4 address matching `127/8` (`prefix <= 8`).
+    pub has_127_slash8: AtomicBoolCell,
     /// IPv6 addresses and prefix lengths.
     pub addrs6: SpinLock<Vec<(u128, u8)>>,
     pub addrs6_meta: SpinLock<Vec<Addr6Meta>>,
@@ -916,6 +918,7 @@ impl Iface {
                     }
                 }
                 if !has_127 { vec_push_front_addr4(&mut *a.borrow_mut(), IfAddr4 { addr: LOOP4, prefix: 8, label: String::new(), scope: 254 }); }
+                self.sync_addr4_hints(a.borrow().as_slice());
                 vfs::vops::drop_val(a);
                 let mut a6 = self.addrs6.lock_irqsave();
                 let mut has_lo6 = false;
@@ -985,6 +988,22 @@ impl Iface {
             // addrconf_ifdown(): the autoconfigured addresses go
             self.addrs6.lock_irqsave().clear();
         }
+    }
+
+    pub fn sync_addr4_hints(&self, addrs: &[IfAddr4]) {
+        let mut has = false;
+        let mut k: usize = 0;
+        while k < addrs.len()
+            invariant 0 <= k <= addrs@.len(),
+            decreases addrs@.len() - k,
+        {
+            if (addrs[k].addr >> 24) == 127 && addrs[k].prefix <= 8 {
+                has = true;
+                break;
+            }
+            k += 1;
+        }
+        self.has_127_slash8.store(has);
     }
 
     pub fn first_addr(&self) -> Option<u32> {
@@ -1470,6 +1489,8 @@ pub struct NetNs {
     pub nsids: SpinLock<BTreeMap<u32, i32>>,
     pub next_nsid: AtomicU32Cell,
     pub sysctl: NetSysctl,
+    pub(crate) fib_rules: SpinLock<Vec<FibRule>>,
+    pub(crate) has_custom_rules: AtomicBoolCell,
 }
 
 impl NetNs {
@@ -1498,6 +1519,7 @@ exec static NEIGH6_CLASS: LockClass = LockClass::new("net_neigh6");
 exec static ARP_CLASS: LockClass = LockClass::new("net_arp");
 exec static ND_CLASS: LockClass = LockClass::new("net_nd");
 exec static NSID_CLASS: LockClass = LockClass::new("net_nsid");
+exec static FIB_RULES_CLASS: LockClass = LockClass::new("net_fib_rules");
 exec static ALL_NETNS_CLASS: LockClass = LockClass::new("net_all_ns");
 
 pub fn make_iface(
@@ -1593,6 +1615,7 @@ fn make_iface_ex(
         qdisc,
         ifalias: SpinLock::new(&IF_ALIAS_CLASS, String::new()),
         addrs: SpinLock::new(&ADDR_CLASS, Vec::new()),
+        has_127_slash8: AtomicBoolCell::new(false),
         addrs6: SpinLock::new(&ADDR6_CLASS, Vec::new()),
         addrs6_meta: SpinLock::new(&ADDR6_META_CLASS, Vec::new()),
         ra_routes: SpinLock::new(&RA_ROUTES_CLASS, Vec::new()),
@@ -1917,6 +1940,8 @@ impl NetNs {
             nsids: SpinLock::new(&NSID_CLASS, BTreeMap::new()),
             next_nsid: AtomicU32Cell::new(0),
             sysctl,
+            fib_rules: SpinLock::new(&FIB_RULES_CLASS, default_fib_rules()),
+            has_custom_rules: AtomicBoolCell::new(false),
         });
         register_netns(&n);
         n
@@ -2314,6 +2339,7 @@ impl NetNs {
         let nm = removed.name();
         removed.set_up(false);
         removed.addrs.lock_irqsave().borrow_mut().clear();
+        removed.has_127_slash8.store(false);
         removed.addrs6.lock_irqsave().borrow_mut().clear();
         {
             let mut rts_lock = self.routes.lock_irqsave();
@@ -2531,6 +2557,9 @@ impl NetNs {
     /// Is `a` one of this namespace's addresses, on an interface that is up?
     pub fn is_local(&self, a: u32) -> bool {
         if (a >> 24) == 127 && self.lo.up() {
+            if self.lo.has_127_slash8.load_relaxed() {
+                return true;
+            }
             let addrs_g = self.lo.addrs.lock_irqsave();
             let addrs = addrs_g.borrow();
             let a_len = addrs.len();
@@ -2638,6 +2667,7 @@ impl NetNs {
                         prefsrc: x.addr,
                         mtu: 0,
                         rtype: 1,
+                        table: RT_TABLE_MAIN,
                     });
                     ai += 1;
                 }
@@ -2658,6 +2688,83 @@ impl NetNs {
         v
     }
 
+    pub fn fib_rules_snapshot(&self) -> Vec<FibRule> {
+        self.fib_rules.lock_irqsave().clone()
+    }
+
+    pub fn next_free_rule_prio(&self, family: u8) -> u32 {
+        let g_lock = self.fib_rules.lock_irqsave();
+        let g = g_lock.borrow();
+        let g_len = g.len();
+        let mut best: u32 = 32766;
+        let mut i: usize = 0;
+        while i < g_len
+            invariant 0 <= i <= g_len == g@.len(),
+            decreases g_len - i,
+        {
+            if g[i].family == family && g[i].priority > 0 && g[i].priority <= best {
+                best = g[i].priority - 1;
+            }
+            i += 1;
+        }
+        best
+    }
+
+    pub fn add_fib_rule(&self, mut r: FibRule) -> Result<(), i32> {
+        if r.priority == 0 && !r.permanent {
+            r.priority = self.next_free_rule_prio(r.family);
+        }
+        {
+            let mut g = self.fib_rules.lock_irqsave();
+            insert_fib_rule_sorted(&mut *g, r);
+        }
+        self.has_custom_rules.store(true);
+        Ok(())
+    }
+
+    pub fn del_fib_rule(&self, target: &FibRule, match_prio: bool, match_table: bool) -> Result<FibRule, i32> {
+        let mut g_lock = self.fib_rules.lock_irqsave();
+        let g = g_lock.borrow_mut();
+        let old = vfs::vops::mem_replace(g, Vec::new());
+        let mut removed: Option<FibRule> = None;
+        let mut permanent_hit = false;
+        let mut k: usize = 0;
+        while k < old.len()
+            invariant k <= old.len(),
+            decreases old.len() - k,
+        {
+            let x = old[k];
+            let m = removed.is_none()
+                && x.family == target.family
+                && (!match_prio || x.priority == target.priority)
+                && (!match_table || x.table == target.table)
+                && (target.action == 0 || x.action == target.action)
+                && (target.fwmark == 0 || x.fwmark == target.fwmark)
+                && (target.fwmask == 0 || x.fwmask == target.fwmask)
+                && (!target.has_uid_range || (x.has_uid_range && x.uid_start == target.uid_start && x.uid_end == target.uid_end))
+                && (target.dst_prefix == 0 || (x.dst_prefix == target.dst_prefix && x.dst4 == target.dst4 && x.dst6 == target.dst6))
+                && (target.oif_idx == 0 || x.oif_idx == target.oif_idx);
+            if m {
+                if x.permanent {
+                    permanent_hit = true;
+                    g.push(x);
+                } else {
+                    removed = Some(x);
+                }
+            } else {
+                g.push(x);
+            }
+            k += 1;
+        }
+        match removed {
+            Some(r) => {
+                self.has_custom_rules.store(true);
+                Ok(r)
+            }
+            None => Err(if permanent_hit { vfs::errno::EOPNOTSUPP } else { vfs::errno::ENOENT }),
+        }
+    }
+
     pub fn add_route_opts(&self, r: Route, replace: bool, append: bool) -> Result<(), i32> {
         if r.mtu != 0 {
             self.route_mtu_nonempty.store(true);
@@ -2673,7 +2780,7 @@ impl NetNs {
                 decreases old.len() - k,
             {
                 let mut x = old[k];
-                if !found && x.dst == r.dst && x.prefix == r.prefix && x.metric == r.metric {
+                if !found && x.table == r.table && x.dst == r.dst && x.prefix == r.prefix && x.metric == r.metric {
                     found = true;
                     if replace {
                         x = r;
@@ -2690,7 +2797,8 @@ impl NetNs {
         Ok(())
     }
 
-    pub fn del_route_match(&self, dst: u32, prefix: u8, gw: u32, ifindex: u32) -> Result<(), i32> {
+    pub fn del_route_match_table(&self, dst: u32, prefix: u8, gw: u32, ifindex: u32, table: u32) -> Result<(), i32> {
+        let eff_tbl = if table == 0 { RT_TABLE_MAIN } else { table };
         let mut g_lock = self.routes.lock_irqsave();
         let g = g_lock.borrow_mut();
         let old = vfs::vops::mem_replace(g, Vec::new());
@@ -2701,7 +2809,8 @@ impl NetNs {
             decreases old.len() - k,
         {
             let x = old[k];
-            let matches = x.dst == dst
+            let matches = x.table == eff_tbl
+                && x.dst == dst
                 && x.prefix == prefix
                 && (gw == 0 || x.gw == gw)
                 && (ifindex == 0 || x.ifindex == ifindex);
@@ -2715,8 +2824,11 @@ impl NetNs {
         if removed { Ok(()) } else { Err(super::ESRCH_) }
     }
 
-    /// fib_lookup(): (interface, next hop, source address) for `dst`.
-    pub fn lookup_oif(&self, dst: u32, oif: u32) -> Option<(Shared<Iface>, u32, u32)> {
+    pub fn del_route_match(&self, dst: u32, prefix: u8, gw: u32, ifindex: u32) -> Result<(), i32> {
+        self.del_route_match_table(dst, prefix, gw, ifindex, RT_TABLE_MAIN)
+    }
+
+    fn resolve_local4(&self, dst: u32, oif: u32) -> Option<(Shared<Iface>, u32, u32)> {
         if (dst >> 24) == 127 {
             if oif > 1 {
                 let i = self.by_index(oif)?;
@@ -2725,6 +2837,9 @@ impl NetNs {
                 return Some((i, dst, src));
             }
             if self.lo.up() {
+                if self.lo.has_127_slash8.load_relaxed() {
+                    return Some((self.lo.clone(), dst, LOOP4));
+                }
                 let mut matched = false;
                 {
                     let addrs_g = self.lo.addrs.lock_irqsave();
@@ -2754,36 +2869,86 @@ impl NetNs {
                 return Some((lo, dst, if dst >> 24 == 127 { LOOP4 } else { dst }));
             }
         }
-        let rts = self.routes();
-        let best = select_best_route4(&rts, dst, oif);
-        if let Some(best) = best {
-            if best.rtype >= 6 && best.rtype <= 9 { return None; }
-            let i = self.by_index(best.ifindex)?;
-            if !i.up() { return None; }
-            let src = if best.prefsrc != 0 {
-                Some(best.prefsrc)
-            } else {
-                let a_g = i.addrs.lock_irqsave();
-                let a = a_g.borrow();
-                let a_len = a.len();
-                let mut found: Option<u32> = None;
-                let mut k: usize = 0;
-                while k < a_len
-                    invariant k <= a_len == a@.len(),
-                    decreases a_len - k,
-                {
-                    let x = &a[k];
-                    if best.gw == 0 || best.gw & mask(x.prefix) == x.addr & mask(x.prefix) {
-                        found = Some(x.addr);
-                        break;
-                    }
-                    k += 1;
+        None
+    }
+
+    fn resolve_route4_entry(&self, best: &Route, dst: u32) -> Option<(Shared<Iface>, u32, u32)> {
+        if best.rtype >= 6 && best.rtype <= 9 { return None; }
+        let i = self.by_index(best.ifindex)?;
+        if !i.up() { return None; }
+        let src = if best.prefsrc != 0 {
+            Some(best.prefsrc)
+        } else {
+            let a_g = i.addrs.lock_irqsave();
+            let a = a_g.borrow();
+            let a_len = a.len();
+            let mut found: Option<u32> = None;
+            let mut k: usize = 0;
+            while k < a_len
+                invariant k <= a_len == a@.len(),
+                decreases a_len - k,
+            {
+                let x = &a[k];
+                if best.gw == 0 || best.gw & mask(x.prefix) == x.addr & mask(x.prefix) {
+                    found = Some(x.addr);
+                    break;
                 }
-                if found.is_none() && a_len > 0 { found = Some(a[0].addr); }
-                found
-            };
-            if let Some(src) = src {
-                return Some((i, if best.gw != 0 { best.gw } else { dst }, src));
+                k += 1;
+            }
+            if found.is_none() && a_len > 0 { found = Some(a[0].addr); }
+            found
+        };
+        match src {
+            Some(s) => Some((i, if best.gw != 0 { best.gw } else { dst }, s)),
+            None => None,
+        }
+    }
+
+    /// fib_lookup(): (interface, next hop, source address) for `dst` honoring FIB policy rules.
+    pub fn lookup_oif_mark(&self, dst: u32, oif: u32, fwmark: u32, uid: u32) -> Option<(Shared<Iface>, u32, u32)> {
+        if !self.has_custom_rules.load_relaxed() {
+            if let Some(res) = self.resolve_local4(dst, oif) {
+                return Some(res);
+            }
+            let rts = self.routes();
+            let best = select_best_route4(&rts, dst, oif);
+            if let Some(best) = best {
+                if let Some(res) = self.resolve_route4_entry(&best, dst) {
+                    return Some(res);
+                }
+            }
+        } else {
+            let rules = self.fib_rules_snapshot();
+            let rts = self.routes();
+            let mut ri: usize = 0;
+            while ri < rules.len()
+                invariant 0 <= ri <= rules@.len(),
+                decreases rules@.len() - ri,
+            {
+                let rule = &rules[ri];
+                if fib_rule_matches(rule, 2 /* AF_INET */, dst, 0, fwmark, uid, oif) {
+                    if rule.action == FR_ACT_BLACKHOLE || rule.action == FR_ACT_UNREACHABLE || rule.action == FR_ACT_PROHIBIT {
+                        return None;
+                    }
+                    if rule.action == FR_ACT_TO_TBL {
+                        if rule.table == RT_TABLE_LOCAL {
+                            if let Some(res) = self.resolve_local4(dst, oif) {
+                                return Some(res);
+                            }
+                        } else if let Some(best) = select_best_route4_table(&rts, dst, oif, rule.table) {
+                            let suppressed = rule.suppress_prefixlen >= 0 && (best.prefix as i32) <= rule.suppress_prefixlen;
+                            if !suppressed {
+                                if best.rtype >= 6 && best.rtype <= 9 {
+                                    return None;
+                                }
+                                if let Some(res) = self.resolve_route4_entry(&best, dst) {
+                                    return Some(res);
+                                }
+                            }
+                        }
+                    }
+                }
+                ri += 1;
             }
         }
         if dst >> 28 == 0xe || dst == 0xffff_ffff {
@@ -2817,6 +2982,11 @@ impl NetNs {
             return Some((i, dst, src));
         }
         None
+    }
+
+    /// fib_lookup(): (interface, next hop, source address) for `dst`.
+    pub fn lookup_oif(&self, dst: u32, oif: u32) -> Option<(Shared<Iface>, u32, u32)> {
+        self.lookup_oif_mark(dst, oif, 0, 0)
     }
 
     pub fn route_mtu(&self, dst: u32) -> Option<u32> {
@@ -2909,9 +3079,9 @@ impl NetNs {
                 {
                     let (a, p) = a6[ai];
                     if is_lo {
-                        v.push(Route6 { dst: a, prefix: 128, gw: 0, ifindex: i.index, metric: 0, proto: 2, mtu: 0, rtype: 1 });
+                        v.push(Route6 { dst: a, prefix: 128, gw: 0, ifindex: i.index, metric: 0, proto: 2, mtu: 0, rtype: 1, table: RT_TABLE_MAIN });
                     } else {
-                        v.push(Route6 { dst: a & mask6(p), prefix: p, gw: 0, ifindex: i.index, metric: 256, proto: 2, mtu: 0, rtype: 1 });
+                        v.push(Route6 { dst: a & mask6(p), prefix: p, gw: 0, ifindex: i.index, metric: 256, proto: 2, mtu: 0, rtype: 1, table: RT_TABLE_MAIN });
                     }
                     ai += 1;
                 }
@@ -2944,7 +3114,7 @@ impl NetNs {
                 decreases old.len() - k,
             {
                 let mut x = old[k];
-                if !found && x.dst == r.dst && x.prefix == r.prefix && x.metric == r.metric {
+                if !found && x.table == r.table && x.dst == r.dst && x.prefix == r.prefix && x.metric == r.metric {
                     found = true;
                     if replace {
                         x = r;
@@ -2967,7 +3137,8 @@ impl NetNs {
         Ok(())
     }
 
-    pub fn del_route6_match_metric(&self, dst: u128, prefix: u8, gw: u128, ifindex: u32, req_metric: u32) -> Result<(), i32> {
+    pub fn del_route6_match_metric_table(&self, dst: u128, prefix: u8, gw: u128, ifindex: u32, req_metric: u32, table: u32) -> Result<(), i32> {
+        let eff_tbl = if table == 0 { RT_TABLE_MAIN } else { table };
         let mut g_lock = self.routes6.lock_irqsave();
         let g = g_lock.borrow_mut();
         let mut best_metric: Option<u32> = None;
@@ -2977,7 +3148,8 @@ impl NetNs {
             decreases g@.len() - k,
         {
             let x = g[k];
-            let matches = x.dst == dst
+            let matches = x.table == eff_tbl
+                && x.dst == dst
                 && x.prefix == prefix
                 && (gw == 0 || x.gw == gw)
                 && (ifindex == 0 || x.ifindex == ifindex)
@@ -3001,7 +3173,8 @@ impl NetNs {
             decreases old.len() - k,
         {
             let x = old[k];
-            let matches = x.dst == dst
+            let matches = x.table == eff_tbl
+                && x.dst == dst
                 && x.prefix == prefix
                 && x.metric == target_metric
                 && (gw == 0 || x.gw == gw)
@@ -3016,12 +3189,15 @@ impl NetNs {
         if removed { Ok(()) } else { Err(super::ESRCH_) }
     }
 
+    pub fn del_route6_match_metric(&self, dst: u128, prefix: u8, gw: u128, ifindex: u32, req_metric: u32) -> Result<(), i32> {
+        self.del_route6_match_metric_table(dst, prefix, gw, ifindex, req_metric, RT_TABLE_MAIN)
+    }
+
     pub fn del_route6_match(&self, dst: u128, prefix: u8, gw: u128, ifindex: u32) -> Result<(), i32> {
         self.del_route6_match_metric(dst, prefix, gw, ifindex, 0)
     }
 
-    /// ip6_route_output(): (interface, next hop, source) for `dst` using RFC 6724 addrlabel selection.
-    pub fn lookup6(&self, dst: u128, oif: u32) -> Option<(Shared<Iface>, u128, u128)> {
+    fn resolve_local6(&self, dst: u128, oif: u32) -> Option<(Shared<Iface>, u128, u128)> {
         if dst == 1u128 && (oif == 0 || oif == 1) && self.lo.up() {
             let mut matched = false;
             {
@@ -3048,6 +3224,16 @@ impl NetNs {
             let lo = self.loopback();
             if lo.up() { return Some((lo, dst, dst)); }
         }
+        None
+    }
+
+    /// ip6_route_output(): (interface, next hop, source) for `dst` honoring FIB policy rules & RFC 6724.
+    pub fn lookup6_mark(&self, dst: u128, oif: u32, fwmark: u32, uid: u32) -> Option<(Shared<Iface>, u128, u128)> {
+        if !self.has_custom_rules.load_relaxed() {
+            if let Some(res) = self.resolve_local6(dst, oif) {
+                return Some(res);
+            }
+        }
         let lbls: Vec<(u128, u8, u32, u32)> = {
             let g_lock = self.addr_labels.lock_irqsave();
             let g = g_lock.borrow();
@@ -3065,7 +3251,7 @@ impl NetNs {
             out
         };
         let scoped = is_link_local6(dst) || is_multicast6(dst);
-        if scoped {
+        if scoped && !self.has_custom_rules.load_relaxed() {
             let i = if oif != 0 {
                 self.by_index(oif)?
             } else {
@@ -3107,12 +3293,52 @@ impl NetNs {
             }
             k += 1;
         }
-        let best = select_best_route6(&cands, dst, oif)?;
-        if best.rtype >= 6 && best.rtype <= 9 { return None; }
-        let i = self.by_index(best.ifindex)?;
-        if !i.up() { return None; }
-        let src = pick_src6_dst(&lbls, dst, &i, false)?;
-        Some((i, if best.gw != 0 { best.gw } else { dst }, src))
+        if !self.has_custom_rules.load_relaxed() {
+            let best = select_best_route6(&cands, dst, oif)?;
+            if best.rtype >= 6 && best.rtype <= 9 { return None; }
+            let i = self.by_index(best.ifindex)?;
+            if !i.up() { return None; }
+            let src = pick_src6_dst(&lbls, dst, &i, false)?;
+            return Some((i, if best.gw != 0 { best.gw } else { dst }, src));
+        }
+        let rules = self.fib_rules_snapshot();
+        let mut ri: usize = 0;
+        while ri < rules.len()
+            invariant 0 <= ri <= rules@.len(),
+            decreases rules@.len() - ri,
+        {
+            let rule = &rules[ri];
+            if fib_rule_matches(rule, 10 /* AF_INET6 */, 0, dst, fwmark, uid, oif) {
+                if rule.action == FR_ACT_BLACKHOLE || rule.action == FR_ACT_UNREACHABLE || rule.action == FR_ACT_PROHIBIT {
+                    return None;
+                }
+                if rule.action == FR_ACT_TO_TBL {
+                    if rule.table == RT_TABLE_LOCAL {
+                        if let Some(res) = self.resolve_local6(dst, oif) {
+                            return Some(res);
+                        }
+                    } else if let Some(best) = select_best_route6_table(&cands, dst, oif, rule.table) {
+                        let suppressed = rule.suppress_prefixlen >= 0 && (best.prefix as i32) <= rule.suppress_prefixlen;
+                        if !suppressed {
+                            if best.rtype >= 6 && best.rtype <= 9 {
+                                return None;
+                            }
+                            let i = self.by_index(best.ifindex)?;
+                            if !i.up() { return None; }
+                            let src = pick_src6_dst(&lbls, dst, &i, false)?;
+                            return Some((i, if best.gw != 0 { best.gw } else { dst }, src));
+                        }
+                    }
+                }
+            }
+            ri += 1;
+        }
+        None
+    }
+
+    /// ip6_route_output(): (interface, next hop, source) for `dst` using RFC 6724 addrlabel selection.
+    pub fn lookup6(&self, dst: u128, oif: u32) -> Option<(Shared<Iface>, u128, u128)> {
+        self.lookup6_mark(dst, oif, 0, 0)
     }
 
     pub fn route_mtu6(&self, dst: u128, oif: u32) -> Option<u32> {
@@ -3311,6 +3537,8 @@ pub fn init_net(owner: Arc<UserNs>) -> Shared<NetNs> {
         nsids: SpinLock::new(&NSID_CLASS, BTreeMap::new()),
         next_nsid: AtomicU32Cell::new(0),
         sysctl: NetSysctl::default(),
+        fib_rules: SpinLock::new(&FIB_RULES_CLASS, default_fib_rules()),
+        has_custom_rules: AtomicBoolCell::new(false),
     });
     register_netns(&n);
     *g = Some(n.clone());

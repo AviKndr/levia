@@ -12,6 +12,7 @@ SRCS = [
     "lib.rs",
     "perm.rs",
     "seccomp.rs",
+    "selinux.rs",
     "tests.rs",
 ]
 

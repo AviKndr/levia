@@ -12,6 +12,7 @@ use crate::process::File;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
+use sync::hooks::{AtomicU32Cell, AtomicU64Cell};
 use sync::lockdep::LockClass;
 use sync::shared::{Shared, WeakShared};
 use sync::spin::SpinLock;
@@ -31,6 +32,7 @@ struct Msg {
     from: Vec<u8>, // the sender's address, for recvfrom on a datagram socket
     rights: Vec<Shared<File>>,
     cred: (u32, u32, u32),
+    sec_ctx: String,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -53,6 +55,9 @@ struct Inner {
     peer_cred: Option<(u32, u32, u32)>,
     bound_at: Option<(usize, u64)>,        // the filesystem node's (mount, inode)
     landlock_domains: Vec<u64>,
+    sec_ctx: String,
+    peer_sec_ctx: Option<String>,
+    last_msg_secctx: Option<String>,
 }
 
 pub struct Unix {
@@ -60,10 +65,13 @@ pub struct Unix {
     ty: u32,
     inner: SpinLock<Inner>,
     me: WeakShared<Unix>,
+    last_corr_id: AtomicU64Cell,
+    last_sender_pid: AtomicU32Cell,
 }
 
 exec static UNIX_CLASS: LockClass = LockClass::new("unix_sock");
 exec static TABLE_CLASS: LockClass = LockClass::new("unix_table");
+exec static NEXT_UNIX_CORR: AtomicU64Cell = AtomicU64Cell::new(1);
 
 /// Bound names: the abstract namespace by name, the filesystem by node.
 #[allow(dead_code)]
@@ -86,6 +94,8 @@ fn new_sock(ty: u32) -> Shared<Unix> {
         common: Common::new(),
         ty,
         me,
+        last_corr_id: AtomicU64Cell::new(0),
+        last_sender_pid: AtomicU32Cell::new(0),
         inner: SpinLock::new(&UNIX_CLASS, Inner {
             state: State::Unconnected,
             name: None,
@@ -103,6 +113,9 @@ fn new_sock(ty: u32) -> Shared<Unix> {
             peer_cred: None,
             bound_at: None,
             landlock_domains: crate::landlock::current_domain_ids(),
+            sec_ctx: crate::selinux::current_sock_ctx(),
+            peer_sec_ctx: None,
+            last_msg_secctx: None,
         }),
     });
     let mut all = ALL_UNIX.lock_irqsave();
@@ -140,10 +153,28 @@ pub fn create(ty: u32, proto: u32) -> (res: Result<super::SocketHandle, i32>)
 }
 
 fn connect_pair(a: &Shared<Unix>, b: &Shared<Unix>) {
-    let ca = a.inner.lock_irqsave().cred; // one socket lock at a time: same class
-    let cb = b.inner.lock_irqsave().cred;
-    { let mut x = a.inner.lock_irqsave(); x.peer = Some(Shared::downgrade(b)); x.state = State::Connected; x.peer_cred = Some(cb); }
-    { let mut y = b.inner.lock_irqsave(); y.peer = Some(Shared::downgrade(a)); y.state = State::Connected; y.peer_cred = Some(ca); }
+    let (ca, sa) = {
+        let g = a.inner.lock_irqsave();
+        (g.cred, g.sec_ctx.clone())
+    }; // one socket lock at a time: same class
+    let (cb, sb) = {
+        let g = b.inner.lock_irqsave();
+        (g.cred, g.sec_ctx.clone())
+    };
+    {
+        let mut x = a.inner.lock_irqsave();
+        x.peer = Some(Shared::downgrade(b));
+        x.state = State::Connected;
+        x.peer_cred = Some(cb);
+        x.peer_sec_ctx = Some(sb);
+    }
+    {
+        let mut y = b.inner.lock_irqsave();
+        y.peer = Some(Shared::downgrade(a));
+        y.state = State::Connected;
+        y.peer_cred = Some(ca);
+        y.peer_sec_ctx = Some(sa);
+    }
 }
 
 pub fn pair(ty: u32, proto: u32) -> (res: Result<(super::SocketHandle, super::SocketHandle), i32>)
@@ -218,11 +249,35 @@ fn unix_flush_stream_to_rx(g: &mut Inner) {
         Some(pc) => pc,
         None => (0u32, 0u32, 0u32),
     };
-    g.rx.push_back(Msg { data: v, off: 0, from: Vec::new(), rights: Vec::new(), cred: c });
+    let sc = match &g.peer_sec_ctx {
+        Some(s) => s.clone(),
+        None => crate::selinux::current_proc_ctx(),
+    };
+    g.rx.push_back(Msg { data: v, off: 0, from: Vec::new(), rights: Vec::new(), cred: c, sec_ctx: sc });
     g.rx_bytes = g.rx_bytes.saturating_add(MSG_OVERHEAD);
 }
 
 impl Unix {
+    fn note_ipc_send(&self, bytes: usize) {
+        let corr = NEXT_UNIX_CORR.fetch_add(1);
+        let pid = crate::sched::current_process_fast().map(|p| p.pid).unwrap_or(0);
+        self.last_corr_id.store_relaxed(corr);
+        self.last_sender_pid.store_relaxed(pid);
+        crate::obs::record_wakeup_reason(crate::obs::WAKE_PIPE_SOCK, 0);
+        crate::trace::on_ipc_causal(true, "unix", corr, pid, bytes as u64);
+    }
+
+    fn note_ipc_recv(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let corr = self.last_corr_id.swap(0);
+        if corr != 0 {
+            let pid = self.last_sender_pid.load_relaxed();
+            crate::trace::on_ipc_causal(false, "unix", corr, pid, bytes as u64);
+        }
+    }
+
     fn limit(&self) -> usize { self.common.rcvbuf.load_relaxed() as usize }
 
     fn is_ready(&self) -> bool {
@@ -267,6 +322,7 @@ impl Unix {
         g.rx_bytes = g.rx_bytes.saturating_add(cost);
         g.rx.push_back(m);
         vfs::vops::drop_val(g);
+        self.note_ipc_send(cost);
         self.common.wake();
         Ok(())
     }
@@ -304,7 +360,7 @@ impl Unix {
             upgrade_peer(&g.peer)
         };
         let Some(peer) = peer else { return Some(Err(EPIPE)); };
-        if peer.common.passcred.load_relaxed() || peer.common.has_filter.load_relaxed() {
+        if peer.common.passcred.load_relaxed() || peer.common.passsec.load_relaxed() || peer.common.has_filter.load_relaxed() {
             return None;
         }
         let n_pages = (len + 4095usize) >> 12usize;
@@ -352,6 +408,7 @@ impl Unix {
             }
             pg.rx_bytes = pg.rx_bytes.saturating_add(len);
         }
+        peer.note_ipc_send(len);
         peer.common.wake();
         Some(Ok(len))
     }
@@ -420,6 +477,7 @@ impl Unix {
         if let Some(p) = peer_opt {
             p.common.wake();
         }
+        self.note_ipc_recv(got);
         Some(Ok(got))
     }
 }
@@ -544,12 +602,21 @@ impl Socket for Unix {
             crate::landlock::check_scope_against(&td, crate::landlock::LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET)?;
         }
         if target.ty != self.ty { return Err(EPROTOTYPE); }
+        if crate::selinux::is_enforcing() {
+            let me_sec = self.inner.lock_irqsave().sec_ctx.clone();
+            let t_sec = target.inner.lock_irqsave().sec_ctx.clone();
+            crate::selinux::check_unix_connect(me_sec.as_str(), t_sec.as_str(), self.ty != SOCK_DGRAM)?;
+        }
         if self.ty == SOCK_DGRAM {
             // the target's lock first and alone: it may be this socket
-            let cred = target.inner.lock_irqsave().cred;
+            let (cred, t_sec) = {
+                let t = target.inner.lock_irqsave();
+                (t.cred, t.sec_ctx.clone())
+            };
             let mut g = self.inner.lock_irqsave();
             g.peer = Some(Shared::downgrade(&target));
             g.peer_cred = Some(cred);
+            g.peer_sec_ctx = Some(t_sec);
             g.state = State::Connected;
             return Ok(());
         }
@@ -576,12 +643,12 @@ impl Socket for Unix {
         }
         let Some(me_s) = self.me.upgrade() else { return Err(EINVAL); };
         let server = new_sock(self.ty);
-        let (tname, tcred) = {
+        let (tname, tcred, tsec) = {
             let t = target.inner.lock_irqsave();
             let nm = match &t.name { Some(v) => Some(vfs::vops::vec_from_slice(v)), None => None };
-            (nm, t.cred)
+            (nm, t.cred, t.sec_ctx.clone())
         };
-        { let mut sv = server.inner.lock_irqsave(); sv.name = tname; sv.cred = tcred; }
+        { let mut sv = server.inner.lock_irqsave(); sv.name = tname; sv.cred = tcred; sv.sec_ctx = tsec; }
         connect_pair(&me_s, &server);
         target.inner.lock_irqsave().backlog.push_back(server);
         target.common.wake();
@@ -619,7 +686,14 @@ impl Socket for Unix {
                 if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
             }
             if data.len() > self.common.sndbuf.load() as usize { return Err(EMSGSIZE); }
-            let mut m = Msg { data: vfs::vops::vec_from_slice(data), off: 0, from, rights, cred: super::cred() };
+            let mut m = Msg {
+                data: vfs::vops::vec_from_slice(data),
+                off: 0,
+                from,
+                rights,
+                cred: super::cred(),
+                sec_ctx: crate::selinux::current_proc_ctx(),
+            };
             loop {
                 match target.enqueue(m, false) {
                     Ok(()) => return Ok(data.len()),
@@ -650,7 +724,14 @@ impl Socket for Unix {
         if self.ty == SOCK_SEQPACKET {
             if data.len() > self.common.sndbuf.load() as usize { return Err(EMSGSIZE); }
             let from = self.name_bytes();
-            let mut m = Msg { data: vfs::vops::vec_from_slice(data), off: 0, from, rights, cred: super::cred() };
+            let mut m = Msg {
+                data: vfs::vops::vec_from_slice(data),
+                off: 0,
+                from,
+                rights,
+                cred: super::cred(),
+                sec_ctx: crate::selinux::current_proc_ctx(),
+            };
             loop {
                 { let pg = peer.inner.lock_irqsave(); if pg.shut_rd || pg.state == State::Closed { return Err(EPIPE); } }
                 match peer.enqueue(m, false) {
@@ -674,6 +755,7 @@ impl Socket for Unix {
         let mut done = 0;
         let fast_ring_ok = rights.is_empty()
             && !peer.common.passcred.load_relaxed()
+            && !peer.common.passsec.load_relaxed()
             && !peer.common.has_filter.load_relaxed()
             && !data.is_empty();
         if fast_ring_ok {
@@ -702,13 +784,14 @@ impl Socket for Unix {
                     let n = pg.stream.write_slice(&data[done..done + want], max_cap);
                     pg.rx_bytes = pg.rx_bytes.saturating_add(n);
                     vfs::vops::drop_val(pg);
+                    peer.note_ipc_send(n);
                     peer.common.wake();
                     done += n;
                     continue;
                 }
                 let n = unix_stream_chunk(lim, pg.rx_bytes, data.len() - done);
                 vfs::vops::drop_val(pg);
-                let m = Msg { data: vfs::vops::vec_from_slice(&data[done..done + n]), off: 0, from: Vec::new(), rights: Vec::new(), cred: super::cred() };
+                let m = Msg { data: vfs::vops::vec_from_slice(&data[done..done + n]), off: 0, from: Vec::new(), rights: Vec::new(), cred: super::cred(), sec_ctx: crate::selinux::current_proc_ctx() };
                 let _ = peer.enqueue(m, true);
                 done += n;
             }
@@ -735,7 +818,7 @@ impl Socket for Unix {
             }
             let n = unix_stream_chunk(peer.limit(), peer.inner.lock_irqsave().rx_bytes, data.len() - done);
             let r_chunk = match rights.take() { Some(r) => r, None => Vec::new() };
-            let m = Msg { data: vfs::vops::vec_from_slice(&data[done..done + n]), off: 0, from: Vec::new(), rights: r_chunk, cred: super::cred() };
+            let m = Msg { data: vfs::vops::vec_from_slice(&data[done..done + n]), off: 0, from: Vec::new(), rights: r_chunk, cred: super::cred(), sec_ctx: crate::selinux::current_proc_ctx() };
             let _ = peer.enqueue(m, true);
             done += n;
             if data.is_empty() { break; }
@@ -764,6 +847,7 @@ impl Socket for Unix {
                 if let Some(p) = peer_opt {
                     p.common.wake();
                 }
+                self.note_ipc_recv(n);
                 return Ok((n, n, None, Vec::new(), pcred));
             }
             if g.rx.len() == 0 && !unix_is_eof(&g) {
@@ -775,6 +859,7 @@ impl Socket for Unix {
                     let n = g.stream.read_slice(buf);
                     g.rx_bytes = g.rx_bytes.saturating_sub(n);
                     let pcred = g.peer_cred;
+                    g.last_msg_secctx = g.peer_sec_ctx.clone();
                     let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
                     vfs::vops::drop_val(g);
                     if let Some(p) = peer_opt {
@@ -809,7 +894,7 @@ impl Socket for Unix {
         }
         if self.ty != SOCK_STREAM {
             if peek {
-                let (n, full, from_addr, mcred) = {
+                let (n, full, from_addr, mcred, msec) = {
                     let gref = g.borrow();
                     let Some(front) = vfs::vops::vecdeque_front(&gref.rx) else {
                         let pcred = gref.peer_cred;
@@ -824,8 +909,9 @@ impl Socket for Unix {
                     } else {
                         None
                     };
-                    (n, full, from_addr, front.cred)
+                    (n, full, from_addr, front.cred, front.sec_ctx.clone())
                 };
+                g.borrow_mut().last_msg_secctx = Some(msec);
                 vfs::vops::drop_val(g);
                 self.wake_peer();
                 return Ok((n, full, from_addr, Vec::new(), Some(mcred)));
@@ -843,14 +929,17 @@ impl Socket for Unix {
                 } else {
                     None
                 };
+                let rights = m.rights;
+                let mcred = m.cred;
+                let msec = m.sec_ctx;
                 {
                     let gref = g.borrow_mut();
                     gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, full);
+                    gref.last_msg_secctx = Some(msec);
                 }
-                let rights = m.rights;
-                let mcred = m.cred;
                 vfs::vops::drop_val(g);
                 self.wake_peer();
+                self.note_ipc_recv(n);
                 return Ok((n, full, from_addr, rights, Some(mcred)));
             }
         }
@@ -865,20 +954,29 @@ impl Socket for Unix {
         let mut mcred = g.borrow().peer_cred;
         let mut i = 0;
         if peek {
-            let gref = g.borrow();
-            while n < buf.len() && i < gref.rx.len()
-                invariant
-                    0 <= n <= buf@.len(),
-                    0 <= i <= gref.rx@.len(),
+            let mut first_sec: Option<String> = None;
             {
-                let m = &gref.rx[i];
-                if !m.rights.is_empty() && n > 0 { break; }
-                if n == 0 { mcred = Some(m.cred); }
-                if m.off > m.data.len() { break; }
-                let k = unix_stream_take(buf.len() - n, m.data.len(), m.off);
-                vfs::vops::slice_copy(&mut buf[n..n + k], &m.data[m.off..m.off + k]);
-                n += k;
-                i += 1;
+                let gref = g.borrow();
+                while n < buf.len() && i < gref.rx.len()
+                    invariant
+                        0 <= n <= buf@.len(),
+                        0 <= i <= gref.rx@.len(),
+                {
+                    let m = &gref.rx[i];
+                    if !m.rights.is_empty() && n > 0 { break; }
+                    if n == 0 {
+                        mcred = Some(m.cred);
+                        first_sec = Some(m.sec_ctx.clone());
+                    }
+                    if m.off > m.data.len() { break; }
+                    let k = unix_stream_take(buf.len() - n, m.data.len(), m.off);
+                    vfs::vops::slice_copy(&mut buf[n..n + k], &m.data[m.off..m.off + k]);
+                    n += k;
+                    i += 1;
+                }
+            }
+            if first_sec.is_some() {
+                g.borrow_mut().last_msg_secctx = first_sec;
             }
         } else {
             loop
@@ -894,7 +992,10 @@ impl Socket for Unix {
                         g.borrow_mut().rx.push_front(m);
                         break;
                     }
-                    if n == 0 { mcred = Some(m.cred); }
+                    if n == 0 {
+                        mcred = Some(m.cred);
+                        g.borrow_mut().last_msg_secctx = Some(m.sec_ctx.clone());
+                    }
                     if m.off > m.data.len() {
                         g.borrow_mut().rx.push_front(m);
                         break;
@@ -1022,6 +1123,8 @@ impl Socket for Unix {
     }
 
     fn peercred(&self) -> Option<(u32, u32, u32)> { self.inner.lock_irqsave().peer_cred }
+    fn peersec(&self) -> Option<String> { self.inner.lock_irqsave().peer_sec_ctx.clone() }
+    fn recv_secctx(&self) -> Option<String> { self.inner.lock_irqsave().last_msg_secctx.clone() }
 
     #[verifier::exec_allows_no_decreases_clause]
     fn release(&self) {

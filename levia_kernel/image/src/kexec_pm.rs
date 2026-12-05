@@ -1271,37 +1271,41 @@ fn strip_brackets(t: &[u8]) -> &[u8] {
 
 pub fn record_wakeup_event(name: &str) {
     let now_ms = time::realtime_ns() / 1_000_000u64;
-    let mut pm = PM_STATE.lock_irqsave();
-    pm.wakeup_count = pm.wakeup_count.saturating_add(1u64);
-    let nb = name.as_bytes();
-    let srcs = &mut pm.sources;
-    let mut i: usize = 0;
-    let n = srcs.len();
-    while i < n
-        invariant
-            0 <= i <= n,
-            n == srcs@.len(),
-        decreases n - i,
     {
-        if vops::bytes_eq(srcs[i].name.as_bytes(), nb) {
-            let ws = WakeupSource {
-                name: srcs[i].name,
-                active_count: srcs[i].active_count.saturating_add(1u64),
-                event_count: srcs[i].event_count.saturating_add(1u64),
-                wakeup_count: srcs[i].wakeup_count.saturating_add(1u64),
-                expire_count: srcs[i].expire_count,
-                active: false,
-                total_time_ms: srcs[i].total_time_ms.saturating_add(1u64),
-                max_time_ms: if srcs[i].max_time_ms < 1u64 { 1u64 } else { srcs[i].max_time_ms },
-                last_change_ms: now_ms,
-                prevent_sleep_ms: srcs[i].prevent_sleep_ms,
-            };
-            let _ = ws.active;
-            vops::vec_set(srcs, i, ws);
-            break;
+        let mut pm = PM_STATE.lock_irqsave();
+        pm.wakeup_count = pm.wakeup_count.saturating_add(1u64);
+        let nb = name.as_bytes();
+        let srcs = &mut pm.sources;
+        let mut i: usize = 0;
+        let n = srcs.len();
+        while i < n
+            invariant
+                0 <= i <= n,
+                n == srcs@.len(),
+            decreases n - i,
+        {
+            if vops::bytes_eq(srcs[i].name.as_bytes(), nb) {
+                let ws = WakeupSource {
+                    name: srcs[i].name,
+                    active_count: srcs[i].active_count.saturating_add(1u64),
+                    event_count: srcs[i].event_count.saturating_add(1u64),
+                    wakeup_count: srcs[i].wakeup_count.saturating_add(1u64),
+                    expire_count: srcs[i].expire_count,
+                    active: false,
+                    total_time_ms: srcs[i].total_time_ms.saturating_add(1u64),
+                    max_time_ms: if srcs[i].max_time_ms < 1u64 { 1u64 } else { srcs[i].max_time_ms },
+                    last_change_ms: now_ms,
+                    prevent_sleep_ms: srcs[i].prevent_sleep_ms,
+                };
+                let _ = ws.active;
+                vops::vec_set(srcs, i, ws);
+                break;
+            }
+            i += 1;
         }
-        i += 1;
     }
+    crate::trace::on_wakeup_source(true, name);
+    crate::trace::on_wakeup_source(false, name);
 }
 
 fn current_wakeup_count(pm: &PmState) -> u64 {

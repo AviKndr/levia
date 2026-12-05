@@ -180,7 +180,23 @@ pub enum CpuOp {
     WritePmcrEl0,
     ReadPmcntensetEl0,
     WritePmcntensetEl0,
+    WritePmcntenclrEl0,
     ReadPmccntrEl0,
+    WritePmccntrEl0,
+    ReadPmselrEl0,
+    WritePmselrEl0,
+    ReadPmxevtyperEl0,
+    WritePmxevtyperEl0,
+    ReadPmxevcntrEl0,
+    WritePmxevcntrEl0,
+    ReadPmovsclrEl0,
+    WritePmovsclrEl0,
+    WritePmintensetEl0,
+    WritePmintenclrEl0,
+    ReadPmuserenrEl0,
+    WritePmuserenrEl0,
+    ReadPmccfiltrEl0,
+    WritePmccfiltrEl0,
     ReadCntvct,
     ReadCntfrq,
     ReadMidr,
@@ -643,7 +659,93 @@ pub fn cpu_op(op: CpuOp, arg: u64) -> u64 {
             CpuOp::WritePmcrEl0 => { core::arch::asm!("msr pmcr_el0, {0}", in(reg) arg, options(nomem, nostack)); 0 }
             CpuOp::ReadPmcntensetEl0 => { let v: u64; core::arch::asm!("mrs {0}, pmcntenset_el0", out(reg) v, options(nomem, nostack)); v }
             CpuOp::WritePmcntensetEl0 => { core::arch::asm!("msr pmcntenset_el0, {0}", in(reg) arg, options(nomem, nostack)); 0 }
+            CpuOp::WritePmcntenclrEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("msr pmcntenclr_el0, {0}", in(reg) arg, options(nomem, nostack));
+                0
+            }
             CpuOp::ReadPmccntrEl0 => { let v: u64; core::arch::asm!("mrs {0}, pmccntr_el0", out(reg) v, options(nomem, nostack)); v }
+            CpuOp::WritePmccntrEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("msr pmccntr_el0, {0}", in(reg) arg, options(nomem, nostack));
+                0
+            }
+            CpuOp::ReadPmselrEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                { let v: u64; core::arch::asm!("mrs {0}, pmselr_el0", out(reg) v, options(nomem, nostack)); v }
+                #[cfg(not(target_arch = "aarch64"))]
+                0
+            }
+            CpuOp::WritePmselrEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("msr pmselr_el0, {0}", "isb", in(reg) arg, options(nomem, nostack));
+                0
+            }
+            CpuOp::ReadPmxevtyperEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                { let v: u64; core::arch::asm!("mrs {0}, pmxevtyper_el0", out(reg) v, options(nomem, nostack)); v }
+                #[cfg(not(target_arch = "aarch64"))]
+                0
+            }
+            CpuOp::WritePmxevtyperEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("msr pmxevtyper_el0, {0}", in(reg) arg, options(nomem, nostack));
+                0
+            }
+            CpuOp::ReadPmxevcntrEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                { let v: u64; core::arch::asm!("mrs {0}, pmxevcntr_el0", out(reg) v, options(nomem, nostack)); v }
+                #[cfg(not(target_arch = "aarch64"))]
+                0
+            }
+            CpuOp::WritePmxevcntrEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("msr pmxevcntr_el0, {0}", in(reg) arg, options(nomem, nostack));
+                0
+            }
+            CpuOp::ReadPmovsclrEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                { let v: u64; core::arch::asm!("mrs {0}, pmovsclr_el0", out(reg) v, options(nomem, nostack)); v }
+                #[cfg(not(target_arch = "aarch64"))]
+                0
+            }
+            CpuOp::WritePmovsclrEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("msr pmovsclr_el0, {0}", in(reg) arg, options(nomem, nostack));
+                0
+            }
+            CpuOp::WritePmintensetEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("msr pmintenset_el1, {0}", in(reg) arg, options(nomem, nostack));
+                0
+            }
+            CpuOp::WritePmintenclrEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("msr pmintenclr_el1, {0}", in(reg) arg, options(nomem, nostack));
+                0
+            }
+            CpuOp::ReadPmuserenrEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                { let v: u64; core::arch::asm!("mrs {0}, pmuserenr_el0", out(reg) v, options(nomem, nostack)); v }
+                #[cfg(not(target_arch = "aarch64"))]
+                0
+            }
+            CpuOp::WritePmuserenrEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("msr pmuserenr_el0, {0}", in(reg) arg, options(nomem, nostack));
+                0
+            }
+            CpuOp::ReadPmccfiltrEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                { let v: u64; core::arch::asm!("mrs {0}, pmccfiltr_el0", out(reg) v, options(nomem, nostack)); v }
+                #[cfg(not(target_arch = "aarch64"))]
+                0
+            }
+            CpuOp::WritePmccfiltrEl0 => {
+                #[cfg(target_arch = "aarch64")]
+                core::arch::asm!("msr pmccfiltr_el0, {0}", in(reg) arg, options(nomem, nostack));
+                0
+            }
             CpuOp::ReadIdAa64Dfr0El1 => { let v: u64; core::arch::asm!("mrs {0}, id_aa64dfr0_el1", out(reg) v, options(nomem, nostack)); v }
             CpuOp::ReadIdAa64Isar0El1 => { let v: u64; core::arch::asm!("mrs {0}, id_aa64isar0_el1", out(reg) v, options(nomem, nostack)); v }
             CpuOp::ReadIdAa64Isar1El1 => { let v: u64; core::arch::asm!("mrs {0}, id_aa64isar1_el1", out(reg) v, options(nomem, nostack)); v }

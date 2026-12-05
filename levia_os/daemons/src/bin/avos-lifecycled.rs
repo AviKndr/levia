@@ -2,7 +2,8 @@
 //! Niri focus tracking, and freeze-safe Wayland/clipboard coordination.
 
 use avos_daemons::{
-    add_pid_to_cgroup, bind_unix_socket, ensure_cgroup_dir, json_escape, now_unix_ms, pid_alive,
+    add_pid_to_cgroup, adpf_close_session, adpf_create_session, adpf_report_actual,
+    bind_unix_socket, ensure_cgroup_dir, json_escape, now_unix_ms, pid_alive,
     read_cgroup_events_frozen, unix_request, write_proc_timerslack_ns, write_str,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -207,6 +208,7 @@ impl LifecycleState {
             Tier::Tier0 | Tier::Tier1 => {
                 let _ = write_str(&format!("{dir}/cpu.weight"), if app.tier == Tier::Tier0 { "1000\n" } else { "500\n" });
                 let _ = write_str(&format!("{dir}/cpu.max"), "max 100000\n");
+                let _ = write_str(&format!("{dir}/cpu.uclamp.min"), if app.tier == Tier::Tier0 { "50.00\n" } else { "0\n" });
                 let _ = write_str(&format!("{dir}/cpu.uclamp.max"), "max\n");
                 if pid_alive(app.pid) {
                     write_proc_timerslack_ns(app.pid, 50_000);
@@ -215,6 +217,7 @@ impl LifecycleState {
             Tier::Tier2 => {
                 let _ = write_str(&format!("{dir}/cpu.weight"), "200\n");
                 let _ = write_str(&format!("{dir}/cpu.max"), "max 100000\n");
+                let _ = write_str(&format!("{dir}/cpu.uclamp.min"), "0\n");
                 let _ = write_str(&format!("{dir}/cpu.uclamp.max"), "max\n");
                 if pid_alive(app.pid) {
                     write_proc_timerslack_ns(app.pid, 50_000);
@@ -223,6 +226,7 @@ impl LifecycleState {
             Tier::Tier3 | Tier::Tier4 => {
                 let _ = write_str(&format!("{dir}/cpu.weight"), app.bucket.cpu_weight());
                 let _ = write_str(&format!("{dir}/cpu.max"), app.bucket.cpu_max());
+                let _ = write_str(&format!("{dir}/cpu.uclamp.min"), "0\n");
                 let _ = write_str(&format!("{dir}/cpu.uclamp.max"), app.bucket.uclamp_max());
                 if pid_alive(app.pid) {
                     write_proc_timerslack_ns(app.pid, app.bucket.timerslack_ns());
@@ -688,6 +692,30 @@ fn handle_cmd(state: &Arc<Mutex<LifecycleState>>, line: &str) -> String {
             let mut st = state.lock().unwrap();
             st.doze_mode = parts[1].to_string();
             r#"{"ok":true}"#.to_string()
+        }
+        "adpf_create" | "ADPF_CREATE" if parts.len() >= 4 => {
+            let Ok(id) = parts[1].parse::<u32>() else { return r#"{"ok":false,"err":"bad id"}"#.to_string(); };
+            let Ok(tgt) = parts[2].parse::<u64>() else { return r#"{"ok":false,"err":"bad target_ns"}"#.to_string(); };
+            let tids: Vec<i32> = parts[3..].iter().filter_map(|p| p.parse::<i32>().ok()).collect();
+            match adpf_create_session(id, tgt, &tids) {
+                Ok(()) => r#"{"ok":true}"#.to_string(),
+                Err(e) => format!(r#"{{"ok":false,"err":"{}"}}"#, json_escape(&e.to_string())),
+            }
+        }
+        "adpf_actual" | "ADPF_ACTUAL" if parts.len() >= 3 => {
+            let Ok(id) = parts[1].parse::<u32>() else { return r#"{"ok":false,"err":"bad id"}"#.to_string(); };
+            let Ok(act) = parts[2].parse::<u64>() else { return r#"{"ok":false,"err":"bad actual_ns"}"#.to_string(); };
+            match adpf_report_actual(id, act) {
+                Ok(()) => r#"{"ok":true}"#.to_string(),
+                Err(e) => format!(r#"{{"ok":false,"err":"{}"}}"#, json_escape(&e.to_string())),
+            }
+        }
+        "adpf_close" | "ADPF_CLOSE" if parts.len() >= 2 => {
+            let Ok(id) = parts[1].parse::<u32>() else { return r#"{"ok":false,"err":"bad id"}"#.to_string(); };
+            match adpf_close_session(id) {
+                Ok(()) => r#"{"ok":true}"#.to_string(),
+                Err(e) => format!(r#"{{"ok":false,"err":"{}"}}"#, json_escape(&e.to_string())),
+            }
         }
         _ => format!(r#"{{"ok":false,"err":"unknown command {}"}}"#, json_escape(parts[0])),
     }

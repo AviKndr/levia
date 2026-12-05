@@ -8,6 +8,7 @@ pub mod keys;
 pub mod landlock;
 pub mod perm;
 pub mod seccomp;
+pub mod selinux;
 
 #[cfg(all(test, not(verus_keep_ghost)))]
 mod tests;

@@ -592,6 +592,9 @@ pub struct Tcb {
     pub repair_queue: u8,
     pub repair_win: [u32; 3],
     pub zc_seq: u32,
+    pub released: bool,
+    pub fwmark: u32,
+    pub uid: u32,
 }
 
 pub(crate) struct TcbInv;
@@ -611,6 +614,7 @@ pub struct Tcp {
     id: u64,
     in_listeners: AtomicBoolCell,
     in_bound: AtomicBoolCell,
+    tw_deadline_ns: AtomicU64Cell,
 }
 
 exec static TCP_CLASS: LockClass = LockClass::new("tcp_sock");
@@ -645,6 +649,9 @@ fn new_tcb(net: Shared<NetNs>, family: u16) -> (res: Tcb)
         repair_queue: 0,
         repair_win: [0; 3],
         zc_seq: 0,
+        released: false,
+        fwmark: 0,
+        uid: 0,
     }
 }
 
@@ -653,20 +660,63 @@ pub fn create(family: u16) -> super::SocketHandle {
 }
 
 fn collect_all_conns() -> Vec<Shared<Tcp>> {
-    let mut out = Vec::new();
     let g = CONNS.lock_irqsave();
-    let keys = vfs::vops::btree_keys(&*g);
-    let mut ki: usize = 0;
-    while ki < keys.len()
-        invariant ki <= keys@.len(),
-        decreases keys@.len() - ki,
+    #[cfg(not(verus_keep_ghost))]
     {
-        if let Some(s) = g.get(&keys[ki]) {
+        let mut out = Vec::with_capacity(g.len());
+        for s in g.values() {
             out.push(s.clone());
         }
-        ki += 1;
+        return out;
     }
-    out
+    #[cfg(verus_keep_ghost)]
+    {
+        let mut out = Vec::new();
+        let keys = vfs::vops::btree_keys(&*g);
+        let mut ki: usize = 0;
+        while ki < keys.len()
+            invariant ki <= keys@.len(),
+            decreases keys@.len() - ki,
+        {
+            if let Some(s) = g.get(&keys[ki]) {
+                out.push(s.clone());
+            }
+            ki += 1;
+        }
+        out
+    }
+}
+
+fn collect_tickable_conns(now: u64) -> Vec<Shared<Tcp>> {
+    let g = CONNS.lock_irqsave();
+    #[cfg(not(verus_keep_ghost))]
+    {
+        let mut out = Vec::new();
+        for s in g.values() {
+            let tw = s.tw_deadline_ns.load_relaxed();
+            if tw == 0 || now >= tw {
+                out.push(s.clone());
+            }
+        }
+        return out;
+    }
+    #[cfg(verus_keep_ghost)]
+    {
+        let _ = now;
+        let mut out = Vec::new();
+        let keys = vfs::vops::btree_keys(&*g);
+        let mut ki: usize = 0;
+        while ki < keys.len()
+            invariant ki <= keys@.len(),
+            decreases keys@.len() - ki,
+        {
+            if let Some(s) = g.get(&keys[ki]) {
+                out.push(s.clone());
+            }
+            ki += 1;
+        }
+        out
+    }
 }
 
 fn upgrade_live_weaks(lock: &SpinLock<Vec<WeakShared<Tcp>>>) -> Vec<Shared<Tcp>> {
@@ -744,6 +794,7 @@ fn new_sock(net: Shared<NetNs>, family: u16) -> Shared<Tcp> {
             id,
             in_listeners: AtomicBoolCell::new(false),
             in_bound: AtomicBoolCell::new(false),
+            tw_deadline_ns: AtomicU64Cell::new(0),
         }
     })
 }
@@ -763,6 +814,8 @@ struct OutSeg {
     oif: u32,
     ttl: u8,
     skip_csum: bool,
+    fwmark: u32,
+    uid: u32,
     h: Vec<u8>,
 }
 
@@ -899,7 +952,7 @@ fn flush_tx_depth(tx: &mut Vec<OutSeg>, depth: u8)
             if seg.skip_csum && seg.h.len() >= 20 {
                 patch_tcp_csum(seg.lip, seg.rip, &mut seg.h);
             }
-            let _ = ip::output_opts_full(
+            let _ = ip::output_opts_full_mark(
                 &seg.net,
                 s4,
                 d4,
@@ -912,6 +965,8 @@ fn flush_tx_depth(tx: &mut Vec<OutSeg>, depth: u8)
                 seg.oif,
                 true,
                 &[],
+                seg.fwmark,
+                seg.uid,
             );
             put_tcp_seg_buf(seg.h);
         } else {
@@ -925,7 +980,7 @@ fn flush_tx_depth(tx: &mut Vec<OutSeg>, depth: u8)
             if seg.skip_csum && seg.h.len() >= 20 {
                 patch_tcp_csum(seg.lip, seg.rip, &mut seg.h);
             }
-            let _ = super::ipv6::output_tc_mc(&seg.net, seg.lip, seg.rip, ip::PROTO_TCP, &seg.h, seg.ttl, 0, None, seg.oif, 0, true, false);
+            let _ = super::ipv6::output_tc_mc_mark(&seg.net, seg.lip, seg.rip, ip::PROTO_TCP, &seg.h, seg.ttl, 0, None, seg.oif, 0, true, false, seg.fwmark, seg.uid);
             put_tcp_seg_buf(seg.h);
         }
     }
@@ -1011,7 +1066,7 @@ impl Tcb {
         if (flags & RST) != 0 {
             self.net.snmp.tcp_out_rsts.fetch_add(1);
         }
-        tx.push(OutSeg { net: self.net.clone(), lip: self.core.lip, rip: self.core.rip, oif: self.core.oif, ttl, skip_csum: false, h });
+        tx.push(OutSeg { net: self.net.clone(), lip: self.core.lip, rip: self.core.rip, oif: self.core.oif, ttl, skip_csum: false, fwmark: self.fwmark, uid: self.uid, h });
     }
 
     /// Build and enqueue one data segment directly from `sndbuf[off..off+len]` without a temp copy.
@@ -1057,7 +1112,7 @@ impl Tcb {
             && !super::xfrm::XFRM_ACTIVE.load_relaxed();
         let mut h = take_tcp_seg_buf();
         self.core.build_and_record_seg_from_sndbuf_into(off, len, seq, flags, cap, now_ns, &sacks, skip_csum, &mut h);
-        tx.push(OutSeg { net: self.net.clone(), lip: self.core.lip, rip: self.core.rip, oif: self.core.oif, ttl, skip_csum, h });
+        tx.push(OutSeg { net: self.net.clone(), lip: self.core.lip, rip: self.core.rip, oif: self.core.oif, ttl, skip_csum, fwmark: self.fwmark, uid: self.uid, h });
     }
 
     /// Retransmit one segment at `off` in `sndbuf` (selective SACK/NewReno retransmit).
@@ -1186,17 +1241,28 @@ impl Tcp {
         }
         if !reuse && !my_rp {
             let conns = CONNS.lock_irqsave();
-            let ckeys = vfs::vops::btree_keys(&*conns);
-            let mut cki: usize = 0;
-            while cki < ckeys.len()
-                invariant cki <= ckeys@.len(),
-                decreases ckeys@.len() - cki,
+            #[cfg(not(verus_keep_ghost))]
             {
-                let ck = &ckeys[cki];
-                if ck.0 == ns && ck.2 == port && (ck.1 == lip || inet::is_any(lip)) {
-                    return true;
+                for ck in conns.keys() {
+                    if ck.0 == ns && ck.2 == port && (ck.1 == lip || inet::is_any(lip)) {
+                        return true;
+                    }
                 }
-                cki += 1;
+            }
+            #[cfg(verus_keep_ghost)]
+            {
+                let ckeys = vfs::vops::btree_keys(&*conns);
+                let mut cki: usize = 0;
+                while cki < ckeys.len()
+                    invariant cki <= ckeys@.len(),
+                    decreases ckeys@.len() - cki,
+                {
+                    let ck = &ckeys[cki];
+                    if ck.0 == ns && ck.2 == port && (ck.1 == lip || inet::is_any(lip)) {
+                        return true;
+                    }
+                    cki += 1;
+                }
             }
         }
         false
@@ -1711,6 +1777,8 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                                 }
                                 if tref.core.st() == St::TimeWait {
                                     check_tw_over = true;
+                                    let twd = match tref.core.deadline { Some(d) => d, None => 0 };
+                                    s.tw_deadline_ns.store_relaxed(twd);
                                 }
                                 if let Some((off, rlen)) = partial_hole {
                                     tref.rexmit_one(off, rlen, cap, ttl, &mut tx);
@@ -1723,6 +1791,12 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                         }
                     }
                     if !send_rst_now {
+                        if !data.is_empty() && tref.released && tref.core.can_accept_data() {
+                            // RFC 1122 §4.2.2.13: data arriving for a closed (SOCK_DEAD) socket triggers RST.
+                            let sn = tref.core.snd_nxt();
+                            tref.seg(sn, RST | ACK, &[], cap, ttl, &mut tx);
+                            error = Some(0);
+                        } else {
                         let mut ack_needed = false;
                         if !data.is_empty() && tref.core.can_accept_data() {
                             if let Some(keep) = s.common.run_filter(data, 6, 0) {
@@ -1772,8 +1846,12 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                             wake = true;
                             if tref.core.st() == St::TimeWait {
                                 check_tw_over = true;
+                                let twd = match tref.core.deadline { Some(d) => d, None => 0 };
+                                s.tw_deadline_ns.store_relaxed(twd);
                             }
                         } else if (flags & FIN) != 0 && tref.core.st() == St::TimeWait {
+                            let twd = match tref.core.deadline { Some(d) => d, None => 0 };
+                            s.tw_deadline_ns.store_relaxed(twd);
                             ack_needed = true;
                         }
                         if ack_needed {
@@ -1781,6 +1859,7 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                             tref.seg(sn, ACK, &[], cap, ttl, &mut tx);
                         }
                         tref.output(now, cap, ttl, &mut tx);
+                        }
                     }
                 }
             }
@@ -1842,19 +1921,30 @@ pub fn refused(net: &NetNs, sport: u16, dst: Addr, dport: u16) {
     let mut hit: Vec<Shared<Tcp>> = Vec::new();
     {
         let conns = CONNS.lock_irqsave();
-        let ckeys = vfs::vops::btree_keys(&*conns);
-        let mut cki: usize = 0;
-        while cki < ckeys.len()
-            invariant cki <= ckeys@.len(),
-            decreases ckeys@.len() - cki,
+        #[cfg(not(verus_keep_ghost))]
         {
-            let k = ckeys[cki];
-            if k.0 == net.id && k.2 == sport && k.3 == dst && k.4 == dport {
-                if let Some(v) = conns.get(&k) {
+            for (k, v) in conns.iter() {
+                if k.0 == net.id && k.2 == sport && k.3 == dst && k.4 == dport {
                     hit.push(v.clone());
                 }
             }
-            cki += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+            let ckeys = vfs::vops::btree_keys(&*conns);
+            let mut cki: usize = 0;
+            while cki < ckeys.len()
+                invariant cki <= ckeys@.len(),
+                decreases ckeys@.len() - cki,
+            {
+                let k = ckeys[cki];
+                if k.0 == net.id && k.2 == sport && k.3 == dst && k.4 == dport {
+                    if let Some(v) = conns.get(&k) {
+                        hit.push(v.clone());
+                    }
+                }
+                cki += 1;
+            }
         }
     }
     let mut k = 0usize;
@@ -1876,7 +1966,7 @@ pub fn refused(net: &NetNs, sport: u16, dst: Addr, dport: u16) {
 
 /// The retransmission, persist, delayed-ACK, keepalive, user-timeout, FIN_WAIT2 and TIME_WAIT timers.
 pub fn tick(now: u64) {
-    let all = collect_all_conns();
+    let all = collect_tickable_conns(now);
     let mut k = 0usize;
     while k < all.len()
         invariant
@@ -1896,6 +1986,7 @@ pub fn tick(now: u64) {
             if tref.core.st() == St::TimeWait {
                 if tref.core.take_expired_deadline(now) {
                     tref.core.on_timewait_timeout();
+                    s.tw_deadline_ns.store_relaxed(0);
                     gone = true;
                 }
                 t.unlock();
@@ -1929,6 +2020,7 @@ pub fn tick(now: u64) {
                 match tref.core.st() {
                     St::TimeWait => {
                         tref.core.on_timewait_timeout();
+                        s.tw_deadline_ns.store_relaxed(0);
                         gone = true;
                     }
                     St::SynSent => {
@@ -2044,20 +2136,32 @@ fn snapshot_bound_ports(self_id: u64, ns: u32) -> Vec<(u16, Addr, u16, bool, boo
 
 fn snapshot_conn_ports(ns: u32) -> Vec<(u16, Addr)> {
     let conns = CONNS.lock_irqsave();
-    let ckeys = vfs::vops::btree_keys(&*conns);
     let mut out: Vec<(u16, Addr)> = Vec::new();
-    let mut cki: usize = 0;
-    while cki < ckeys.len()
-        invariant cki <= ckeys@.len(),
-        decreases ckeys@.len() - cki,
+    #[cfg(not(verus_keep_ghost))]
     {
-        let ck = &ckeys[cki];
-        if ck.0 == ns {
-            out.push((ck.2, ck.1));
+        for ck in conns.keys() {
+            if ck.0 == ns {
+                out.push((ck.2, ck.1));
+            }
         }
-        cki += 1;
+        return out;
     }
-    out
+    #[cfg(verus_keep_ghost)]
+    {
+        let ckeys = vfs::vops::btree_keys(&*conns);
+        let mut cki: usize = 0;
+        while cki < ckeys.len()
+            invariant cki <= ckeys@.len(),
+            decreases ckeys@.len() - cki,
+        {
+            let ck = &ckeys[cki];
+            if ck.0 == ns {
+                out.push((ck.2, ck.1));
+            }
+            cki += 1;
+        }
+        out
+    }
 }
 
 fn port_used_snapped(
@@ -2639,22 +2743,24 @@ impl Socket for Tcp {
         } else {
             oif
         };
+        let fwmark = self.common.mark.load();
+        let uid = crate::perm::current().uid;
         let routed_src = if inet::is_v4(ip) {
             if eff_oif != 0 {
-                match net.lookup_oif(inet::v4_of(ip), eff_oif) {
+                match net.lookup_oif_mark(inet::v4_of(ip), eff_oif, fwmark, uid) {
                     Some(r) => Some(inet::v4(r.2)),
                     None => None,
                 }
             } else {
-                ip::route_src(&net, ip)
+                ip::route_src_mark(&net, ip, fwmark, uid)
             }
         } else if eff_oif != 0 {
-            match net.lookup6(ip, eff_oif) {
+            match net.lookup6_mark(ip, eff_oif, fwmark, uid) {
                 Some(r) => Some(r.2),
                 None => None,
             }
         } else {
-            ip::route_src(&net, ip)
+            ip::route_src_mark(&net, ip, fwmark, uid)
         };
         let src = match routed_src {
             Some(s) => s,
@@ -2731,6 +2837,8 @@ impl Socket for Tcp {
             let allow_ws = tref.net.sysctl.tcp_window_scaling.load() != 0;
             let allow_sack = tref.net.sysctl.tcp_sack.load() != 0;
             let allow_ts = tref.net.sysctl.tcp_timestamps.load() != 0;
+            tref.fwmark = fwmark;
+            tref.uid = uid;
             tref.core.on_connect(lip, lport, ip, port, eff_oif, iss, my_mss, pmtu, allow_ws, allow_sack, allow_ts, ts_off);
             tref.core.sync_cubic_cfg(live_cubic_cfg());
             tcp_init_metrics(tref);
@@ -3535,6 +3643,7 @@ impl Socket for Tcp {
         {
             let mut t = self.t.lock_irqsave_inv();
             let tref = t.borrow_mut();
+            tref.released = true;
             if tref.core.was_connected && !inet::is_any(tref.core.rip) {
                 tcp_update_metrics(tref, None);
             }

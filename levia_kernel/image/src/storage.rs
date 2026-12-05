@@ -949,7 +949,7 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
             fs.set_cache_max_blocks(if q < 16_384usize { q } else { 16_384usize });
             fs.set_env(env);
             Ok(vfs::FsHandle::new(Arc::new(WrapperFs {
-                inner: vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new(fs))),
+                inner: vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new_nested(fs))),
                 _guard: Some(guard),
                 is_hugetlb: false,
             })))
@@ -971,7 +971,7 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
             fs.set_cache_max_blocks(if q < 16_384usize { q } else { 16_384usize });
             fs.set_env(env);
             Ok(vfs::FsHandle::new(Arc::new(WrapperFs {
-                inner: vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new(fs))),
+                inner: vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new_nested(fs))),
                 _guard: Some(guard),
                 is_hugetlb: false,
             })))
@@ -2061,6 +2061,10 @@ pub fn init(mount_disk_at_boot: bool, root_dev: Option<&str>, root_ro: bool) -> 
     if let Ok(psa) = v.resolve(r, "/sys/fs/pstore", true) {
         let _ = v.mount(psa, crate::pstore_quota::pstore_fs_handle(), "pstore");
     }
+    crate::selinux::init();
+    if let Ok(sla) = v.resolve(r, "/sys/fs/selinux", true) {
+        let _ = v.mount(sla, vfs::FsHandle::new(crate::selinux::new_selinuxfs()), "selinuxfs");
+    }
     let mlim = (crate::memory::total_kb() as u64).saturating_mul(512).max(16 * 1024 * 1024);
     let memfd = Arc::new(RamFs::with_clock_limit("memfd", clock, Some(mlim)));
     let mloc = v.mount_detached(vfs::FsHandle::new(memfd.clone()), memfd.root(), "memfd:", false);
@@ -2905,7 +2909,7 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
             None => String::from("0"),
         }
     });
-    proc_.text("filesystems", || String::from("nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tcgroup\nnodev\tcgroup2\nnodev\tsecurityfs\nnodev\ttracefs\nnodev\tdebugfs\nnodev\tbpf\nnodev\tmqueue\nnodev\toverlay\nnodev\tfuse\nnodev\tfusectl\nnodev\tconfigfs\nnodev\tvirtiofs\nnodev\tpstore\nnodev\tramfs\nnodev\thugetlbfs\n\text4\n\terofs\n"));
+    proc_.text("filesystems", || String::from("nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\nnodev\tdevtmpfs\nnodev\tdevpts\nnodev\tcgroup\nnodev\tcgroup2\nnodev\tsecurityfs\nnodev\tselinuxfs\nnodev\ttracefs\nnodev\tdebugfs\nnodev\tbpf\nnodev\tbinder\nnodev\tmqueue\nnodev\toverlay\nnodev\tfuse\nnodev\tfusectl\nnodev\tconfigfs\nnodev\tvirtiofs\nnodev\tpstore\nnodev\tramfs\nnodev\thugetlbfs\n\text4\n\terofs\n"));
     proc_.text("swaps", crate::zram::proc_swaps);
     proc_.text("keys", crate::keys::proc_keys);
     proc_.text("key-users", crate::keys::proc_key_users);
@@ -2962,7 +2966,7 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
     });
     proc_.text("devices", || {
         String::from(
-            "Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n 10 misc\n 13 input\n 29 fb\n 89 i2c\n116 alsa\n128 ptm\n136 pts\n204 ttyAMA\n226 drm\n229 hvc\n253 rtc\n254 gpiochip\n\n\
+            "Character devices:\n  1 mem\n  4 /dev/vc/0\n  4 tty\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n 10 misc\n 13 input\n 29 fb\n 89 i2c\n116 alsa\n128 ptm\n136 pts\n204 ttyAMA\n226 drm\n229 hvc\n248 binder\n249 dma_heap\n253 rtc\n254 gpiochip\n\n\
              Block devices:\n  7 loop\n252 zram\n253 device-mapper\n254 virtblk\n",
         )
     });
@@ -3013,6 +3017,12 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
         s
     });
     proc_.text("locks", crate::locks::proc_locks);
+    proc_.rw("levia/pmu", crate::pmu::proc_pmu_summary, crate::pmu::proc_pmu_write);
+    proc_.rw("levia/lockstat", crate::obs::proc_lockstat_read, crate::obs::proc_lockstat_write);
+    proc_.rw("levia/syscalls", crate::obs::proc_syscalls_read, crate::obs::proc_syscalls_write);
+    proc_.rw("levia/wakeups", crate::obs::proc_wakeups_read, crate::obs::proc_wakeups_write);
+    proc_.text("levia/eas", crate::obs::proc_eas_read);
+    proc_.rw("levia/adpf", crate::sched::proc_adpf_read, crate::sched::proc_adpf_write);
     proc_.text("misc", || {
         String::from("236 device-mapper\n237 loop-control\n229 fuse\n200 net/tun\n183 hw_random\n126 userfaultfd\n125 vsock\n")
     });
@@ -3237,6 +3247,7 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
         || match crate::usermm::sysctl_overcommit(0, None) { Ok(s) => s, Err(_) => String::from("0\n") },
         |b: &[u8]| { let _ = crate::usermm::sysctl_overcommit(0, Some(b))?; Ok(b.len()) },
     );
+    proc_.file("sys/vm/mmap_min_addr", 0o644, || vfs::vops::vec_from_slice(b"65536\n"));
     proc_.rw(
         "sys/vm/overcommit_ratio",
         || match crate::usermm::sysctl_overcommit(1, None) { Ok(s) => s, Err(_) => String::from("50\n") },
@@ -6301,12 +6312,28 @@ pub fn new_sys() -> vfs::FsHandle {
                 idx += 1;
             }
         }
+        let cl_id = if ac_aml.is_some() {
+            cluster_id
+        } else {
+            crate::obs::cpu_cluster(cpu_id) as u32
+        };
         let c_mask = if cpu_id < 64 { fmt_hex_width_nl(1u64 << cpu_id, 2, false) } else { String::from("00\n") };
         let all_val = if poss_cpus >= 64 { u64::MAX } else { (1u64 << poss_cpus).saturating_sub(1) };
         let all_mask = fmt_hex_width_nl(all_val, 2, false);
         let all_list = fmt_cpu_range_nl(poss_cpus);
+        let cl_mask_val = if ac_aml.is_some() {
+            all_val
+        } else {
+            crate::obs::cluster_cpu_mask(crate::obs::cpu_cluster(cpu_id)) & all_val
+        };
+        let cl_mask_s = fmt_hex_width_nl(cl_mask_val, 2, false);
+        let cl_list_s = if ac_aml.is_some() {
+            all_list.clone()
+        } else {
+            crate::obs::fmt_cluster_cpus_list(crate::obs::cpu_cluster(cpu_id), poss_cpus)
+        };
         sys.text(fmt_concat2(cp.as_str(), "/topology/core_id").as_str(), move || fmt_u64_nl(core_id as u64));
-        sys.text(fmt_concat2(cp.as_str(), "/topology/cluster_id").as_str(), move || fmt_u64_nl(cluster_id as u64));
+        sys.text(fmt_concat2(cp.as_str(), "/topology/cluster_id").as_str(), move || fmt_u64_nl(cl_id as u64));
         sys.text(fmt_concat2(cp.as_str(), "/topology/physical_package_id").as_str(), move || fmt_u64_nl(pkg_id as u64));
         let (cm1, cl1) = (c_mask.clone(), fmt_u64_nl(cpu_id as u64));
         sys.text(fmt_concat2(cp.as_str(), "/topology/core_cpus").as_str(), move || cm1.clone());
@@ -6314,14 +6341,15 @@ pub fn new_sys() -> vfs::FsHandle {
         let (cm2, cl2) = (c_mask.clone(), fmt_u64_nl(cpu_id as u64));
         sys.text(fmt_concat2(cp.as_str(), "/topology/thread_siblings").as_str(), move || cm2.clone());
         sys.text(fmt_concat2(cp.as_str(), "/topology/thread_siblings_list").as_str(), move || cl2.clone());
-        let (am1, al1, am2, al2, am3, al3) = (all_mask.clone(), all_list.clone(), all_mask.clone(), all_list.clone(), all_mask.clone(), all_list.clone());
+        let (am1, al1, am3, al3) = (all_mask.clone(), all_list.clone(), all_mask.clone(), all_list.clone());
         sys.text(fmt_concat2(cp.as_str(), "/topology/package_cpus").as_str(), move || am1.clone());
         sys.text(fmt_concat2(cp.as_str(), "/topology/package_cpus_list").as_str(), move || al1.clone());
-        sys.text(fmt_concat2(cp.as_str(), "/topology/cluster_cpus").as_str(), move || am2.clone());
-        sys.text(fmt_concat2(cp.as_str(), "/topology/cluster_cpus_list").as_str(), move || al2.clone());
+        let (cl_m1, cl_l1, cl_m2, cl_l2) = (cl_mask_s.clone(), cl_list_s.clone(), cl_mask_s.clone(), cl_list_s.clone());
+        sys.text(fmt_concat2(cp.as_str(), "/topology/cluster_cpus").as_str(), move || cl_m1.clone());
+        sys.text(fmt_concat2(cp.as_str(), "/topology/cluster_cpus_list").as_str(), move || cl_l1.clone());
         sys.text(fmt_concat2(cp.as_str(), "/topology/core_siblings").as_str(), move || am3.clone());
         sys.text(fmt_concat2(cp.as_str(), "/topology/core_siblings_list").as_str(), move || al3.clone());
-        sys.text(fmt_concat2(cp.as_str(), "/cpu_capacity").as_str(), || String::from("1024\n"));
+        sys.text(fmt_concat2(cp.as_str(), "/cpu_capacity").as_str(), move || fmt_u64_nl(crate::percpu::cpu_capacity(cpu_id) as u64));
         sys.text(fmt_concat2(cp.as_str(), "/crash_notes").as_str(), || String::from("0\n"));
         sys.text(fmt_concat2(cp.as_str(), "/crash_notes_size").as_str(), || String::from("0\n"));
         sys.text(fmt_concat2(cp.as_str(), "/regs/identification/midr_el1").as_str(), || fmt_0x_hex_width_nl(crate::exceptions::arm64_id_regs().midr, 16, false));
@@ -6361,6 +6389,53 @@ pub fn new_sys() -> vfs::FsHandle {
             sys.text(fmt_concat2(cdir.as_str(), "/shared_cpu_list").as_str(), move || cl_s.clone());
             idx += 1;
         }
+        let mut st_i: usize = 0;
+        while st_i < crate::obs::NUM_CSTATES
+            invariant 0 <= st_i <= crate::obs::NUM_CSTATES,
+            decreases crate::obs::NUM_CSTATES - st_i,
+        {
+            let st_dir = fmt_concat2(fmt_concat2(cp.as_str(), "/cpuidle/state").as_str(), fmt_u64(st_i as u64).as_str());
+            sys.text(fmt_concat2(st_dir.as_str(), "/name").as_str(), move || crate::obs::fmt_cpuidle_name(st_i));
+            sys.text(fmt_concat2(st_dir.as_str(), "/latency").as_str(), move || crate::obs::fmt_cpuidle_u64(cpu_id, st_i, 0));
+            sys.text(fmt_concat2(st_dir.as_str(), "/residency").as_str(), move || crate::obs::fmt_cpuidle_u64(cpu_id, st_i, 1));
+            sys.text(fmt_concat2(st_dir.as_str(), "/usage").as_str(), move || crate::obs::fmt_cpuidle_u64(cpu_id, st_i, 2));
+            sys.text(fmt_concat2(st_dir.as_str(), "/time").as_str(), move || crate::obs::fmt_cpuidle_u64(cpu_id, st_i, 3));
+            st_i += 1;
+        }
+        let fdir = fmt_concat2(cp.as_str(), "/cpufreq");
+        sys.text(fmt_concat2(fdir.as_str(), "/scaling_available_frequencies").as_str(), move || crate::obs::fmt_cpufreq_avail_cpu(cpu_id));
+        sys.text(fmt_concat2(fdir.as_str(), "/scaling_cur_freq").as_str(), move || fmt_u64_nl(crate::obs::cpu_opp_khz(cpu_id)));
+        sys.text(fmt_concat2(fdir.as_str(), "/scaling_min_freq").as_str(), move || fmt_u64_nl(crate::obs::cpu_min_opp_khz(cpu_id)));
+        sys.text(fmt_concat2(fdir.as_str(), "/scaling_max_freq").as_str(), move || fmt_u64_nl(crate::obs::cpu_max_opp_khz(cpu_id)));
+        sys.text(fmt_concat2(fdir.as_str(), "/scaling_available_governors").as_str(), || String::from("schedutil userspace performance powersave\n"));
+        sys.text(fmt_concat2(fdir.as_str(), "/affected_cpus").as_str(), move || cl_m2.clone());
+        sys.text(fmt_concat2(fdir.as_str(), "/related_cpus").as_str(), move || cl_l2.clone());
+        sys.rw(
+            fmt_concat2(fdir.as_str(), "/scaling_governor").as_str(),
+            move || crate::obs::fmt_cpu_governor(cpu_id),
+            move |b: &[u8]| -> vfs::Result<usize> {
+                if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) { return Err(vfs::errno::EPERM); }
+                crate::obs::set_cpu_governor(cpu_id, b)?;
+                Ok(b.len())
+            },
+        );
+        sys.text(fmt_concat2(fdir.as_str(), "/opp_power_mw").as_str(), move || crate::obs::fmt_cpufreq_opp_power_cpu(cpu_id));
+        sys.text(fmt_concat2(fdir.as_str(), "/stats/time_in_state").as_str(), move || crate::obs::fmt_cpufreq_time_in_state(cpu_id));
+        sys.text(fmt_concat2(fdir.as_str(), "/stats/total_trans").as_str(), move || crate::obs::fmt_cpufreq_total_trans(cpu_id));
+        sys.rw(
+            fmt_concat2(fdir.as_str(), "/scaling_setspeed").as_str(),
+            move || fmt_u64_nl(crate::obs::cpu_opp_khz(cpu_id)),
+            move |b: &[u8]| -> vfs::Result<usize> {
+                if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) { return Err(vfs::errno::EPERM); }
+                let khz = vfs::vops::parse_u64_dec(vfs::vops::bytes_trim(b)).ok_or(vfs::errno::EINVAL)?;
+                if let Some(actual) = crate::obs::set_cpu_opp_khz(cpu_id, khz) {
+                    crate::trace::on_cpu_frequency(actual, cpu_id);
+                    Ok(b.len())
+                } else {
+                    Err(vfs::errno::EINVAL)
+                }
+            },
+        );
         c += 1;
     }
     // NUMA node0 & system/memory ABI
@@ -6471,18 +6546,18 @@ pub fn new_sys() -> vfs::FsHandle {
     sys.text("kernel/debug/wakeup_sources", crate::kexec_pm::fmt_wakeup_sources);
 
     // mount points and standard ABI directories that exist on a real sysfs
-    let sys_dirs: [&str; 28] = [
+    let sys_dirs: [&str; 29] = [
         "kernel/security", "kernel/tracing", "kernel/debug", "kernel/slab", "kernel/config", "kernel/btf",
-        "fs/cgroup", "fs/bpf", "fs/ext4", "fs/virtiofs", "fs/pstore",
+        "fs/cgroup", "fs/bpf", "fs/ext4", "fs/virtiofs", "fs/pstore", "fs/selinux",
         "firmware",
         "class/bdi", "class/mem", "class/misc", "class/virtio-ports", "class/wakeup",
         "bus/clocksource", "bus/clockevents", "bus/cpu", "bus/kunit", "bus/platform", "bus/pci", "bus/virtio",
         "module", "block", "dev/block", "dev/char",
     ];
     let mut sdi: usize = 0;
-    while sdi < 28
-        invariant 0 <= sdi <= 28usize,
-        decreases 28usize - sdi,
+    while sdi < 29
+        invariant 0 <= sdi <= 29usize,
+        decreases 29usize - sdi,
     {
         sys.dir(sys_dirs[sdi]);
         sdi += 1;

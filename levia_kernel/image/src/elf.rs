@@ -631,7 +631,7 @@ fn load(mm: &mut Mm, o: &Opened, hdr: &[u8], bias: u64, pre_buf: Option<&[u8]>) 
                         file: Some((fref.clone(), plan.file_off_down)),
                         grows_down: false, is_brk: false, file_end: plan.file_end, sysv: None,
                         special: None, locked: false, may_write: true, wipe_on_fork: false,
-                        dontdump: false, sealed: false, hugetlb: false,
+                        dontdump: false, sealed: false, hugetlb: false, anon_name: None,
                     });
                 }
                 if plan.has_bss_vma {
@@ -639,7 +639,7 @@ fn load(mm: &mut Mm, o: &Opened, hdr: &[u8], bias: u64, pre_buf: Option<&[u8]>) 
                         start: plan.bss_start, end: plan.mem_top, prot: plan.prot, shared: false,
                         file: None, grows_down: false, is_brk: false, file_end: 0, sysv: None,
                         special: None, locked: false, may_write: true, wipe_on_fork: false,
-                        dontdump: false, sealed: false, hugetlb: false,
+                        dontdump: false, sealed: false, hugetlb: false, anon_name: None,
                     });
                 }
                 if plan.mem_top > l.end {
@@ -806,7 +806,7 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         mm.insert(Vma {
             start: STACK_TOP - 128 * 1024, end: STACK_TOP, prot: PROT_READ | PROT_WRITE, shared: false,
             file: None, grows_down: true, is_brk: false, file_end: 0, sysv: None, special: None, locked: false,
-            may_write: true, wipe_on_fork: false, dontdump: false, sealed: false, hugetlb: false,
+            may_write: true, wipe_on_fork: false, dontdump: false, sealed: false, hugetlb: false, anon_name: None,
         });
         (main, interp)
     };
@@ -947,7 +947,19 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
     }
     *p.cmdline.lock_irqsave() = cmd;
     *p.exe.lock_irqsave() = String::from(path);
+    *p.exe_loc.lock_irqsave() = Some(vfs::Loc { mnt: o.mnt, ino: o.ino });
     p.did_exec.store(true);
+    {
+        let mut se = p.selinux.lock_irqsave();
+        if !se.exec.is_empty() {
+            se.prev = se.current.clone();
+            se.current = se.exec.clone();
+        }
+        se.exec.clear();
+        se.fscreate.clear();
+        se.sockcreate.clear();
+        se.keycreate.clear();
+    }
 
     let mut str_total: usize = 8usize;
     str_total = str_total.checked_add(path.len().saturating_add(1)).ok_or(E2BIG)?;
@@ -1082,10 +1094,38 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
     Ok(())
 }
 
-/// Build an ELF64 `ET_CORE` (`EM_AARCH64`) core dump.
-pub fn build_core_dump(p: &Arc<process::Process>, sig: u32, regs: Option<&PtRegs>, max_bytes: u64) -> Vec<u8> {
+fn core_write_all(fs: &vfs::FsHandle, ino: vfs::Ino, off: u64, data: &[u8]) -> bool {
+    let mut done: usize = 0;
+    while done < data.len()
+        invariant
+            done <= data@.len(),
+        decreases data@.len() - done,
+    {
+        match fs.write(ino, off.saturating_add(done as u64), &data[done..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => {
+                if n > data.len() - done {
+                    return true;
+                }
+                done += n;
+            }
+        }
+    }
+    true
+}
+
+/// Write an ELF64 `ET_CORE` (`EM_AARCH64`) core dump incrementally so large
+/// user VMAs never allocate multi-megabyte contiguous kernel buffers.
+pub fn write_core_dump(
+    p: &Arc<process::Process>,
+    sig: u32,
+    regs: Option<&PtRegs>,
+    max_bytes: u64,
+    fs: &vfs::FsHandle,
+    ino: vfs::Ino,
+) -> bool {
     if max_bytes < 64 {
-        return Vec::new();
+        return false;
     }
     let cred = p.cred();
     let ppid = match p.parent_proc() {
@@ -1175,10 +1215,9 @@ pub fn build_core_dump(p: &Arc<process::Process>, sig: u32, regs: Option<&PtRegs
     encode_elf64_note_entry(b"CORE", ELF_NOTE_AUXV, &auxv_bytes, &mut notes);
 
     let mut seg_specs: Vec<(u64, u64, u32)> = Vec::new();
-    let mut seg_blobs: Vec<Vec<u8>> = Vec::new();
     let mm = p.mm.lock_irqsave().clone();
     {
-        let mut g = mm.lock();
+        let g = mm.lock();
         let mut vmas: Vec<Vma> = Vec::new();
         {
             let vkeys = vfs::vops::btree_keys(&g.vmas);
@@ -1200,7 +1239,6 @@ pub fn build_core_dump(p: &Arc<process::Process>, sig: u32, regs: Option<&PtRegs
             invariant
                 0 <= vi <= vmas@.len(),
                 seg_specs@.len() <= 128,
-                seg_specs@.len() == seg_blobs@.len(),
             decreases vmas@.len() - vi,
         {
             if used_bytes >= max_bytes || seg_specs.len() >= 128 {
@@ -1213,24 +1251,15 @@ pub fn build_core_dump(p: &Arc<process::Process>, sig: u32, regs: Option<&PtRegs
             }
             let avail = max_bytes - used_bytes;
             let raw_span = v.end - v.start;
-            let cap1 = if raw_span < avail { raw_span } else { avail };
-            let span = if cap1 < (4u64 << 20) { cap1 } else { 4u64 << 20 };
+            let span = if raw_span < avail { raw_span } else { avail };
             if span == 0 {
                 continue;
             }
-            let mut blob = vfs::vops::vec_zeroed(span as usize);
-            if let Ok(got) = g.read_bytes_user(v.start, blob.as_mut_slice()) {
-                if got == 0 {
-                    continue;
-                }
-                blob.truncate(got);
-                let mut pf = 4u32;
-                if (v.prot & PROT_WRITE) != 0 { pf |= 2; }
-                if (v.prot & usermm::PROT_EXEC) != 0 { pf |= 1; }
-                used_bytes = used_bytes.saturating_add(56u64.saturating_add(got as u64));
-                seg_specs.push((v.start, got as u64, pf));
-                seg_blobs.push(blob);
-            }
+            let mut pf = 4u32;
+            if (v.prot & PROT_WRITE) != 0 { pf |= 2; }
+            if (v.prot & usermm::PROT_EXEC) != 0 { pf |= 1; }
+            used_bytes = used_bytes.saturating_add(56u64.saturating_add(span));
+            seg_specs.push((v.start, span, pf));
         }
     }
 
@@ -1242,52 +1271,67 @@ pub fn build_core_dump(p: &Arc<process::Process>, sig: u32, regs: Option<&PtRegs
     while si < seg_specs.len()
         invariant
             si <= seg_specs@.len(),
-            seg_specs@.len() == seg_blobs@.len(),
             ph_segs@.len() <= si,
         decreases seg_specs@.len() - si,
     {
         if data_off >= max_bytes {
             break;
         }
-        let (vaddr, len, pf) = seg_specs[si];
+        let (vaddr, raw_len, pf) = seg_specs[si];
+        let rem = max_bytes - data_off;
+        let len = if raw_len < rem { raw_len } else { rem };
+        if len == 0 {
+            break;
+        }
         ph_segs.push((vaddr, data_off, len, pf));
         data_off = page_up_sat(data_off.saturating_add(len));
         si += 1;
     }
 
-    let mut out = encode_elf64_core_header_and_phdrs(note_off, notes.len() as u64, &ph_segs);
-    vfs::vops::vec_extend_from_slice(&mut out, notes.as_slice());
+    let hdr = encode_elf64_core_header_and_phdrs(note_off, notes.len() as u64, &ph_segs);
+    if !core_write_all(fs, ino, 0, hdr.as_slice()) {
+        return false;
+    }
+    if !core_write_all(fs, ino, note_off, notes.as_slice()) {
+        return false;
+    }
+
+    let mut chunk_buf = vfs::vops::vec_zeroed(65536);
     let mut pi: usize = 0;
     while pi < ph_segs.len()
         invariant
             pi <= ph_segs@.len(),
-            ph_segs@.len() <= seg_blobs@.len(),
+            chunk_buf@.len() == 65536,
         decreases ph_segs@.len() - pi,
     {
-        let off = ph_segs[pi].1;
-        let pad_to = if off < max_bytes { off } else { max_bytes };
-        if (out.len() as u64) < pad_to {
-            while (out.len() as u64) < pad_to
-                invariant
-                    (out@.len() as u64) <= pad_to,
-                decreases pad_to - (out@.len() as u64),
-            {
-                out.push(0);
+        let (vaddr, file_off, seg_len, _) = ph_segs[pi];
+        let mut done: u64 = 0;
+        while done < seg_len
+            invariant
+                done <= seg_len,
+                chunk_buf@.len() == 65536,
+            decreases seg_len - done,
+        {
+            let left = seg_len - done;
+            let want: usize = if left > 65536u64 { 65536usize } else { left as usize };
+            let read_res = {
+                let mut g = mm.lock();
+                g.read_bytes_user(vaddr.saturating_add(done), &mut chunk_buf.as_mut_slice()[..want])
+            };
+            match read_res {
+                Ok(got) if got > 0 => {
+                    let take = if got <= want { got } else { want };
+                    if !core_write_all(fs, ino, file_off.saturating_add(done), &chunk_buf.as_slice()[..take]) {
+                        return false;
+                    }
+                    done = done.saturating_add(take as u64);
+                }
+                _ => break,
             }
         }
-        let rem = (max_bytes as usize).saturating_sub(out.len());
-        if rem == 0 {
-            break;
-        }
-        let b = &seg_blobs[pi];
-        let take = if rem < b.len() { rem } else { b.len() };
-        vfs::vops::vec_extend_from_slice(&mut out, &b.as_slice()[..take]);
         pi += 1;
     }
-    if (out.len() as u64) > max_bytes {
-        out.truncate(max_bytes as usize);
-    }
-    out
+    true
 }
 
 exec static SH_CLASS: LockClass ensures true {

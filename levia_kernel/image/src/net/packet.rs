@@ -17,7 +17,7 @@ use crate::usermm::Frame;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicUsizeCell};
+use sync::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicU64Cell, AtomicUsizeCell};
 use sync::lockdep::LockClass;
 use sync::shared::{Shared, WeakShared};
 use sync::spin::{LockInv, SpinLock};
@@ -93,6 +93,9 @@ exec static PKTQ_CLASS: LockClass = LockClass::new("packet_rxq");
 exec static TABLE_CLASS: LockClass = LockClass::new("packet_table");
 exec static TABLE: SpinLock<Vec<WeakShared<Packet>>> = SpinLock::new(&TABLE_CLASS, Vec::new());
 pub(super) exec static PKT_NONEMPTY: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static PKT_IFACE_MASK: AtomicU64Cell = AtomicU64Cell::new(0);
+pub(super) exec static PKT_LO_IPV4: AtomicBoolCell = AtomicBoolCell::new(false);
+pub(super) exec static PKT_LO_IPV6: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static FANOUT_RR: AtomicU32Cell = AtomicU32Cell::new(0);
 
 /// packet_create(): CAP_NET_RAW over the namespace, then the type.
@@ -136,7 +139,7 @@ pub fn create(ty: u32, proto: u32) -> Result<super::SocketHandle, i32> {
         }
     });
     TABLE.lock_irqsave().push(Shared::downgrade(&s));
-    PKT_NONEMPTY.store(true);
+    recompute_pkt_masks();
     Ok(super::SocketHandle::Packet(s))
 }
 
@@ -164,6 +167,64 @@ fn all() -> Vec<Shared<Packet>> {
     out
 }
 
+fn recompute_pkt_masks() {
+    let socks = all();
+    let eth_p_all_be = vfs::vops::u16_from_le(vfs::vops::u16_to_be(ETH_P_ALL));
+    let eth_p_ip_be = vfs::vops::u16_from_le(vfs::vops::u16_to_be(0x0800u16));
+    let eth_p_ipv6_be = vfs::vops::u16_from_le(vfs::vops::u16_to_be(0x86ddu16));
+    let mut mask: u64 = 0;
+    let mut lo4 = false;
+    let mut lo6 = false;
+    let mut i: usize = 0;
+    while i < socks.len()
+        invariant 0 <= i <= socks@.len(),
+        decreases socks@.len() - i,
+    {
+        let st = socks[i].st.lock_irqsave_inv();
+        let sref = st.borrow();
+        if sref.running {
+            let idx = sref.ifindex;
+            if idx == 0 || idx >= 64 {
+                mask |= 1u64;
+            } else {
+                mask |= 1u64 << (idx as u64);
+            }
+            if idx == 0 || idx == 1 {
+                if sref.proto == eth_p_all_be || sref.proto == eth_p_ip_be {
+                    lo4 = true;
+                }
+                if sref.proto == eth_p_all_be || sref.proto == eth_p_ipv6_be {
+                    lo6 = true;
+                }
+            }
+        }
+        st.unlock();
+        i += 1;
+    }
+    PKT_IFACE_MASK.store(mask);
+    PKT_LO_IPV4.store(lo4);
+    PKT_LO_IPV6.store(lo6);
+    PKT_NONEMPTY.store(!socks.is_empty());
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub(super) fn wants_lo_pkt(p: &[u8]) -> bool {
+    if !PKT_NONEMPTY.load_relaxed() {
+        return false;
+    }
+    if p.is_empty() {
+        return true;
+    }
+    let ver = p[0] >> 4;
+    if ver == 4 {
+        PKT_LO_IPV4.load_relaxed()
+    } else if ver == 6 {
+        PKT_LO_IPV6.load_relaxed()
+    } else {
+        true
+    }
+}
+
 fn ring_write_slice(frames: &[Shared<Frame>], mut byte_off: usize, mut data: &[u8])
     requires
         1 <= frames@.len() && frames@.len() <= RING_MAX_PAGES,
@@ -185,7 +246,9 @@ fn ring_write_slice(frames: &[Shared<Frame>], mut byte_off: usize, mut data: &[u
 /// dev_queue_xmit_nit() and __netif_receive_skb()'s ptype walk: a copy of
 /// an ethernet frame for every packet socket that wants it.
 pub fn tap(i: &Iface, f: &[u8], kind: u8) {
-    if !PKT_NONEMPTY.load() { return; }
+    if !PKT_NONEMPTY.load_relaxed() { return; }
+    let idx_bit = if i.index < 64 { 1u64 << (i.index as u64) } else { 0u64 };
+    if (PKT_IFACE_MASK.load_relaxed() & (1u64 | idx_bit)) == 0 { return; }
     if f.len() < 14 { return; }
     let ethertype = [f[12], f[13]];
     let proto = vfs::vops::u16_from_le(ethertype); // as sll_protocol holds it
@@ -608,6 +671,7 @@ impl Socket for Packet {
         if proto == 0 {
             sref.running = false;
             st.unlock();
+            recompute_pkt_masks();
             return Ok(());
         }
         let dev_up = match &dev { Some(d) => d.up(), None => true };
@@ -616,6 +680,7 @@ impl Socket for Packet {
             self.common.err.store(ENETDOWN);
         }
         st.unlock();
+        recompute_pkt_masks();
         Ok(())
     }
 
@@ -1103,6 +1168,7 @@ impl Socket for Packet {
                 }
             }
         }
+        recompute_pkt_masks();
     }
 }
 
