@@ -1,8 +1,9 @@
 # Levia
 
-**Levia** is a clean-room, [Verus](https://github.com/verus-lang/verus)-verified **pure-Rust AArch64 Linux-ABI kernel** (`levia_kernel/`) paired with a **power- and lifecycle-first NixOS Wayland distribution** (`levia_os/`), plus formal verification, policy, testing, and benchmarking harnesses (`tools/`).
+Levia (*Leviation*) is a clean-room pure-Rust ARM64 Linux-ABI-compliant (as of Linux 7.2) kernel (`levia_kernel/`) paired with a principled distribution** (`levia_os/`), plus formal verification, policy, testing, and benchmarking harnesses (`tools/`).
 
-Levia combines modern Linux binary & ABI compatibility (running unmodified systemd, NixOS, Niri, DankMaterialShell, PipeWire, and CRIU) with Android-inspired mobile power management, 5-tier app lifecycle isolation, zero-wakeup freezing, eBPF background network gating, and verified immutable storage.
+Levia combines modern Linux binary & ABI compatibility with Android-inspired kernel and userland primitives for a future facing OS that is structurally
+a close-cousin of Linux, but targeted at modern ARMv8.4+ systems, modern power/energy efficiency/management, formal verification of ABI contracts, written in memory-safe Rust, and designed for easier iterative (AI-driven black-box) performance optimization.
 
 ---
 
@@ -19,7 +20,7 @@ Levia combines modern Linux binary & ABI compatibility (running unmodified syste
   - **Storage & Integrity**: verified `ext4` + `jbd2` journaling, `overlayfs`, `EROFS` (flat & LZ4), `fs-verity`, `dm-verity`, `composefs`, and `zram`
   - **Security & Networking**: Sans-IO IPv4/IPv6/TCP/UDP/Unix/Netlink/Packet/Raw/vsock/XFRM stack, `seccomp` (`SECCOMP_RET_USER_NOTIF`), Landlock, namespaces/cgroups, and eBPF verifier + AArch64 JIT (`BPF_CGROUP_INET_{EGRESS,INGRESS}`, BTF, ringbuf)
   - **Power, Scheduling & Checkpoint/Restore**: event-driven 0-wakeup `cgroup.freeze`, PSI (`/proc/pressure/{cpu,memory,io}` + `EPOLLPRI`), `cpu.uclamp.{min,max}`, `CLOCK_BOOTTIME_ALARM` + `EPOLLWAKEUP` + `/sys/power/wakeup_count` + `s2idle`, pure-Rust 5-symbol vDSO, and CRIU checkpoint/restore support
-- **Power- & Lifecycle-First Distro (`levia_os/`)**: Declarative NixOS + Home Manager + Niri + DankMaterialShell paired with three Rust system daemons:
+- **Power- & Lifecycle-First Distro (`levia_os/`)**: Declarative NixOS + Home Manager + Niri + Dux paired with three Rust system daemons:
   - **`avos-lifecycled`** — 5-tier cgroup placement, standby bucket decay, Tier-2 leases, zero-wakeup freeze, and Wayland clipboard guard
   - **`avos-dozed`** — Light/Deep Doze state machine, maintenance windows, eBPF cgroup socket gating, UnifiedPush wakes, and `wakeup_count` / `s2idle` suspend
   - **`avos-memd`** — PSI pressure monitoring, `process_madvise(MADV_PAGEOUT)` to `zram`, and non-destructive process snapshot/restore
