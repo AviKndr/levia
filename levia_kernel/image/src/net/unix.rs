@@ -1,0 +1,1125 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! AF_UNIX: stream, datagram and seqpacket sockets, bound in the filesystem
+//! (an S_IFSOCK node) or in the abstract namespace. Compare net/unix/af_unix.c.
+//!
+//! Every endpoint has one receive queue of messages. A stream read runs
+//! across message boundaries; a datagram or seqpacket read takes exactly one
+//! message and drops what does not fit.
+extern crate alloc;
+
+use super::*;
+use crate::process::File;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::string::String;
+use alloc::vec::Vec;
+use sync::lockdep::LockClass;
+use sync::shared::{Shared, WeakShared};
+use sync::spin::SpinLock;
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg(not(verus_keep_ghost))]
+use verus_erase::verus;
+
+pub use image_net::unix::*;
+
+verus! {
+
+struct Msg {
+    data: Vec<u8>,
+    off: usize,
+    from: Vec<u8>, // the sender's address, for recvfrom on a datagram socket
+    rights: Vec<Shared<File>>,
+    cred: (u32, u32, u32),
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum State { Unconnected, Listening, Connected, Closed }
+
+struct Inner {
+    state: State,
+    name: Option<Vec<u8>>,                 // the sockaddr_un it is bound to
+    peer: Option<WeakShared<Unix>>,        // connected (stream/seqpacket) or default destination (dgram)
+    backlog: VecDeque<Shared<Unix>>,       // listeners: server ends not yet accepted
+    max_backlog: usize,
+    rx: VecDeque<Msg>,
+    stream: crate::process::PipeRing,
+    rx_bytes: usize,
+    shut_rd: bool,
+    shut_wr: bool,
+    peer_shut_wr: bool,                    // the peer will send no more
+    peer_gone: bool,
+    cred: (u32, u32, u32),
+    peer_cred: Option<(u32, u32, u32)>,
+    bound_at: Option<(usize, u64)>,        // the filesystem node's (mount, inode)
+    landlock_domains: Vec<u64>,
+}
+
+pub struct Unix {
+    common: Common,
+    ty: u32,
+    inner: SpinLock<Inner>,
+    me: WeakShared<Unix>,
+}
+
+exec static UNIX_CLASS: LockClass = LockClass::new("unix_sock");
+exec static TABLE_CLASS: LockClass = LockClass::new("unix_table");
+
+/// Bound names: the abstract namespace by name, the filesystem by node.
+#[allow(dead_code)]
+enum Key { Abstract(Vec<u8>), Node(usize, u64) }
+/// Abstract names are per network namespace (unix_find_abstract()).
+exec static ABSTRACT: SpinLock<BTreeMap<(u32, Vec<u8>), WeakShared<Unix>>> = SpinLock::new(&TABLE_CLASS, BTreeMap::new());
+exec static NODES: SpinLock<BTreeMap<(usize, u64), WeakShared<Unix>>> = SpinLock::new(&TABLE_CLASS, BTreeMap::new());
+exec static ALL_UNIX: SpinLock<Vec<WeakShared<Unix>>> = SpinLock::new(&TABLE_CLASS, Vec::new());
+
+fn upgrade_peer(slot: &Option<WeakShared<Unix>>) -> Option<Shared<Unix>> {
+    match slot { Some(w) => w.upgrade(), None => None }
+}
+
+fn unix_is_eof(g: &Inner) -> bool {
+    g.shut_rd || g.peer_shut_wr || g.peer_gone || g.state == State::Closed
+}
+
+fn new_sock(ty: u32) -> Shared<Unix> {
+    let s = Shared::new_cyclic(|me| Unix {
+        common: Common::new(),
+        ty,
+        me,
+        inner: SpinLock::new(&UNIX_CLASS, Inner {
+            state: State::Unconnected,
+            name: None,
+            peer: None,
+            backlog: VecDeque::new(),
+            max_backlog: 0,
+            rx: VecDeque::new(),
+            stream: crate::process::PipeRing::new(),
+            rx_bytes: 0,
+            shut_rd: false,
+            shut_wr: false,
+            peer_shut_wr: false,
+            peer_gone: false,
+            cred: cred(),
+            peer_cred: None,
+            bound_at: None,
+            landlock_domains: crate::landlock::current_domain_ids(),
+        }),
+    });
+    let mut all = ALL_UNIX.lock_irqsave();
+    let mut old = vfs::vops::mem_replace(&mut *all, Vec::new());
+    let mut rev = Vec::new();
+    while !old.is_empty()
+        decreases old@.len(),
+    {
+        if let Some(w) = old.pop() { rev.push(w); }
+    }
+    while !rev.is_empty()
+        decreases rev@.len(),
+    {
+        if let Some(w) = rev.pop() {
+            if w.strong_count() > 0 { all.push(w); }
+        }
+    }
+    all.push(Shared::downgrade(&s));
+    s
+}
+
+pub fn create(ty: u32, proto: u32) -> (res: Result<super::SocketHandle, i32>)
+    ensures
+        (proto != 0u32 && proto != 1u32) ==> res == Err::<super::SocketHandle, i32>(EPROTONOSUPPORT),
+        ((proto == 0u32 || proto == 1u32)
+            && ty != SOCK_STREAM && ty != SOCK_DGRAM && ty != SOCK_SEQPACKET && ty != SOCK_RAW)
+            ==> res == Err::<super::SocketHandle, i32>(ESOCKTNOSUPPORT),
+{
+    if proto != 0 && proto != 1 { return Err(EPROTONOSUPPORT); }
+    match ty {
+        SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET => Ok(super::SocketHandle::Unix(new_sock(ty))),
+        SOCK_RAW => Ok(super::SocketHandle::Unix(new_sock(SOCK_DGRAM))), // unix_create(): SOCK_RAW is SOCK_DGRAM
+        _ => Err(ESOCKTNOSUPPORT),
+    }
+}
+
+fn connect_pair(a: &Shared<Unix>, b: &Shared<Unix>) {
+    let ca = a.inner.lock_irqsave().cred; // one socket lock at a time: same class
+    let cb = b.inner.lock_irqsave().cred;
+    { let mut x = a.inner.lock_irqsave(); x.peer = Some(Shared::downgrade(b)); x.state = State::Connected; x.peer_cred = Some(cb); }
+    { let mut y = b.inner.lock_irqsave(); y.peer = Some(Shared::downgrade(a)); y.state = State::Connected; y.peer_cred = Some(ca); }
+}
+
+pub fn pair(ty: u32, proto: u32) -> (res: Result<(super::SocketHandle, super::SocketHandle), i32>)
+    ensures
+        (proto != 0u32 && proto != 1u32) ==> res == Err::<(super::SocketHandle, super::SocketHandle), i32>(EPROTONOSUPPORT),
+        ((proto == 0u32 || proto == 1u32)
+            && ty != SOCK_STREAM && ty != SOCK_DGRAM && ty != SOCK_SEQPACKET)
+            ==> res == Err::<(super::SocketHandle, super::SocketHandle), i32>(EOPNOTSUPP),
+{
+    if proto != 0 && proto != 1 { return Err(EPROTONOSUPPORT); }
+    match ty {
+        SOCK_STREAM | SOCK_DGRAM | SOCK_SEQPACKET => {}
+        _ => return Err(EOPNOTSUPP),
+    }
+    let a = new_sock(ty);
+    let b = new_sock(ty);
+    connect_pair(&a, &b);
+    Ok((super::SocketHandle::Unix(a), super::SocketHandle::Unix(b)))
+}
+
+/// Parse a sockaddr_un. Ok(None) for an unnamed (autobind) address.
+fn parse(addr: &[u8]) -> Result<Option<Key>, i32> {
+    match parse_sockaddr_un_kind(addr)? {
+        UnAddrKind::Unnamed => Ok(None),
+        UnAddrKind::Abstract { start, end } => Ok(Some(Key::Abstract(vfs::vops::vec_from_slice(&addr[start..end])))),
+        UnAddrKind::Path { .. } => Err(0), // a path: the caller resolves it
+    }
+}
+
+fn lookup(net: u32, addr: &[u8]) -> Result<Shared<Unix>, i32> {
+    match parse(addr) {
+        Ok(Some(Key::Abstract(n))) => {
+            let t = ABSTRACT.lock_irqsave();
+            match t.get(&(net, n)) {
+                Some(w) => match w.upgrade() { Some(s) => Ok(s), None => Err(ECONNREFUSED) },
+                None => Err(ECONNREFUSED),
+            }
+        }
+        Ok(Some(Key::Node(..))) | Ok(None) => Err(EINVAL),
+        Err(0) => {
+            let (st, en) = unix_path_end(addr)?;
+            let path = vfs::vops::bytes_slice_to_utf8_string(&addr[st..en])?;
+            let ns = crate::storage::ns();
+            let cwd = match crate::process::current_process() {
+                Some(p) => p.fs.lock_irqsave().cwd,
+                None => ns.root(),
+            };
+            let l = ns.resolve(cwd, path.as_str(), true)?;
+            let a = ns.stat(l)?;
+            if a.mode & vfs::S_IFMT != vfs::S_IFSOCK { return Err(ECONNREFUSED); }
+            crate::perm::check(&a, 2)?; // connecting needs write on the node
+            let key = (ns.fs_id(l), l.ino);
+            let t = NODES.lock_irqsave();
+            match t.get(&key) {
+                Some(w) => match w.upgrade() { Some(s) => Ok(s), None => Err(ECONNREFUSED) },
+                None => Err(ECONNREFUSED),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn unix_flush_stream_to_rx(g: &mut Inner) {
+    let slen = g.stream.len();
+    if slen == 0 {
+        return;
+    }
+    let mut v = vfs::vops::vec_zeroed(slen);
+    let n = g.stream.read_slice(v.as_mut_slice());
+    v.truncate(n);
+    let c = match g.peer_cred {
+        Some(pc) => pc,
+        None => (0u32, 0u32, 0u32),
+    };
+    g.rx.push_back(Msg { data: v, off: 0, from: Vec::new(), rights: Vec::new(), cred: c });
+    g.rx_bytes = g.rx_bytes.saturating_add(MSG_OVERHEAD);
+}
+
+impl Unix {
+    fn limit(&self) -> usize { self.common.rcvbuf.load_relaxed() as usize }
+
+    fn is_ready(&self) -> bool {
+        let g = self.inner.lock_irqsave();
+        (g.stream.len() != 0) || (g.rx.len() != 0) || (self.ty != SOCK_DGRAM && unix_is_eof(&g)) || g.shut_rd
+    }
+
+    /// Queue a message on `self` (the receiver). Err (giving it back) when
+    /// full: every message is charged its payload plus a truesize-like
+    /// overhead, and a datagram socket takes at most max_dgram_qlen (10)
+    /// unread -- or a sender of 1-byte datagrams would queue forever.
+    fn enqueue(&self, mut m: Msg, force: bool) -> Result<(), Msg> {
+        let Some(keep) = self.common.run_filter(&m.data, 0, 0) else {
+            return Ok(());
+        };
+        if self.ty != SOCK_STREAM && keep < m.data.len() {
+            m.data.truncate(keep);
+        }
+        let mut g = self.inner.lock_irqsave();
+        if g.stream.len() != 0 {
+            unix_flush_stream_to_rx(&mut *g);
+        }
+        let Some(cost) = unix_msg_cost(m.data.len()) else { return Err(m) };
+        if !unix_can_enqueue(g.rx_bytes, cost, self.limit(), g.rx.len(), self.ty == SOCK_STREAM, force) {
+            return Err(m);
+        }
+        // a stream's small writes join the last chunk rather than each
+        // becoming a message of its own
+        if self.ty == SOCK_STREAM && m.rights.is_empty() {
+            if let Some(mut last) = g.rx.pop_back() {
+                if last.rights.is_empty() && unix_stream_coalesce_ok(last.data.len(), last.off, m.data.len()) {
+                    vfs::vops::vec_extend_from_slice(&mut last.data, &m.data);
+                    g.rx_bytes = g.rx_bytes.saturating_add(m.data.len());
+                    g.rx.push_back(last);
+                    vfs::vops::drop_val(g);
+                    self.common.wake();
+                    return Ok(());
+                }
+                g.rx.push_back(last);
+            }
+        }
+        g.rx_bytes = g.rx_bytes.saturating_add(cost);
+        g.rx.push_back(m);
+        vfs::vops::drop_val(g);
+        self.common.wake();
+        Ok(())
+    }
+
+    fn name_bytes(&self) -> Vec<u8> {
+        let g = self.inner.lock_irqsave();
+        match &g.name {
+            Some(n) => vfs::vops::vec_from_slice(n),
+            None => af_unix_unnamed(),
+        }
+    }
+
+    /// Zero-extra-copy `SOCK_STREAM` send directly from user memory into page-backed
+    /// `PipeRing` slots (1 copy outside spinlock, 0 copies under spinlock).
+    pub fn send_from_user(&self, ubuf: u64, len: usize, flags: u32) -> Option<Result<usize, i32>> {
+        if self.ty != SOCK_STREAM
+            || len == 0
+            || len > 65536usize
+            || (flags & MSG_OOB) != 0
+            || super::BPF_SOCKMAP_ACTIVE.load_relaxed()
+        {
+            return None;
+        }
+        if !crate::uaccess::access_ok(ubuf, len) {
+            return Some(Err(EFAULT));
+        }
+        let peer = {
+            let g = self.inner.lock_irqsave();
+            if g.shut_wr {
+                return Some(Err(EPIPE));
+            }
+            if g.state != State::Connected {
+                return Some(Err(ENOTCONN));
+            }
+            upgrade_peer(&g.peer)
+        };
+        let Some(peer) = peer else { return Some(Err(EPIPE)); };
+        if peer.common.passcred.load_relaxed() || peer.common.has_filter.load_relaxed() {
+            return None;
+        }
+        let n_pages = (len + 4095usize) >> 12usize;
+        if n_pages == 0 || n_pages > 16usize {
+            return None;
+        }
+        let mut pages: [Option<Arc<Vec<u8>>>; 16] = [
+            None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None,
+        ];
+        if n_pages == 1 {
+            pages[0] = Some(crate::syscall_fs::take_tmpfs_page());
+        } else {
+            crate::syscall_fs::take_tmpfs_pages_into(&mut pages[..n_pages]);
+        }
+        if crate::uaccess::copy_from_user_arc_pages(&mut pages[..n_pages], ubuf, len).is_err() {
+            crate::syscall_fs::put_tmpfs_pages_from(&mut pages[..n_pages]);
+            return Some(Err(EFAULT));
+        }
+        {
+            let mut pg = peer.inner.lock_irqsave();
+            if pg.shut_rd || pg.state == State::Closed {
+                vfs::vops::drop_val(pg);
+                crate::syscall_fs::put_tmpfs_pages_from(&mut pages[..n_pages]);
+                return Some(Err(EPIPE));
+            }
+            let room = peer.limit().saturating_sub(pg.rx_bytes);
+            if pg.rx.len() != 0 || !pg.stream.byte_ring_empty() || room < len {
+                vfs::vops::drop_val(pg);
+                crate::syscall_fs::put_tmpfs_pages_from(&mut pages[..n_pages]);
+                return None;
+            }
+            let mut rem = len;
+            let mut pi: usize = 0;
+            while pi < n_pages && rem > 0
+                invariant 0 <= pi <= n_pages <= 16usize,
+                decreases n_pages - pi,
+            {
+                let step = if rem > 4096usize { 4096usize } else { rem };
+                if let Some(p) = vfs::vops::mem_replace(&mut pages[pi], None) {
+                    let _ = pg.stream.push_page_direct(p, 0u16, step as u16);
+                }
+                rem -= step;
+                pi += 1;
+            }
+            pg.rx_bytes = pg.rx_bytes.saturating_add(len);
+        }
+        peer.common.wake();
+        Some(Ok(len))
+    }
+
+    /// Zero-extra-copy `SOCK_STREAM` receive directly from page-backed `PipeRing`
+    /// slots into user memory (0 copies under spinlock, 1 batched copy outside spinlock).
+    pub fn recv_to_user(&self, ubuf: u64, len: usize, flags: u32) -> Option<Result<usize, i32>> {
+        if self.ty != SOCK_STREAM
+            || len == 0
+            || (flags & (MSG_OOB | MSG_PEEK | MSG_WAITALL | MSG_TRUNC)) != 0
+            || super::BPF_SOCKMAP_ACTIVE.load_relaxed()
+        {
+            return None;
+        }
+        if !crate::uaccess::access_ok(ubuf, len) {
+            return Some(Err(EFAULT));
+        }
+        let mut batch: [(Option<Arc<Vec<u8>>>, usize, usize); 16] = [
+            (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
+            (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
+            (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
+            (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
+        ];
+        let (nb, got, peer_opt) = {
+            let mut g = self.inner.lock_irqsave();
+            if g.state == State::Listening || g.state == State::Unconnected {
+                return Some(Err(EINVAL));
+            }
+            if g.rx.len() != 0 || !g.stream.has_pages() {
+                return None;
+            }
+            let was_full = g.rx_bytes >= self.limit();
+            let (nb, got) = g.stream.pop_pages_into(&mut batch, len);
+            if nb == 0 || got == 0 {
+                return None;
+            }
+            g.rx_bytes = g.rx_bytes.saturating_sub(got);
+            let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
+            (nb, got, peer_opt)
+        };
+        let ok = crate::uaccess::copy_to_user_arc_slices(ubuf, &batch[..nb], got).is_ok();
+        if !ok {
+            let mut g = self.inner.lock_irqsave();
+            let mut ri = nb;
+            while ri > 0
+                invariant 0 <= ri <= nb <= 16usize,
+                decreases ri,
+            {
+                ri -= 1;
+                let (pg, off, plen) = vfs::vops::mem_replace(&mut batch[ri], (None, 0, 0));
+                g.stream.push_page_front(pg, off as u16, plen as u16);
+            }
+            g.rx_bytes = g.rx_bytes.saturating_add(got);
+            return Some(Err(EFAULT));
+        }
+        let mut ri: usize = 0;
+        while ri < nb
+            invariant 0 <= ri <= nb <= 16usize,
+            decreases nb - ri,
+        {
+            if let (Some(pg), _, _) = vfs::vops::mem_replace(&mut batch[ri], (None, 0, 0)) {
+                crate::syscall_fs::put_tmpfs_page(pg);
+            }
+            ri += 1;
+        }
+        if let Some(p) = peer_opt {
+            p.common.wake();
+        }
+        Some(Ok(got))
+    }
+}
+
+impl Socket for Unix {
+    fn common(&self) -> &Common { &self.common }
+    fn family(&self) -> u16 { AF_UNIX }
+    fn sock_type(&self) -> u32 { self.ty }
+
+    fn bind(&self, addr: &[u8]) -> Result<(), i32> {
+        if self.inner.lock_irqsave().name.is_some() { return Err(EINVAL); }
+        let me = self.me.clone();
+        let net = self.common.ns.id;
+        match parse(addr) {
+            Ok(None) => {
+                // autobind: an abstract name of five hex digits
+                let mut t = ABSTRACT.lock_irqsave();
+                let mut n = 0u32;
+                let name: Vec<u8>;
+                loop
+                    invariant
+                        n <= u32::MAX,
+                    decreases u32::MAX - n,
+                {
+                    let mut hex = String::new();
+                    vfs::vops::push_hex_u64_padded(&mut hex, n as u64, 5, false);
+                    let mut v = Vec::new();
+                    v.push(0u8);
+                    vfs::vops::vec_extend_from_slice(&mut v, hex.as_str().as_bytes());
+                    if !t.contains_key(&(net, v.clone())) {
+                        name = v;
+                        break;
+                    }
+                    if n == u32::MAX {
+                        return Err(EADDRINUSE);
+                    }
+                    n += 1;
+                }
+                t.insert((net, name.clone()), me);
+                let mut a = af_unix_unnamed();
+                vfs::vops::vec_extend_from_slice(&mut a, &name);
+                self.inner.lock_irqsave().name = Some(a);
+                Ok(())
+            }
+            Ok(Some(Key::Abstract(n))) => {
+                let mut t = ABSTRACT.lock_irqsave();
+                let in_use = match t.get(&(net, n.clone())) { Some(w) => w.strong_count() > 0, None => false };
+                if in_use { return Err(EADDRINUSE); }
+                t.insert((net, n.clone()), me);
+                let mut a = af_unix_unnamed();
+                vfs::vops::vec_extend_from_slice(&mut a, &n);
+                self.inner.lock_irqsave().name = Some(a);
+                Ok(())
+            }
+            Ok(Some(Key::Node(..))) => Err(EINVAL),
+            Err(0) => {
+                let (st, en) = unix_path_end(addr)?;
+                let path = vfs::vops::bytes_slice_to_utf8_string(&addr[st..en])?;
+                let ns = crate::storage::ns();
+                let proc_cur = crate::process::current_process();
+                let cwd = match &proc_cur { Some(p) => p.fs.lock_irqsave().cwd, None => ns.root() };
+                let umask = match &proc_cur { Some(p) => p.fs.lock_irqsave().umask, None => 0o022 };
+                let l = match crate::perm::mknod_as(&ns, cwd, path.as_str(), vfs::S_IFSOCK | (0o777 & !umask), 0) {
+                    Ok(l) => l,
+                    Err(EEXIST) => return Err(EADDRINUSE),
+                    Err(e) => return Err(e),
+                };
+                let key = (ns.fs_id(l), l.ino);
+                NODES.lock_irqsave().insert(key, me);
+                let mut a = af_unix_unnamed();
+                vfs::vops::vec_extend_from_slice(&mut a, path.as_str().as_bytes());
+                a.push(0);
+                let mut g = self.inner.lock_irqsave();
+                g.name = Some(a);
+                g.bound_at = Some(key);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn listen(&self, backlog: i32) -> Result<(), i32> {
+        if self.ty == SOCK_DGRAM { return Err(EOPNOTSUPP); }
+        let mut g = self.inner.lock_irqsave();
+        if g.name.is_none() { return Err(EINVAL); }
+        if g.state != State::Unconnected && g.state != State::Listening { return Err(EINVAL); }
+        g.state = State::Listening;
+        let lim = max_i32(self.common.ns.sysctl.somaxconn.load(), 1) as usize;
+        g.max_backlog = min_usize(max_i32(backlog, 1) as usize, lim);
+        Ok(())
+    }
+
+    #[verifier::exec_allows_no_decreases_clause]
+    fn accept(&self, nonblock: bool) -> Result<(super::SocketHandle, Vec<u8>), i32> {
+        if self.ty == SOCK_DGRAM { return Err(EOPNOTSUPP); }
+        if self.inner.lock_irqsave().state != State::Listening { return Err(EINVAL); }
+        loop {
+            let next = self.inner.lock_irqsave().backlog.pop_front(); // not in the if-let: its guard would outlive the wake below
+            if let Some(s) = next {
+                self.common.wake(); // a connector waiting for room
+                let peer = upgrade_peer(&s.inner.lock_irqsave().peer);
+                let a = match peer { Some(p) => p.name_bytes(), None => af_unix_unnamed() };
+                return Ok((super::SocketHandle::Unix(s), a));
+            }
+            self.common.wait(nonblock, false, || self.inner.lock_irqsave().backlog.len() != 0)?;
+        }
+    }
+
+    #[verifier::exec_allows_no_decreases_clause]
+    fn connect(&self, addr: &[u8], nonblock: bool) -> Result<(), i32> {
+        if addr.len() >= 2 && vfs::vops::u16_from_le([addr[0], addr[1]]) == 0 && self.ty == SOCK_DGRAM {
+            // AF_UNSPEC: dissolve the association
+            let mut g = self.inner.lock_irqsave();
+            g.peer = None;
+            g.state = State::Unconnected;
+            return Ok(());
+        }
+        if addr.len() < 2 || vfs::vops::u16_from_le([addr[0], addr[1]]) != AF_UNIX { return Err(EINVAL); }
+        let target = lookup(self.common.ns.id, addr)?;
+        if let Ok(Some(Key::Abstract(_))) = parse(addr) {
+            let td = target.inner.lock_irqsave().landlock_domains.clone();
+            crate::landlock::check_scope_against(&td, crate::landlock::LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET)?;
+        }
+        if target.ty != self.ty { return Err(EPROTOTYPE); }
+        if self.ty == SOCK_DGRAM {
+            // the target's lock first and alone: it may be this socket
+            let cred = target.inner.lock_irqsave().cred;
+            let mut g = self.inner.lock_irqsave();
+            g.peer = Some(Shared::downgrade(&target));
+            g.peer_cred = Some(cred);
+            g.state = State::Connected;
+            return Ok(());
+        }
+        {
+            let g = self.inner.lock_irqsave();
+            match g.state {
+                State::Connected => return Err(EISCONN),
+                State::Listening => return Err(EINVAL),
+                _ => {}
+            }
+        }
+        // a new server-side end, queued on the listener
+        loop {
+            let (listening, full) = {
+                let t = target.inner.lock_irqsave();
+                (t.state == State::Listening, t.backlog.len() >= t.max_backlog)
+            };
+            if !listening { return Err(ECONNREFUSED); }
+            if !full { break; }
+            target.common.wait(nonblock, true, || {
+                let t = target.inner.lock_irqsave();
+                t.state != State::Listening || t.backlog.len() < t.max_backlog
+            })?;
+        }
+        let Some(me_s) = self.me.upgrade() else { return Err(EINVAL); };
+        let server = new_sock(self.ty);
+        let (tname, tcred) = {
+            let t = target.inner.lock_irqsave();
+            let nm = match &t.name { Some(v) => Some(vfs::vops::vec_from_slice(v)), None => None };
+            (nm, t.cred)
+        };
+        { let mut sv = server.inner.lock_irqsave(); sv.name = tname; sv.cred = tcred; }
+        connect_pair(&me_s, &server);
+        target.inner.lock_irqsave().backlog.push_back(server);
+        target.common.wake();
+        Ok(())
+    }
+
+    #[verifier::exec_allows_no_decreases_clause]
+    fn send(&self, data: &[u8], to: Option<&[u8]>, flags: u32, nonblock: bool, rights: Vec<Shared<File>>) -> Result<usize, i32> {
+        if flags & MSG_OOB != 0 { return Err(EOPNOTSUPP); }
+        if self.ty == SOCK_DGRAM {
+            if self.inner.lock_irqsave().shut_wr { return Err(EPIPE); }
+            let from = self.name_bytes();
+            let target = match to {
+                // sendto on a connected datagram socket still goes where it says
+                Some(a) => {
+                    let t = lookup(self.common.ns.id, a)?;
+                    if let Ok(Some(Key::Abstract(_))) = parse(a) {
+                        let td = t.inner.lock_irqsave().landlock_domains.clone();
+                        crate::landlock::check_scope_against(&td, crate::landlock::LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET)?;
+                    }
+                    t
+                }
+                None => {
+                    let g = self.inner.lock_irqsave();
+                    match upgrade_peer(&g.peer) {
+                        Some(p) => p,
+                        None => return Err(if g.peer.is_some() { ECONNREFUSED } else { ENOTCONN }),
+                    }
+                }
+            };
+            if target.ty != SOCK_DGRAM { return Err(EPROTOTYPE); }
+            // the receiver only takes from its peer, if it has one
+            if let Some(tp) = upgrade_peer(&target.inner.lock_irqsave().peer) {
+                let Some(me_s) = self.me.upgrade() else { return Err(EPERM); };
+                if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
+            }
+            if data.len() > self.common.sndbuf.load() as usize { return Err(EMSGSIZE); }
+            let mut m = Msg { data: vfs::vops::vec_from_slice(data), off: 0, from, rights, cred: super::cred() };
+            loop {
+                match target.enqueue(m, false) {
+                    Ok(()) => return Ok(data.len()),
+                    Err(back) => {
+                        m = back;
+                        target.common.wait(nonblock, true, || {
+                            let t = target.inner.lock_irqsave();
+                            let tref = t.borrow();
+                            let lim = target.limit();
+                            data.len() <= usize::MAX - MSG_OVERHEAD
+                                && (tref.rx_bytes == 0 || (data.len() + MSG_OVERHEAD <= lim && tref.rx_bytes <= lim - (data.len() + MSG_OVERHEAD)))
+                                && tref.rx.len() < MAX_DGRAM_QLEN
+                        })?;
+                    }
+                }
+            }
+        }
+        // connection-oriented: single lock on self.inner for shut_wr + state + peer!
+        let peer = {
+            let g = self.inner.lock_irqsave();
+            if g.shut_wr { return Err(EPIPE); }
+            if g.state != State::Connected {
+                return Err(if to.is_some() && self.ty == SOCK_STREAM { EOPNOTSUPP } else { ENOTCONN });
+            }
+            upgrade_peer(&g.peer)
+        };
+        let Some(peer) = peer else { return Err(EPIPE) };
+        if self.ty == SOCK_SEQPACKET {
+            if data.len() > self.common.sndbuf.load() as usize { return Err(EMSGSIZE); }
+            let from = self.name_bytes();
+            let mut m = Msg { data: vfs::vops::vec_from_slice(data), off: 0, from, rights, cred: super::cred() };
+            loop {
+                { let pg = peer.inner.lock_irqsave(); if pg.shut_rd || pg.state == State::Closed { return Err(EPIPE); } }
+                match peer.enqueue(m, false) {
+                    Ok(()) => return Ok(data.len()),
+                    Err(back) => {
+                        m = back;
+                        peer.common.wait(nonblock, true, || {
+                            let pg = peer.inner.lock_irqsave();
+                            let pgref = pg.borrow();
+                            let lim = peer.limit();
+                            (data.len() <= usize::MAX - MSG_OVERHEAD
+                                && (pgref.rx_bytes == 0 || (data.len() + MSG_OVERHEAD <= lim && pgref.rx_bytes <= lim - (data.len() + MSG_OVERHEAD)))
+                                && pgref.rx.len() < MAX_DGRAM_QLEN)
+                                || pgref.state == State::Closed
+                        })?;
+                    }
+                }
+            }
+        }
+        // stream: as much as fits, in chunks; blocks until all is sent
+        let mut done = 0;
+        let fast_ring_ok = rights.is_empty()
+            && !peer.common.passcred.load_relaxed()
+            && !peer.common.has_filter.load_relaxed()
+            && !data.is_empty();
+        if fast_ring_ok {
+            while done < data.len()
+                invariant done <= data@.len(),
+            {
+                let mut pg = peer.inner.lock_irqsave();
+                if pg.shut_rd || pg.state == State::Closed {
+                    vfs::vops::drop_val(pg);
+                    return if done > 0 { Ok(done) } else { Err(EPIPE) };
+                }
+                let lim = peer.limit();
+                let room = lim.saturating_sub(pg.rx_bytes);
+                if room == 0 {
+                    vfs::vops::drop_val(pg);
+                    let r = peer.common.wait(nonblock, true, || {
+                        let p = peer.inner.lock_irqsave();
+                        p.rx_bytes < peer.limit() || p.shut_rd || p.state == State::Closed
+                    });
+                    if let Err(e) = r { return if done > 0 { Ok(done) } else { Err(e) }; }
+                    continue;
+                }
+                if pg.rx.len() == 0 {
+                    let want = (data.len() - done).min(room);
+                    let max_cap = pg.stream.len().saturating_add(room);
+                    let n = pg.stream.write_slice(&data[done..done + want], max_cap);
+                    pg.rx_bytes = pg.rx_bytes.saturating_add(n);
+                    vfs::vops::drop_val(pg);
+                    peer.common.wake();
+                    done += n;
+                    continue;
+                }
+                let n = unix_stream_chunk(lim, pg.rx_bytes, data.len() - done);
+                vfs::vops::drop_val(pg);
+                let m = Msg { data: vfs::vops::vec_from_slice(&data[done..done + n]), off: 0, from: Vec::new(), rights: Vec::new(), cred: super::cred() };
+                let _ = peer.enqueue(m, true);
+                done += n;
+            }
+            return Ok(done);
+        }
+        let mut rights = Some(rights);
+        loop {
+            let has_rights = match &rights { Some(r) => !r.is_empty(), None => false };
+            if !(done < data.len() || (data.is_empty() && done == 0 && has_rights)) {
+                break;
+            }
+            {
+                let p = peer.inner.lock_irqsave();
+                if p.shut_rd || p.state == State::Closed { vfs::vops::drop_val(p); return if done > 0 { Ok(done) } else { Err(EPIPE) }; }
+            }
+            let room = peer.limit().saturating_sub(peer.inner.lock_irqsave().rx_bytes);
+            if room == 0 {
+                let r = peer.common.wait(nonblock, true, || {
+                    let p = peer.inner.lock_irqsave();
+                    p.rx_bytes < peer.limit() || p.shut_rd || p.state == State::Closed
+                });
+                if let Err(e) = r { return if done > 0 { Ok(done) } else { Err(e) }; }
+                continue;
+            }
+            let n = unix_stream_chunk(peer.limit(), peer.inner.lock_irqsave().rx_bytes, data.len() - done);
+            let r_chunk = match rights.take() { Some(r) => r, None => Vec::new() };
+            let m = Msg { data: vfs::vops::vec_from_slice(&data[done..done + n]), off: 0, from: Vec::new(), rights: r_chunk, cred: super::cred() };
+            let _ = peer.enqueue(m, true);
+            done += n;
+            if data.is_empty() { break; }
+        }
+        Ok(done)
+    }
+
+    #[verifier::exec_allows_no_decreases_clause]
+    fn recv_with_cred(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<(usize, usize, Option<Vec<u8>>, Vec<Shared<File>>, Option<(u32, u32, u32)>), i32> {
+        if flags & MSG_OOB != 0 { return Err(EOPNOTSUPP); }
+        let peek = flags & MSG_PEEK != 0;
+        let waitall = flags & MSG_WAITALL != 0;
+        if self.ty == SOCK_STREAM && !peek && !waitall {
+            let mut g = self.inner.lock_irqsave();
+            let st = g.state;
+            if st == State::Listening || st == State::Unconnected {
+                return Err(EINVAL);
+            }
+            if g.stream.len() != 0 && g.rx.len() == 0 {
+                let was_full = g.rx_bytes >= self.limit();
+                let n = g.stream.read_slice(buf);
+                g.rx_bytes = g.rx_bytes.saturating_sub(n);
+                let pcred = g.peer_cred;
+                let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
+                vfs::vops::drop_val(g);
+                if let Some(p) = peer_opt {
+                    p.common.wake();
+                }
+                return Ok((n, n, None, Vec::new(), pcred));
+            }
+            if g.rx.len() == 0 && !unix_is_eof(&g) {
+                vfs::vops::drop_val(g);
+                self.common.wait(nonblock, false, || self.is_ready())?;
+                g = self.inner.lock_irqsave();
+                if g.stream.len() != 0 && g.rx.len() == 0 {
+                    let was_full = g.rx_bytes >= self.limit();
+                    let n = g.stream.read_slice(buf);
+                    g.rx_bytes = g.rx_bytes.saturating_sub(n);
+                    let pcred = g.peer_cred;
+                    let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
+                    vfs::vops::drop_val(g);
+                    if let Some(p) = peer_opt {
+                        p.common.wake();
+                    }
+                    return Ok((n, n, None, Vec::new(), pcred));
+                }
+            }
+            if g.stream.len() != 0 {
+                unix_flush_stream_to_rx(&mut *g);
+            }
+            if g.rx.len() == 0 {
+                let pcred = g.peer_cred;
+                vfs::vops::drop_val(g);
+                return Ok((0, 0, None, Vec::new(), pcred));
+            }
+            vfs::vops::drop_val(g);
+        } else {
+            if self.ty != SOCK_DGRAM {
+                let st = self.inner.lock_irqsave().state;
+                if st == State::Listening || (st == State::Unconnected && self.ty == SOCK_STREAM) { return Err(EINVAL); }
+                if st == State::Unconnected { return Err(ENOTCONN); }
+            }
+            // wait for data (or, for streams, EOF)
+            if !self.is_ready() {
+                self.common.wait(nonblock, false, || self.is_ready())?;
+            }
+        }
+        let mut g = self.inner.lock_irqsave();
+        if self.ty == SOCK_STREAM && g.stream.len() != 0 {
+            unix_flush_stream_to_rx(&mut *g);
+        }
+        if self.ty != SOCK_STREAM {
+            if peek {
+                let (n, full, from_addr, mcred) = {
+                    let gref = g.borrow();
+                    let Some(front) = vfs::vops::vecdeque_front(&gref.rx) else {
+                        let pcred = gref.peer_cred;
+                        vfs::vops::drop_val(g);
+                        return Ok((0, 0, None, Vec::new(), pcred));
+                    };
+                    let n = min_usize(buf.len(), front.data.len());
+                    vfs::vops::slice_copy(&mut buf[..n], &front.data[..n]);
+                    let full = front.data.len();
+                    let from_addr = if self.ty == SOCK_DGRAM {
+                        Some(if front.from.is_empty() { af_unix_unnamed() } else { vfs::vops::vec_from_slice(&front.from) })
+                    } else {
+                        None
+                    };
+                    (n, full, from_addr, front.cred)
+                };
+                vfs::vops::drop_val(g);
+                self.wake_peer();
+                return Ok((n, full, from_addr, Vec::new(), Some(mcred)));
+            } else {
+                let Some(m) = g.borrow_mut().rx.pop_front() else {
+                    let pcred = g.borrow().peer_cred;
+                    vfs::vops::drop_val(g);
+                    return Ok((0, 0, None, Vec::new(), pcred));
+                };
+                let n = min_usize(buf.len(), m.data.len());
+                vfs::vops::slice_copy(&mut buf[..n], &m.data[..n]);
+                let full = m.data.len();
+                let from_addr = if self.ty == SOCK_DGRAM {
+                    Some(if m.from.is_empty() { af_unix_unnamed() } else { vfs::vops::vec_from_slice(&m.from) })
+                } else {
+                    None
+                };
+                {
+                    let gref = g.borrow_mut();
+                    gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, full);
+                }
+                let rights = m.rights;
+                let mcred = m.cred;
+                vfs::vops::drop_val(g);
+                self.wake_peer();
+                return Ok((n, full, from_addr, rights, Some(mcred)));
+            }
+        }
+        if g.borrow().rx.len() == 0 {
+            let pcred = g.borrow().peer_cred;
+            vfs::vops::drop_val(g);
+            return Ok((0, 0, None, Vec::new(), pcred));
+        }
+        // stream: across messages; rights come with the first message read
+        let mut n = 0;
+        let mut rights = Vec::new();
+        let mut mcred = g.borrow().peer_cred;
+        let mut i = 0;
+        if peek {
+            let gref = g.borrow();
+            while n < buf.len() && i < gref.rx.len()
+                invariant
+                    0 <= n <= buf@.len(),
+                    0 <= i <= gref.rx@.len(),
+            {
+                let m = &gref.rx[i];
+                if !m.rights.is_empty() && n > 0 { break; }
+                if n == 0 { mcred = Some(m.cred); }
+                if m.off > m.data.len() { break; }
+                let k = unix_stream_take(buf.len() - n, m.data.len(), m.off);
+                vfs::vops::slice_copy(&mut buf[n..n + k], &m.data[m.off..m.off + k]);
+                n += k;
+                i += 1;
+            }
+        } else {
+            loop
+                invariant
+                    0 <= n <= buf@.len(),
+            {
+                while n < buf.len()
+                    invariant
+                        0 <= n <= buf@.len(),
+                {
+                    let Some(mut m) = g.borrow_mut().rx.pop_front() else { break; };
+                    if !m.rights.is_empty() && n > 0 {
+                        g.borrow_mut().rx.push_front(m);
+                        break;
+                    }
+                    if n == 0 { mcred = Some(m.cred); }
+                    if m.off > m.data.len() {
+                        g.borrow_mut().rx.push_front(m);
+                        break;
+                    }
+                    let k = unix_stream_take(buf.len() - n, m.data.len(), m.off);
+                    vfs::vops::slice_copy(&mut buf[n..n + k], &m.data[m.off..m.off + k]);
+                    n += k;
+                    m.off += k;
+                    if rights.is_empty() {
+                        rights = vfs::vops::mem_replace(&mut m.rights, Vec::new());
+                    }
+                    if m.off == m.data.len() {
+                        let l = m.data.len();
+                        let gref = g.borrow_mut();
+                        gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, l);
+                    } else {
+                        g.borrow_mut().rx.push_front(m);
+                        break;
+                    }
+                }
+                if !waitall || n == buf.len() || unix_is_eof(g.borrow()) { break; }
+                vfs::vops::drop_val(g);
+                self.wake_peer();
+                if let Err(e) = self.common.wait(nonblock, false, || self.is_ready()) {
+                    return if n > 0 { Ok((n, n, None, rights, mcred)) } else { Err(e) };
+                }
+                g = self.inner.lock_irqsave();
+                if g.stream.len() != 0 {
+                    unix_flush_stream_to_rx(&mut *g);
+                }
+            }
+        }
+        vfs::vops::drop_val(g);
+        self.wake_peer();
+        Ok((n, n, None, rights, mcred))
+    }
+
+    fn recv(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<(usize, usize, Option<Vec<u8>>, Vec<Shared<File>>), i32> {
+        let (n, full, from, rights, _) = self.recv_with_cred(buf, flags, nonblock)?;
+        Ok((n, full, from, rights))
+    }
+
+    fn shutdown(&self, how: u32) -> Result<(), i32> {
+        let peer = {
+            let mut g = self.inner.lock_irqsave();
+            if self.ty != SOCK_DGRAM && g.state != State::Connected { return Err(ENOTCONN); }
+            if how == 0 || how == 2 { g.shut_rd = true; }
+            if how == 1 || how == 2 { g.shut_wr = true; }
+            upgrade_peer(&g.peer)
+        };
+        if let Some(p) = peer {
+            if how != 0 { p.inner.lock_irqsave().peer_shut_wr = true; }
+            p.common.wake();
+        }
+        self.common.wake();
+        Ok(())
+    }
+
+    fn sockname(&self) -> Result<Vec<u8>, i32> { Ok(self.name_bytes()) }
+
+    fn peername(&self) -> Result<Vec<u8>, i32> {
+        let g = self.inner.lock_irqsave();
+        if g.state != State::Connected { return Err(ENOTCONN); }
+        let p = upgrade_peer(&g.peer);
+        vfs::vops::drop_val(g);
+        Ok(match p { Some(p) => p.name_bytes(), None => af_unix_unnamed() })
+    }
+
+    fn poll(&self) -> u16 {
+        let g = self.inner.lock_irqsave();
+        let mut r = 0;
+        if g.state == State::Listening {
+            if g.backlog.len() != 0 { r |= POLLIN; }
+            return r | 0x8000;
+        }
+        if g.stream.len() != 0 || !vfs::vops::vecdeque_is_empty(&g.rx) { r |= POLLIN; }
+        if g.shut_rd || g.peer_shut_wr { r |= POLLIN | POLLRDHUP; }
+        if (g.shut_rd && g.shut_wr) || g.peer_gone { r |= POLLHUP | POLLIN; }
+        let peer = upgrade_peer(&g.peer);
+        let connected = g.state == State::Connected;
+        vfs::vops::drop_val(g);
+        match peer {
+            Some(p) => { let pg = p.inner.lock_irqsave(); if pg.rx_bytes < p.limit() && (self.ty == SOCK_STREAM || pg.rx.len() < MAX_DGRAM_QLEN) { r |= POLLOUT; } }
+            None if self.ty == SOCK_DGRAM => r |= POLLOUT,
+            None => if connected { r |= POLLOUT; },
+        }
+        if self.ty != SOCK_DGRAM && !connected && r & POLLHUP == 0 && self.inner.lock_irqsave().state == State::Unconnected { r |= POLLOUT | POLLHUP; }
+        r
+    }
+
+    fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, i32> {
+        const SIOCINQ: u32 = 0x541b;
+        const SIOCOUTQ: u32 = 0x5411;
+        match cmd {
+            SIOCINQ => {
+                let g = self.inner.lock_irqsave();
+                let n = if self.ty == SOCK_STREAM {
+                    let gref = g.borrow();
+                    let mut sum: usize = gref.stream.len();
+                    let mut k: usize = 0;
+                    while k < gref.rx.len()
+                        invariant 0 <= k <= gref.rx@.len(),
+                        decreases gref.rx@.len() - k,
+                    {
+                        let r = &gref.rx[k];
+                        if r.off <= r.data.len() {
+                            sum = sum.saturating_add(r.data.len() - r.off);
+                        }
+                        k += 1;
+                    }
+                    sum
+                } else {
+                    match vfs::vops::vecdeque_front(&g.borrow().rx) { Some(m) => m.data.len(), None => 0 }
+                };
+                vfs::vops::drop_val(g);
+                if write_val(arg, &(n as i32)).is_err() { return Err(EFAULT); }
+                Ok(0)
+            }
+            SIOCOUTQ => {
+                if write_val(arg, &0i32).is_err() { return Err(EFAULT); }
+                Ok(0)
+            }
+            _ => super::dev_ioctl_fam(&self.common.ns, super::AF_INET, cmd, arg),
+        }
+    }
+
+    fn peercred(&self) -> Option<(u32, u32, u32)> { self.inner.lock_irqsave().peer_cred }
+
+    #[verifier::exec_allows_no_decreases_clause]
+    fn release(&self) {
+        let (peer, mut backlog, name, node, rx) = {
+            let mut g = self.inner.lock_irqsave();
+            g.state = State::Closed;
+            g.stream = crate::process::PipeRing::new();
+            let rx = vfs::vops::mem_replace(&mut g.rx, VecDeque::new());
+            let bl = vfs::vops::mem_replace(&mut g.backlog, VecDeque::new());
+            let nm = match &g.name { Some(v) => Some(vfs::vops::vec_from_slice(v)), None => None };
+            (g.peer.take(), bl, nm, g.bound_at.take(), rx)
+        };
+        // SCM_RIGHTS files still in flight close here, unlocked: the last
+        // close of an ext4 file sleeps
+        vfs::vops::drop_val(rx);
+        while backlog.len() != 0 {
+            if let Some(s) = backlog.pop_front() { s.release(); }
+        }
+        if let Some(p) = upgrade_peer(&peer) {
+            if self.ty != SOCK_DGRAM {
+                let mut pg = p.inner.lock_irqsave();
+                pg.peer_gone = true;
+                pg.peer_shut_wr = true;
+            }
+            p.common.wake();
+        }
+        if let Some((m, i)) = node { NODES.lock_irqsave().remove(&(m, i)); }
+        if let Some(n) = name {
+            if n.len() > 2 && n[2] == 0 {
+                ABSTRACT.lock_irqsave().remove(&(self.common.ns.id, vfs::vops::vec_from_slice(&n[2..])));
+            }
+        }
+        self.common.wake();
+    }
+}
+
+impl Unix {
+    fn wake_peer(&self) {
+        let p = upgrade_peer(&self.inner.lock_irqsave().peer);
+        if let Some(p) = p { p.common.wake(); }
+        self.common.wq.wake_all();
+        self.common.hub.notify();
+    }
+}
+
+pub fn table(net: &super::ns::NetNs) -> Vec<(usize, u32, u32, u64, alloc::string::String)> {
+    let mut all = ALL_UNIX.lock_irqsave();
+    {
+        let mut old = vfs::vops::mem_replace(&mut *all, Vec::new());
+        let mut rev = Vec::new();
+        while !old.is_empty()
+            decreases old@.len(),
+        {
+            if let Some(w) = old.pop() { rev.push(w); }
+        }
+        while !rev.is_empty()
+            decreases rev@.len(),
+        {
+            if let Some(w) = rev.pop() {
+                if w.strong_count() > 0 { all.push(w); }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let all_ref = all.borrow();
+    let mut wi: usize = 0;
+    while wi < all_ref.len()
+        invariant 0 <= wi <= all_ref@.len(),
+        decreases all_ref@.len() - wi,
+    {
+        let Some(s) = all_ref[wi].upgrade() else { wi += 1; continue };
+        wi += 1;
+        if s.common.ns.id != net.id { continue; }
+        let g = s.inner.lock_irqsave();
+        let flags = if g.state == State::Listening { 0x10000 } else { 0 };
+        let st = match g.state {
+            State::Connected => 3,
+            _ => 1,
+        };
+        let path = match &g.name {
+            Some(n) if n.len() > 2 && n[2] == 0 => {
+                let mut p = String::from("@");
+                p.push_str(lossy_utf8(&n[3..]).as_str());
+                p
+            }
+            Some(n) if n.len() > 2 => lossy_utf8(cstr_prefix(&n[2..])),
+            _ => String::new(),
+        };
+        let path_out = if path.is_empty() {
+            let mut st_s = String::new();
+            vfs::vops::push_dec_u64(&mut st_s, st as u64);
+            st_s
+        } else {
+            path
+        };
+        out.push((Shared::strong_count(&s), flags, s.ty, super::socket_inode(s.common.cookie), path_out));
+    }
+    out
+}
+
+} // verus!

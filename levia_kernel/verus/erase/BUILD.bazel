@@ -1,0 +1,27 @@
+# Host-only zero-dependency proc-macro that erases Verus ghost/spec syntax
+# when compiling via Bazel (`rules_rust`) so verified sources stay single-source.
+load("@rules_rust//rust:defs.bzl", "rust_proc_macro", "rust_test")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+rust_proc_macro(
+    name = "erase",
+    srcs = ["lib.rs"],
+    crate_name = "verus_erase",
+    edition = "2021",
+    target_compatible_with = select({
+        "@platforms//os:none": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+)
+
+rust_test(
+    name = "erase_test",
+    srcs = ["tests.rs"],
+    edition = "2021",
+    proc_macro_deps = [":erase"],
+    target_compatible_with = select({
+        "@platforms//os:none": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
+)

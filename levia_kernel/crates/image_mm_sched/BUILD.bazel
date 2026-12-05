@@ -1,0 +1,50 @@
+# Process VMAs, Frame helpers, scheduler state/nice math, and cgroup accounting crate.
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "avos_rust_rlib")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+SRCS = [
+    "cgroup.rs",
+    "lib.rs",
+    "mm_ext.rs",
+    "numa.rs",
+    "psi.rs",
+    "sched.rs",
+    "tests.rs",
+    "usermm.rs",
+]
+
+avos_rust_rlib(
+    name = "image_mm_sched",
+    srcs = SRCS,
+    crate_root = "lib.rs",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    rustc_flags = [
+        "-Crelocation-model=static",
+        "-Dwarnings",
+    ],
+    deps = [
+        "//levia_kernel/crates/vfs",
+    ],
+)
+
+rust_library(
+    name = "image_mm_sched_host",
+    srcs = SRCS,
+    crate_name = "image_mm_sched",
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+    deps = [
+        "//levia_kernel/crates/vfs:vfs_host",
+    ],
+)
+
+rust_test(
+    name = "image_mm_sched_test",
+    crate = ":image_mm_sched_host",
+    edition = "2021",
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)

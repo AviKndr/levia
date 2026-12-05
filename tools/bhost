@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Run host-platform Rust tests in an isolated Bazel --output_base with a shared
+# --disk_cache so target aarch64_freestanding analysis cache & bazel-bin/ are
+# never invalidated or clobbered.
+#
+# Usage:
+#   tools/bhost                       # All 18 Levia kernel host tests
+#   tools/bhost //levia_kernel/crates/mm:mm_test --test_output=all
+set -euo pipefail
+KTREE="$(cd "$(dirname "$0")/.." && pwd)"
+HOST_OUTBASE="${LEVIA_HOST_OUTPUT_BASE:-$HOME/.cache/levia-bazel-host}"
+DISK_CACHE="${LEVIA_BAZEL_DISK_CACHE:-$HOME/.cache/levia-bazel-disk}"
+mkdir -p "$HOST_OUTBASE" "$DISK_CACHE"
+
+if [ $# -eq 0 ]; then
+  TARGETS=("//levia_kernel:host_tests")
+else
+  TARGETS=("$@")
+fi
+
+cd "$KTREE"
+exec bazel --output_base="$HOST_OUTBASE" test \
+  --config=host \
+  --experimental_convenience_symlinks=ignore \
+  --disk_cache="$DISK_CACHE" \
+  --test_output=errors \
+  "${TARGETS[@]}"

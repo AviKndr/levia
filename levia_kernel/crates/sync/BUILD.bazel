@@ -1,0 +1,44 @@
+# Spinlocks, the scoped lockdep and RCU's grace-period machine (M4).
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "avos_rust_rlib")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+SRCS = [
+    "hooks.rs",
+    "lib.rs",
+    "lockdep.rs",
+    "mutex.rs",
+    "rcu.rs",
+    "rwsem.rs",
+    "semaphore.rs",
+    "shared.rs",
+    "spin.rs",
+    "tests.rs",
+    "vshim.rs",
+]
+
+avos_rust_rlib(
+    name = "sync",
+    srcs = SRCS,
+    crate_root = "lib.rs",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+)
+
+rust_library(
+    name = "sync_host",
+    srcs = SRCS,
+    crate_name = "sync",
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)
+
+# bazel test --config=uml //levia_kernel/crates/sync:sync_test
+rust_test(
+    name = "sync_test",
+    crate = ":sync_host",
+    edition = "2021",
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)

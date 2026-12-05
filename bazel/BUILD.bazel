@@ -1,0 +1,10 @@
+exports_files([
+    "rust.bzl",
+    "cc_toolchain_config.bzl",
+])
+
+config_setting(
+    name = "fast_build",
+    define_values = {"avos_fast": "1"},
+    visibility = ["//visibility:public"],
+)

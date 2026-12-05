@@ -1,0 +1,59 @@
+# Pure verified I/O, storage, block, anonfd, tracing, io_uring, FUSE, fanotify, DRM, AIO, and UFFD crate.
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "avos_rust_rlib")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+SRCS = [
+    "aio.rs",
+    "anon.rs",
+    "blk.rs",
+    "devmodel.rs",
+    "drm.rs",
+    "fanotify.rs",
+    "fuse.rs",
+    "io_uring.rs",
+    "lib.rs",
+    "storage.rs",
+    "tests.rs",
+    "trace.rs",
+    "uffd.rs",
+    "virtio_snd.rs",
+    "zram.rs",
+]
+
+avos_rust_rlib(
+    name = "image_io",
+    srcs = SRCS,
+    crate_root = "lib.rs",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    rustc_flags = [
+        "-Crelocation-model=static",
+        "-Dwarnings",
+    ],
+    deps = [
+        "//levia_kernel/crates/image_mm_sched",
+        "//levia_kernel/crates/vfs",
+    ],
+)
+
+rust_library(
+    name = "image_io_host",
+    srcs = SRCS,
+    crate_name = "image_io",
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+    deps = [
+        "//levia_kernel/crates/image_mm_sched:image_mm_sched_host",
+        "//levia_kernel/crates/vfs:vfs_host",
+    ],
+)
+
+rust_test(
+    name = "image_io_test",
+    crate = ":image_io_host",
+    edition = "2021",
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)

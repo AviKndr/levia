@@ -1,0 +1,76 @@
+# ext4 for Lane B (M5): read and write, host-tested against a real image.
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "avos_rust_rlib")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+SRCS = [
+    "balloc.rs",
+    "bfree.rs",
+    "bitmap.rs",
+    "block_io.rs",
+    "crc32c.rs",
+    "dir.rs",
+    "dir_htree.rs",
+    "dirblock.rs",
+    "dirblock_edit.rs",
+    "extent.rs",
+    "extent_leaf_ins.rs",
+    "extent_mutate.rs",
+    "extent_tree.rs",
+    "extent_vec.rs",
+    "fallocate.rs",
+    "file_read.rs",
+    "file_write.rs",
+    "htree.rs",
+    "ialloc.rs",
+    "ialloc_init.rs",
+    "inode.rs",
+    "jbd2.rs",
+    "jbd2_map.rs",
+    "jbd2_replay.rs",
+    "journal_ckpt.rs",
+    "journal_ckpt_io.rs",
+    "journal_ops.rs",
+    "lib.rs",
+    "mount.rs",
+    "mount_sync.rs",
+    "namespace.rs",
+    "orphan.rs",
+    "raw.rs",
+    "rename.rs",
+    "superblock.rs",
+    "tests.rs",
+    "txn.rs",
+    "txn_finish.rs",
+    "xattr.rs",
+    "xattr_ops.rs",
+]
+
+avos_rust_rlib(
+    name = "ext4",
+    srcs = SRCS,
+    crate_root = "lib.rs",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+)
+
+rust_library(
+    name = "ext4_host",
+    srcs = SRCS,
+    crate_name = "ext4",
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)
+
+# bazel test --config=uml //levia_kernel/crates/ext4:ext4_test \
+#     --test_env=E2FSCK=/opt/homebrew/opt/e2fsprogs/sbin/e2fsck
+rust_test(
+    name = "ext4_test",
+    crate = ":ext4_host",
+    edition = "2021",
+    data = ["testdata/small.ext4", "testdata/journal.ext4"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)
+exports_files(["testdata/small.ext4"])

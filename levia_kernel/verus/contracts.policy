@@ -1,0 +1,108 @@
+# Automated Verus contract-coverage policy (enforced by rust_kernel/tools/check-verus.py).
+#
+# Line formats:
+#   crate <crate_rel> min_ensures=<N> min_proof=<P> min_spec=<S>
+#   contract <category> <crate_rel> <file_in_crate> <fn_name>
+#
+# Categories: security | abi | correctness | speed
+# Every listed contract must be declared inside `verus! { ... }` with a non-vacuous
+# `ensures` clause (zero assume/admit, zero `ensures true`).
+
+# ---- Per-crate minimum contract ratchets (all 18 Lane B crates) ----
+crate crates/collections    min_ensures=27   min_proof=11  min_spec=13
+crate crates/uapi           min_ensures=5    min_proof=0   min_spec=3
+crate crates/dt             min_ensures=20   min_proof=0   min_spec=17
+crate vdso                  min_ensures=24   min_proof=1   min_spec=1
+crate crates/ext4           min_ensures=408  min_proof=34  min_spec=67
+crate crates/mm             min_ensures=243  min_proof=58  min_spec=130
+crate crates/sync           min_ensures=128  min_proof=27  min_spec=106
+crate crates/vfs            min_ensures=262  min_proof=34  min_spec=80
+crate crates/image_arch     min_ensures=308  min_proof=16  min_spec=73
+crate crates/image_bpf      min_ensures=53   min_proof=3   min_spec=21
+crate crates/image_fs       min_ensures=148  min_proof=32  min_spec=63
+crate crates/image_io       min_ensures=293  min_proof=25  min_spec=65
+crate crates/image_mm_sched min_ensures=269  min_proof=43  min_spec=79
+crate crates/image_net      min_ensures=403  min_proof=18  min_spec=62
+crate crates/image_proc     min_ensures=206  min_proof=19  min_spec=88
+crate crates/image_sec      min_ensures=236  min_proof=21  min_spec=79
+crate crates/image_tty      min_ensures=105  min_proof=3   min_spec=18
+crate image                 min_ensures=681  min_proof=57  min_spec=171
+
+# ---- Named Security Contracts ----
+contract security image src/uaccess.rs theorem_user_kernel_va_disjoint
+contract security image src/uaccess.rs read_val
+contract security image src/uaccess.rs write_val
+contract security image src/uaccess.rs read_cstr
+contract security image src/uaccess.rs read_cstr_buf
+contract security image src/usermm.rs user_attrs
+contract security image src/usermm.rs eff_prot_for
+contract security crates/image_sec landlock.rs lemma_monotonic_restriction
+contract security crates/image_sec landlock.rs lemma_landlock_v12_push_monotonic
+contract security crates/image_sec landlock.rs check_namespace
+contract security crates/image_sec landlock.rs check_capability
+contract security image src/landlock.rs parse_create_ruleset_attr
+contract security image src/landlock.rs landlock_may_namespace
+contract security image src/landlock.rs landlock_may_capability
+contract security crates/image_sec perm.rs inode_permission
+contract security image src/perm.rs check
+contract security image src/perm.rs check_for_proc
+contract security image src/signal.rs theorem_sigkill_sigstop_unblockable
+contract security image src/signal.rs set_action
+contract security image src/elf.rs kaslr_exec_bias
+contract security image src/elf.rs kaslr_mmap_slide
+contract security image src/bpf.rs theorem_jit_emit_soundness
+contract security crates/image_arch highmap.rs kernel_bti_text_attrs
+contract security image src/syscall_fs.rs validate_fchroot_failfs
+contract security image src/nsproxy.rs sys_setns
+contract security image src/net/raw.rs check_ping_perm
+
+# ---- Named ABI & Syscall Contracts ----
+contract abi image src/syscall.rs validate_close_range_args
+contract abi image src/syscall.rs validate_munmap_bounds
+contract abi crates/image_proc process.rs close_range
+contract abi crates/image_proc process.rs alloc_with_limit
+contract abi image src/syscall_mm.rs sys_munmap
+contract abi image src/syscall_mm.rs sys_mprotect
+contract abi image src/syscall_mm.rs sys_mseal
+contract abi crates/image_io uffd.rs validate_uffd_register
+contract abi crates/image_io uffd.rs validate_uffd_rwp
+contract abi crates/image_io uffd.rs validate_uffd_set_mode
+contract abi crates/image_io io_uring.rs parse_regbuf_desc
+contract abi crates/image_io io_uring.rs dmabuf_subrange_ok
+contract abi image src/io_uring.rs dmabuf_xfer
+contract abi crates/vfs lib.rs parse_mount_opts
+contract abi crates/ext4 mount.rs mount_with_opts
+contract abi vdso src/lib.rs calc_ns
+contract abi vdso src/lib.rs normalize_timespec
+contract abi image src/mqueue.rs parse_abs_timeout
+contract abi image src/mqueue.rs mqueue_tbl_remove
+contract abi image src/net/unix.rs create
+contract abi image src/net/unix.rs pair
+contract abi image src/syscall_fs.rs sys_fchroot
+
+# ---- Named Correctness & Concurrency Contracts ----
+contract correctness crates/image_mm_sched sched.rs select_cpu_pure
+contract correctness crates/image_mm_sched sched.rs select_cpu_pure_seeded
+contract correctness crates/image_mm_sched sched.rs select_cpu_capacity_aware_seeded
+contract correctness crates/image_mm_sched sched.rs eevdf_wakeup_vruntime
+contract correctness image src/sched.rs select_cpu
+contract correctness image src/sched.rs fair_wakeup_vruntime
+contract correctness image src/sched.rs rt_push_beats_target
+contract correctness image src/sched.rs dl_next_or_default
+contract correctness image src/sched.rs rr_tick_step
+contract correctness image src/usermm.rs tlbi_leaf_ttl
+contract correctness image src/net/ipv6.rs remove_addr6_meta
+contract correctness image src/net/ipv6.rs remove_addr6
+contract correctness image src/net/ipv6.rs remove_ra_route
+contract correctness image src/blk.rs vec_contains_u64
+contract correctness image src/elf.rs encode_elf64_note_entry
+contract correctness image src/elf.rs encode_elf64_core_header_and_phdrs
+
+# ---- Named Speed / Fast-Path Invariant Contracts ----
+contract speed image src/usermm.rs theorem_bloom_zero_false_negatives
+contract speed image src/usermm.rs pc_inode_bucket
+contract speed crates/ext4 jbd2_map.rs copy_in_existing
+contract speed crates/ext4 jbd2_map.rs set_bitmap_range_existing
+contract speed vdso src/lib.rs theorem_vdso_calc_ns_monotone_and_ecv
+contract speed crates/image_mm_sched sched.rs select_cpu_pure_seeded
+contract speed crates/image_mm_sched sched.rs eevdf_wakeup_vruntime

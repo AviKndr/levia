@@ -1,0 +1,49 @@
+# Pure-Rust arm64 userspace vDSO (replaces //arch/arm64/kernel/vdso).
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_static_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "KERNEL_RUSTC_ENV", "KERNEL_RUSTC_FLAGS")
+load(":vdso.bzl", "rust_vdso")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+SRCS = [
+    "src/lib.rs",
+    "src/tests.rs",
+]
+
+rust_static_library(
+    name = "vdso_lib",
+    srcs = SRCS,
+    crate_root = "src/lib.rs",
+    crate_name = "avos_vdso",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    rustc_env = KERNEL_RUSTC_ENV,
+    rustc_flags = KERNEL_RUSTC_FLAGS + [
+        "-Crelocation-model=pic",
+        "-Ccodegen-units=1",
+    ],
+)
+
+rust_vdso(
+    name = "vdso_so",
+    lib = ":vdso_lib",
+    lds = "vdso.ld",
+)
+
+rust_library(
+    name = "vdso_host",
+    srcs = SRCS,
+    crate_name = "avos_vdso",
+    crate_root = "src/lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)
+
+# bazel test --config=uml //levia_kernel/vdso:vdso_test
+rust_test(
+    name = "vdso_test",
+    crate = ":vdso_host",
+    edition = "2021",
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)

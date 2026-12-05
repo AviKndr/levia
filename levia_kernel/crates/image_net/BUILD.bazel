@@ -1,0 +1,58 @@
+# Verified Sans-IO networking protocol stack crate.
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "avos_rust_rlib")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+SRCS = [
+    "iface.rs",
+    "inet.rs",
+    "ip.rs",
+    "ipconfig.rs",
+    "ipv6.rs",
+    "lib.rs",
+    "netlink.rs",
+    "packet.rs",
+    "raw.rs",
+    "sock.rs",
+    "tcp.rs",
+    "tests.rs",
+    "udp.rs",
+    "unix.rs",
+    "vsock.rs",
+    "xfrm.rs",
+]
+
+avos_rust_rlib(
+    name = "image_net",
+    srcs = SRCS,
+    crate_root = "lib.rs",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    rustc_flags = [
+        "-Crelocation-model=static",
+        "-Dwarnings",
+    ],
+    deps = [
+        "//levia_kernel/crates/vfs",
+    ],
+)
+
+rust_library(
+    name = "image_net_host",
+    srcs = SRCS,
+    crate_name = "image_net",
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+    deps = [
+        "//levia_kernel/crates/vfs:vfs_host",
+    ],
+)
+
+rust_test(
+    name = "image_net_test",
+    crate = ":image_net_host",
+    edition = "2021",
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)

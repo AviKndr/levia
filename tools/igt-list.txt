@@ -1,0 +1,9 @@
+# Pinned Track 8 IGT GPU/DRM atomic subset covered by tools/m12a-smoke.sh
+kms_virtio_connector_virtual_1
+dumb_buffer_create_map_addfb2
+kms_propblob_create_destroy
+kms_atomic_test_only_and_modeset
+kms_vblank_relative_wait
+syncobj_basic_signal_wait_reset
+syncobj_timeline_signal_wait
+kms_lease_create_revoke

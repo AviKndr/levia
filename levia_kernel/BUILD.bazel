@@ -1,0 +1,37 @@
+# Pure-Rust AArch64 Levia kernel (`levia_kernel`).
+
+package(default_visibility = ["//visibility:public"])
+
+alias(
+    name = "image",
+    actual = "//levia_kernel/image:image",
+)
+
+test_suite(
+    name = "host_tests",
+    tests = [
+        "//levia_kernel/crates/collections:collections_test",
+        "//levia_kernel/crates/dt:dt_test",
+        "//levia_kernel/crates/ext4:ext4_test",
+        "//levia_kernel/crates/image_arch:image_arch_test",
+        "//levia_kernel/crates/image_bpf:image_bpf_test",
+        "//levia_kernel/crates/image_fs:image_fs_test",
+        "//levia_kernel/crates/image_io:image_io_test",
+        "//levia_kernel/crates/image_mm_sched:image_mm_sched_test",
+        "//levia_kernel/crates/image_net:image_net_test",
+        "//levia_kernel/crates/image_proc:image_proc_test",
+        "//levia_kernel/crates/image_sec:image_sec_test",
+        "//levia_kernel/crates/image_tty:image_tty_test",
+        "//levia_kernel/crates/mm:mm_test",
+        "//levia_kernel/crates/sync:sync_test",
+        "//levia_kernel/crates/uapi:uapi_test",
+        "//levia_kernel/crates/vfs:vfs_test",
+        "//levia_kernel/vdso:vdso_test",
+        "//levia_kernel/verus/erase:erase_test",
+    ],
+)
+
+alias(
+    name = "laneb_host_tests",
+    actual = ":host_tests",
+)

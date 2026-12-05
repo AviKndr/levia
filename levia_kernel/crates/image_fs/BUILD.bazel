@@ -1,0 +1,53 @@
+# Filesystem locks, overlayfs, ELF64 validation, and module metadata crate.
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "avos_rust_rlib")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+SRCS = [
+    "elf.rs",
+    "erofs.rs",
+    "kexec_core.rs",
+    "lib.rs",
+    "locks.rs",
+    "module.rs",
+    "overlayfs.rs",
+    "tests.rs",
+    "verity.rs",
+]
+
+avos_rust_rlib(
+    name = "image_fs",
+    srcs = SRCS,
+    crate_root = "lib.rs",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    rustc_flags = [
+        "-Crelocation-model=static",
+        "-Dwarnings",
+    ],
+    deps = [
+        "//levia_kernel/crates/sync",
+        "//levia_kernel/crates/vfs",
+    ],
+)
+
+rust_library(
+    name = "image_fs_host",
+    srcs = SRCS,
+    crate_name = "image_fs",
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+    deps = [
+        "//levia_kernel/crates/sync:sync_host",
+        "//levia_kernel/crates/vfs:vfs_host",
+    ],
+)
+
+rust_test(
+    name = "image_fs_test",
+    crate = ":image_fs_host",
+    edition = "2021",
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)

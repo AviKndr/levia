@@ -1,0 +1,753 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! seccomp(2) strict & cBPF filter mode (`kernel/seccomp.c`).
+extern crate alloc;
+use crate::anon::{global_poll_hub, install_anon, AnonFile, AnonHandle, POLLERR, POLLHUP, POLLIN};
+use crate::net::EINPROGRESS;
+use crate::process::{current_process, current_thread, Fd};
+use crate::sched::WaitQueue;
+use crate::signal::ERESTARTSYS;
+use crate::uaccess::{copy_from_user, copy_to_user};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use sync::hooks::{AtomicBoolCell, AtomicU64Cell, AtomicU8Cell};
+use sync::lockdep::LockClass;
+use sync::shared::{Shared, WeakShared};
+use sync::spin::SpinLock;
+use vfs::errno::*;
+use vfs::vops::{i32_to_le, mem_replace, slice_copy, u32_to_le, u64_to_le};
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg(not(verus_keep_ghost))]
+use verus_erase::verus;
+
+pub use image_sec::seccomp::*;
+
+verus! {
+
+fn copy_user_bytes(uaddr: u64, len: usize) -> (res: Result<Vec<u8>, i32>)
+    ensures
+        res.is_ok() ==> res.unwrap()@.len() == len,
+        uaddr == 0u64 ==> res == Err::<Vec<u8>, i32>(EFAULT),
+{
+    if uaddr == 0 {
+        return Err(EFAULT);
+    }
+    let mut raw: Vec<u8> = Vec::with_capacity(len);
+    let mut idx: usize = 0;
+    while idx < len
+        invariant
+            0 <= idx <= len,
+            raw@.len() == idx,
+        decreases len - idx,
+    {
+        raw.push(0u8);
+        idx += 1;
+    }
+    if copy_from_user(raw.as_mut_slice(), uaddr).is_err() {
+        return Err(EFAULT);
+    }
+    Ok(raw)
+}
+
+fn read_u32_user(uaddr: u64) -> (res: Result<u32, i32>)
+    ensures
+        uaddr == 0u64 ==> res == Err::<u32, i32>(EFAULT),
+{
+    let buf = copy_user_bytes(uaddr, 4)?;
+    Ok(decode_u32_le(buf.as_slice(), 0))
+}
+
+fn read_u64_user(uaddr: u64) -> (res: Result<u64, i32>)
+    ensures
+        uaddr == 0u64 ==> res == Err::<u64, i32>(EFAULT),
+{
+    let buf = copy_user_bytes(uaddr, 8)?;
+    Ok(decode_u64_le(buf.as_slice(), 0))
+}
+
+fn read_sock_fprog_insns(uargs: u64) -> (res: Result<Vec<SockFilter>, i32>)
+    ensures
+        uargs == 0u64 ==> res.is_err(),
+{
+    let fprog = copy_user_bytes(uargs, 16)?;
+    let (len, filter_ptr) = decode_sock_fprog(fprog.as_slice());
+    let ninsns = validate_filter_len(len)?;
+    let raw = copy_user_bytes(filter_ptr, ninsns * 8)?;
+    Ok(decode_sock_filters(raw.as_slice(), ninsns))
+}
+
+fn handle_get_action_avail(flags: u32, uargs: u64) -> Result<i64, i32> {
+    if flags != 0 {
+        return Err(EINVAL);
+    }
+    let act = read_u32_user(uargs)?;
+    if is_known_action(act) {
+        Ok(0)
+    } else {
+        Err(EOPNOTSUPP)
+    }
+}
+
+fn handle_get_notif_sizes(flags: u32, uargs: u64) -> Result<i64, i32> {
+    if flags != 0 {
+        return Err(EINVAL);
+    }
+    if uargs == 0 {
+        return Err(EFAULT);
+    }
+    let sizes = get_notif_sizes();
+    let bytes = encode_notif_sizes_bytes(&sizes);
+    if copy_to_user(uargs, &bytes).is_err() {
+        return Err(EFAULT);
+    }
+    Ok(0)
+}
+
+exec static NOTIF_SEQ: AtomicU64Cell = AtomicU64Cell::new(1);
+exec static NOTIF_CLASS: LockClass = LockClass::new("seccomp_notif");
+exec static EXTRA_CLASS: LockClass = LockClass::new("seccomp_filter_extra");
+exec static FILTER_EXTRAS: SpinLock<Vec<(u64, FilterExtra)>> =
+    SpinLock::new(&EXTRA_CLASS, Vec::new());
+
+const NOTIF_INIT: u8 = 0;
+const NOTIF_SENT: u8 = 1;
+const NOTIF_REPLIED: u8 = 2;
+const NOTIF_CANCELLED: u8 = 3;
+
+struct PendingNotif {
+    notif: SeccompNotif,
+    state: AtomicU8Cell,
+    resp: SpinLock<SeccompNotifResp>,
+    target_pid: u32,
+    done_wq: WaitQueue,
+}
+
+struct SeccompNotifInner {
+    flags: AtomicU64Cell,
+    closed: AtomicBoolCell,
+    queue: SpinLock<Vec<Shared<PendingNotif>>>,
+    recv_wq: WaitQueue,
+}
+
+impl SeccompNotifInner {
+    fn drop_inner(&mut self) {
+        self.closed.store(true);
+        let items = {
+            let mut g = self.queue.lock_irqsave();
+            mem_replace(&mut *g, Vec::new())
+        };
+        let mut i: usize = 0;
+        while i < items.len()
+            invariant
+                0 <= i <= items@.len(),
+            decreases items@.len() - i,
+        {
+            let item = &items[i];
+            item.state.store(NOTIF_CANCELLED);
+            item.done_wq.wake_all();
+            i += 1;
+        }
+        self.recv_wq.wake_all();
+        global_poll_hub().notify();
+    }
+
+    fn has_init_notif(&self) -> bool {
+        let g = self.queue.lock_irqsave();
+        let items: &Vec<Shared<PendingNotif>> = &*g;
+        let mut i: usize = 0;
+        while i < items.len()
+            invariant
+                0 <= i <= items@.len(),
+            decreases items@.len() - i,
+        {
+            if items[i].state.load() == NOTIF_INIT {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn claim_init_notif(&self) -> Option<SeccompNotif> {
+        let g = self.queue.lock_irqsave();
+        let items: &Vec<Shared<PendingNotif>> = &*g;
+        let mut i: usize = 0;
+        while i < items.len()
+            invariant
+                0 <= i <= items@.len(),
+            decreases items@.len() - i,
+        {
+            if items[i].state.compare_exchange(NOTIF_INIT, NOTIF_SENT).is_ok() {
+                return Some(items[i].notif);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn find_notif(&self, id: u64) -> Option<Shared<PendingNotif>> {
+        let g = self.queue.lock_irqsave();
+        let items: &Vec<Shared<PendingNotif>> = &*g;
+        let mut i: usize = 0;
+        while i < items.len()
+            invariant
+                0 <= i <= items@.len(),
+            decreases items@.len() - i,
+        {
+            if items[i].notif.id == id {
+                return Some(items[i].clone());
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn has_active_notif(&self, id: u64) -> bool {
+        let g = self.queue.lock_irqsave();
+        let items: &Vec<Shared<PendingNotif>> = &*g;
+        let mut i: usize = 0;
+        while i < items.len()
+            invariant
+                0 <= i <= items@.len(),
+            decreases items@.len() - i,
+        {
+            let n = &items[i];
+            if n.notif.id == id {
+                let st = n.state.load();
+                if st == NOTIF_INIT || st == NOTIF_SENT {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn remove_notif(&self, id: u64) {
+        let mut g = self.queue.lock_irqsave();
+        let v = &mut *g;
+        let mut i: usize = 0;
+        while i < v.len()
+            invariant
+                0 <= i <= v@.len(),
+            decreases v@.len() - i,
+        {
+            if v[i].notif.id == id {
+                let _ = v.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Drop for SeccompNotifInner {
+    fn drop(&mut self) {
+        self.drop_inner();
+    }
+}
+
+pub struct SeccompNotifListener {
+    inner: Shared<SeccompNotifInner>,
+}
+
+impl AnonFile for SeccompNotifListener {
+    fn name(&self) -> &'static str { "[seccomp-notif]" }
+    fn anon_id(&self) -> u64 { Shared::id(&self.inner) }
+
+    fn poll(&self) -> u16 {
+        if self.inner.closed.load() {
+            return POLLHUP | POLLERR;
+        }
+        if self.inner.has_init_notif() {
+            POLLIN
+        } else {
+            0
+        }
+    }
+
+    #[verifier::exec_allows_no_decreases_clause]
+    fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, i32> {
+        let st = &*self.inner;
+        match cmd {
+            SECCOMP_IOCTL_NOTIF_RECV => {
+                if arg == 0 { return Err(EFAULT); }
+                loop {
+                    if st.closed.load() {
+                        return Err(ENOENT);
+                    }
+                    if let Some(n) = st.claim_init_notif() {
+                        let bytes = encode_notif_bytes(&n);
+                        if copy_to_user(arg, &bytes).is_err() {
+                            return Err(EFAULT);
+                        }
+                        return Ok(0);
+                    }
+                    if crate::signal::pending_for_current() {
+                        return Err(ERESTARTSYS);
+                    }
+                    st.recv_wq.wait_until(|| {
+                        st.closed.load()
+                            || crate::signal::pending_for_current()
+                            || st.has_init_notif()
+                    });
+                }
+            }
+            SECCOMP_IOCTL_NOTIF_SEND => {
+                if arg == 0 { return Err(EFAULT); }
+                let mut buf = [0u8; 24];
+                if copy_from_user(&mut buf, arg).is_err() {
+                    return Err(EFAULT);
+                }
+                let resp = decode_notif_resp_bytes(&buf);
+                validate_notif_resp(&resp)?;
+                let Some(entry) = st.find_notif(resp.id) else {
+                    return Err(ENOENT);
+                };
+                if entry.state.load() == NOTIF_REPLIED {
+                    return Err(EINPROGRESS);
+                }
+                {
+                    let mut rg = entry.resp.lock_irqsave();
+                    *rg = resp;
+                }
+                entry.state.store(NOTIF_REPLIED);
+                entry.done_wq.wake_all();
+                Ok(0)
+            }
+            SECCOMP_IOCTL_NOTIF_ID_VALID | SECCOMP_IOCTL_NOTIF_ID_VALID_WRONG_DIR => {
+                let id = read_u64_user(arg)?;
+                if st.has_active_notif(id) { Ok(0) } else { Err(ENOENT) }
+            }
+            SECCOMP_IOCTL_NOTIF_ADDFD => {
+                if arg == 0 { return Err(EFAULT); }
+                let mut buf = [0u8; 24];
+                if copy_from_user(&mut buf, arg).is_err() {
+                    return Err(EFAULT);
+                }
+                let addfd = decode_notif_addfd_bytes(&buf);
+                validate_notif_addfd(&addfd)?;
+                let Some(me) = current_process() else { return Err(ESRCH) };
+                let src_file = {
+                    let ft_arc = me.files.lock_irqsave().clone();
+                    #[verifier::truncate]
+                    let srcfd_i32 = addfd.srcfd as i32;
+                    ft_arc.get_fd(srcfd_i32)?
+                };
+                let Some(n) = st.find_notif(addfd.id) else {
+                    return Err(ENOENT);
+                };
+                let cur_state = n.state.load();
+                if cur_state != NOTIF_INIT && cur_state != NOTIF_SENT {
+                    return Err(ENOENT);
+                }
+                if n.target_pid == 0 {
+                    return Err(ESRCH);
+                }
+                let Some(target) = crate::process::find_process(n.target_pid) else {
+                    return Err(ESRCH);
+                };
+                let fd_entry = Fd {
+                    file: src_file,
+                    cloexec: (addfd.newfd_flags & SECCOMP_O_CLOEXEC) != 0,
+                };
+                let target_files = target.files.lock_irqsave().clone();
+                let new_fd = if (addfd.flags & SECCOMP_ADDFD_FLAG_SETFD) != 0 {
+                    let prev = target_files.set(addfd.newfd as usize, fd_entry);
+                    vfs::vops::drop_val(prev);
+                    #[verifier::truncate]
+                    let newfd_i32 = addfd.newfd as i32;
+                    newfd_i32
+                } else {
+                    target_files.alloc_for_proc(&target, 0, fd_entry)?
+                };
+                if (addfd.flags & SECCOMP_ADDFD_FLAG_SEND) != 0 {
+                    {
+                        let mut rg = n.resp.lock_irqsave();
+                        *rg = SeccompNotifResp {
+                            id: addfd.id,
+                            val: new_fd as i64,
+                            error: 0,
+                            flags: 0,
+                        };
+                    }
+                    n.state.store(NOTIF_REPLIED);
+                    n.done_wq.wake_all();
+                }
+                Ok(new_fd as i64)
+            }
+            SECCOMP_IOCTL_NOTIF_SET_FLAGS => {
+                let fl = read_u64_user(arg)?;
+                validate_notif_set_flags(fl)?;
+                st.flags.store(fl);
+                Ok(0)
+            }
+            _ => Err(ENOTTY),
+        }
+    }
+}
+
+struct FilterExtra {
+    owner: WeakShared<Vec<SockFilter>>,
+    flags: u32,
+    listener: WeakShared<SeccompNotifInner>,
+}
+
+pub fn set_mode_strict() -> Result<i64, i32> {
+    let Some(p) = current_process() else { return Err(EINVAL) };
+    let mut sc = Seccomp::new();
+    sc.mode = p.seccomp_mode.load();
+    sc.set_strict()?;
+    p.seccomp_mode.store(sc.mode);
+    Ok(0)
+}
+
+pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
+    validate_filter_flags(flags)?;
+    let insns = read_sock_fprog_insns(uargs)?;
+    let Some(p) = current_process() else { return Err(EINVAL) };
+    let no_new_privs = {
+        let pg = p.prctl.lock_irqsave();
+        match pg.get(&38) {
+            Some(&v) => v != 0,
+            None => false,
+        }
+    };
+    let has_cap_sys_admin = crate::perm::has(crate::perm::CAP_SYS_ADMIN);
+    let mut sc = Seccomp::new();
+    sc.mode = p.seccomp_mode.load();
+    sc.apply_filter(flags, insns, no_new_privs, has_cap_sys_admin)?;
+    let new_mode = sc.mode;
+    let Some(verified_insns) = sc.filters.pop() else {
+        return Err(EINVAL);
+    };
+    let shared_filter = Shared::new(verified_insns);
+    let key = Shared::id(&shared_filter);
+    let weak_listener = if (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0 {
+        let inner = Shared::new(SeccompNotifInner {
+            flags: AtomicU64Cell::new(0),
+            closed: AtomicBoolCell::new(false),
+            queue: SpinLock::new(&NOTIF_CLASS, Vec::new()),
+            recv_wq: WaitQueue::new(),
+        });
+        let w = Shared::downgrade(&inner);
+        let fd = install_anon(AnonHandle::SeccompNotif(Arc::new(SeccompNotifListener { inner })), crate::process::O_CLOEXEC)?;
+        (fd, w)
+    } else {
+        (0, WeakShared::new())
+    };
+    let ret_fd = weak_listener.0;
+    {
+        let mut extras_g = FILTER_EXTRAS.lock_irqsave();
+        let extras = &mut *extras_g;
+        let mut i: usize = 0;
+        while i < extras.len()
+            invariant
+                0 <= i <= extras@.len(),
+            decreases extras@.len() - i,
+        {
+            if extras[i].1.owner.strong_count() == 0 || extras[i].0 == key {
+                let _ = extras.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        extras.push((
+            key,
+            FilterExtra {
+                owner: Shared::downgrade(&shared_filter),
+                flags,
+                listener: weak_listener.1,
+            },
+        ));
+    }
+    {
+        let mut g = p.seccomp_filters.lock_irqsave();
+        let old: &Vec<Shared<Vec<SockFilter>>> = &**g;
+        let mut next: Vec<Shared<Vec<SockFilter>>> = Vec::with_capacity(old.len().saturating_add(1));
+        let mut oi: usize = 0;
+        while oi < old.len()
+            invariant 0 <= oi <= old@.len(),
+            decreases old@.len() - oi,
+        {
+            next.push(old[oi].clone());
+            oi += 1;
+        }
+        next.push(shared_filter);
+        *g = alloc::sync::Arc::new(next);
+    }
+    if (flags & SECCOMP_FILTER_FLAG_TSYNC) != 0 && !no_new_privs {
+        let mut pg = p.prctl.lock_irqsave();
+        (&mut *pg).insert(38, 1);
+    }
+    p.seccomp_mode.store(new_mode);
+    Ok(ret_fd)
+}
+
+pub fn sys_seccomp(op: u32, flags: u32, uargs: u64) -> Result<i64, i32> {
+    match op {
+        SECCOMP_SET_MODE_STRICT => {
+            if flags != 0 || uargs != 0 {
+                return Err(EINVAL);
+            }
+            set_mode_strict()
+        }
+        SECCOMP_SET_MODE_FILTER => set_mode_filter(flags, uargs),
+        SECCOMP_GET_ACTION_AVAIL => handle_get_action_avail(flags, uargs),
+        SECCOMP_GET_NOTIF_SIZES => handle_get_notif_sizes(flags, uargs),
+        _ => Err(EINVAL),
+    }
+}
+
+/// Evaluate seccomp policy before dispatching `nr`. Returns `true` to run the syscall,
+/// `false` if seccomp already set `x0` / queued a trap signal; never returns on KILL.
+#[verifier::exec_allows_no_decreases_clause]
+pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize) -> bool {
+    let (mode, filters_opt) = crate::sched::current_seccomp_snapshot();
+    if mode == 0 {
+        return true;
+    }
+    if mode == 1 {
+        if Seccomp::eval_strict_syscall(nr) {
+            return true;
+        }
+        vfs::vops::drop_val(filters_opt);
+        crate::process::exit_thread(crate::signal::SIGKILL as i32, true);
+    }
+    let Some(filters_arc) = filters_opt else { return true };
+    let filters: &Vec<Shared<Vec<SockFilter>>> = &*filters_arc;
+    let flen = filters.len();
+    if flen == 0 {
+        return true;
+    }
+    #[verifier::truncate]
+    let nr_i32 = nr as i32;
+    #[verifier::truncate]
+    let nr_u32 = nr as u32;
+    let sigkill = crate::signal::SIGKILL;
+    let kill_mask: u64 = if sigkill >= 1 && sigkill <= 64 {
+        1u64 << (sigkill - 1)
+    } else {
+        0u64
+    };
+    let data = encode_seccomp_data(
+        nr_i32,
+        AUDIT_ARCH_AARCH64,
+        regs.user_regs.pc,
+        [
+            regs.user_regs.regs[0],
+            regs.user_regs.regs[1],
+            regs.user_regs.regs[2],
+            regs.user_regs.regs[3],
+            regs.user_regs.regs[4],
+            regs.user_regs.regs[5],
+        ],
+    );
+    let (best, best_key): (u32, u64) = if flen == 1 {
+        let f = &filters[0];
+        let r = eval_filter(&**f, &data);
+        if r == SECCOMP_RET_ALLOW {
+            return true;
+        }
+        (r, Shared::id(f))
+    } else if flen <= 16 {
+        let mut actions_arr = [SECCOMP_RET_ALLOW; 16];
+        let mut keys_arr = [0u64; 16];
+        let mut fi = flen;
+        let mut out_i: usize = 0;
+        while fi > 0
+            invariant
+                fi <= flen,
+                flen <= 16,
+                flen == filters@.len(),
+                out_i + fi == flen,
+            decreases fi,
+        {
+            fi -= 1;
+            let f = &filters[fi];
+            actions_arr[out_i] = eval_filter(&**f, &data);
+            keys_arr[out_i] = Shared::id(f);
+            out_i += 1;
+        }
+        let (b, bi) = Seccomp::select_action(&actions_arr[..flen]);
+        if b == SECCOMP_RET_ALLOW {
+            return true;
+        }
+        let bk = if bi < flen { keys_arr[bi] } else { 0u64 };
+        (b, bk)
+    } else {
+        let mut filter_keys: Vec<u64> = Vec::with_capacity(flen);
+        let mut actions: Vec<u32> = Vec::with_capacity(flen);
+        let mut fi = flen;
+        while fi > 0
+            invariant
+                fi <= filters@.len(),
+            decreases fi,
+        {
+            fi -= 1;
+            let f = &filters[fi];
+            let r = eval_filter(&**f, &data);
+            actions.push(r);
+            filter_keys.push(Shared::id(f));
+        }
+        let (b, bi) = Seccomp::select_action(actions.as_slice());
+        if b == SECCOMP_RET_ALLOW {
+            return true;
+        }
+        let bk = if bi < filter_keys.len() { filter_keys[bi] } else { 0u64 };
+        (b, bk)
+    };
+    let mut has_extra = false;
+    let mut fflags = 0u32;
+    let mut extra_listener: Option<Shared<SeccompNotifInner>> = None;
+    if best_key != 0 {
+        let g = FILTER_EXTRAS.lock_irqsave();
+        let extras: &Vec<(u64, FilterExtra)> = &*g;
+        let mut i: usize = 0;
+        while i < extras.len()
+            invariant
+                0 <= i <= extras@.len(),
+            decreases extras@.len() - i,
+        {
+            if extras[i].0 == best_key {
+                has_extra = true;
+                fflags = extras[i].1.flags;
+                extra_listener = extras[i].1.listener.upgrade();
+                break;
+            }
+            i += 1;
+        }
+    }
+    let _ = has_extra;
+    let act = best & SECCOMP_RET_ACTION_FULL;
+    if (fflags & SECCOMP_FILTER_FLAG_LOG) != 0 && act != SECCOMP_RET_ALLOW {
+        crate::perm::audit_log(crate::perm::AUDIT_SECCOMP, nr_u32, 0, best as u64, regs.user_regs.pc);
+    }
+    match act {
+        SECCOMP_RET_ALLOW => true,
+        SECCOMP_RET_LOG => {
+            crate::perm::audit_log(crate::perm::AUDIT_SECCOMP, nr_u32, 0, best as u64, regs.user_regs.pc);
+            true
+        }
+        SECCOMP_RET_ERRNO => {
+            let err = seccomp_errno_from_ret(best);
+            regs.user_regs.regs[0] = (-(err as i64)) as u64;
+            false
+        }
+        SECCOMP_RET_TRAP => {
+            let mut si = crate::signal::info(crate::signal::SIGSYS, 1); // SYS_SECCOMP = 1
+            slice_copy(&mut si[16..24], &u64_to_le(regs.user_regs.pc));
+            slice_copy(&mut si[24..28], &i32_to_le(nr_i32));
+            slice_copy(&mut si[28..32], &u32_to_le(AUDIT_ARCH_AARCH64));
+            if let Some(th) = current_thread() {
+                crate::signal::send_thread_info(&th, crate::signal::SIGSYS, si);
+            }
+            regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
+            false
+        }
+        SECCOMP_RET_USER_NOTIF => {
+            let Some(p) = current_process() else {
+                regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
+                return false;
+            };
+            let Some(listener) = extra_listener else {
+                regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
+                return false;
+            };
+            if listener.closed.load() {
+                regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
+                return false;
+            }
+            let id = NOTIF_SEQ.fetch_add(1);
+            let sdata = SeccompData {
+                nr: nr_i32,
+                arch: AUDIT_ARCH_AARCH64,
+                instruction_pointer: regs.user_regs.pc,
+                args: [
+                    regs.user_regs.regs[0],
+                    regs.user_regs.regs[1],
+                    regs.user_regs.regs[2],
+                    regs.user_regs.regs[3],
+                    regs.user_regs.regs[4],
+                    regs.user_regs.regs[5],
+                ],
+            };
+            let entry = Shared::new(PendingNotif {
+                notif: SeccompNotif { id, pid: p.pid, flags: 0, data: sdata },
+                state: AtomicU8Cell::new(NOTIF_INIT),
+                resp: SpinLock::new(&NOTIF_CLASS, SeccompNotifResp { id, val: 0, error: 0, flags: 0 }),
+                target_pid: p.pid,
+                done_wq: WaitQueue::new(),
+            });
+            {
+                let mut g = listener.queue.lock_irqsave();
+                (&mut *g).push(entry.clone());
+            }
+            listener.recv_wq.wake_all();
+            global_poll_hub().notify();
+
+            let killable = (fflags & SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV) != 0;
+            loop {
+                let st = entry.state.load();
+                if st == NOTIF_REPLIED || st == NOTIF_CANCELLED {
+                    break;
+                }
+                let killed = (p.pending.load() & kill_mask) != 0;
+                if killed || (!killable && crate::signal::pending_for_current()) {
+                    entry.state.store(NOTIF_CANCELLED);
+                    break;
+                }
+                entry.done_wq.wait_until(|| {
+                    let s = entry.state.load();
+                    let k = (p.pending.load() & kill_mask) != 0;
+                    s == NOTIF_REPLIED || s == NOTIF_CANCELLED || k || (!killable && crate::signal::pending_for_current())
+                });
+            }
+            listener.remove_notif(id);
+            if entry.state.load() != NOTIF_REPLIED {
+                regs.user_regs.regs[0] = (-(EINTR as i64)) as u64;
+                return false;
+            }
+            let resp = *entry.resp.lock_irqsave();
+            if (resp.flags & SECCOMP_USER_NOTIF_FLAG_CONTINUE) != 0 {
+                return true;
+            }
+            regs.user_regs.regs[0] = if resp.error != 0 {
+                (resp.error as i64) as u64
+            } else {
+                resp.val as u64
+            };
+            false
+        }
+        SECCOMP_RET_TRACE => {
+            let Some(p) = current_process() else {
+                regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
+                return false;
+            };
+            if p.ptracer_pid.load() == 0 {
+                regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
+                return false;
+            }
+            let msg = seccomp_trace_msg_from_ret(best);
+            crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_SECCOMP, msg, Some(regs));
+            if (p.pending.load() & kill_mask) != 0
+                || (regs.user_regs.regs[8] as i64) == -1
+            {
+                return false;
+            }
+            true
+        }
+        SECCOMP_RET_KILL_PROCESS => {
+            vfs::vops::drop_val(filters_arc);
+            crate::process::exit_thread(crate::signal::SIGSYS as i32, true);
+        }
+        _ => {
+            vfs::vops::drop_val(filters_arc);
+            crate::process::exit_thread(crate::signal::SIGSYS as i32, false);
+        }
+    }
+}
+
+} // verus!

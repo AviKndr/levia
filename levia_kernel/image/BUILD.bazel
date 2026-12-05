@@ -1,0 +1,154 @@
+# Lane B: the standalone Rust image. See rust_kernel/PLAN.md section 5, M1.
+#
+#   bazel build //levia_kernel/image
+#   cd ../../vm && IMAGE=$(bazel info bazel-bin)/rust_kernel/image/Image ./run.sh
+load("@rules_rust//rust:defs.bzl", "rust_static_library")
+load("//bazel:rust.bzl", "KERNEL_RUSTC_ENV", "KERNEL_RUSTC_FLAGS")
+load(":image.bzl", "rust_image", "rust_uts_release")
+
+package(default_visibility = ["//visibility:public"])
+
+# Pure-Rust arm64 vDSO, mapped into every process (src/vdso.rs).
+alias(
+    name = "vdso_so",
+    actual = "//levia_kernel/vdso:vdso_so",
+)
+
+rust_uts_release(
+    name = "uts_release_rs",
+)
+
+config_setting(
+    name = "fast_build",
+    define_values = {"avos_fast": "1"},
+)
+
+rust_static_library(
+    name = "image_lib",
+    srcs = [
+        "src/acct.rs",
+        "src/aio.rs",
+        "src/anon.rs",
+        "src/blk.rs",
+        "src/boot.rs",
+        "src/bpf.rs",
+        "src/cgroup.rs",
+        "src/crypto.rs",
+        "src/devices.rs",
+        "src/devmodel.rs",
+        "src/dm.rs",
+        "src/drm.rs",
+        "src/elf.rs",
+        "src/exceptions.rs",
+        "src/fanotify.rs",
+        "src/fuse.rs",
+        "src/futex.rs",
+        "src/hotplug.rs",
+        "src/input.rs",
+        "src/io_uring.rs",
+        "src/ipc.rs",
+        "src/kexec_pm.rs",
+        "src/keys.rs",
+        "src/kunit.rs",
+        "src/landlock.rs",
+        "src/locks.rs",
+        "src/loopdev.rs",
+        "src/nsproxy.rs",
+        "src/main.rs",
+        "src/module.rs",
+        "src/mqueue.rs",
+        "src/net/mod.rs",
+        "src/net/iface.rs",
+        "src/net/inet.rs",
+        "src/net/ip.rs",
+        "src/net/ipv6.rs",
+        "src/net/netlink.rs",
+        "src/net/packet.rs",
+        "src/net/raw.rs",
+        "src/net/tcp.rs",
+        "src/net/udp.rs",
+        "src/net/unix.rs",
+        "src/net/vsock.rs",
+        "src/net/xfrm.rs",
+        "src/numa_mm.rs",
+        "src/perm.rs",
+        "src/platform_devs.rs",
+        "src/process.rs",
+        "src/procfs.rs",
+        "src/psi.rs",
+        "src/pstore_quota.rs",
+        "src/ptrace.rs",
+        "src/rcu.rs",
+        "src/sched.rs",
+        "src/seccomp.rs",
+        "src/selftest.rs",
+        "src/signal.rs",
+        "src/smp.rs",
+        "src/softirq.rs",
+        "src/storage.rs",
+        "src/syscall.rs",
+        "src/syscall_fs.rs",
+        "src/syscall_mm.rs",
+        "src/time.rs",
+        "src/trace.rs",
+        "src/tty.rs",
+        "src/uaccess.rs",
+        "src/uffd.rs",
+        "src/usermm.rs",
+        "src/vdso.rs",
+        "src/virtio_balloon.rs",
+        "src/virtio_blk.rs",
+        "src/virtio_console.rs",
+        "src/virtio_fs.rs",
+        "src/virtio_gpu.rs",
+        "src/virtio_net.rs",
+        "src/virtio_rng.rs",
+        "src/virtio_snd.rs",
+        "src/workqueue.rs",
+        "src/zram.rs",
+    ],
+    crate_root = "src/main.rs",
+    crate_name = "avos_image",
+    edition = "2021",
+    deps = [
+        "//levia_kernel/crates/dt",
+        "//levia_kernel/crates/ext4",
+        "//levia_kernel/crates/image_arch",
+        "//levia_kernel/crates/image_bpf",
+        "//levia_kernel/crates/image_fs",
+        "//levia_kernel/crates/image_io",
+        "//levia_kernel/crates/image_mm_sched",
+        "//levia_kernel/crates/image_net",
+        "//levia_kernel/crates/image_proc",
+        "//levia_kernel/crates/image_sec",
+        "//levia_kernel/crates/image_tty",
+        "//levia_kernel/crates/mm",
+        "//levia_kernel/crates/sync",
+        "//levia_kernel/crates/uapi",
+        "//levia_kernel/crates/vfs",
+    ],
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    compile_data = [
+        ":vdso_so",
+        ":uts_release_rs",
+    ],
+    rustc_env = dict(
+        KERNEL_RUSTC_ENV,
+        AVOS_VDSO_SO = "$(execpath :vdso_so)",
+        AVOS_UTS_RELEASE_RS = "$(execpath :uts_release_rs)",
+    ),
+    rustc_flags = KERNEL_RUSTC_FLAGS + [
+        # No GOT: the image is linked at a fixed address and nothing relocates it.
+        "-Crelocation-model=static",
+        "-Dwarnings",
+    ] + select({
+        ":fast_build": ["-Copt-level=1", "-Ccodegen-units=8"],
+        "//conditions:default": ["-Ccodegen-units=4"],
+    }),
+)
+
+rust_image(
+    name = "image",
+    lib = ":image_lib",
+    lds = "image.ld",
+)

@@ -1,0 +1,50 @@
+# The VFS for Lane B (M5): namespace, mounts, ramfs, ext4 adapter, cpio.
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "avos_rust_rlib")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+SRCS = [
+    "cpio.rs",
+    "ext4fs.rs",
+    "gzip.rs",
+    "lib.rs",
+    "ramfs.rs",
+    "runtime.rs",
+    "synthfs.rs",
+    "tests.rs",
+    "vops.rs",
+]
+
+avos_rust_rlib(
+    name = "vfs",
+    srcs = SRCS,
+    crate_root = "lib.rs",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    deps = [
+        "//levia_kernel/crates/ext4",
+        "//levia_kernel/crates/sync",
+    ],
+)
+
+rust_library(
+    name = "vfs_host",
+    srcs = SRCS,
+    crate_name = "vfs",
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    deps = [
+        "//levia_kernel/crates/ext4:ext4_host",
+        "//levia_kernel/crates/sync:sync_host",
+    ],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)
+
+rust_test(
+    name = "vfs_test",
+    crate = ":vfs_host",
+    edition = "2021",
+    data = ["//levia_kernel/crates/ext4:testdata/small.ext4"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)

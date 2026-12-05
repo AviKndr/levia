@@ -1,0 +1,43 @@
+# The device tree reader. Builds for the kernel and the host; the host tests
+# parse the real blobs both QEMU machines hand the kernel.
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "KERNEL_RUSTC_ENV", "KERNEL_RUSTC_FLAGS")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+rust_library(
+    name = "dt",
+    srcs = ["lib.rs", "tests.rs"],
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    rustc_env = select({
+        "@platforms//os:none": KERNEL_RUSTC_ENV,
+        "//conditions:default": {},
+    }),
+    rustc_flags = select({
+        "@platforms//os:none": KERNEL_RUSTC_FLAGS,
+        "//conditions:default": ["-Cpanic=abort", "-Ctarget-feature=-neon", "-Cforce-frame-pointers=yes"],
+    }),
+)
+
+rust_library(
+    name = "dt_host",
+    srcs = ["lib.rs", "tests.rs"],
+    crate_name = "dt",
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)
+
+rust_test(
+    name = "dt_test",
+    crate = ":dt",
+    edition = "2021",
+    compile_data = [
+        "testdata/virt-hvf-4cpu.dtb",
+        "testdata/virt-tcg-2cpu.dtb",
+    ],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)

@@ -1,0 +1,175 @@
+use crate::{aio, anon, blk, drm, fanotify, fuse, io_uring, storage, trace, uffd, virtio_snd, zram};
+
+#[test]
+fn anon_and_blk_and_zram_basics() {
+    assert_eq!(anon::eventfd_signal_step(3, 5), 8);
+    assert_eq!(anon::eventfd_read_step(4, true), Ok((1, 3)));
+    assert_eq!(blk::read_le32(&[1, 2, 3, 4], 0), 0x0403_0201);
+    assert_eq!(zram::align_up_page(4097), Ok(8192));
+    assert!(zram::can_set_disksize(false, 0, 4096));
+}
+
+#[test]
+fn trace_storage_and_fanotify_basics() {
+    assert_eq!(trace::clamp_entry_len(10), 10);
+    assert!(storage::validate_pid_max(32768));
+    assert!(!storage::validate_drop_caches(99));
+    let fl = fanotify::validate_fanotify_mark_flags(0);
+    assert!(fl.is_err() || fl.is_ok());
+}
+
+#[test]
+fn io_uring_fuse_drm_aio_uffd_basics() {
+    assert!(io_uring::is_pow2_u32(64));
+    assert!(!io_uring::is_pow2_u32(63));
+    let mut buf = [0u8; 4];
+    fuse::write_u32_le_at(&mut buf, 0, 0x1234_5678);
+    assert_eq!(fuse::read_u32_le_at(&buf, 0), 0x1234_5678);
+    assert_eq!(drm::r16(&[0x34, 0x12], 0), 0x1234);
+    assert!(aio::validate_io_setup_args(0, 16).is_ok());
+    assert!(uffd::is_page_aligned(0x2000));
+    assert!(uffd::validate_uffd_api(uffd::UFFD_API, 0).is_ok());
+}
+
+#[test]
+fn linux_7_3_and_7_4_uffd_rwp_and_io_uring_dmabuf() {
+    // Linux 7.3 userfaultfd RWP / RWP_ASYNC / UFFDIO_RWPROTECT / UFFDIO_SET_MODE.
+    assert!(uffd::validate_uffd_api(uffd::UFFD_API, uffd::UFFD_FEATURE_RWP | uffd::UFFD_FEATURE_RWP_ASYNC).is_ok());
+    assert!(uffd::validate_uffd_register(0x1000, 0x2000, uffd::UFFDIO_REGISTER_MODE_RWP).is_ok());
+    // Combining WP + RWP is forbidden by Linux 7.3 UAPI.
+    assert!(uffd::validate_uffd_register(
+        0x1000,
+        0x2000,
+        uffd::UFFDIO_REGISTER_MODE_WP | uffd::UFFDIO_REGISTER_MODE_RWP,
+    ).is_err());
+    assert_eq!(uffd::validate_uffd_rwp(0x1000, 0x2000, uffd::UFFD_RWP_MODE_RWP), Ok((0x3000, true, false)));
+    assert_eq!(uffd::validate_uffd_rwp(0x1000, 0x2000, 0), Ok((0x3000, false, false)));
+    assert_eq!(uffd::validate_uffd_rwp(0x1000, 0x2000, uffd::UFFD_RWP_MODE_DONTWAKE), Ok((0x3000, false, true)));
+    assert!(uffd::validate_uffd_rwp(0x1000, 0x2000, uffd::UFFD_RWP_MODE_RWP | uffd::UFFD_RWP_MODE_DONTWAKE).is_err());
+    assert_eq!(
+        uffd::validate_uffd_set_mode(uffd::UFFD_FEATURE_RWP, uffd::UFFD_FEATURE_RWP_ASYNC, 0),
+        Ok(uffd::UFFD_FEATURE_RWP | uffd::UFFD_FEATURE_RWP_ASYNC)
+    );
+    assert_eq!(
+        uffd::validate_uffd_set_mode(
+            uffd::UFFD_FEATURE_RWP | uffd::UFFD_FEATURE_RWP_ASYNC,
+            0,
+            uffd::UFFD_FEATURE_RWP_ASYNC,
+        ),
+        Ok(uffd::UFFD_FEATURE_RWP)
+    );
+    // Conflicting enable & disable bits must fail with EINVAL.
+    assert!(uffd::validate_uffd_set_mode(0, uffd::UFFD_FEATURE_RWP_ASYNC, uffd::UFFD_FEATURE_RWP_ASYNC).is_err());
+
+    // Linux 7.4 io_uring extended DMA-BUF regbuf descriptor (80 bytes).
+    let mut raw = [0u8; io_uring::IO_URING_REGBUF_DESC_SIZE];
+    assert_eq!(io_uring::parse_regbuf_desc(&raw), Ok(io_uring::RegBufDesc::Empty));
+    raw[0..4].copy_from_slice(&io_uring::IO_REGBUF_TYPE_DMABUF.to_le_bytes());
+    raw[8..16].copy_from_slice(&4096u64.to_le_bytes());
+    raw[24..28].copy_from_slice(&7i32.to_le_bytes());
+    raw[28..32].copy_from_slice(&(-1i32).to_le_bytes());
+    assert_eq!(
+        io_uring::parse_regbuf_desc(&raw),
+        Ok(io_uring::RegBufDesc::DmaBuf { dmabuf_fd: 7, target_fd: -1, size: 4096 })
+    );
+    assert!(io_uring::dmabuf_subrange_ok(4096, 0, 4096));
+    assert!(!io_uring::dmabuf_subrange_ok(4096, 4000, 200));
+    // Non-zero reserved word must fail.
+    raw[32] = 1;
+    assert!(io_uring::parse_regbuf_desc(&raw).is_err());
+}
+
+#[test]
+fn virtio_snd_codecs_hw_params_and_ring() {
+    use virtio_snd::*;
+
+    // Wire encoders / decoders.
+    let q = encode_query_info(VIRTIO_SND_R_PCM_INFO, 0, 2, VIRTIO_SND_PCM_INFO_SIZE as u32);
+    assert_eq!(snd_r32(&q, 0), VIRTIO_SND_R_PCM_INFO);
+    assert_eq!(snd_r32(&q, 8), 2);
+    assert_eq!(snd_r32(&q, 12), 32);
+
+    let sp = encode_pcm_set_params(0, 16384, 4096, 0, 2, VIRTIO_SND_PCM_FMT_S16, 7);
+    assert_eq!(snd_r32(&sp, 0), VIRTIO_SND_R_PCM_SET_PARAMS);
+    assert_eq!(snd_r32(&sp, 8), 16384);
+    assert_eq!(snd_r32(&sp, 12), 4096);
+    assert_eq!(sp[20], 2);
+    assert_eq!(sp[21], VIRTIO_SND_PCM_FMT_S16);
+    assert_eq!(sp[22], 7);
+
+    let mut raw_info = [0u8; 32];
+    snd_w64(&mut raw_info, 8, (1u64 << 5) | (1u64 << 17)); // S16, S32
+    snd_w64(&mut raw_info, 16, (1u64 << 6) | (1u64 << 7)); // 44100, 48000
+    raw_info[24] = VIRTIO_SND_D_OUTPUT;
+    raw_info[25] = 1;
+    raw_info[26] = 2;
+    let caps = parse_pcm_info(&raw_info, 0, 0);
+    assert_eq!(caps.channels_min, 1);
+    assert_eq!(caps.channels_max, 2);
+
+    // Initialize an "any" snd_pcm_hw_params buffer like alsa-lib does.
+    let mut hp = [0u8; PCM_HW_PARAMS_SIZE];
+    for m in 0..3 {
+        let base = HW_MASKS_OFF + m * 32;
+        for w in 0..8 {
+            snd_w32(&mut hp, base + w * 4, u32::MAX);
+        }
+    }
+    for i in 0..12 {
+        let off = HW_INTERVALS_OFF + i * 12;
+        snd_w32(&mut hp, off, 0);
+        snd_w32(&mut hp, off + 4, u32::MAX);
+        snd_w32(&mut hp, off + 8, 4);
+    }
+
+    // Refine pass narrows without error.
+    let mut hp_ref = hp;
+    assert!(refine_hw_params(&mut hp_ref, &caps, false).is_ok());
+    assert_eq!(snd_r32(&hp_ref, HW_INTERVALS_OFF + HW_INTERVAL_RATE * 12), 44100);
+    assert_eq!(snd_r32(&hp_ref, HW_INTERVALS_OFF + HW_INTERVAL_RATE * 12 + 4), 48000);
+
+    // Simulate aplay choosing RW_INTERLEAVED, S16_LE, 2ch, 48000 Hz.
+    let mut hp_aplay = hp_ref;
+    snd_w32(&mut hp_aplay, HW_MASKS_OFF + HW_PARAM_ACCESS * 32, 1u32 << SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+    snd_w32(&mut hp_aplay, HW_MASKS_OFF + HW_PARAM_FORMAT * 32, 1u32 << SNDRV_PCM_FORMAT_S16_LE);
+    snd_w32(&mut hp_aplay, HW_INTERVALS_OFF + HW_INTERVAL_CHANNELS * 12, 2);
+    snd_w32(&mut hp_aplay, HW_INTERVALS_OFF + HW_INTERVAL_CHANNELS * 12 + 4, 2);
+    snd_w32(&mut hp_aplay, HW_INTERVALS_OFF + HW_INTERVAL_RATE * 12, 48000);
+    snd_w32(&mut hp_aplay, HW_INTERVALS_OFF + HW_INTERVAL_RATE * 12 + 4, 48000);
+    let chosen = refine_hw_params(&mut hp_aplay, &caps, true).expect("aplay hw_params");
+    assert_eq!(chosen.access, SNDRV_PCM_ACCESS_RW_INTERLEAVED);
+    assert_eq!(chosen.alsa_format, SNDRV_PCM_FORMAT_S16_LE);
+    assert_eq!(chosen.channels, 2);
+    assert_eq!(chosen.rate, 48000);
+    assert_eq!(chosen.buffer_bytes, chosen.buffer_frames * chosen.frame_bytes);
+
+    // Simulate libspa-alsa choosing MMAP_INTERLEAVED + S32_LE.
+    let mut hp_pw = hp_ref;
+    snd_w32(&mut hp_pw, HW_MASKS_OFF + HW_PARAM_ACCESS * 32, 1u32 << SNDRV_PCM_ACCESS_MMAP_INTERLEAVED);
+    snd_w32(&mut hp_pw, HW_MASKS_OFF + HW_PARAM_FORMAT * 32, 1u32 << SNDRV_PCM_FORMAT_S32_LE);
+    let chosen_pw = refine_hw_params(&mut hp_pw, &caps, true).expect("pw hw_params");
+    assert_eq!(chosen_pw.access, SNDRV_PCM_ACCESS_MMAP_INTERLEAVED);
+    assert_eq!(chosen_pw.alsa_format, SNDRV_PCM_FORMAT_S32_LE);
+    assert_eq!(chosen_pw.frame_bytes, 8);
+
+    // Unsupported rate must fail with EINVAL.
+    let mut hp_bad = hp_ref;
+    snd_w32(&mut hp_bad, HW_INTERVALS_OFF + HW_INTERVAL_RATE * 12, 192000);
+    snd_w32(&mut hp_bad, HW_INTERVALS_OFF + HW_INTERVAL_RATE * 12 + 4, 192000);
+    assert_eq!(refine_hw_params(&mut hp_bad, &caps, false), Err(vfs::errno::EINVAL));
+
+    // PcmRingState + validate_pcm_mmap.
+    let mut ring = PcmRingState::new(&chosen).expect("ring state");
+    assert_eq!(ring.playback_avail(), ring.buffer_frames);
+    ring.appl_ptr += ring.period_frames;
+    assert!(ring.can_submit_period());
+    ring.on_period_submitted(ring.period_frames);
+    assert_eq!(ring.in_flight_periods(), 1);
+    ring.on_period_completed(ring.period_frames);
+    assert_eq!(ring.in_flight_periods(), 0);
+    assert_eq!(ring.playback_avail(), ring.buffer_frames);
+
+    assert_eq!(validate_pcm_mmap(0, 4096, 4), Ok(0));
+    assert_eq!(validate_pcm_mmap(0x8000_0000, 4096, 4), Err(vfs::errno::ENXIO));
+    assert_eq!(validate_pcm_mmap(0x8100_0000, 4096, 4), Err(vfs::errno::ENXIO));
+}

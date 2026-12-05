@@ -1,0 +1,48 @@
+# Device routing, Termios/Termios2 conversions, TTY line discipline, and ANSI parser crate.
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "avos_rust_rlib")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+SRCS = [
+    "devices.rs",
+    "drm.rs",
+    "input.rs",
+    "lib.rs",
+    "tests.rs",
+    "tty.rs",
+]
+
+avos_rust_rlib(
+    name = "image_tty",
+    srcs = SRCS,
+    crate_root = "lib.rs",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    rustc_flags = [
+        "-Crelocation-model=static",
+        "-Dwarnings",
+    ],
+    deps = [
+        "//levia_kernel/crates/vfs",
+    ],
+)
+
+rust_library(
+    name = "image_tty_host",
+    srcs = SRCS,
+    crate_name = "image_tty",
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+    deps = [
+        "//levia_kernel/crates/vfs:vfs_host",
+    ],
+)
+
+rust_test(
+    name = "image_tty_test",
+    crate = ":image_tty_host",
+    edition = "2021",
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)

@@ -1,0 +1,40 @@
+# Sanctioned internal crate dependency edges for levia_kernel/.
+# Checked by tools/check-crate-graph.py: fails on unsanctioned, stale, or cyclic edges.
+
+crates/vfs -> crates/ext4             ext4fs VFS adapter wraps the pure-Rust ext4 crate
+crates/vfs -> crates/sync             VFS mount table and superblocks use sync::spin::SpinLock
+crates/image_arch -> crates/dt         boot device-tree parser
+crates/image_arch -> crates/mm         page allocator, slab/kmem_cache, and page tables
+crates/image_arch -> crates/sync       spinlocks, mutex, lockdep
+crates/image_arch -> crates/uapi       ABI-checked userspace structs
+crates/image_arch -> crates/vfs        sysfs synthfs population (fw_cfg, acpi, efi)
+crates/image_bpf -> crates/image_sec   eBPF insn/bounds/map meta definitions and helpers
+crates/image_bpf -> crates/vfs         VFS errnos and sequence helpers
+crates/image_fs -> crates/sync         overlayfs inode/dentry mutex and lockdep
+crates/image_fs -> crates/vfs          overlayfs FileSystem trait and VFS errnos
+crates/image_io -> crates/image_mm_sched    usermm PAGE and TASK_SIZE constants for uffd
+crates/image_io -> crates/vfs          VFS errnos, Result, gzip CRC32, and vops helpers
+crates/image_mm_sched -> crates/vfs    usermm and cgroup VFS Ino/errno types
+crates/image_net -> crates/vfs         Sans-IO socket/protocol VFS errnos
+crates/image_proc -> crates/image_mm_sched    usermm PAGE/STACK_MAX and cgroup namespace helpers
+crates/image_proc -> crates/image_sec   Cred capability checks for IPC/process/mqueue
+crates/image_proc -> crates/uapi        PtRegs and signal layout definitions
+crates/image_proc -> crates/vfs         VFS errnos and sequence helpers
+crates/image_sec -> crates/vfs         DAC attr checks and VFS errnos
+crates/image_tty -> crates/vfs         Termios/blk/mem device VFS errnos
+image -> crates/dt                    boot device-tree parser
+image -> crates/ext4                  ext4 block filesystem implementation
+image -> crates/image_arch            hardware, firmware, MMU, GIC, clocksource, PCIe, and VirtIO base
+image -> crates/image_bpf             verified eBPF verifier, BTF, interpreter, and AArch64 JIT core
+image -> crates/image_fs              overlayfs, verified lock/ELF/module cores
+image -> crates/image_io              verified anon/blk/zram/trace/storage/fanotify/devmodel/io_uring/fuse/drm/aio/uffd cores
+image -> crates/image_mm_sched        verified VMA, scheduler state, and cgroup cores
+image -> crates/image_net             verified Sans-IO network protocol stack cores
+image -> crates/image_proc            verified process, signal, ptrace, nsproxy, IPC, mqueue, and futex cores
+image -> crates/image_sec             verified DAC/cap, seccomp, Landlock, eBPF, and keyring cores
+image -> crates/image_tty             verified device routing, Termios, and TTY line discipline cores
+image -> crates/mm                    page allocator, slab/kmem_cache, and page tables
+image -> crates/sync                  spinlocks, mutex, rwsem, semaphore, scoped lockdep, and RCU
+image -> crates/uapi                  ABI-checked userspace structs and syscall layouts
+image -> crates/vfs                   mount namespaces, synthfs, ramfs, and ext4fs adapter
+image -> vdso                         embedded pure-Rust arm64 userspace vDSO image

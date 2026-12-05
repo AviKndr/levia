@@ -1,0 +1,21 @@
+[package]
+name = "avos-daemons"
+version = "0.1.0"
+edition = "2021"
+description = "AvOS Track B/C lifecycle, Doze/SystemSuspend, and PSI/snapshot daemons"
+
+[lib]
+name = "avos_daemons"
+path = "src/lib.rs"
+
+[[bin]]
+name = "avos-lifecycled"
+path = "src/bin/avos-lifecycled.rs"
+
+[[bin]]
+name = "avos-dozed"
+path = "src/bin/avos-dozed.rs"
+
+[[bin]]
+name = "avos-memd"
+path = "src/bin/avos-memd.rs"

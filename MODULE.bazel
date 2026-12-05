@@ -1,0 +1,32 @@
+"""Levia standalone build -- freestanding AArch64 LLVM 20 + Rust 1.90 toolchains."""
+module(name = "levia", version = "0.1.0")
+
+bazel_dep(name = "platforms", version = "1.0.0")
+bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "toolchains_llvm", version = "1.4.0")
+bazel_dep(name = "rules_rust", version = "0.63.0")
+bazel_dep(name = "rules_shell", version = "0.6.1")
+
+llvm = use_extension("@toolchains_llvm//toolchain/extensions:llvm.bzl", "llvm")
+llvm.toolchain(name = "llvm_toolchain", llvm_version = "20.1.0")
+use_repo(llvm, "llvm_toolchain", "llvm_toolchain_llvm")
+
+register_toolchains("//:aarch64_freestanding_cc")
+register_toolchains("@llvm_toolchain//:all")
+
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2021",
+    versions = ["1.90.0"],
+    extra_target_triples = ["aarch64-unknown-none-softfloat"],
+    sha256s = {
+        "rustc-1.90.0-aarch64-apple-darwin.tar.xz": "89551c0ba1cc6d0312aebc4a6cafe4497223217ea8e87c81f6afbe127dfaeeb6",
+        "rust-std-1.90.0-aarch64-apple-darwin.tar.xz": "c36777aec17d617f85f94b7cb87bdd4270eeca30ef38c6f686809d163c881609",
+        "rust-std-1.90.0-aarch64-unknown-none-softfloat.tar.xz": "8a644b41355abea904ee5920fb1baa64f099c7ac60002c07a9129579429b2da2",
+        "cargo-1.90.0-aarch64-apple-darwin.tar.xz": "17a4410a27bf7dad4765f3809265c225f25f8b009da3d4b76cd0927acdae04b5",
+        "clippy-1.90.0-aarch64-apple-darwin.tar.xz": "3a0514b40b967810dd318a43cdc3d97bc47c3ad3844bde759c93223a28d56903",
+        "llvm-tools-1.90.0-aarch64-apple-darwin.tar.xz": "2e0ee563d7033463b3198f04169b7803fbc053ef638fab951a2305f2c33b849e",
+    },
+)
+use_repo(rust, "rust_toolchains")
+register_toolchains("@rust_toolchains//:all")

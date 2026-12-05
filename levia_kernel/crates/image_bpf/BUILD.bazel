@@ -1,0 +1,47 @@
+# Pure verified eBPF verifier, interpreter, and AArch64 JIT core crate.
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "avos_rust_rlib")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+SRCS = [
+    "bpf.rs",
+    "lib.rs",
+    "tests.rs",
+]
+
+avos_rust_rlib(
+    name = "image_bpf",
+    srcs = SRCS,
+    crate_root = "lib.rs",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    rustc_flags = [
+        "-Crelocation-model=static",
+        "-Dwarnings",
+    ],
+    deps = [
+        "//levia_kernel/crates/image_sec",
+        "//levia_kernel/crates/vfs",
+    ],
+)
+
+rust_library(
+    name = "image_bpf_host",
+    srcs = SRCS,
+    crate_name = "image_bpf",
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+    deps = [
+        "//levia_kernel/crates/image_sec:image_sec_host",
+        "//levia_kernel/crates/vfs:vfs_host",
+    ],
+)
+
+rust_test(
+    name = "image_bpf_test",
+    crate = ":image_bpf_host",
+    edition = "2021",
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)

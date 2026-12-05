@@ -1,0 +1,36 @@
+# Verified no_std + alloc collections leaf crate (VR1a).
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "avos_rust_rlib")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+SRCS = [
+    "arena.rs",
+    "lib.rs",
+    "map.rs",
+    "tests.rs",
+]
+
+avos_rust_rlib(
+    name = "collections",
+    srcs = SRCS,
+    crate_root = "lib.rs",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+)
+
+rust_library(
+    name = "collections_host",
+    srcs = SRCS,
+    crate_name = "collections",
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)
+
+rust_test(
+    name = "collections_test",
+    crate = ":collections_host",
+    edition = "2021",
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)

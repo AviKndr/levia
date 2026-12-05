@@ -1,0 +1,8 @@
+/bazel-*
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+target/
+*.log
+*~

@@ -1,0 +1,19 @@
+# Levia Bazel configuration
+build --incompatible_enable_cc_toolchain_resolution
+build --platforms=//:aarch64_freestanding
+
+# toolchains_llvm 1.4.0 generates a BUILD file using cc_import without a load().
+common --incompatible_autoload_externally=+cc_import,+cc_library,+cc_binary,+cc_test,+cc_toolchain
+
+# Emit git-derived release string on stamped builds.
+build --workspace_status_command=tools/workspace-status.sh
+
+# Host-platform Rust unit tests (prefer tools/bhost to isolate --output_base).
+build:host --platforms=@platforms//host
+test:host --platforms=@platforms//host
+
+build:uml --platforms=@platforms//host
+test:uml --platforms=@platforms//host
+
+# Fast inner-loop dev builds (-Copt-level=1, multi-CGU).
+build:fast --define=avos_fast=1

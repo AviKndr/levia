@@ -1,0 +1,25 @@
+# Verified Rust crates in levia_kernel/.
+# Format: <crate_dir_under_levia_kernel> <entry_file> <min_verified> [extra flags & ratchet ceilings]
+# Ratchet flags enforced by check-verus.py:
+#   --max-eb=N       maximum #[verifier::external_body] items in crate (must also match tcb-manifest.policy)
+#   --max-outside=N  maximum exec fns outside verus! in non-test crate sources (monotonically ratcheted down)
+# Lowering min_verified, dropping a crate, or raising max-eb / max-outside without PLAN justification fails CI.
+
+crates/collections lib.rs 40 --max-eb=0 --max-outside=0 --no-cheating --crate-type=lib --edition=2021
+crates/uapi lib.rs 17 --max-eb=0 --max-outside=0 --crate-type=lib --edition=2021
+crates/dt   lib.rs 61 --max-eb=0 --max-outside=0 --crate-type=lib --edition=2021
+vdso        src/lib.rs 52 --max-eb=0 --max-outside=0 --no-cheating --crate-type=lib --edition=2021
+crates/ext4 lib.rs 1062 --max-eb=0 --max-outside=0 --crate-type=lib --edition=2021
+crates/mm   lib.rs 521 --max-eb=8 --max-outside=0 --crate-type=lib --edition=2021
+crates/sync lib.rs 468 --max-eb=0 --max-outside=0 --crate-type=lib --edition=2021
+crates/vfs        lib.rs 1161 --max-eb=0 --max-outside=0   --crate-type=lib --edition=2021 --deps=ext4,sync
+crates/image_arch lib.rs 1227 --max-eb=4 --max-outside=0   --crate-type=lib --edition=2021 --deps=uapi,dt,mm,sync,vfs
+crates/image_bpf  lib.rs  117 --max-eb=0 --max-outside=0 --no-cheating --crate-type=lib --edition=2021 --deps=image_sec,vfs
+crates/image_fs   lib.rs  444 --max-eb=0 --max-outside=0   --crate-type=lib --edition=2021 --deps=sync,vfs
+crates/image_io   lib.rs 1111 --max-eb=0 --max-outside=0 --crate-type=lib --edition=2021 --deps=image_mm_sched,vfs
+crates/image_mm_sched lib.rs 509 --max-eb=4 --max-outside=0 --crate-type=lib --edition=2021 --deps=vfs
+crates/image_net  lib.rs  1051 --max-eb=0 --max-outside=0 --no-cheating --crate-type=lib --edition=2021 --deps=vfs
+crates/image_proc lib.rs   668 --max-eb=0 --max-outside=0 --crate-type=lib --edition=2021 --deps=image_mm_sched,image_sec,uapi,vfs
+crates/image_sec  lib.rs  1173 --max-eb=0 --max-outside=0 --crate-type=lib --edition=2021 --deps=vfs
+crates/image_tty  lib.rs  344 --max-eb=0 --max-outside=0 --no-cheating --crate-type=lib --edition=2021 --deps=vfs
+image             src/main.rs 9151 --max-eb=4 --max-outside=0 --crate-type=lib --edition=2021 --deps=uapi,dt,ext4,image_arch,image_bpf,image_fs,image_io,image_mm_sched,image_net,image_proc,image_sec,image_tty,mm,sync,vfs --no-export

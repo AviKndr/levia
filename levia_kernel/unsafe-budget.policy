@@ -1,0 +1,22 @@
+# Checked-in unsafe ceilings per crate in levia_kernel/.
+# Pure-Rust crates track: <crate> <max_unsafe_blk> <max_unsafe_fn> <max_unsafe_impl>
+# Raising any ceiling requires updating this policy in the same commit with a reason.
+
+crates/collections  0 0 0      # pure verified VerifiedArena and VerifiedMap
+crates/dt           0 0 0      # pure FDT byte parser
+crates/ext4         1 0 0      # safe Rust ext4 + jbd2 parser/writer; 1 pure-ALU FEAT_CRC32 intrinsic block
+crates/image_arch     5 2 3      # arm64 sysregs, MMIO, consolidated EFI fw op, linear allocator, GlobalAlloc/PerCpu Sync
+crates/image_bpf      0 0 0      # safe Rust eBPF verifier, BTF validator, interpreter, and AArch64 JIT core
+crates/image_fs       0 0 0      # safe Rust overlayfs, locks, ELF64, and module verification cores
+crates/image_io       0 0 0      # safe Rust anon/blk/zram/trace/storage/fanotify/devmodel/io_uring/fuse/drm/aio/uffd cores
+crates/image_mm_sched 4 0 0      # verified bounds-checked Frame raw copy/atomic helpers (transferred from image)
+crates/image_net      0 0 0      # safe Rust Sans-IO networking protocol cores (iface/inet/ip/ipv6/tcp/udp/unix/netlink/packet/raw/vsock)
+crates/image_proc     0 0 0      # safe Rust process, signal, ptrace, nsproxy, SysV IPC, mqueue, and futex cores
+crates/image_sec      0 0 0      # safe Rust DAC/caps, seccomp, Landlock, eBPF verifier/encoder, and keyring cores
+crates/image_tty      0 0 0      # safe Rust device routing, Termios, and TTY line-discipline cores
+crates/mm             19 37 0    # buddy/slab raw page frame & page-table descriptor writes
+crates/sync           2 0 6      # PCell shim borrow/borrow_mut + Sync/Send impls for SpinLock/Mutex/RwSem/PCell
+crates/uapi           0 0 0      # pure #[repr(C)] definitions & constants
+crates/vfs            0 0 0      # zero unsafe in non-test crates/vfs sources
+vdso                  0 20 0     # #[no_std] userspace vDSO (unsafe fns contain only bounded ptr/asm helpers)
+image                 6 16 0    # boot/exceptions/uaccess/scheduler/PCI-drivers/KUnit fault probe

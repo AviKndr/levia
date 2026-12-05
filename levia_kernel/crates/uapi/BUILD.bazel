@@ -1,0 +1,49 @@
+# The userspace-visible ABI, as Rust types. Builds for the kernel and the host.
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "KERNEL_RUSTC_ENV", "KERNEL_RUSTC_FLAGS")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+SRCS = [
+    "lib.rs",
+    "tests.rs",
+]
+
+rust_library(
+    name = "uapi",
+    srcs = SRCS,
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    # Kernel build flags (including branch protection) vs host test build flags.
+    rustc_env = select({
+        "@platforms//os:none": KERNEL_RUSTC_ENV,
+        "//conditions:default": {},
+    }),
+    rustc_flags = select({
+        "@platforms//os:none": KERNEL_RUSTC_FLAGS,
+        "//conditions:default": ["-Cpanic=abort", "-Ctarget-feature=-neon"],
+    }),
+)
+
+rust_library(
+    name = "uapi_host",
+    srcs = SRCS,
+    crate_name = "uapi",
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)
+
+# Host tests: `bazel test --config=uml //levia_kernel/crates/uapi:uapi_test`.
+# Same sources, std available, runs in milliseconds.
+rust_test(
+    name = "uapi_test",
+    crate = ":uapi_host",
+    edition = "2021",
+    # Host only. Under the kernel's freestanding platform (os:none) this is
+    # marked incompatible and skipped by wildcard builds rather than failing
+    # toolchain resolution.
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)

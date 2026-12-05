@@ -1,0 +1,43 @@
+# The memory manager's core: memblock, the buddy page allocator, kmalloc.
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "avos_rust_rlib")
+
+package(default_visibility = ["//levia_kernel:__subpackages__"])
+
+SRCS = [
+    "buddy.rs",
+    "kfree_rcu.rs",
+    "kmem_cache.rs",
+    "lib.rs",
+    "memblock.rs",
+    "nolock.rs",
+    "pgtable.rs",
+    "raw_mem.rs",
+    "slab.rs",
+    "tests.rs",
+]
+
+avos_rust_rlib(
+    name = "mm",
+    srcs = SRCS,
+    crate_root = "lib.rs",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+)
+
+rust_library(
+    name = "mm_host",
+    srcs = SRCS,
+    crate_name = "mm",
+    crate_root = "lib.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)
+
+# bazel test --config=uml //levia_kernel/crates/mm:mm_test
+rust_test(
+    name = "mm_test",
+    crate = ":mm_host",
+    edition = "2021",
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+)

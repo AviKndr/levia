@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Fast wrapper for building Levia kernel image (//levia_kernel:image) using the shared Bazel
+# disk cache. Pass --fast for -Copt-level=1 dev iteration (with stable
+# --workspace_status_command=/usr/bin/true so docs/dirty flips do not bust
+# uts_release_rs cache); default is stamped -O2.
+#
+# Usage:
+#   tools/bimg            # default stamped -O2 multi-CGU //levia_kernel:image
+#   tools/bimg --fast     # dev -O1 multi-CGU + stable UTS (add --stamp for git SHA)
+#   tools/bimg --nostamp  # -O2 without git-status cache invalidation
+set -euo pipefail
+KTREE="$(cd "$(dirname "$0")/.." && pwd)"
+DISK_CACHE="${LEVIA_BAZEL_DISK_CACHE:-$HOME/.cache/levia-bazel-disk}"
+mkdir -p "$DISK_CACHE"
+
+EXTRA=()
+NOSTAMP=0
+FORCE_STAMP=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --fast)
+      EXTRA+=(--config=fast)
+      NOSTAMP=1
+      shift
+      ;;
+    --nostamp)
+      NOSTAMP=1
+      shift
+      ;;
+    --stamp)
+      FORCE_STAMP=1
+      shift
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [ "$NOSTAMP" = 1 ] && [ "$FORCE_STAMP" = 0 ]; then
+  EXTRA+=(--workspace_status_command=/usr/bin/true)
+fi
+
+if [ $# -eq 0 ]; then
+  TARGETS=("//levia_kernel:image" "//levia_kernel/image:image_lib" "//levia_kernel/vdso:vdso_so")
+else
+  TARGETS=("$@")
+fi
+
+cd "$KTREE"
+exec bazel build --disk_cache="$DISK_CACHE" ${EXTRA[@]+"${EXTRA[@]}"} "${TARGETS[@]}"
