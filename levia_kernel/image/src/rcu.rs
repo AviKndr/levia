@@ -279,7 +279,9 @@ pub fn note_qs(cpu: usize) {
 }
 
 pub fn tick(_cpu: usize) {
-    if should_kick_on_tick(RUNNING.load(), !CALLBACKS.lock_irqsave().is_empty()) {
+    if CB_PENDING.load_relaxed() != 0
+        && should_kick_on_tick(RUNNING.load_relaxed(), !CALLBACKS.lock_irqsave().is_empty())
+    {
         kick();
     }
 }

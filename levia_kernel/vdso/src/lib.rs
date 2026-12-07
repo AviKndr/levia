@@ -96,21 +96,29 @@ pub fn calc_ns(cycles: u64, cycle_last: u64, mask: u64, mult: u32, shift: u32, b
         ns == spec_calc_ns(cycles, cycle_last, mask, mult, shift, base_nsec),
 {
     let delta = cycles.wrapping_sub(cycle_last) & mask;
-    if let Some(prod) = delta.checked_mul(mult as u64) {
-        if let Some(sum) = prod.checked_add(base_nsec) {
-            let res = sum >> (shift as u64);
-            proof {
-                assert((delta as u128) * (mult as u128) == (prod as u128));
-                assert(((delta as u128).wrapping_mul(mult as u128).wrapping_add(base_nsec as u128)) == (sum as u128));
-                let sh64 = shift as u64;
-                let sh128 = shift as u128;
-                assert(((sum as u128) >> sh128) as u64 == (sum >> sh64)) by (bit_vector)
-                    requires
-                        sh64 < 64u64,
-                        sh128 == sh64 as u128;
-            }
-            return res;
+    let sh64 = (shift & 63u32) as u64;
+    if delta < 0x8000_0000u64 && base_nsec < 0x8000_0000_0000_0000u64 {
+        let prod = delta.wrapping_mul(mult as u64);
+        let sum = prod.wrapping_add(base_nsec);
+        proof {
+            assert(sh64 == (shift as u64)) by (bit_vector)
+                requires
+                    shift < 64u32,
+                    sh64 == ((shift & 63u32) as u64);
+            assert((delta as u128) * (mult as u128) < 0x8000_0000_0000_0000u128) by (nonlinear_arith)
+                requires
+                    delta < 0x8000_0000u64,
+                    (mult as u64) <= 0xffff_ffffu64;
+            assert((prod as u128) == (delta as u128).wrapping_mul(mult as u128));
+            assert((sum as u128) == (delta as u128).wrapping_mul(mult as u128).wrapping_add(base_nsec as u128));
+            let sh128 = shift as u128;
+            assert(((sum as u128) >> sh128) as u64 == (sum >> sh64)) by (bit_vector)
+                requires
+                    sh64 < 64u64,
+                    sh128 == sh64 as u128;
         }
+        let res = sum >> sh64;
+        return res;
     }
     (((delta as u128).wrapping_mul(mult as u128).wrapping_add(base_nsec as u128)) >> (shift as u128)) as u64
 }
@@ -561,15 +569,20 @@ impl Vvar {
     }
 
     #[inline(always)]
+    fn load_seq_acquire(self) -> u32 {
+        // SAFETY: `OFF_SEQ` in the mapped `[vvar]` page is a 4-byte-aligned `AtomicU32`.
+        unsafe { (*(self.0.add(OFF_SEQ) as *const AtomicU32)).load(Ordering::Acquire) }
+    }
+
+    #[inline(always)]
     fn seqlock_begin_or_timens(self) -> (bool, u32) {
         loop {
-            // SAFETY: `OFF_SEQ` in the mapped `[vvar]` page is a 4-byte-aligned `AtomicU32`.
-            let seq = unsafe { (*(self.0.add(OFF_SEQ) as *const AtomicU32)).load(Ordering::Acquire) };
+            let seq = self.load_seq_acquire();
             if seqlock_is_even(seq) {
                 return (false, seq);
             }
             if seqlock_is_timens(self.read::<u32>(OFF_MODE)) {
-                return (true, seq);
+                return (true, 1);
             }
             spin_loop();
         }
@@ -632,15 +645,17 @@ mod target {
         }
 
         #[inline(always)]
-        fn seqlock_retry(self, seq: u32, dep: u64) -> bool {
+        fn seqlock_retry(self, seq: u32, dep1: u64, dep2: u64) -> bool {
             let cur: u32;
             // SAFETY: `self.0` points to the `[vvar]` sequence word; the false XOR dependency enforces load ordering without `dmb`.
             unsafe {
                 core::arch::asm!(
-                    "eor {tmp}, {dep}, {dep}",
+                    "eor {tmp}, {dep1}, {dep2}",
+                    "eor {tmp}, {tmp}, {tmp}",
                     "ldr {cur:w}, [{vc}, {tmp}]",
                     vc = in(reg) self.0,
-                    dep = in(reg) dep,
+                    dep1 = in(reg) dep1,
+                    dep2 = in(reg) dep2,
                     tmp = out(reg) _,
                     cur = out(reg) cur,
                     options(nostack, readonly),
@@ -674,24 +689,21 @@ mod target {
     }
 
     #[inline(always)]
-    fn read_hres_pair(vc: Vvar, bt_off: usize) -> Option<(i64, u64, u64)> {
+    fn read_hres_raw(vc: Vvar, bt_off: usize) -> (HresSample, u64) {
         let bt = vc.add(bt_off);
         let mode = vc.read::<u32>(OFF_MODE);
         let cycles = read_cntvct(mode == VDSO_CLOCKMODE_ARCHTIMER_ECV);
-        let sample = HresSample {
-            mode,
-            cycles,
-            cycle_last: vc.read::<u64>(OFF_CYCLE_LAST),
-            mask: vc.read::<u64>(OFF_MASK),
-            mult: vc.read::<u32>(OFF_MULT),
-            shift: vc.read::<u32>(OFF_SHIFT),
-            base_sec: bt.read::<i64>(0),
-            base_nsec: bt.read::<u64>(8),
-        };
-        let (s, n) = eval_hres_sample(&sample)?;
-        // `n` already carries a true data dependency on cycles, cycle_last, mask, mult, shift, base_nsec.
-        let dep = n ^ (s as u64) ^ (mode as u64);
-        Some((s, n, dep))
+        let [cycle_last, mask] = vc.read::<[u64; 2]>(OFF_CYCLE_LAST);
+        let mult_shift = vc.read::<u64>(OFF_MULT);
+        let mult = mult_shift as u32;
+        let shift = (mult_shift >> 32) as u32;
+        let [base_sec_u, base_nsec] = bt.read::<[u64; 2]>(0);
+        let base_sec = base_sec_u as i64;
+        let dep = cycles ^ cycle_last ^ mask ^ mult_shift ^ base_sec_u ^ base_nsec ^ (mode as u64);
+        (
+            HresSample { mode, cycles, cycle_last, mask, mult, shift, base_sec, base_nsec },
+            dep,
+        )
     }
 
     #[cold]
@@ -702,36 +714,30 @@ mod target {
         let vc = vd.add(vc_off);
         let off_ptr = vcns.add(bt_off);
         let timens_off = (off_ptr.read::<i64>(0), off_ptr.read::<i64>(8));
-        let mut sec: i64;
-        let mut ns: u64;
-        loop {
+        let sample = loop {
             let (_, seq) = vc.seqlock_begin_or_timens();
-            let (s, n, dep) = read_hres_pair(vc, bt_off)?;
-            sec = s;
-            ns = n;
-            if !vc.seqlock_retry(seq, dep) {
-                break;
+            let (s, dep) = read_hres_raw(vc, bt_off);
+            if !vc.seqlock_retry(seq, dep, 0) {
+                break s;
             }
-        }
+        };
+        let (sec, ns) = eval_hres_sample(&sample)?;
         Some(finalize_hres(sec, ns, Some(timens_off)))
     }
 
     #[inline(always)]
     fn do_hres(vd: Vvar, vc: Vvar, clock: i32, bt_off: usize) -> Option<Timespec> {
-        let mut sec: i64;
-        let mut ns: u64;
-        loop {
+        let sample = loop {
             let (is_timens, seq) = vc.seqlock_begin_or_timens();
             if is_timens {
                 return do_hres_timens(vd, vc, clock);
             }
-            let (s, n, dep) = read_hres_pair(vc, bt_off)?;
-            sec = s;
-            ns = n;
-            if !vc.seqlock_retry(seq, dep) {
-                break;
+            let (s, dep) = read_hres_raw(vc, bt_off);
+            if !vc.seqlock_retry(seq, dep, 0) {
+                break s;
             }
-        }
+        };
+        let (sec, ns) = eval_hres_sample(&sample)?;
         Some(finalize_hres(sec, ns, None))
     }
 
@@ -750,7 +756,7 @@ mod target {
             let (_, seq) = vc.seqlock_begin_or_timens();
             sec = bt.read::<i64>(0);
             ns = bt.read::<i64>(8);
-            if !vc.seqlock_retry(seq, (sec as u64) ^ (ns as u64)) {
+            if !vc.seqlock_retry(seq, sec as u64, ns as u64) {
                 break;
             }
         }
@@ -770,7 +776,7 @@ mod target {
             }
             sec = bt.read::<i64>(0);
             ns = bt.read::<i64>(8);
-            if !vc.seqlock_retry(seq, (sec as u64) ^ (ns as u64)) {
+            if !vc.seqlock_retry(seq, sec as u64, ns as u64) {
                 break;
             }
         }
@@ -782,8 +788,8 @@ mod target {
     unsafe fn clock_gettime_cold(clock: i32, ts: *mut Timespec) -> i32 {
         let vd = Vvar::time_data();
         let res = match vdso_clock_dispatch(clock) {
-            Some((ClockKind::HresCoarse, vc_off, _))
-            | Some((ClockKind::HresRaw, vc_off, _)) => do_hres_timens(vd, vd.add(vc_off), clock),
+            Some((ClockKind::HresCoarse, vc_off, bt_off))
+            | Some((ClockKind::HresRaw, vc_off, bt_off)) => do_hres(vd, vd.add(vc_off), clock, bt_off),
             Some((ClockKind::Coarse, vc_off, bt_off)) => do_coarse(vd, vd.add(vc_off), clock, bt_off),
             Some((ClockKind::Unsupported, _, _)) | None => None,
         };
@@ -835,41 +841,40 @@ mod target {
 
     #[no_mangle]
     pub unsafe extern "C" fn __kernel_clock_gettime(clock: i32, ts: *mut Timespec) -> i32 {
-        let vd = Vvar::time_data();
-        let Some((kind, vc_off, bt_off)) = vdso_clock_dispatch(clock) else {
-            // SAFETY: caller passed `ts`; cold path checks/falls back to syscall.
-            return unsafe { clock_gettime_cold(clock, ts) };
-        };
-        if matches!(kind, ClockKind::Coarse | ClockKind::Unsupported) {
-            // SAFETY: caller passed `ts`; cold path handles coarse clocks or syscall fallback.
-            return unsafe { clock_gettime_cold(clock, ts) };
-        }
-        let vc = vd.add(vc_off);
-        let mut sec: i64;
-        let mut ns: u64;
-        loop {
-            let (is_timens, seq) = vc.seqlock_begin_or_timens();
-            if is_timens {
-                // SAFETY: caller passed `ts`; cold path handles timens namespace clocks.
-                return unsafe { clock_gettime_cold(clock, ts) };
+        if (clock as u32) <= 1u32 {
+            let vd = Vvar::time_data();
+            let seq = vd.load_seq_acquire();
+            let mode = vd.read::<u32>(OFF_MODE);
+            if seqlock_is_even(seq) && mode == VDSO_CLOCKMODE_ARCHTIMER {
+                let bt = vd.add(OFF_BASETIME + ((clock as usize) << 4));
+                let cycles = read_cntvct(false);
+                let [cycle_last, mask] = vd.read::<[u64; 2]>(OFF_CYCLE_LAST);
+                let mult_shift = vd.read::<u64>(OFF_MULT);
+                let [base_sec_u, base_nsec] = bt.read::<[u64; 2]>(0);
+                let vvar_dep = (cycle_last ^ mask) ^ (mult_shift ^ base_sec_u) ^ base_nsec;
+                let delta = cycles.wrapping_sub(cycle_last) & mask;
+                let mult = mult_shift as u32;
+                let shift = (mult_shift >> 32) as u32;
+                let ns = (delta.wrapping_mul(mult as u64).wrapping_add(base_nsec)) >> ((shift & 63) as u64);
+                if !vd.seqlock_retry(seq, vvar_dep, cycles) {
+                    let rem = ns.wrapping_sub(NSEC_PER_SEC);
+                    let over = ns >= NSEC_PER_SEC;
+                    if (delta >> 31) == 0 && (!over || rem < NSEC_PER_SEC) {
+                        let base_sec = base_sec_u as i64;
+                        let tv_sec = if over { base_sec.wrapping_add(1) } else { base_sec };
+                        let tv_nsec = (if over { rem } else { ns }) as i64;
+                        // SAFETY: Linux vDSO ABI requires `ts` to point to writable `Timespec`.
+                        unsafe {
+                            (*ts).tv_sec = tv_sec;
+                            (*ts).tv_nsec = tv_nsec;
+                        }
+                        return 0;
+                    }
+                }
             }
-            let Some((s, n, dep)) = read_hres_pair(vc, bt_off) else {
-                // SAFETY: caller passed `ts`; cold path falls back to syscall.
-                return unsafe { clock_gettime_cold(clock, ts) };
-            };
-            sec = s;
-            ns = n;
-            if !vc.seqlock_retry(seq, dep) {
-                break;
-            }
         }
-        let out = finalize_hres(sec, ns, None);
-        // SAFETY: Linux vDSO ABI requires `ts` to point to writable `Timespec`.
-        unsafe {
-            core::ptr::write_volatile(&mut (*ts).tv_sec, out.tv_sec);
-            core::ptr::write_volatile(&mut (*ts).tv_nsec, out.tv_nsec);
-        }
-        0
+        // SAFETY: caller ABI guarantees `ts` is writable; cold path handles retries, ECV, other clocks, timens, overflow, or syscall fallback.
+        unsafe { clock_gettime_cold(clock, ts) }
     }
 
     #[no_mangle]

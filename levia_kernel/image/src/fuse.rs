@@ -1023,7 +1023,28 @@ impl FileSystem for FuseFs {
             }
             FsOp::GetAttrExt => {
                 let rep = self.conn.roundtrip(FUSE_GETATTR, ino, &[0u8; 16])?;
-                Ok(FsOpReply::Attr(decode_fuse_attr_ext(rep.as_slice(), 16)?))
+                let mut ae = decode_fuse_attr_ext(rep.as_slice(), 16)?;
+                let pt_backing = {
+                    let g = self.open_fhs.lock_irqsave();
+                    match g.get(&ino) {
+                        Some(e) => match &e.backing {
+                            Some(b) => Some(b.clone()),
+                            None => None,
+                        },
+                        None => None,
+                    }
+                };
+                if let Some(bf) = pt_backing {
+                    if let Kind::Inode { fs: bfs, loc: bloc, .. } = &bf.kind {
+                        if let Ok(ba) = bfs.getattr(bloc.ino) {
+                            ae.attr.size = ba.size;
+                            ae.attr.blocks = ba.blocks;
+                            ae.attr.mtime = ba.mtime;
+                            ae.attr.ctime = ba.ctime;
+                        }
+                    }
+                }
+                Ok(FsOpReply::Attr(ae))
             }
             FsOp::SetAttrExt(se) => {
                 let fh = match self.open_fhs.lock_irqsave().get(&ino) {

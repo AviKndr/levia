@@ -2287,8 +2287,16 @@ impl LockStatTable {
     }
 }
 
-exec static LOCKSTAT_ENABLED: AtomicBoolCell = AtomicBoolCell::new(false);
-exec static LOCK_TRACE_ENABLED: AtomicBoolCell = AtomicBoolCell::new(false);
+#[repr(C, align(128))]
+struct LockstatFlags {
+    stat: AtomicBoolCell,
+    trace: AtomicBoolCell,
+}
+
+exec static LOCKSTAT_FLAGS: LockstatFlags = LockstatFlags {
+    stat: AtomicBoolCell::new(false),
+    trace: AtomicBoolCell::new(false),
+};
 exec static LOCKSTAT: LockStatTable = LockStatTable::new();
 
 #[cfg_attr(not(verus_keep_ghost), inline)]
@@ -2312,20 +2320,20 @@ fn atomic_update_max(cell: &AtomicU64Cell, val: u64) {
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn lockstat_enabled() -> (on: bool) {
-    LOCKSTAT_ENABLED.load_relaxed() || LOCK_TRACE_ENABLED.load_relaxed()
+    LOCKSTAT_FLAGS.stat.load_relaxed() || LOCKSTAT_FLAGS.trace.load_relaxed()
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn lockstat_counters_enabled() -> (on: bool) {
-    LOCKSTAT_ENABLED.load_relaxed()
+    LOCKSTAT_FLAGS.stat.load_relaxed()
 }
 
 pub fn lockstat_set_enabled(on: bool) {
-    LOCKSTAT_ENABLED.store(on);
+    LOCKSTAT_FLAGS.stat.store(on);
 }
 
 pub fn lock_trace_set_enabled(on: bool) {
-    LOCK_TRACE_ENABLED.store(on);
+    LOCKSTAT_FLAGS.trace.store(on);
 }
 
 pub fn lockstat_reset() {
@@ -2362,7 +2370,7 @@ pub fn lockstat_record_acquire(c: &'static LockClass, wait_ns: u64, contended: b
     if !is_valid_class(cid) {
         return;
     }
-    if LOCKSTAT_ENABLED.load_relaxed() {
+    if LOCKSTAT_FLAGS.stat.load_relaxed() {
         let row = LOCKSTAT.row(cid);
         let _ = row.acq.fetch_add(1);
         if contended {
@@ -2371,14 +2379,14 @@ pub fn lockstat_record_acquire(c: &'static LockClass, wait_ns: u64, contended: b
             atomic_update_max(&row.max_wait_ns, wait_ns);
         }
     }
-    if LOCK_TRACE_ENABLED.load_relaxed() {
+    if LOCKSTAT_FLAGS.trace.load_relaxed() {
         let _ = hooks::call_op(HookOp::LockTrace { class_id: cid, wait_ns, contended });
     }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline)]
 pub fn lockstat_record_release(c: &'static LockClass, hold_ns: u64) {
-    if !LOCKSTAT_ENABLED.load_relaxed() {
+    if !LOCKSTAT_FLAGS.stat.load_relaxed() {
         return;
     }
     let cid = c.id.load_relaxed();

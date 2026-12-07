@@ -631,7 +631,7 @@ fn load(mm: &mut Mm, o: &Opened, hdr: &[u8], bias: u64, pre_buf: Option<&[u8]>) 
                         file: Some((fref.clone(), plan.file_off_down)),
                         grows_down: false, is_brk: false, file_end: plan.file_end, sysv: None,
                         special: None, locked: false, may_write: true, wipe_on_fork: false,
-                        dontdump: false, sealed: false, hugetlb: false, anon_name: None,
+                        dontdump: false, sealed: false, hugetlb: false, anon_name: None, wr_guard: None,
                     });
                 }
                 if plan.has_bss_vma {
@@ -639,7 +639,7 @@ fn load(mm: &mut Mm, o: &Opened, hdr: &[u8], bias: u64, pre_buf: Option<&[u8]>) 
                         start: plan.bss_start, end: plan.mem_top, prot: plan.prot, shared: false,
                         file: None, grows_down: false, is_brk: false, file_end: 0, sysv: None,
                         special: None, locked: false, may_write: true, wipe_on_fork: false,
-                        dontdump: false, sealed: false, hugetlb: false, anon_name: None,
+                        dontdump: false, sealed: false, hugetlb: false, anon_name: None, wr_guard: None,
                     });
                 }
                 if plan.mem_top > l.end {
@@ -806,7 +806,7 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         mm.insert(Vma {
             start: STACK_TOP - 128 * 1024, end: STACK_TOP, prot: PROT_READ | PROT_WRITE, shared: false,
             file: None, grows_down: true, is_brk: false, file_end: 0, sysv: None, special: None, locked: false,
-            may_write: true, wipe_on_fork: false, dontdump: false, sealed: false, hugetlb: false, anon_name: None,
+            may_write: true, wipe_on_fork: false, dontdump: false, sealed: false, hugetlb: false, anon_name: None, wr_guard: None,
         });
         (main, interp)
     };
@@ -869,6 +869,7 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
     crate::sched::preempt_disable();
     let old = vfs::vops::mem_replace(&mut *p.mm.lock_irqsave(), mmref.clone());
     p.mm_id.store(sync::shared::Shared::id(&mmref));
+    p.mm_ttbr0.store(new_root);
     usermm::activate(Some(new_root));
     crate::sched::preempt_enable();
     vfs::vops::drop_val(old);
@@ -899,9 +900,11 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
     }
     vfs::vops::drop_val(closed_fds);
     let mut ki: usize = 0;
-    while ki < closed_keys.len() {
-        crate::locks::release_posix_locks(p.pid, closed_keys[ki]);
-        ki += 1;
+    if p.posix_lock_bloom.load_relaxed() != 0 && crate::locks::has_any_locks() {
+        while ki < closed_keys.len() {
+            crate::locks::release_posix_locks_for_proc(&p, closed_keys[ki]);
+            ki += 1;
+        }
     }
     {
         let sh = p.sighand.lock_irqsave().clone();
@@ -915,6 +918,8 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
             si += 1;
         }
         *p.sighand.lock_irqsave() = Shared::new(SpinLock::new(&SH_CLASS, acts));
+        p.sighand_unshared.store(true);
+        p.sig_caught_mask.store(0);
     }
     let name = path_basename_15(path);
     *p.comm.lock_irqsave() = name.clone();
@@ -1044,6 +1049,7 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         },
         None => 0,
     };
+    p.vdso_base.store_relaxed(vdso);
     let (hwcap, hwcap2) = crate::exceptions::compute_arm64_hwcaps(&crate::exceptions::arm64_id_regs());
     let cred_after = p.cred();
     let mut auxv = build_auxv(
@@ -1089,7 +1095,10 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
     *regs = PtRegs::default();
     regs.user_regs.sp = sp;
     regs.user_regs.pc = match &interp { Some(i) => i.entry, None => main.entry };
-    regs.user_regs.pstate = 0;
+    // Match Linux arm64 start_thread_common(): set PSR_SSBS_BIT (bit 12) unconditionally.
+    // RES0 on CPUs without FEAT_SSBS; activates hardware PSTATE.SSBS=1 on CPUs (including
+    // Apple Silicon under HVF where ID_AA64PFR1_EL1 is masked to 0) that implement SSBS.
+    regs.user_regs.pstate = 1u64 << 12u64;
     process::vfork_release(&p);
     Ok(())
 }

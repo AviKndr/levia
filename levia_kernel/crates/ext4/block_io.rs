@@ -17,7 +17,7 @@ use verus_erase::verus;
 verus! {
 
 pub(crate) closed spec fn spec_dirty_cache_wf(
-    dirty_data: &crate::jbd2::VMap<u64, Arc<Vec<u8>>>,
+    dirty_data: &crate::jbd2_map::DirtyDataMap,
     datasync_meta_dirty: &crate::jbd2::VSet<u32>,
     dirty_bb_csum: &crate::jbd2::VSet<u32>,
     dirty_ib_csum: &crate::jbd2::VSet<u32>,
@@ -38,7 +38,7 @@ pub(crate) closed spec fn spec_dirty_cache_wf(
 }
 
 pub(crate) proof fn lemma_dirty_cache_empty_wf(
-    dirty_data: &crate::jbd2::VMap<u64, Arc<Vec<u8>>>,
+    dirty_data: &crate::jbd2_map::DirtyDataMap,
     datasync_meta_dirty: &crate::jbd2::VSet<u32>,
     dirty_bb_csum: &crate::jbd2::VSet<u32>,
     dirty_ib_csum: &crate::jbd2::VSet<u32>,
@@ -207,10 +207,72 @@ impl<D: Disk> Ext4<D> {
             final(self).spec_same_layout(old(self)),
     {
         if self.cache.contains_key(&b) {
-            self.cache.remove(&b);
+            if let Some((Some(prev_arc), _)) = self.cache.remove_take(&b) {
+                Self::recycle_blk_arc_pool(&mut self.blk_pool, self.bs, prev_arc);
+            }
         }
-        let _ = self.dirty_data.insert(b, v);
-        None
+        self.dirty_data.insert_take(b, v)
+    }
+
+    pub(crate) fn dirty_data_put_arc_no_cache_evict(&mut self, b: u64, v: Arc<Vec<u8>>) -> (prev: Option<Arc<Vec<u8>>>)
+        requires
+            old(self).wf(),
+            (*v)@.len() == old(self).bs,
+            b >= old(self).first_data_block,
+            b < old(self).blocks_count,
+        ensures
+            final(self).wf(),
+            final(self).spec_same_layout(old(self)),
+    {
+        self.dirty_data.insert_take(b, v)
+    }
+
+    pub(crate) fn dirty_data_patch_inplace(&mut self, b: u64, off: usize, src: &[u8]) -> (ok: bool)
+        requires
+            old(self).wf(),
+            off + src@.len() <= old(self).bs,
+        ensures
+            final(self).wf(),
+            final(self).spec_same_layout(old(self)),
+    {
+        if self.opts.data_mode == JournalDataMode::Journal {
+            return false;
+        }
+        self.dirty_data.patch_arc_slice(&b, off, src)
+    }
+
+    pub(crate) fn recycle_blk_arc_pool(pool: &mut Vec<Vec<u8>>, bs: usize, a: Arc<Vec<u8>>)
+        requires
+            forall|k: int| 0 <= k < old(pool)@.len() ==> (#[trigger] old(pool)@[k])@.len() == bs,
+        ensures
+            forall|k: int| 0 <= k < final(pool)@.len() ==> (#[trigger] final(pool)@[k])@.len() == bs,
+    {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if pool.len() < 16 {
+                if let Ok(v) = Arc::try_unwrap(a) {
+                    if v.len() == bs {
+                        pool.push(v);
+                    }
+                }
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+            let _ = (bs, a);
+        }
+    }
+
+    pub(crate) fn mark_dirty_inode(&mut self, ino: u32)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_same_layout(old(self)),
+    {
+        if self.last_dirty_ino != ino {
+            self.dirty_inodes.insert(ino);
+            self.last_dirty_ino = ino;
+        }
     }
 
     pub(crate) fn mark_datasync_meta_dirty(&mut self, ino: u32)
@@ -219,7 +281,10 @@ impl<D: Disk> Ext4<D> {
             final(self).wf(),
             final(self).spec_same_layout(old(self)),
     {
-        self.datasync_meta_dirty.insert(ino);
+        if self.last_datasync_ino != ino {
+            self.datasync_meta_dirty.insert(ino);
+            self.last_datasync_ino = ino;
+        }
     }
 
     pub(crate) fn clear_datasync_meta_dirty(&mut self)
@@ -229,6 +294,45 @@ impl<D: Disk> Ext4<D> {
             final(self).spec_same_layout(old(self)),
     {
         self.datasync_meta_dirty = crate::jbd2::VSet::new();
+        self.last_datasync_ino = 0;
+    }
+
+    #[verifier::spinoff_prover]
+    pub(crate) fn clear_datasync_meta_dirty_ino(&mut self, ino: u32)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_same_layout(old(self)),
+    {
+        self.datasync_meta_dirty.remove(&ino);
+        if self.last_datasync_ino == ino {
+            self.last_datasync_ino = 0;
+        }
+        proof {
+            assert(self.datasync_meta_dirty.wf());
+            assert(forall|b: u64| self.dirty_data@.contains_key(b) ==>
+                (*#[trigger] self.dirty_data@[b])@.len() == self.bs
+                && b >= self.first_data_block
+                && b < self.blocks_count) by {
+                assert forall|b: u64| self.dirty_data@.contains_key(b) implies
+                    (*#[trigger] self.dirty_data@[b])@.len() == self.bs
+                    && b >= self.first_data_block
+                    && b < self.blocks_count by {
+                    assert(old(self).dirty_data@.contains_key(b));
+                    assert(old(self).dirty_data@[b] == self.dirty_data@[b]);
+                };
+            };
+            assert(spec_dirty_cache_wf(
+                &self.dirty_data,
+                &self.datasync_meta_dirty,
+                &self.dirty_bb_csum,
+                &self.dirty_ib_csum,
+                &self.dirty_gd_csum,
+                self.bs,
+                self.first_data_block,
+                self.blocks_count,
+            ));
+        }
     }
 
     pub(crate) fn is_datasync_meta_dirty(&self, ino: u32) -> (dirty: bool)
@@ -365,7 +469,12 @@ impl<D: Disk> Ext4<D> {
         self.dirty_data.clear();
         self.dirty_dir_csum.clear();
         self.dirty_inodes = crate::jbd2::VSet::new();
+        self.last_dirty_ino = 0;
         self.inode_cache.clear();
+        #[cfg(not(verus_keep_ghost))]
+        { self.read_fast_ino = 0u32; }
+        self.dir_sort_cache.clear();
+        proof { Self::lemma_dir_sort_cache_empty_wf(self.dir_sort_cache@, self.bs); }
     }
 
     pub(crate) fn cache_remove(&mut self, b: u64)
@@ -375,7 +484,14 @@ impl<D: Disk> Ext4<D> {
             final(self).spec_same_layout(old(self)),
     {
         self.dirty_data.remove(&b);
-        self.cache.remove(&b);
+        if self.dir_sort_cache.contains_key(&b) {
+            let ghost pre_ds = self.dir_sort_cache@;
+            self.dir_sort_cache.remove(&b);
+            proof { Self::lemma_dir_sort_cache_remove_wf(pre_ds, self.dir_sort_cache@, b, self.bs); }
+        }
+        if let Some((Some(prev_arc), _)) = self.cache.remove_take(&b) {
+            Self::recycle_blk_arc_pool(&mut self.blk_pool, self.bs, prev_arc);
+        }
         proof {
             assert(self.dirty_data@.dom() =~= old(self).dirty_data@.dom().remove(b));
             assert(forall|k: u64| self.dirty_data@.contains_key(k) ==>
@@ -433,8 +549,15 @@ impl<D: Disk> Ext4<D> {
             final(self).cache@.contains_key(b),
             final(self).spec_same_layout(old(self)),
     {
+        if self.dir_sort_cache.contains_key(&b) {
+            let ghost pre_ds = self.dir_sort_cache@;
+            self.dir_sort_cache.remove(&b);
+            proof { Self::lemma_dir_sort_cache_remove_wf(pre_ds, self.dir_sort_cache@, b, self.bs); }
+        }
         if self.cache.contains_key(&b) {
-            self.cache.insert(b, (Some(v), true));
+            if let Some((Some(prev_arc), _)) = self.cache.insert_take(b, (Some(v), true)) {
+                Self::recycle_blk_arc_pool(&mut self.blk_pool, self.bs, prev_arc);
+            }
             return;
         }
         let mut steps = self.cache_order.len();
@@ -450,14 +573,17 @@ impl<D: Disk> Ext4<D> {
                 Some(k) => k,
                 None => break,
             };
-            let second_chance = self.cache.second_chance_step(&k);
+            let (second_chance, evicted) = self.cache.second_chance_step_take(&k);
+            if let Some(ev_arc) = evicted {
+                Self::recycle_blk_arc_pool(&mut self.blk_pool, self.bs, ev_arc);
+            }
             if second_chance == 1u8 {
                 self.cache_order.push_back(k);
             } else if second_chance == 2u8 {
                 break;
             }
         }
-        self.cache.insert(b, (Some(v), true));
+        let _ = self.cache.insert_take(b, (Some(v), true));
         self.cache_order.push_back(b);
     }
 
@@ -736,7 +862,10 @@ impl<D: Disk> Ext4<D> {
                 } else if let Some(v) = found {
                     self.cache_put(b, v);
                 } else {
-                    let mut v = vec![0u8; self.bs];
+                    let mut v = match self.blk_pool.pop() {
+                        Some(p) => p,
+                        None => vec![0u8; self.bs],
+                    };
                     proof {
                         assert((b as int) * (self.bs as int) <= (self.blocks_count as int) * (self.bs as int))
                             by (nonlinear_arith)
@@ -744,7 +873,12 @@ impl<D: Disk> Ext4<D> {
                     }
                     match self.disk.read_at(b * (self.bs as u64), &mut v) {
                         Ok(()) => {}
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            if self.blk_pool.len() < 16 {
+                                self.blk_pool.push(v);
+                            }
+                            return Err(e);
+                        }
                     }
                     self.cache_put(b, v);
                 }
@@ -765,6 +899,19 @@ impl<D: Disk> Ext4<D> {
             final(self).spec_same_layout(old(self)),
             final(self).journal == old(self).journal,
     {
+        if let Some(mut v) = self.blk_pool.pop() {
+            let sl = match self.read_block_ref(b) {
+                Ok(s) => s,
+                Err(e) => {
+                    if self.blk_pool.len() < 16 {
+                        self.blk_pool.push(v);
+                    }
+                    return Err(e);
+                }
+            };
+            copy_bytes_at(v.as_mut_slice(), 0, sl);
+            return Ok(v);
+        }
         let sl = match self.read_block_ref(b) {
             Ok(s) => s,
             Err(e) => return Err(e),
@@ -784,6 +931,11 @@ impl<D: Disk> Ext4<D> {
             return Err(Error::Corrupt("write outside the filesystem"));
         }
         if self.active_txn.is_some() {
+            if self.dir_sort_cache.contains_key(&b) {
+                let ghost pre_ds = self.dir_sort_cache@;
+                self.dir_sort_cache.remove(&b);
+                proof { Self::lemma_dir_sort_cache_remove_wf(pre_ds, self.dir_sort_cache@, b, self.bs); }
+            }
             if let Some(ref mut txn) = self.active_txn {
                 if let Some(existing) = txn.meta_blocks.get(&b) {
                     if slice_eq_bytes(existing.as_slice(), data) {
@@ -825,6 +977,11 @@ impl<D: Disk> Ext4<D> {
             return Err(Error::Corrupt("write outside the filesystem"));
         }
         if self.active_txn.is_some() {
+            if self.dir_sort_cache.contains_key(&b) {
+                let ghost pre_ds = self.dir_sort_cache@;
+                self.dir_sort_cache.remove(&b);
+                proof { Self::lemma_dir_sort_cache_remove_wf(pre_ds, self.dir_sort_cache@, b, self.bs); }
+            }
             if let Some(ref mut txn) = self.active_txn {
                 txn.meta_blocks.insert(b, data);
                 return Ok(());
@@ -859,6 +1016,8 @@ impl<D: Disk> Ext4<D> {
     {
         if self.dirty_inodes.is_empty() {
             self.inode_cache.clear();
+        #[cfg(not(verus_keep_ghost))]
+        { self.read_fast_ino = 0u32; }
             return;
         }
         let d_inos = self.dirty_inodes.elems();
@@ -881,6 +1040,8 @@ impl<D: Disk> Ext4<D> {
             di += 1;
         }
         self.inode_cache = kept;
+        #[cfg(not(verus_keep_ghost))]
+        { self.read_fast_ino = 0u32; }
     }
 
     pub(crate) fn read_inode(&mut self, ino: u32) -> (res: Result<Inode>)
@@ -913,12 +1074,18 @@ impl<D: Disk> Ext4<D> {
         if self.csum && ind.links() != 0 && ind.compute_csum(self.csum_seed, self.inode_size) != ind.csum_stored(self.inode_size) {
             return Err(Error::Corrupt("inode checksum"));
         }
-        if self.inode_cache.len() >= INODE_CACHE_MAX {
-            self.evict_clean_inodes();
-        }
-        if self.inode_cache.len() < INODE_CACHE_MAX {
-            self.inode_cache.insert(ino, ind.clone_inode());
-        }
+            if self.inode_cache.len() >= INODE_CACHE_MAX {
+                self.evict_clean_inodes();
+            }
+            if self.inode_cache.len() < INODE_CACHE_MAX {
+                self.inode_cache.insert(ino, ind.clone_inode());
+                #[cfg(not(verus_keep_ghost))]
+                {
+                    if self.read_fast_ino == ino {
+                        self.read_fast_ino = 0u32;
+                    }
+                }
+            }
         Ok(ind)
     }
 
@@ -966,8 +1133,17 @@ impl<D: Disk> Ext4<D> {
             }
         }
         self.dirty_inodes.remove(&ind.ino);
+        if self.last_dirty_ino == ind.ino {
+            self.last_dirty_ino = 0;
+        }
         if self.inode_cache.len() < INODE_CACHE_MAX || self.inode_cache.contains_key(&ind.ino) {
             self.inode_cache.insert(ind.ino, ind.clone_inode());
+            #[cfg(not(verus_keep_ghost))]
+            {
+                if self.read_fast_ino == ind.ino {
+                    self.read_fast_ino = 0u32;
+                }
+            }
         }
         Ok(())
     }
@@ -992,7 +1168,13 @@ impl<D: Disk> Ext4<D> {
             }
             if self.inode_cache.len() < INODE_CACHE_MAX || self.inode_cache.contains_key(&ind.ino) {
                 self.inode_cache.insert(ind.ino, ind.clone_inode());
-                self.dirty_inodes.insert(ind.ino);
+                #[cfg(not(verus_keep_ghost))]
+                {
+                    if self.read_fast_ino == ind.ino {
+                        self.read_fast_ino = 0u32;
+                    }
+                }
+                self.mark_dirty_inode(ind.ino);
                 return Ok(());
             }
         }
@@ -1056,7 +1238,14 @@ impl<D: Disk> Ext4<D> {
         let (mtime_sec, mtime_nsec) = i.get_xtime_ns(isz, I_MTIME, I_MTIME_EXTRA);
         let (ctime_sec, ctime_nsec) = i.get_xtime_ns(isz, I_CTIME, I_CTIME_EXTRA);
         let (btime_sec, btime_nsec) = i.btime_ns(isz);
+        let fs64 = (le32(self.sb.as_slice(), SB_FEATURE_INCOMPAT) & INCOMPAT_64BIT) != 0u32;
+        let ex = i.extra_isize(isz);
         let r = i.raw.as_slice();
+        let ib_zero = match crate::xattr::xattr_ibody_range(isz, ex) {
+            Some(h) => le32(r, h) == 0u32,
+            None => true,
+        };
+        let has_xattrs = !(ib_zero && i.file_acl(fs64) == 0u64);
         StatExt {
             ino,
             mode: i.mode(),
@@ -1075,6 +1264,7 @@ impl<D: Disk> Ext4<D> {
             btime_sec,
             btime_nsec,
             flags: i.flags(),
+            has_xattrs,
         }
     }
 

@@ -63,6 +63,9 @@ impl<D: Disk> Ext4<D> {
             Some(e) => e,
             None => errors_from_sb(&sb),
         };
+        let init_fb = crate::superblock::sb_free_blocks(&sb);
+        let init_fi = crate::superblock::sb_free_inodes(&sb);
+        let gdt_committed = slice_to_vec(gdt.as_slice());
         let mut fs = Ext4 {
             disk,
             bs: parsed.block_size,
@@ -82,11 +85,16 @@ impl<D: Disk> Ext4<D> {
             gdt_block: parsed.gdt_block,
             gd_dirty: false,
             sb_dirty: false,
+            sb_committed_free_blocks: init_fb,
+            sb_committed_free_inodes: init_fi,
+            sb_other_dirty: false,
+            gdt_committed,
+            bm_committed: None,
             mounted_dirty: false,
             cache: jbd2::VMap::new(),
             cache_order: VecDeque::new(),
             cache_max_blocks: CACHE_BLOCKS,
-            dirty_data: jbd2::VMap::new(),
+            dirty_data: crate::jbd2_map::DirtyDataMap::new(),
             datasync_meta_dirty: jbd2::VSet::new(),
             dirty_bb_csum: jbd2::VSet::new(),
             dirty_ib_csum: jbd2::VSet::new(),
@@ -94,6 +102,7 @@ impl<D: Disk> Ext4<D> {
             dirty_dir_csum: jbd2::VMap::new(),
             dirty_inodes: jbd2::VSet::new(),
             inode_cache: jbd2::VMap::new(),
+            dir_sort_cache: jbd2::VMap::new(),
             env: None,
             next_gen: 0x5eed,
             opts,
@@ -102,6 +111,23 @@ impl<D: Disk> Ext4<D> {
             active_txn: None,
             sb_snap_pool: alloc::vec::Vec::new(),
             gdt_snap_pool: alloc::vec::Vec::new(),
+            blk_pool: alloc::vec::Vec::new(),
+            last_dirty_ino: 0,
+            last_datasync_ino: 0,
+            trunc_reuse: None,
+            prealloc: None,
+            ino_rover: 0usize,
+            blk_rover: 0u64,
+            #[cfg(not(verus_keep_ghost))]
+            read_fast_ino: 0u32,
+            #[cfg(not(verus_keep_ghost))]
+            read_fast_size: 0u64,
+            #[cfg(not(verus_keep_ghost))]
+            read_fast_atime: 0u64,
+            #[cfg(not(verus_keep_ghost))]
+            read_fast_ext_cnt: 0u8,
+            #[cfg(not(verus_keep_ghost))]
+            read_fast_exts: [(0u32, 0u32, 0u64); 4],
             read_only: opts.read_only
                 || (parsed.incompat & INCOMPAT_EXTENTS == 0)
                 || (parsed.ro_compat & !SUPPORTED_RO_COMPAT != 0),
@@ -117,6 +143,7 @@ impl<D: Disk> Ext4<D> {
                 fs.first_data_block,
                 fs.blocks_count,
             );
+            Self::lemma_dir_sort_cache_empty_wf(fs.dir_sort_cache@, fs.bs);
         }
         if parsed.incompat & INCOMPAT_RECOVER != 0 {
             if parsed.ro_compat & !SUPPORTED_RO_COMPAT != 0 {
@@ -146,6 +173,7 @@ impl<D: Disk> Ext4<D> {
             set32(&mut sb2, SB_FEATURE_INCOMPAT, inc);
             fs.sb = sb2;
             fs.sb_dirty = true;
+            fs.sb_other_dirty = true;
             if !fs.read_only {
                 fs.mounted_dirty = true;
             }
@@ -194,11 +222,25 @@ impl<D: Disk> Ext4<D> {
                     Err(e) => return Err(e),
                 }
                 fs.mounted_dirty = true;
+                fs.sb_committed_free_blocks = crate::superblock::sb_free_blocks(&fs.sb);
+                fs.sb_committed_free_inodes = crate::superblock::sb_free_inodes(&fs.sb);
+                fs.sb_other_dirty = false;
                 fs.sb_dirty = false;
             }
             match fs.cleanup_orphans() {
                 Ok(()) => {}
                 Err(e) => return Err(e),
+            }
+            if fs.groups > 0 {
+                let (s0, e0) = gd_slice_bounds(0usize, fs.groups, fs.desc_size, fs.gdt.len());
+                let fl0 = le16(&fs.gdt[s0..e0], GD_FLAGS);
+                if (fl0 & BG_BLOCK_UNINIT) == 0 {
+                    let bb0 = crate::superblock::gd_u64(
+                        fs.gdt.as_slice(), 0usize, fs.groups, fs.desc_size,
+                        GD_BLOCK_BITMAP_LO, GD_BLOCK_BITMAP_HI,
+                    );
+                    let _ = fs.read_block(bb0);
+                }
             }
         }
         Ok(fs)
@@ -250,7 +292,11 @@ impl<D: Disk> Ext4<D> {
     pub fn statfs(&self) -> (u64, u64, u32, u32)
         requires self.wf(),
     {
-        let fb = le32(&self.sb, SB_FREE_BLOCKS_LO) as u64 | (le32(&self.sb, SB_FREE_BLOCKS_HI) as u64) << 32;
+        let fb0 = le32(&self.sb, SB_FREE_BLOCKS_LO) as u64 | (le32(&self.sb, SB_FREE_BLOCKS_HI) as u64) << 32;
+        let fb = match self.prealloc {
+            Some((_, _, r)) => fb0.saturating_add(r as u64),
+            None => fb0,
+        };
         (self.blocks_count, fb, le32(&self.sb, SB_INODES_COUNT), le32(&self.sb, SB_FREE_INODES))
     }
 

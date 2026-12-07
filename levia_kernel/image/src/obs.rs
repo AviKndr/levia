@@ -244,7 +244,14 @@ impl CpuPowerStats {
     }
 }
 
-exec static SYSCALL_HIST_ENABLED: AtomicBoolCell = AtomicBoolCell::new(false);
+#[repr(C, align(128))]
+struct SyscallHistFlag {
+    enabled: AtomicBoolCell,
+}
+
+exec static SYSCALL_HIST_ENABLED: SyscallHistFlag = SyscallHistFlag {
+    enabled: AtomicBoolCell::new(false),
+};
 exec static SYSCALL_STATS: SyscallStatTable = SyscallStatTable::new();
 exec static PERCPU_SYSCALL_BUCKETS: [CpuHistRow; MAX_CPUS] = [
     CpuHistRow::new(), CpuHistRow::new(), CpuHistRow::new(), CpuHistRow::new(),
@@ -281,11 +288,11 @@ pub fn log2_bucket(val: u64) -> (b: usize)
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn syscall_hist_enabled() -> (on: bool) {
-    SYSCALL_HIST_ENABLED.load_relaxed()
+    SYSCALL_HIST_ENABLED.enabled.load_relaxed()
 }
 
 pub fn record_syscall_lat(nr: usize, lat_ns: u64, is_err: bool) {
-    if !SYSCALL_HIST_ENABLED.load_relaxed() {
+    if !SYSCALL_HIST_ENABLED.enabled.load_relaxed() {
         return;
     }
     let b = log2_bucket(lat_ns);
@@ -556,7 +563,7 @@ pub fn account_opp_busy(cpu: usize, delta_ns: u64) -> u64 {
     let idx0 = c.cur_opp.load_relaxed() as usize;
     let idx = if idx0 >= n_op { n_op - 1 } else { idx0 };
     let stat_idx = if idx >= NUM_OPPS { NUM_OPPS - 1 } else { idx };
-    let _ = CPU_PWR[cpu].opp_time_ns[stat_idx].fetch_add(delta_ns);
+    let _ = CPU_PWR[cpu].opp_time_ns[stat_idx].fetch_add_relaxed(delta_ns);
     let mw = c.opp_mw[idx].load_relaxed();
     // microjoules = milliwatts * nanoseconds / 1_000_000
     (mw.saturating_mul(delta_ns)) / 1_000_000
@@ -905,7 +912,7 @@ pub fn proc_lockstat_write(b: &[u8]) -> vfs::Result<usize> {
 
 pub fn proc_syscalls_read() -> String {
     let mut s = String::from("# syscalls enabled=");
-    vfs::vops::push_dec_u64(&mut s, if SYSCALL_HIST_ENABLED.load_relaxed() { 1 } else { 0 });
+    vfs::vops::push_dec_u64(&mut s, if SYSCALL_HIST_ENABLED.enabled.load_relaxed() { 1 } else { 0 });
     s.push('\n');
     let mut nr: usize = 0;
     while nr < SYSCALL_HIST_SLOTS
@@ -982,10 +989,10 @@ pub fn proc_syscalls_write(b: &[u8]) -> vfs::Result<usize> {
     }
     let t = vfs::vops::bytes_trim(b);
     if vfs::vops::bytes_eq(t, b"1") || vfs::vops::bytes_eq(t, b"enable") {
-        SYSCALL_HIST_ENABLED.store(true);
+        SYSCALL_HIST_ENABLED.enabled.store(true);
         Ok(b.len())
     } else if vfs::vops::bytes_eq(t, b"0") || vfs::vops::bytes_eq(t, b"disable") {
-        SYSCALL_HIST_ENABLED.store(false);
+        SYSCALL_HIST_ENABLED.enabled.store(false);
         Ok(b.len())
     } else if vfs::vops::bytes_eq(t, b"reset") {
         let mut nr: usize = 0;

@@ -108,6 +108,58 @@ fn pt_unmap_batch_lockless(pt: &mut PageTables, vas: &Vec<u64>) {
     }
 }
 
+fn pt_unmap_slice_lockless(pt: &mut PageTables, vas: &[u64]) {
+    let (zb, znp, zva) = crate::memory::zone_geom();
+    if znp == 0 {
+        return;
+    }
+    let mut cached_2m: u64 = u64::MAX;
+    let mut cached_l3: Option<usize> = None;
+    let mut pi: usize = 0;
+    while pi < vas.len()
+        invariant
+            0 <= pi <= vas@.len(),
+        decreases vas@.len() - pi,
+    {
+        let va = vas[pi];
+        let b2m = va & !(HUGE_PAGE_SIZE - 1);
+        if b2m != cached_2m {
+            cached_2m = b2m;
+            cached_l3 = pt.find_l3_table_geom(zb, znp, zva, va);
+        }
+        if let Some(l3) = cached_l3 {
+            pt.write_l3_entry_geom(zb, znp, zva, l3, va, 0);
+        }
+        pi += 1;
+    }
+}
+
+fn pt_unmap_contig_lockless(pt: &mut PageTables, start: u64, n_pages: usize) {
+    let (zb, znp, zva) = crate::memory::zone_geom();
+    if znp == 0 || n_pages == 0 {
+        return;
+    }
+    let mut cached_2m: u64 = u64::MAX;
+    let mut cached_l3: Option<usize> = None;
+    let mut pi: usize = 0;
+    while pi < n_pages
+        invariant
+            0 <= pi <= n_pages,
+        decreases n_pages - pi,
+    {
+        let va = start.saturating_add((pi as u64).saturating_mul(PAGE));
+        let b2m = va & !(HUGE_PAGE_SIZE - 1);
+        if b2m != cached_2m {
+            cached_2m = b2m;
+            cached_l3 = pt.find_l3_table_geom(zb, znp, zva, va);
+        }
+        if let Some(l3) = cached_l3 {
+            pt.write_l3_entry_geom(zb, znp, zva, l3, va, 0);
+        }
+        pi += 1;
+    }
+}
+
 fn pt_map_adj_batch_from(
     pt: &mut PageTables,
     z: &mut mm::buddy::Zone,
@@ -233,6 +285,8 @@ fn pt_map_adj_opt_slice_fast(
     adj: &[Option<Shared<Frame>>],
     count: usize,
     attrs: Attrs,
+    last_l3_2m: &mut u64,
+    last_l3_pfn: &mut usize,
 ) -> (res: usize)
     requires
         count <= adj@.len(),
@@ -242,8 +296,12 @@ fn pt_map_adj_opt_slice_fast(
     let (zb, znp, zva) = crate::memory::zone_geom();
     let mut mapped_n: usize = 0;
     if znp > 0 {
-        let mut cached_2m: u64 = u64::MAX;
-        let mut cached_l3: Option<usize> = None;
+        let mut cached_2m: u64 = *last_l3_2m;
+        let mut cached_l3: Option<usize> = if cached_2m != u64::MAX && *last_l3_pfn != 0 {
+            Some(*last_l3_pfn)
+        } else {
+            None
+        };
         while mapped_n < count
             invariant
                 0 <= mapped_n <= count <= adj@.len(),
@@ -253,7 +311,7 @@ fn pt_map_adj_opt_slice_fast(
             let va = base_va.saturating_add((mapped_n as u64).saturating_mul(PAGE));
             let pa = fr.pa();
             let b2m = va & !(HUGE_PAGE_SIZE - 1);
-            if b2m != cached_2m {
+            if b2m != cached_2m || cached_l3.is_none() {
                 cached_2m = b2m;
                 cached_l3 = pt.find_l3_table_geom(zb, znp, zva, va);
             }
@@ -264,6 +322,10 @@ fn pt_map_adj_opt_slice_fast(
                 break;
             }
         }
+        if let Some(l3) = cached_l3 {
+            *last_l3_2m = cached_2m;
+            *last_l3_pfn = l3;
+        }
     }
     if mapped_n < count {
         crate::memory::with_zone!(|z| pt_map_adj_opt_slice_from(pt, z, base_va, adj, mapped_n, count, attrs))
@@ -272,45 +334,100 @@ fn pt_map_adj_opt_slice_fast(
     }
 }
 
-fn pt_fork_batch(parent_pt: &mut PageTables, child_pt: &mut PageTables, z: &mut mm::buddy::Zone, batch: &Vec<(u64, u64, u32, bool)>) -> (ok: bool)
+fn pt_map_pfn_slice_from(
+    pt: &mut PageTables,
+    z: &mut mm::buddy::Zone,
+    base_va: u64,
+    pfns: &[usize],
+    start: usize,
+    count: usize,
+    attrs: Attrs,
+) -> (res: usize)
     requires
         old(z).spec_wf(),
+        start <= count <= pfns@.len(),
     ensures
         final(z).spec_wf(),
+        res <= count,
 {
     let mut cached_2m: u64 = u64::MAX;
-    let mut p_l3: Option<usize> = None;
-    let mut c_l3: Option<usize> = None;
-    let mut bi: usize = 0;
-    while bi < batch.len()
+    let mut cached_l3: Option<usize> = None;
+    let mut mapped_n: usize = start;
+    while mapped_n < count
         invariant
             z.spec_wf(),
-            0 <= bi <= batch@.len(),
-        decreases batch@.len() - bi,
+            start <= mapped_n <= count <= pfns@.len(),
+        decreases count - mapped_n,
     {
-        let (va, pa, map_prot, need_wp) = batch[bi];
-        let attrs = user_attrs(map_prot);
+        let va = base_va.saturating_add((mapped_n as u64).saturating_mul(PAGE));
+        let pa = (pfns[mapped_n] as u64).saturating_mul(PAGE);
         let b2m = va & !(HUGE_PAGE_SIZE - 1);
         if b2m != cached_2m {
             cached_2m = b2m;
-            p_l3 = parent_pt.find_l3_table(&*z, va);
-            c_l3 = child_pt.ensure_l3_table(z, va);
+            cached_l3 = pt.ensure_l3_table(z, va);
         }
-        if need_wp {
-            if let Some(pl3) = p_l3 {
-                parent_pt.write_l3_leaf(z, pl3, va, pa, attrs);
+        if let Some(l3) = cached_l3 {
+            pt.write_l3_leaf(z, l3, va, pa, attrs);
+        } else if !pt.map(z, va, pa, PAGE, attrs) {
+            break;
+        }
+        mapped_n += 1;
+    }
+    mapped_n
+}
+
+fn pt_map_pfn_slice_fast(
+    pt: &mut PageTables,
+    base_va: u64,
+    pfns: &[usize],
+    count: usize,
+    attrs: Attrs,
+    last_l3_2m: &mut u64,
+    last_l3_pfn: &mut usize,
+) -> (res: usize)
+    requires
+        count <= pfns@.len(),
+    ensures
+        res <= count,
+{
+    let (zb, znp, zva) = crate::memory::zone_geom();
+    let mut mapped_n: usize = 0;
+    if znp > 0 {
+        let mut cached_2m: u64 = *last_l3_2m;
+        let mut cached_l3: Option<usize> = if cached_2m != u64::MAX && *last_l3_pfn != 0 {
+            Some(*last_l3_pfn)
+        } else {
+            None
+        };
+        while mapped_n < count
+            invariant
+                0 <= mapped_n <= count <= pfns@.len(),
+            decreases count - mapped_n,
+        {
+            let va = base_va.saturating_add((mapped_n as u64).saturating_mul(PAGE));
+            let pa = (pfns[mapped_n] as u64).saturating_mul(PAGE);
+            let b2m = va & !(HUGE_PAGE_SIZE - 1);
+            if b2m != cached_2m || cached_l3.is_none() {
+                cached_2m = b2m;
+                cached_l3 = pt.find_l3_table_geom(zb, znp, zva, va);
+            }
+            if let Some(l3) = cached_l3 {
+                pt.write_l3_leaf_geom(zb, znp, zva, l3, va, pa, attrs);
+                mapped_n += 1;
             } else {
-                let _ = parent_pt.map(z, va, pa, PAGE, attrs);
+                break;
             }
         }
-        if let Some(cl3) = c_l3 {
-            child_pt.write_l3_leaf(z, cl3, va, pa, attrs);
-        } else if !child_pt.map(z, va, pa, PAGE, attrs) {
-            return false;
+        if let Some(l3) = cached_l3 {
+            *last_l3_2m = cached_2m;
+            *last_l3_pfn = l3;
         }
-        bi += 1;
     }
-    true
+    if mapped_n < count {
+        crate::memory::with_zone!(|z| pt_map_pfn_slice_from(pt, z, base_va, pfns, mapped_n, count, attrs))
+    } else {
+        mapped_n
+    }
 }
 
 fn cow_ro_prot(prot: u32) -> (res: u32) {
@@ -505,6 +622,7 @@ pub struct MeminfoStats {
     pub mapped_kb: u64,
     pub shmem_kb: u64,
     pub slab_kb: u64,
+    pub buffers_kb: u64,
     pub page_tables_kb: u64,
     pub commit_limit_kb: u64,
     pub committed_as_kb: u64,
@@ -517,7 +635,7 @@ impl MeminfoStats {
     pub const fn zeroed() -> (s: Self) {
         MeminfoStats {
             total_kb: 0, free_kb: 0, available_kb: 0, cached_kb: 0, dirty_kb: 0,
-            anon_pages_kb: 0, mapped_kb: 0, shmem_kb: 0, slab_kb: 0, page_tables_kb: 0,
+            anon_pages_kb: 0, mapped_kb: 0, shmem_kb: 0, slab_kb: 0, buffers_kb: 0, page_tables_kb: 0,
             commit_limit_kb: 0, committed_as_kb: 0, swap_total_kb: 0, swap_free_kb: 0, anon_hugepages_kb: 0,
         }
     }
@@ -577,10 +695,12 @@ pub struct FileRef {
 impl FileRef {
     pub fn new(fs: vfs::FsHandle, ino: Ino, dev: usize, path: alloc::string::String) -> Arc<FileRef> {
         fs.open_ref(ino);
+        file_vma_track_inc(fs.sb_id(), ino);
         Arc::new(FileRef { fs, ino, dev, path })
     }
 
     fn drop_inner(&mut self) {
+        file_vma_track_dec(self.fs.sb_id(), self.ino);
         self.fs.release(self.ino);
     }
 }
@@ -610,12 +730,24 @@ pub struct Frame(pub usize, pub Option<Backing>, pub(crate) Option<Arc<Vec<u8>>>
 
 exec static ZERO_PAGE_BUF: [u8; PAGE as usize] = [0u8; PAGE as usize];
 
-pub exec static VM_PGFAULT: AtomicU64Cell = AtomicU64Cell::new(0);
-pub exec static VM_PGMAJFAULT: AtomicU64Cell = AtomicU64Cell::new(0);
-pub exec static VM_PGALLOC: AtomicU64Cell = AtomicU64Cell::new(0);
-pub exec static VM_PGFREE: AtomicU64Cell = AtomicU64Cell::new(0);
-pub exec static VM_PGSCAN: AtomicU64Cell = AtomicU64Cell::new(0);
-pub exec static VM_PGSTEAL: AtomicU64Cell = AtomicU64Cell::new(0);
+#[repr(C, align(128))]
+pub struct VmEventCounters {
+    pub pgfault: AtomicU64Cell,
+    pub pgmajfault: AtomicU64Cell,
+    pub pgalloc: AtomicU64Cell,
+    pub pgfree: AtomicU64Cell,
+    pub pgscan: AtomicU64Cell,
+    pub pgsteal: AtomicU64Cell,
+}
+
+pub exec static VM_EVENTS: VmEventCounters = VmEventCounters {
+    pgfault: AtomicU64Cell::new(0),
+    pgmajfault: AtomicU64Cell::new(0),
+    pgalloc: AtomicU64Cell::new(0),
+    pgfree: AtomicU64Cell::new(0),
+    pgscan: AtomicU64Cell::new(0),
+    pgsteal: AtomicU64Cell::new(0),
+};
 
 impl Frame {
     pub fn new_uninit() -> Option<Frame> {
@@ -634,7 +766,7 @@ impl Frame {
             Some(v) => v,
             None => return None,
         };
-        let _ = VM_PGALLOC.fetch_add(1);
+        let _ = VM_EVENTS.pgalloc.fetch_add_relaxed(1);
         let pfn = (v2p(va) / PAGE) as usize;
         Some(Frame(pfn, None, None, false, AtomicBoolCell::new(false)))
     }
@@ -744,6 +876,9 @@ impl Frame {
     }
 
     fn drop_inner(&mut self) {
+        if self.0 == 0 && self.1.is_none() && self.2.is_none() {
+            return;
+        }
         if let Some(ref b) = self.1 {
             if let Ok(a) = b.file.fs.getattr(b.file.ino) {
                 if b.off < a.size {
@@ -759,7 +894,7 @@ impl Frame {
             self.2 = None;
             return;
         }
-        let _ = VM_PGFREE.fetch_add(1);
+        let _ = VM_EVENTS.pgfree.fetch_add_relaxed(1);
         crate::memory::free_pages(p2v((self.0 as u64).wrapping_mul(PAGE)), 0);
     }
 }
@@ -802,6 +937,14 @@ exec static ASID_STATE: SpinLock<AsidSlots, AsidInv> = SpinLock::new_inv(&ASID_C
 });
 
 exec static ASID_GEN_FAST: AtomicU64Cell = AtomicU64Cell::new(1);
+exec static CPU_ACTIVE_PA: [AtomicU64Cell; crate::percpu::MAX_CPUS] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+];
+exec static CPU_ACTIVE_GEN: [AtomicU64Cell; crate::percpu::MAX_CPUS] = [
+    AtomicU64Cell::new(u64::MAX), AtomicU64Cell::new(u64::MAX), AtomicU64Cell::new(u64::MAX), AtomicU64Cell::new(u64::MAX),
+    AtomicU64Cell::new(u64::MAX), AtomicU64Cell::new(u64::MAX), AtomicU64Cell::new(u64::MAX), AtomicU64Cell::new(u64::MAX),
+];
 
 pub fn configure_asid_width() {
     if !crate::mmu::has_asid16() {
@@ -810,6 +953,16 @@ pub fn configure_asid_width() {
         st.borrow_mut().pa_to_tok.clear();
         st.borrow_mut().asid_to_pa.clear();
         ASID_GEN_FAST.store(1);
+        let mut c: usize = 0;
+        while c < crate::percpu::MAX_CPUS
+            invariant
+                0 <= c <= crate::percpu::MAX_CPUS,
+            decreases crate::percpu::MAX_CPUS - c,
+        {
+            CPU_ACTIVE_PA[c].store_relaxed(0);
+            CPU_ACTIVE_GEN[c].store_relaxed(u64::MAX);
+            c += 1;
+        }
         st.unlock();
     }
 }
@@ -871,6 +1024,8 @@ fn asid_alloc_locked(st: &mut AsidSlots, pa: u64) -> (res: (u64, bool))
 exec static SYSCTL_VM_CLASS: LockClass = LockClass::new("sysctl_vm");
 exec static OVERCOMMIT_SYSCTL: SpinLock<OvercommitSysctl> = SpinLock::new(&SYSCTL_VM_CLASS, OvercommitSysctl::new());
 exec static OVERCOMMIT_MODE_FAST: AtomicU32Cell = AtomicU32Cell::new(0);
+exec static OVERCOMMIT_RATIO_FAST: AtomicU64Cell = AtomicU64Cell::new(50);
+exec static OVERCOMMIT_KBYTES_FAST: AtomicU64Cell = AtomicU64Cell::new(0);
 exec static THP_SYSCTL: SpinLock<ThpSysctl> = SpinLock::new(&SYSCTL_VM_CLASS, ThpSysctl::new());
 exec static KSM_SYSCTL: SpinLock<KsmSysctl> = SpinLock::new(&SYSCTL_VM_CLASS, KsmSysctl::new());
 exec static KSM_WQ_CLASS: LockClass = LockClass::new("ksm_wq");
@@ -1290,7 +1445,8 @@ pub fn hugetlb_op(op: HugetlbOp) -> Result<HugetlbPool, i32> {
                     let mut vas_to_unmap: Vec<u64> = Vec::new();
                     let mut priv_hps: BTreeMap<u64, ()> = BTreeMap::new();
                     {
-                        let pkeys = vops::btree_keys(&g.pages);
+                        let mut pkeys: Vec<u64> = Vec::new();
+                        g.pages.collect_all_keys(&mut pkeys);
                         let mut pki: usize = 0;
                         while pki < pkeys.len()
                             decreases pkeys@.len() - pki,
@@ -1484,8 +1640,9 @@ impl crate::zram::SwapoffHook for UsermmSwapoffHook {
 }
 exec static USERMM_SWAPOFF_HOOK: UsermmSwapoffHook = UsermmSwapoffHook;
 
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
 fn ensure_mm_hooks() {
-    if !HOOKS_INIT.load() && !HOOKS_INIT.swap(true) {
+    if !HOOKS_INIT.load_relaxed() && !HOOKS_INIT.swap(true) {
         crate::memory::set_reclaim_hook(&KERNEL_RECLAIM_HOOK);
         crate::memory::set_compact_hook(&KERNEL_COMPACT_HOOK);
         *crate::zram::SWAPOFF_HOOK.lock_irqsave() = Some(&USERMM_SWAPOFF_HOOK);
@@ -1835,6 +1992,7 @@ impl PageCacheLru {
 struct PageCacheState {
     spaces: BTreeMap<(usize, Ino), AddressSpace>,
     lru: PageCacheLru,
+    bloom_cnt: Vec<u16>,
     total_pages: usize,
     dirty_pages: usize,
     active_pages: usize,
@@ -1845,6 +2003,7 @@ exec static PC_CLASS: LockClass = LockClass::new("page_cache");
 exec static PAGE_CACHE: SpinLock<PageCacheState> = SpinLock::new(&PC_CLASS, PageCacheState {
     spaces: BTreeMap::new(),
     lru: PageCacheLru::new(),
+    bloom_cnt: Vec::new(),
     total_pages: 0,
     dirty_pages: 0,
     active_pages: 0,
@@ -2067,10 +2226,45 @@ pub(crate) exec static PAGE_CACHE_TOTAL_SPACES: AtomicUsizeCell = AtomicUsizeCel
 pub(crate) exec static PAGE_CACHE_MEMFS_SPACES: AtomicUsizeCell = AtomicUsizeCell::new(0);
 pub(crate) exec static PAGE_CACHE_EXT4_SPACES: AtomicUsizeCell = AtomicUsizeCell::new(0);
 pub(crate) exec static PAGE_CACHE_DIRTY_PAGES: AtomicUsizeCell = AtomicUsizeCell::new(0);
-/// 256-bucket lock-free counting Bloom filter over `(sb_id, ino)` keys present
-/// in `PAGE_CACHE.spaces`; updated under `PAGE_CACHE` lock on space insert/remove
-/// so uncached inodes never contend on `PAGE_CACHE` even when other files are mapped.
-pub(crate) exec static PC_INODE_HASH_CNT: [sync::hooks::AtomicU32Cell; 256] = [
+/// 32,768-bit (512 x 64-bit) lock-free 2-hash Bloom filter over `(sb_id, ino)` keys present
+/// in `PAGE_CACHE.spaces`, backed by exact per-bit reference counts in `PageCacheState::bloom_cnt`
+/// updated under `PAGE_CACHE` lock on space insert/remove.
+pub(crate) exec static PC_INODE_BLOOM_BITS: [sync::hooks::AtomicU64Cell; 512] = [
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+    sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0), sync::hooks::AtomicU64Cell::new(0),
+];
+
+exec static MEMFS_WR_MAP_CNT: [sync::hooks::AtomicU32Cell; 256] = [
     sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
     sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
     sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
@@ -2137,11 +2331,284 @@ pub(crate) exec static PC_INODE_HASH_CNT: [sync::hooks::AtomicU32Cell; 256] = [
     sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
 ];
 
+exec static MEMFS_RO_RUN_CNT: [sync::hooks::AtomicU32Cell; 2048] = [
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+];
+
+exec static MEMFS_RO_RUN_TOTAL: AtomicUsizeCell = AtomicUsizeCell::new(0);
+exec static RO_RUN_INODES_CLASS: LockClass = LockClass::new("ro_run_inodes");
+exec static RO_RUN_INODES: SpinLock<BTreeMap<(usize, Ino), u32>> = SpinLock::new(&RO_RUN_INODES_CLASS, BTreeMap::new());
+
+exec static FILE_VMA_HASH_CNT: [sync::hooks::AtomicU32Cell; 2048] = [
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+    sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0), sync::hooks::AtomicU32Cell::new(0),
+];
+exec static FILE_VMA_TOTAL: AtomicUsizeCell = AtomicUsizeCell::new(0);
+exec static FILE_VMA_INODES_CLASS: LockClass = LockClass::new("file_vma_inodes");
+exec static FILE_VMA_INODES: SpinLock<BTreeMap<(usize, Ino), u32>> = SpinLock::new(&FILE_VMA_INODES_CLASS, BTreeMap::new());
+
 pub open spec fn spec_pc_inode_bucket(fp: usize, ino: Ino) -> int {
-    ((fp.wrapping_mul(31usize) ^ (ino as usize).wrapping_mul(131usize) ^ ((ino as usize) >> 8usize)) & 255usize) as int
+    ((fp.wrapping_mul(31usize) ^ (ino as usize).wrapping_mul(131usize) ^ ((ino as usize) >> 8usize)) & 2047usize) as int
 }
 
-/// Speed/correctness fast-path invariant for the 256-slot page-cache counting Bloom filter:
+pub open spec fn spec_pc_inode_bucket2(fp: usize, ino: Ino) -> int {
+    ((fp.wrapping_mul(1315423911usize) ^ (ino as usize).wrapping_mul(2654435761usize) ^ ((ino as usize) >> 13usize)) & 2047usize) as int
+}
+
+/// Speed/correctness fast-path invariant for the 2048-slot 2-hash page-cache counting Bloom filter:
 /// if every bucket count dominates the indicator of any resident `(fp, ino)` hashing to it,
 /// then incrementing on insert preserves soundness and guarantees zero false negatives
 /// (`present ==> count[bucket(fp, ino)] > 0`).
@@ -2151,53 +2618,162 @@ pub proof fn theorem_bloom_zero_false_negatives(
     ino: Ino,
 )
     requires
-        counts.len() == 256,
+        counts.len() == 2048,
         counts[spec_pc_inode_bucket(fp, ino)] < u32::MAX,
     ensures
         ({
             let b = spec_pc_inode_bucket(fp, ino);
             let next = counts.update(b, (counts[b] + 1) as u32);
-            0 <= b < 256
-                && next.len() == 256
+            0 <= b < 2048
+                && next.len() == 2048
                 && next[b] > 0u32
-                && (forall|k: int| 0 <= k < 256 && k != b ==> next[k] == counts[k])
+                && (forall|k: int| 0 <= k < 2048 && k != b ==> next[k] == counts[k])
         }),
 {
     let h = fp.wrapping_mul(31usize) ^ (ino as usize).wrapping_mul(131usize) ^ ((ino as usize) >> 8usize);
-    assert((h & 255usize) < 256usize) by (bit_vector);
+    assert((h & 2047usize) < 2048usize) by (bit_vector);
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 fn pc_inode_bucket(fp: usize, ino: Ino) -> (b: usize)
     ensures
-        b < 256usize,
+        b < 2048usize,
         (b as int) == spec_pc_inode_bucket(fp, ino),
 {
     let h = fp.wrapping_mul(31usize) ^ (ino as usize).wrapping_mul(131usize) ^ ((ino as usize) >> 8usize);
-    let b = h & 255usize;
+    let b = h & 2047usize;
     proof {
-        assert((h & 255usize) < 256usize) by (bit_vector);
+        assert((h & 2047usize) < 2048usize) by (bit_vector);
     }
     b
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
-fn pc_inode_maybe_cached(fp: usize, ino: Ino) -> bool {
-    PC_INODE_HASH_CNT[pc_inode_bucket(fp, ino)].load_relaxed() != 0
+fn pc_inode_bucket2(fp: usize, ino: Ino) -> (b: usize)
+    ensures
+        b < 2048usize,
+        (b as int) == spec_pc_inode_bucket2(fp, ino),
+{
+    let h = fp.wrapping_mul(1315423911usize) ^ (ino as usize).wrapping_mul(2654435761usize) ^ ((ino as usize) >> 13usize);
+    let b = h & 2047usize;
+    proof {
+        assert((h & 2047usize) < 2048usize) by (bit_vector);
+    }
+    b
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
-fn pc_inode_bloom_inc(fp: usize, ino: Ino) {
-    let b = pc_inode_bucket(fp, ino);
-    let cur = PC_INODE_HASH_CNT[b].load_relaxed();
-    PC_INODE_HASH_CNT[b].store_relaxed(cur.saturating_add(1));
+fn pc_bloom_bit1(fp: usize, ino: Ino) -> (b: usize)
+    ensures
+        b < 32768usize,
+{
+    let h = fp.wrapping_mul(31usize) ^ (ino as usize).wrapping_mul(131usize) ^ ((ino as usize) >> 8usize);
+    let b = h & 32767usize;
+    proof {
+        assert((h & 32767usize) < 32768usize) by (bit_vector);
+    }
+    b
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
-fn pc_inode_bloom_dec(fp: usize, ino: Ino) {
-    let b = pc_inode_bucket(fp, ino);
-    let cur = PC_INODE_HASH_CNT[b].load_relaxed();
-    PC_INODE_HASH_CNT[b].store_relaxed(cur.saturating_sub(1));
+fn pc_bloom_bit2(fp: usize, ino: Ino) -> (b: usize)
+    ensures
+        b < 32768usize,
+{
+    let h = fp.wrapping_mul(1315423911usize) ^ (ino as usize).wrapping_mul(2654435761usize) ^ ((ino as usize) >> 13usize);
+    let b = h & 32767usize;
+    proof {
+        assert((h & 32767usize) < 32768usize) by (bit_vector);
+    }
+    b
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub(crate) fn pc_inode_maybe_cached(fp: usize, ino: Ino) -> bool {
+    let b1 = pc_bloom_bit1(fp, ino);
+    let b2 = pc_bloom_bit2(fp, ino);
+    let w1 = b1 >> 6usize;
+    let bit1 = (b1 & 63usize) as u64;
+    let w2 = b2 >> 6usize;
+    let bit2 = (b2 & 63usize) as u64;
+    proof {
+        assert((b1 >> 6usize) < 512usize) by (bit_vector) requires b1 < 32768usize;
+        assert(((b1 & 63usize) as u64) < 64u64) by (bit_vector);
+        assert((b2 >> 6usize) < 512usize) by (bit_vector) requires b2 < 32768usize;
+        assert(((b2 & 63usize) as u64) < 64u64) by (bit_vector);
+    }
+    (PC_INODE_BLOOM_BITS[w1].load_relaxed() & (1u64 << bit1)) != 0
+        && (PC_INODE_BLOOM_BITS[w2].load_relaxed() & (1u64 << bit2)) != 0
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+fn pc_inode_bloom_inc(pc: &mut PageCacheState, fp: usize, ino: Ino) {
+    if pc.bloom_cnt.len() < 32768usize {
+        while pc.bloom_cnt.len() < 32768usize
+            decreases 32768usize - pc.bloom_cnt.len(),
+        {
+            pc.bloom_cnt.push(0u16);
+        }
+    }
+    let b1 = pc_bloom_bit1(fp, ino);
+    let b2 = pc_bloom_bit2(fp, ino);
+    let c1 = pc.bloom_cnt[b1];
+    pc.bloom_cnt[b1] = c1.saturating_add(1u16);
+    if c1 == 0u16 {
+        let w1 = b1 >> 6usize;
+        let bit1 = (b1 & 63usize) as u64;
+        proof {
+            assert((b1 >> 6usize) < 512usize) by (bit_vector) requires b1 < 32768usize;
+            assert(((b1 & 63usize) as u64) < 64u64) by (bit_vector);
+        }
+        let cur = PC_INODE_BLOOM_BITS[w1].load_relaxed();
+        PC_INODE_BLOOM_BITS[w1].store_relaxed(cur | (1u64 << bit1));
+    }
+    let c2 = pc.bloom_cnt[b2];
+    pc.bloom_cnt[b2] = c2.saturating_add(1u16);
+    if c2 == 0u16 {
+        let w2 = b2 >> 6usize;
+        let bit2 = (b2 & 63usize) as u64;
+        proof {
+            assert((b2 >> 6usize) < 512usize) by (bit_vector) requires b2 < 32768usize;
+            assert(((b2 & 63usize) as u64) < 64u64) by (bit_vector);
+        }
+        let cur = PC_INODE_BLOOM_BITS[w2].load_relaxed();
+        PC_INODE_BLOOM_BITS[w2].store_relaxed(cur | (1u64 << bit2));
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+fn pc_inode_bloom_dec(pc: &mut PageCacheState, fp: usize, ino: Ino) {
+    if pc.bloom_cnt.len() < 32768usize {
+        return;
+    }
+    let b1 = pc_bloom_bit1(fp, ino);
+    let b2 = pc_bloom_bit2(fp, ino);
+    let n1 = pc.bloom_cnt[b1].saturating_sub(1u16);
+    pc.bloom_cnt[b1] = n1;
+    if n1 == 0u16 {
+        let w1 = b1 >> 6usize;
+        let bit1 = (b1 & 63usize) as u64;
+        proof {
+            assert((b1 >> 6usize) < 512usize) by (bit_vector) requires b1 < 32768usize;
+            assert(((b1 & 63usize) as u64) < 64u64) by (bit_vector);
+        }
+        let cur = PC_INODE_BLOOM_BITS[w1].load_relaxed();
+        PC_INODE_BLOOM_BITS[w1].store_relaxed(cur & !(1u64 << bit1));
+    }
+    let n2 = pc.bloom_cnt[b2].saturating_sub(1u16);
+    pc.bloom_cnt[b2] = n2;
+    if n2 == 0u16 {
+        let w2 = b2 >> 6usize;
+        let bit2 = (b2 & 63usize) as u64;
+        proof {
+            assert((b2 >> 6usize) < 512usize) by (bit_vector) requires b2 < 32768usize;
+            assert(((b2 & 63usize) as u64) < 64u64) by (bit_vector);
+        }
+        let cur = PC_INODE_BLOOM_BITS[w2].load_relaxed();
+        PC_INODE_BLOOM_BITS[w2].store_relaxed(cur & !(1u64 << bit2));
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline)]
@@ -2218,7 +2794,7 @@ fn pc_fs_tag(nm: &str) -> u8 {
 fn pc_remove_space(pc: &mut PageCacheState, key: &(usize, Ino)) -> Option<AddressSpace> {
     match pc.spaces.remove(key) {
         Some(sp) => {
-            pc_inode_bloom_dec(key.0, key.1);
+            pc_inode_bloom_dec(pc, key.0, key.1);
             PAGE_CACHE_TOTAL_SPACES.store_relaxed(PAGE_CACHE_TOTAL_SPACES.load_relaxed().saturating_sub(1));
             if sp.fs_tag == 1u8 {
                 PAGE_CACHE_MEMFS_SPACES.store_relaxed(PAGE_CACHE_MEMFS_SPACES.load_relaxed().saturating_sub(1));
@@ -2247,6 +2823,122 @@ pub(crate) fn is_ext4_inode_cached(sb_id: usize, ino: Ino) -> bool {
     PAGE_CACHE.lock_irqsave().spaces.contains_key(&(sb_id, ino))
 }
 
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub(crate) fn is_memfs_rorun_fs(nm: &str) -> bool {
+    vops::str_eq(nm, "tmpfs") || vops::str_eq(nm, "ramfs")
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub(crate) fn file_vma_inode_maybe_mapped(sb: usize, ino: Ino) -> bool {
+    FILE_VMA_TOTAL.load_relaxed() != 0
+        && FILE_VMA_HASH_CNT[pc_inode_bucket(sb, ino)].load_relaxed() != 0
+        && FILE_VMA_HASH_CNT[pc_inode_bucket2(sb, ino)].load_relaxed() != 0
+}
+
+fn file_vma_track_inc(sb: usize, ino: Ino) {
+    let _ = FILE_VMA_HASH_CNT[pc_inode_bucket(sb, ino)].fetch_add(1);
+    let _ = FILE_VMA_HASH_CNT[pc_inode_bucket2(sb, ino)].fetch_add(1);
+    {
+        let mut g = FILE_VMA_INODES.lock_irqsave();
+        let key = (sb, ino);
+        let cur = match g.get(&key) {
+            Some(&c) => c,
+            None => 0u32,
+        };
+        g.insert(key, cur.saturating_add(1));
+    }
+    let _ = FILE_VMA_TOTAL.fetch_add(1);
+}
+
+fn file_vma_track_dec(sb: usize, ino: Ino) {
+    {
+        let mut g = FILE_VMA_INODES.lock_irqsave();
+        let key = (sb, ino);
+        match g.get(&key) {
+            Some(&c) => {
+                if c <= 1u32 {
+                    let _ = g.remove(&key);
+                } else {
+                    g.insert(key, c - 1u32);
+                }
+            }
+            None => {}
+        }
+    }
+    let _ = FILE_VMA_HASH_CNT[pc_inode_bucket(sb, ino)].fetch_sub(1);
+    let _ = FILE_VMA_HASH_CNT[pc_inode_bucket2(sb, ino)].fetch_sub(1);
+    let _ = FILE_VMA_TOTAL.fetch_sub(1);
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub(crate) fn ro_run_inode_maybe_mapped(sb: usize, ino: Ino) -> bool {
+    MEMFS_RO_RUN_TOTAL.load_relaxed() != 0
+        && MEMFS_RO_RUN_CNT[pc_inode_bucket(sb, ino)].load_relaxed() != 0
+        && MEMFS_RO_RUN_CNT[pc_inode_bucket2(sb, ino)].load_relaxed() != 0
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub(crate) fn has_any_ro_runs() -> bool {
+    MEMFS_RO_RUN_TOTAL.load_relaxed() != 0
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn wr_map_inode_maybe_active(sb: usize, ino: Ino) -> bool {
+    let b = pc_inode_bucket(sb, ino);
+    let idx = b & 255usize;
+    proof {
+        assert((b & 255usize) < 256usize) by (bit_vector);
+    }
+    MEMFS_WR_MAP_CNT[idx].load_relaxed() != 0
+}
+
+pub fn invalidate_ro_runs(sb: usize, ino: Ino) {
+    if !ro_run_inode_maybe_mapped(sb, ino) {
+        return;
+    }
+    {
+        let g = RO_RUN_INODES.lock_irqsave();
+        if !g.contains_key(&(sb, ino)) {
+            return;
+        }
+    }
+    let mut mms: Vec<WeakShared<Mutex<Mm>>> = Vec::new();
+    {
+        let reg = MM_REGISTRY.lock_irqsave();
+        let rkeys = vops::btree_keys(&*reg);
+        let mut rki: usize = 0;
+        while rki < rkeys.len()
+            invariant 0 <= rki <= rkeys@.len(),
+            decreases rkeys@.len() - rki,
+        {
+            if let Some(w) = reg.get(&rkeys[rki]) {
+                mms.push(w.clone());
+            }
+            rki += 1;
+        }
+    }
+    let mut dropped_inline: Option<RoRun> = None;
+    let mut dropped_extra: Vec<RoRun> = Vec::new();
+    let mut mi: usize = 0;
+    while mi < mms.len()
+        invariant 0 <= mi <= mms@.len(),
+        decreases mms@.len() - mi,
+    {
+        if MEMFS_RO_RUN_TOTAL.load_relaxed() == 0 {
+            break;
+        }
+        if let Some(m) = mms[mi].upgrade() {
+            let mut g = m.lock();
+            if !g.ro_runs.is_empty() {
+                g.unmap_ro_runs_for_inode(sb, ino, &mut dropped_inline, &mut dropped_extra);
+            }
+        }
+        mi += 1;
+    }
+    vfs::vops::drop_val(dropped_inline);
+    vfs::vops::drop_val(dropped_extra);
+}
+
 #[cfg_attr(not(verus_keep_ghost), inline)]
 pub(crate) fn fs_may_have_page_cache(fs_name: &str) -> bool {
     if PAGE_CACHE_TOTAL_SPACES.load_relaxed() == 0 {
@@ -2270,7 +2962,7 @@ fn pc_ensure_space(
 ) {
     if !pc.spaces.contains_key(&(fp, ino)) {
         let tag = pc_fs_tag(fs.name());
-        pc_inode_bloom_inc(fp, ino);
+        pc_inode_bloom_inc(pc, fp, ino);
         PAGE_CACHE_TOTAL_SPACES.store_relaxed(PAGE_CACHE_TOTAL_SPACES.load_relaxed().saturating_add(1));
         if tag == 1u8 {
             PAGE_CACHE_MEMFS_SPACES.store_relaxed(PAGE_CACHE_MEMFS_SPACES.load_relaxed().saturating_add(1));
@@ -2301,18 +2993,25 @@ pub fn file_page_resident(f: &FileRef, foff: u64) -> bool {
 }
 
 pub fn evict_file_cache(fs: &vfs::FsHandle, ino: Ino, from_off: u64, end_off: u64) {
+    invalidate_ro_runs(fs.sb_id(), ino);
     if !fs_may_have_page_cache(fs.name()) {
         return;
     }
     let fp = fs.sb_id();
-    FILE_CACHE_RESIDENT.lock_irqsave().evict_range(fp, ino, from_off, end_off);
+    let maybe_pc = PAGE_CACHE_TOTAL_SPACES.load_relaxed() != 0 && pc_inode_maybe_cached(fp, ino);
+    let maybe_vma = file_vma_inode_maybe_mapped(fp, ino);
+    if !maybe_pc && !maybe_vma {
+        return;
+    }
     let mut dropped: Vec<Shared<Frame>> = Vec::new();
-    {
+    let mut had_space = false;
+    if maybe_pc {
         let p_from = page_down(from_off);
         let p_end = page_down(end_off);
         let mut pc = PAGE_CACHE.lock_irqsave();
         let mut keys: Vec<u64> = Vec::new();
         if let Some(sp) = pc.spaces.get_mut(&(fp, ino)) {
+            had_space = true;
             sp.cached_size = None;
             let ekeys = sp.entries.all_keys();
             let mut eki: usize = 0;
@@ -2348,14 +3047,19 @@ pub fn evict_file_cache(fs: &vfs::FsHandle, ino: Ino, from_off: u64, end_off: u6
                 }
             }
         }
-        pc_sync_dirty_atomic(&*pc);
-        let empty = match pc.spaces.get(&(fp, ino)) {
-            Some(sp) => sp.entries.is_empty(),
-            None => false,
-        };
-        if empty {
-            let _ = pc_remove_space(&mut *pc, &(fp, ino));
+        if had_space {
+            pc_sync_dirty_atomic(&*pc);
+            let empty = match pc.spaces.get(&(fp, ino)) {
+                Some(sp) => sp.entries.is_empty(),
+                None => false,
+            };
+            if empty {
+                let _ = pc_remove_space(&mut *pc, &(fp, ino));
+            }
         }
+    }
+    if had_space || maybe_vma {
+        FILE_CACHE_RESIDENT.lock_irqsave().evict_range(fp, ino, from_off, end_off);
     }
     vfs::vops::drop_val(dropped);
 }
@@ -2364,7 +3068,9 @@ pub fn evict_file_cache(fs: &vfs::FsHandle, ino: Ino, from_off: u64, end_off: u6
 /// and existing/future mappers see coherent contents.
 #[verifier::exec_allows_no_decreases_clause]
 pub fn sync_write_to_page_cache(fs: &vfs::FsHandle, ino: Ino, off: u64, data: &[u8]) {
-    if data.is_empty() || PAGE_CACHE_TOTAL_SPACES.load_relaxed() == 0 { return; }
+    if data.is_empty() { return; }
+    invalidate_ro_runs(fs.sb_id(), ino);
+    if PAGE_CACHE_TOTAL_SPACES.load_relaxed() == 0 { return; }
     let fp = fs.sb_id();
     if !pc_inode_maybe_cached(fp, ino) {
         return;
@@ -3158,14 +3864,20 @@ pub fn page_cache_flush_evict_fs(fp: usize, flush_fs: Option<&vfs::FsHandle>, ev
 }
 
 pub fn page_cache_truncate(fs: &vfs::FsHandle, ino: Ino, new_size: u64) {
+    invalidate_ro_runs(fs.sb_id(), ino);
     if !fs_may_have_page_cache(fs.name()) {
         return;
     }
     let fp = fs.sb_id();
+    let maybe_pc = PAGE_CACHE_TOTAL_SPACES.load_relaxed() != 0 && pc_inode_maybe_cached(fp, ino);
+    let maybe_vma = file_vma_inode_maybe_mapped(fp, ino);
+    if !maybe_pc && !maybe_vma {
+        return;
+    }
     let aligned = page_down(new_size.saturating_add(PAGE - 1));
-    FILE_CACHE_RESIDENT.lock_irqsave().evict_range(fp, ino, aligned, u64::MAX);
     let mut dropped: Vec<Shared<Frame>> = Vec::new();
-    let tail_zero: Option<(Shared<Frame>, usize)> = {
+    let mut had_space = false;
+    let tail_zero: Option<(Shared<Frame>, usize)> = if maybe_pc {
         let mut pc = PAGE_CACHE.lock_irqsave();
         let tz = if (new_size & (PAGE - 1)) != 0 {
             let last_po = page_down(new_size);
@@ -3179,6 +3891,7 @@ pub fn page_cache_truncate(fs: &vfs::FsHandle, ino: Ino, new_size: u64) {
         } else { None };
         let mut rm_keys: Vec<u64> = Vec::new();
         if let Some(sp) = pc.spaces.get_mut(&(fp, ino)) {
+            had_space = true;
             sp.cached_size = Some(new_size);
             let ekeys = sp.entries.all_keys();
             let mut eki: usize = 0;
@@ -3212,16 +3925,23 @@ pub fn page_cache_truncate(fs: &vfs::FsHandle, ino: Ino, new_size: u64) {
             }
             ri += 1;
         }
-        pc_sync_dirty_atomic(&*pc);
-        let empty = match pc.spaces.get(&(fp, ino)) {
-            Some(sp) => sp.entries.is_empty(),
-            None => false,
-        };
-        if empty {
-            let _ = pc_remove_space(&mut *pc, &(fp, ino));
+        if had_space {
+            pc_sync_dirty_atomic(&*pc);
+            let empty = match pc.spaces.get(&(fp, ino)) {
+                Some(sp) => sp.entries.is_empty(),
+                None => false,
+            };
+            if empty {
+                let _ = pc_remove_space(&mut *pc, &(fp, ino));
+            }
         }
         tz
+    } else {
+        None
     };
+    if had_space || maybe_vma {
+        FILE_CACHE_RESIDENT.lock_irqsave().evict_range(fp, ino, aligned, u64::MAX);
+    }
     if let Some((fr, tail_off)) = tail_zero {
         let zeros = [0u8; PAGE as usize];
         if tail_off <= PAGE as usize {
@@ -3229,6 +3949,13 @@ pub fn page_cache_truncate(fs: &vfs::FsHandle, ino: Ino, new_size: u64) {
         }
     }
     vfs::vops::drop_val(dropped);
+    let has_vma = maybe_vma && {
+        let g = FILE_VMA_INODES.lock_irqsave();
+        g.contains_key(&(fp, ino))
+    };
+    if !has_vma {
+        return;
+    }
     let mut mms: Vec<WeakShared<Mutex<Mm>>> = Vec::new();
     if let Some(reg) = MM_REGISTRY.try_lock_irqsave() {
         let rkeys = vops::btree_keys(&*reg);
@@ -3514,7 +4241,8 @@ fn reclaim_mm_anon_pages(g: &mut Mm, target: usize, reclaimed: &mut usize, buf: 
     }
     let limit = target - *reclaimed;
     let mut cand: Vec<u64> = Vec::new();
-    let pkeys = vfs::vops::btree_keys(&g.pages);
+    let mut pkeys: Vec<u64> = Vec::new();
+    g.pages.collect_all_keys(&mut pkeys);
     let mut pki: usize = 0;
     while pki < pkeys.len()
         invariant
@@ -3524,8 +4252,8 @@ fn reclaim_mm_anon_pages(g: &mut Mm, target: usize, reclaimed: &mut usize, buf: 
         if cand.len() >= limit { break; }
         let va = pkeys[pki];
         pki += 1;
-        let eligible_sc = match g.pages.get(&va) {
-            Some(f) => Shared::strong_count(f) == 1,
+        let eligible_sc = match g.pages.get_with_rc(&va) {
+            Some((_, sc)) => sc == 1,
             None => false,
         };
         if eligible_sc {
@@ -3546,7 +4274,7 @@ fn reclaim_mm_anon_pages(g: &mut Mm, target: usize, reclaimed: &mut usize, buf: 
     {
         let va = cand[ci];
         ci += 1;
-        let _ = VM_PGSCAN.fetch_add(1);
+        let _ = VM_EVENTS.pgscan.fetch_add(1);
         let Some(fr) = g.pages.get(&va).cloned() else { continue };
         let Some(v) = g.find(va) else { continue };
         let v_prot = v.prot;
@@ -3569,7 +4297,7 @@ fn reclaim_mm_anon_pages(g: &mut Mm, target: usize, reclaimed: &mut usize, buf: 
                 rmap_remove_entry(old_fr.0, g.id, va);
                 vfs::vops::drop_val(old_fr);
                 *reclaimed = reclaimed.saturating_add(1);
-                let _ = VM_PGSTEAL.fetch_add(1);
+                let _ = VM_EVENTS.pgsteal.fetch_add(1);
             }
             swap_ref_inc(swap_pte);
             g.swap_pages.insert(va, swap_pte);
@@ -3669,6 +4397,10 @@ pub fn sysctl_overcommit(which: u32, write: Option<&[u8]>) -> vfs::Result<String
         }
         if which == 0 {
             OVERCOMMIT_MODE_FAST.store(g.mode);
+        } else if which == 1 {
+            OVERCOMMIT_RATIO_FAST.store(g.ratio);
+        } else {
+            OVERCOMMIT_KBYTES_FAST.store(g.kbytes);
         }
         return Ok(String::new());
     }
@@ -3811,7 +4543,8 @@ fn ksm_unmerge_all() {
                     let Some(mut g) = m.try_lock() else { break };
                     let mut last_va: Option<u64> = None;
                     {
-                        let pkeys = vops::btree_keys(&g.pages);
+                        let mut pkeys: Vec<u64> = Vec::new();
+                        g.pages.collect_all_keys(&mut pkeys);
                         let mut pki: usize = 0;
                         while pki < pkeys.len()
                             decreases pkeys@.len() - pki,
@@ -3820,8 +4553,8 @@ fn ksm_unmerge_all() {
                             pki += 1;
                             if va < cursor || va >= e { continue; }
                             last_va = Some(va);
-                            if let Some(fr) = g.pages.get(&va) {
-                                if fr.1.is_none() && Shared::strong_count(fr) > 1 {
+                            if let Some((fr, sc)) = g.pages.get_with_rc(&va) {
+                                if fr.1.is_none() && sc > 1 {
                                     batch.push((va, prot, fr.clone()));
                                     if batch.len() >= 256 {
                                         break;
@@ -3886,7 +4619,8 @@ fn ksm_count_total_cands(mms: &Vec<WeakShared<Mutex<Mm>>>) -> usize {
         mi += 1;
         let Some(g) = m.try_lock() else { continue };
         let vkeys = vfs::vops::btree_keys(&g.vmas);
-        let pkeys = vfs::vops::btree_keys(&g.pages);
+        let mut pkeys: Vec<u64> = Vec::new();
+        g.pages.collect_all_keys(&mut pkeys);
         let mut vki: usize = 0;
         while vki < vkeys.len()
             invariant 0 <= vki <= vkeys@.len(),
@@ -3938,7 +4672,8 @@ fn ksm_scan_pass1(
         let Some(g) = m.try_lock() else { continue };
         let mm_id = g.id;
         let vkeys = vfs::vops::btree_keys(&g.vmas);
-        let pkeys = vfs::vops::btree_keys(&g.pages);
+        let mut pkeys: Vec<u64> = Vec::new();
+        g.pages.collect_all_keys(&mut pkeys);
         let mut vki: usize = 0;
         while vki < vkeys.len()
             invariant 0 <= vki <= vkeys@.len(),
@@ -3959,9 +4694,8 @@ fn ksm_scan_pass1(
                 let va = pkeys[pki];
                 pki += 1;
                 if va < v.start || va >= v.end { continue; }
-                let Some(fr) = g.pages.get(&va) else { continue };
+                let Some((fr, sc)) = g.pages.get_with_rc(&va) else { continue };
                 if fr.is_file_backed() { continue; }
-                let sc = Shared::strong_count(fr);
                 if smart_scan != 0 && sc == 1 {
                     if let Some(st) = smart_skip.get_mut(&(mm_id, va)) {
                         if st.1 > 0 {
@@ -4078,7 +4812,8 @@ fn ksm_scan_pass2(
                 let Some(mut g) = m.try_lock() else { break };
                 let mut last_va: Option<u64> = None;
                 {
-                    let pkeys = vfs::vops::btree_keys(&g.pages);
+                    let mut pkeys: Vec<u64> = Vec::new();
+                    g.pages.collect_all_keys(&mut pkeys);
                     let mut pki: usize = 0;
                     while pki < pkeys.len()
                         invariant 0 <= pki <= pkeys@.len(),
@@ -4087,10 +4822,9 @@ fn ksm_scan_pass2(
                         let va = pkeys[pki];
                         pki += 1;
                         if va < cursor || va >= e { continue; }
-                        let Some(fr) = g.pages.get(&va) else { continue };
+                        let Some((fr, sc)) = g.pages.get_with_rc(&va) else { continue };
                         last_va = Some(va);
                         if fr.is_file_backed() { continue; }
-                        let sc = Shared::strong_count(fr);
                         let h = if sc > 1 {
                             if let Some(&cached) = pfn_hash.get(&fr.0) {
                                 cached
@@ -4139,7 +4873,8 @@ fn ksm_scan_pass2(
                     let ro_prot = batch[bi].1;
                     let canon = batch[bi].2.clone();
                     bi += 1;
-                    let Some(cur_fr) = g.pages.get(&va).cloned() else { continue };
+                    let Some((cur_fr_ref, cur_rc)) = g.pages.get_with_rc(&va) else { continue };
+                    let cur_fr = cur_fr_ref.clone();
                     if cur_fr.is_file_backed() || cur_fr.0 == canon.0 { continue; }
                     let _ = crate::memory::with_zone!(|z| {
                         g.pt.map(z, va, cur_fr.pa(), PAGE, user_attrs(ro_prot))
@@ -4149,7 +4884,7 @@ fn ksm_scan_pass2(
                     canon.read_bytes(0, b2);
                     if vops::bytes_eq(b1, b2) {
                         let _ = g.map_frame_ex(va, canon, ro_prot, false);
-                    } else if Shared::strong_count(&cur_fr) <= 2 && !g.uffd_wp_pages.contains(&va) && !g.uffd_rwp_pages.contains(&va) {
+                    } else if cur_rc <= 1 && !g.uffd_wp_pages.contains(&va) && !g.uffd_rwp_pages.contains(&va) {
                         let _ = crate::memory::with_zone!(|z| {
                             g.pt.map(z, va, cur_fr.pa(), PAGE, user_attrs(prot))
                         });
@@ -4454,7 +5189,7 @@ fn thp_unmap_l3_with_zone(pt: &mut PageTables, z: &mut mm::buddy::Zone, base_2m:
     pt.detach_empty_l3_at(z, base_2m)
 }
 
-fn thp_remap_4k_with_zone(pt: &mut PageTables, pages: &BTreeMap<u64, Shared<Frame>>, z: &mut mm::buddy::Zone, base_2m: u64, prot: u32)
+fn thp_remap_4k_with_zone(pt: &mut PageTables, pages: &PageMap, z: &mut mm::buddy::Zone, base_2m: u64, prot: u32)
     requires
         old(z).spec_wf(),
     ensures
@@ -4604,8 +5339,8 @@ fn compact_mm_thp(thp_en: u32) -> usize {
                     0 <= i <= 512u64,
                 decreases 512u64 - i,
             {
-                let pres = match g.pages.get(&base_2m.saturating_add(i * PAGE)) {
-                    Some(f) => Shared::strong_count(f) == 1 && !f.is_file_backed(),
+                let pres = match g.pages.get_with_rc(&base_2m.saturating_add(i * PAGE)) {
+                    Some((f, sc)) => sc == 1 && !f.is_file_backed(),
                     None => false,
                 };
                 if !pres {
@@ -4660,6 +5395,10 @@ fn compact_mm_thp(thp_en: u32) -> usize {
                     }
                     m_idx += 1;
                 }
+                if g.last_l3_2m == base_2m {
+                    g.last_l3_2m = u64::MAX;
+                    g.last_l3_pfn = 0;
+                }
                 g.thp_blocks.insert(base_2m, blk);
                 {
                     let mut ts = THP_SYSCTL.lock_irqsave();
@@ -4691,43 +5430,96 @@ pub fn compact_zone() -> usize {
 pub fn meminfo_stats() -> MeminfoStats {
     let mut s = MeminfoStats::zeroed();
     let total_kb = crate::memory::total_kb() as u64;
-    let (free_kb, slab_kb) = crate::memory::meminfo();
+    let (free_kb, slab_kb, buffers_kb) = crate::memory::meminfo_split();
     let (swap_total, swap_free) = crate::zram::swap_totals_kb();
-    let (cached_p, dirty_p) = if let Some(pc) = PAGE_CACHE.try_lock_irqsave() {
+    let (cached_p, dirty_p) = if PAGE_CACHE_TOTAL_SPACES.load_relaxed() == 0 {
+        (0u64, 0u64)
+    } else if let Some(pc) = PAGE_CACHE.try_lock_irqsave() {
         (pc.total_pages as u64, pc.dirty_pages as u64)
     } else { (0, 0) };
     let mut anon_p = 0u64;
     let mut mapped_p = 0u64;
     let mut thp_p = 0u64;
     let mut pt_p = 0u64;
-    let mut mms: Vec<WeakShared<Mutex<Mm>>> = Vec::new();
-    if let Some(reg) = MM_REGISTRY.try_lock_irqsave() {
-        let rkeys = vops::btree_keys(&*reg);
-        let mut rki: usize = 0;
-        while rki < rkeys.len()
-            decreases rkeys@.len() - rki,
-        {
-            if let Some(w) = reg.get(&rkeys[rki]) {
-                mms.push(w.clone());
+    #[cfg(verus_keep_ghost)]
+    {
+        let mut mms: Vec<WeakShared<Mutex<Mm>>> = Vec::new();
+        if let Some(reg) = MM_REGISTRY.try_lock_irqsave() {
+            let rkeys = vops::btree_keys(&*reg);
+            let mut rki: usize = 0;
+            while rki < rkeys.len()
+                decreases rkeys@.len() - rki,
+            {
+                if let Some(w) = reg.get(&rkeys[rki]) {
+                    mms.push(w.clone());
+                }
+                rki += 1;
             }
-            rki += 1;
+        }
+        let mut mi: usize = 0;
+        while mi < mms.len()
+            decreases mms@.len() - mi,
+        {
+            let Some(m) = mms[mi].upgrade() else { mi += 1; continue };
+            mi += 1;
+            let Some(g) = m.try_lock() else { continue };
+            pt_p = pt_p.saturating_add(g.pt.tables as u64);
+            thp_p = thp_p.saturating_add((g.thp_blocks.len() as u64).saturating_mul(512).saturating_add(g.thp_subpages.len() as u64));
+            let fp = g.file_mapped_pages as u64;
+            let tot = g.pages.len() as u64;
+            mapped_p = mapped_p.saturating_add(fp);
+            anon_p = anon_p.saturating_add(tot.saturating_sub(fp));
         }
     }
-    let mut mi: usize = 0;
-    while mi < mms.len()
-        decreases mms@.len() - mi,
+    #[cfg(not(verus_keep_ghost))]
     {
-        let Some(m) = mms[mi].upgrade() else { mi += 1; continue };
-        mi += 1;
-        let Some(g) = m.try_lock() else { continue };
-        pt_p = pt_p.saturating_add(g.pt.tables as u64);
-        thp_p = thp_p.saturating_add((g.thp_blocks.len() as u64).saturating_mul(512).saturating_add(g.thp_subpages.len() as u64));
-        let fp = g.file_mapped_pages as u64;
-        let tot = g.pages.len() as u64;
-        mapped_p = mapped_p.saturating_add(fp);
-        anon_p = anon_p.saturating_add(tot.saturating_sub(fp));
+        let mut fast_mms: [Option<WeakShared<Mutex<Mm>>>; 16] = [
+            None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None,
+        ];
+        let mut fast_n: usize = 0;
+        let mut spill_mms: Vec<WeakShared<Mutex<Mm>>> = Vec::new();
+        if let Some(reg) = MM_REGISTRY.try_lock_irqsave() {
+            for w in reg.values() {
+                if fast_n < 16usize {
+                    fast_mms[fast_n] = Some(w.clone());
+                    fast_n += 1;
+                } else {
+                    spill_mms.push(w.clone());
+                }
+            }
+        }
+        let mut mi: usize = 0;
+        while mi < fast_n {
+            if let Some(w) = fast_mms[mi].take() {
+                if let Some(m) = w.upgrade() {
+                    if let Some(g) = m.try_lock() {
+                        pt_p = pt_p.saturating_add(g.pt.tables as u64);
+                        thp_p = thp_p.saturating_add((g.thp_blocks.len() as u64).saturating_mul(512).saturating_add(g.thp_subpages.len() as u64));
+                        let fp = g.file_mapped_pages as u64;
+                        let tot = g.pages.len() as u64;
+                        mapped_p = mapped_p.saturating_add(fp);
+                        anon_p = anon_p.saturating_add(tot.saturating_sub(fp));
+                    }
+                }
+            }
+            mi += 1;
+        }
+        for w in spill_mms.into_iter() {
+            if let Some(m) = w.upgrade() {
+                if let Some(g) = m.try_lock() {
+                    pt_p = pt_p.saturating_add(g.pt.tables as u64);
+                    thp_p = thp_p.saturating_add((g.thp_blocks.len() as u64).saturating_mul(512).saturating_add(g.thp_subpages.len() as u64));
+                    let fp = g.file_mapped_pages as u64;
+                    let tot = g.pages.len() as u64;
+                    mapped_p = mapped_p.saturating_add(fp);
+                    anon_p = anon_p.saturating_add(tot.saturating_sub(fp));
+                }
+            }
+        }
     }
-    let oc = *OVERCOMMIT_SYSCTL.lock_irqsave();
+    let oc_ratio = OVERCOMMIT_RATIO_FAST.load_relaxed();
+    let oc_kbytes = OVERCOMMIT_KBYTES_FAST.load_relaxed();
     s.total_kb = total_kb;
     s.free_kb = free_kb as u64;
     s.cached_kb = cached_p.saturating_mul(4);
@@ -4736,12 +5528,13 @@ pub fn meminfo_stats() -> MeminfoStats {
     s.anon_pages_kb = anon_p.saturating_add(thp_p).saturating_mul(4);
     s.mapped_kb = mapped_p.saturating_mul(4);
     s.slab_kb = slab_kb as u64;
+    s.buffers_kb = buffers_kb as u64;
     s.page_tables_kb = pt_p.saturating_mul(4);
     s.swap_total_kb = swap_total;
     s.swap_free_kb = swap_free;
     s.anon_hugepages_kb = thp_p.saturating_mul(4);
     s.committed_as_kb = TOTAL_COMMITTED_PAGES.load().saturating_mul(4);
-    s.commit_limit_kb = commit_limit_kb(total_kb, swap_total, oc.ratio, oc.kbytes);
+    s.commit_limit_kb = commit_limit_kb(total_kb, swap_total, oc_ratio, oc_kbytes);
     s
 }
 
@@ -4752,16 +5545,16 @@ pub fn smaps_vma_stats(mm: &Mm, v: &Vma) -> SmapsVmaStats {
     {
         if !mm.pages.is_empty() {
             let mut pkeys: Vec<u64> = Vec::new();
-            vops::btree_keys_in_range_u64(&mm.pages, v.start, v.end, &mut pkeys);
+            mm.pages.collect_keys_in_range(v.start, v.end, &mut pkeys);
             let mut pki: usize = 0;
             while pki < pkeys.len()
                 decreases pkeys@.len() - pki,
             {
                 let va = pkeys[pki];
                 pki += 1;
-                if let Some(fr) = mm.pages.get(&va) {
+                if let Some((fr, sc_raw_u)) = mm.pages.get_with_rc(&va) {
                     s.rss_kb = s.rss_kb.saturating_add(4);
-                    let sc_raw = Shared::strong_count(fr) as u64;
+                    let sc_raw = sc_raw_u as u64;
                     let sc = if sc_raw > 1 { sc_raw } else { 1 };
                     s.pss_kb = s.pss_kb.saturating_add(4 / sc);
                     let (is_anon, is_sh, is_dirty) = smaps_page_classify(
@@ -4846,32 +5639,44 @@ pub fn smaps_vma_stats(mm: &Mm, v: &Vma) -> SmapsVmaStats {
             let v_has_file = v.file.is_some();
             let v_has_special = v.special.is_some();
             let v_write = (v.prot & PROT_WRITE) != 0;
-            for (&_va, fr) in mm.pages.range(v.start..v.end) {
-                s.rss_kb = s.rss_kb.saturating_add(4);
-                let sc_raw = Shared::strong_count(fr) as u64;
-                let sc = if sc_raw > 1 { sc_raw } else { 1 };
-                s.pss_kb = s.pss_kb.saturating_add(4 / sc);
-                let (is_anon, is_sh, is_dirty) = smaps_page_classify(
-                    v_shared,
-                    v_has_file,
-                    v_has_special,
-                    v_write,
-                    fr.is_file_backed(),
-                    sc,
-                );
-                if is_sh {
-                    if is_dirty {
-                        s.shared_dirty_kb = s.shared_dirty_kb.saturating_add(4);
+            let ck_lo = v.start >> 18u64;
+            let ck_hi = v.end.saturating_sub(1) >> 18u64;
+            let hot_iter = mm.pages.hot.iter()
+                .filter(|(hck, _)| *hck >= ck_lo && *hck <= ck_hi)
+                .map(|(hck, hch)| (hck, hch));
+            for (&ck, ch) in hot_iter.chain(mm.pages.chunks.range(ck_lo..=ck_hi)) {
+                let base = ck << 18u64;
+                let arc_rc = Arc::strong_count(ch);
+                for sl in 0..64usize {
+                    let Some(ref fr) = ch.slots[sl] else { continue };
+                    let va = base | ((sl as u64) << 12u64);
+                    if va < v.start || va >= v.end { continue; }
+                    s.rss_kb = s.rss_kb.saturating_add(4);
+                    let sc_raw = arc_rc.saturating_mul(Shared::strong_count(fr)) as u64;
+                    let sc = if sc_raw > 1 { sc_raw } else { 1 };
+                    s.pss_kb = s.pss_kb.saturating_add(4 / sc);
+                    let (is_anon, is_sh, is_dirty) = smaps_page_classify(
+                        v_shared,
+                        v_has_file,
+                        v_has_special,
+                        v_write,
+                        fr.is_file_backed(),
+                        sc,
+                    );
+                    if is_sh {
+                        if is_dirty {
+                            s.shared_dirty_kb = s.shared_dirty_kb.saturating_add(4);
+                        } else {
+                            s.shared_clean_kb = s.shared_clean_kb.saturating_add(4);
+                        }
+                    } else if is_dirty {
+                        s.private_dirty_kb = s.private_dirty_kb.saturating_add(4);
                     } else {
-                        s.shared_clean_kb = s.shared_clean_kb.saturating_add(4);
+                        s.private_clean_kb = s.private_clean_kb.saturating_add(4);
                     }
-                } else if is_dirty {
-                    s.private_dirty_kb = s.private_dirty_kb.saturating_add(4);
-                } else {
-                    s.private_clean_kb = s.private_clean_kb.saturating_add(4);
-                }
-                if is_anon {
-                    s.anonymous_kb = s.anonymous_kb.saturating_add(4);
+                    if is_anon {
+                        s.anonymous_kb = s.anonymous_kb.saturating_add(4);
+                    }
                 }
             }
         }
@@ -4953,14 +5758,16 @@ pub fn sync_range(mm: &mut Mm, start: u64, end: u64, unmapping: bool) {
     }
     let mut buf = [0u8; PAGE as usize];
     let mut pkeys: Vec<u64> = Vec::new();
-    vops::btree_keys_in_range_u64(&mm.pages, start, end, &mut pkeys);
+    mm.pages.collect_keys_in_range(start, end, &mut pkeys);
     let mut pki: usize = 0;
     while pki < pkeys.len()
         decreases pkeys@.len() - pki,
     {
         let va = pkeys[pki];
         pki += 1;
-        let Some(f) = mm.pages.get(&va).cloned() else { continue };
+        let Some((f_ref, sc_map)) = mm.pages.get_with_rc(&va) else { continue };
+        if unmapping && sc_map > 2 { continue; }
+        let f = f_ref.clone();
         let Some((file_ref, foff, v_prot)) = (match mm.find(va) {
             Some(v) if v.shared && v.may_write && !v.hugetlb && v.special.is_none() => match &v.file {
                 Some((fr, off)) => Some((fr.clone(), off.saturating_add(va.saturating_sub(v.start)), v.prot)),
@@ -4992,8 +5799,8 @@ pub fn sync_range(mm: &mut Mm, start: u64, end: u64, unmapping: bool) {
         let n = if rem < PAGE as usize { rem } else { PAGE as usize };
         f.read_bytes(0, &mut buf[..n]);
         if file_ref.fs.write(file_ref.ino, foff, &buf[..n]).is_ok() {
-            // f is a local clone (+1), PAGE_CACHE holds +1, mm.pages holds +1 -> <= 3 means no other mm maps it.
-            let exclusive_to_mm = Shared::strong_count(&f) <= 3;
+            // sc_map == PAGE_CACHE (+1) + mm.pages (+1) -> <= 2 means no other mm maps it.
+            let exclusive_to_mm = sc_map <= 2;
             if exclusive_to_mm {
                 let mut pc_g = PAGE_CACHE.lock_irqsave();
                 let pc = &mut *pc_g;
@@ -5058,6 +5865,239 @@ pub fn shm_mapping(size: u64) -> Option<Arc<FileRef>> {
     Some(r)
 }
 
+pub struct WrMapGuard {
+    sb: usize,
+    ino: Ino,
+}
+
+impl WrMapGuard {
+    pub fn new(sb: usize, ino: Ino) -> Arc<WrMapGuard> {
+        let b = pc_inode_bucket(sb, ino);
+        let idx = b & 255usize;
+        proof {
+            assert((b & 255usize) < 256usize) by (bit_vector);
+        }
+        let _ = MEMFS_WR_MAP_CNT[idx].fetch_add(1);
+        vfs::bump_ramfs_mut_gen();
+        Arc::new(WrMapGuard { sb, ino })
+    }
+
+    fn drop_inner(&mut self) {
+        let b = pc_inode_bucket(self.sb, self.ino);
+        let idx = b & 255usize;
+        proof {
+            assert((b & 255usize) < 256usize) by (bit_vector);
+        }
+        let _ = MEMFS_WR_MAP_CNT[idx].fetch_sub(1);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Drop for WrMapGuard {
+    fn drop(&mut self) {
+        self.drop_inner();
+    }
+}
+
+pub struct RoRun {
+    pub start: u64,
+    pub end: u64,
+    pub sb: usize,
+    pub ino: Ino,
+    pub len: usize,
+    pub pfns: [usize; 16],
+    pub pages: [Option<Arc<Vec<u8>>>; 16],
+}
+
+impl RoRun {
+    pub fn new(
+        start: u64,
+        sb: usize,
+        ino: Ino,
+        len: usize,
+        pfns: [usize; 16],
+        pages: [Option<Arc<Vec<u8>>>; 16],
+    ) -> RoRun {
+        let _ = MEMFS_RO_RUN_CNT[pc_inode_bucket(sb, ino)].fetch_add(1);
+        let _ = MEMFS_RO_RUN_CNT[pc_inode_bucket2(sb, ino)].fetch_add(1);
+        {
+            let mut g = RO_RUN_INODES.lock_irqsave();
+            let key = (sb, ino);
+            let cur = match g.get(&key) {
+                Some(&c) => c,
+                None => 0u32,
+            };
+            g.insert(key, cur.saturating_add(1));
+        }
+        let _ = MEMFS_RO_RUN_TOTAL.fetch_add(1);
+        RoRun {
+            start,
+            end: start.saturating_add((len as u64).saturating_mul(PAGE)),
+            sb,
+            ino,
+            len,
+            pfns,
+            pages,
+        }
+    }
+
+    fn drop_inner(&mut self) {
+        {
+            let mut g = RO_RUN_INODES.lock_irqsave();
+            let key = (self.sb, self.ino);
+            match g.get(&key) {
+                Some(&c) => {
+                    if c <= 1u32 {
+                        let _ = g.remove(&key);
+                    } else {
+                        g.insert(key, c - 1u32);
+                    }
+                }
+                None => {}
+            }
+        }
+        let _ = MEMFS_RO_RUN_CNT[pc_inode_bucket(self.sb, self.ino)].fetch_sub(1);
+        let _ = MEMFS_RO_RUN_CNT[pc_inode_bucket2(self.sb, self.ino)].fetch_sub(1);
+        let _ = MEMFS_RO_RUN_TOTAL.fetch_sub(1);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Drop for RoRun {
+    fn drop(&mut self) {
+        self.drop_inner();
+    }
+}
+
+pub struct UnmapDeferred {
+    pub inline_frames: [Option<Shared<Frame>>; 16],
+    pub extra_frames: Vec<Shared<Frame>>,
+    pub vma: Option<Vma>,
+    pub inline_ro: Option<RoRun>,
+    pub extra_ro: Vec<RoRun>,
+    pub dirty_sync: Vec<(Arc<FileRef>, u64, Shared<Frame>)>,
+}
+
+impl UnmapDeferred {
+    pub fn empty() -> Self {
+        UnmapDeferred {
+            inline_frames: [
+                None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None,
+            ],
+            extra_frames: Vec::new(),
+            vma: None,
+            inline_ro: None,
+            extra_ro: Vec::new(),
+            dirty_sync: Vec::new(),
+        }
+    }
+}
+
+/// Drop unmapped frames outside `mm.lock()`, batch-freeing sole-owner anonymous frames
+/// into the per-CPU page magazine with a single IRQ/lock window instead of 16+ separate frees.
+pub fn drop_unmap_deferred(mut def: UnmapDeferred) {
+    #[cfg(not(verus_keep_ghost))]
+    {
+        let mut batch = [0u64; 64];
+        let mut cnt: usize = 0;
+        let mut si: usize = 0;
+        while si < 16 {
+            if let Some(sf) = def.inline_frames[si].take() {
+                if Shared::strong_count(&sf) == 1 {
+                    match Shared::try_into_inner(sf) {
+                        Ok(mut f) => {
+                            if f.1.is_none() && f.2.is_none() && f.0 != 0 {
+                                batch[cnt] = p2v((f.0 as u64).wrapping_mul(PAGE));
+                                cnt += 1;
+                                f.0 = 0;
+                            }
+                        }
+                        Err(shared_f) => drop(shared_f),
+                    }
+                } else {
+                    drop(sf);
+                }
+            }
+            si += 1;
+        }
+        if !def.extra_frames.is_empty() {
+            for sf in def.extra_frames.drain(..) {
+                if Shared::strong_count(&sf) == 1 {
+                    match Shared::try_into_inner(sf) {
+                        Ok(mut f) => {
+                            if f.1.is_none() && f.2.is_none() && f.0 != 0 {
+                                batch[cnt] = p2v((f.0 as u64).wrapping_mul(PAGE));
+                                cnt += 1;
+                                f.0 = 0;
+                                if cnt == 64 {
+                                    let _ = VM_EVENTS.pgfree.fetch_add_relaxed(cnt as u64);
+                                    crate::memory::free_pages_batch_order0(&batch[..cnt]);
+                                    cnt = 0;
+                                }
+                            }
+                        }
+                        Err(shared_f) => drop(shared_f),
+                    }
+                } else {
+                    drop(sf);
+                }
+            }
+        }
+        if cnt > 0 {
+            let _ = VM_EVENTS.pgfree.fetch_add_relaxed(cnt as u64);
+            crate::memory::free_pages_batch_order0(&batch[..cnt]);
+        }
+        if !def.dirty_sync.is_empty() {
+            let mut buf = [0u8; PAGE as usize];
+            for (file_ref, foff, sf) in def.dirty_sync.drain(..) {
+                if Shared::strong_count(&sf) > 2 {
+                    continue;
+                }
+                let fp = file_ref.fs.sb_id();
+                let is_dirty = {
+                    let pc = PAGE_CACHE.lock_irqsave();
+                    match pc.spaces.get(&(fp, file_ref.ino)) {
+                        Some(sp) => match sp.entries.get(&foff) {
+                            Some(ent) => ent.dirty,
+                            None => true,
+                        },
+                        None => true,
+                    }
+                };
+                if !is_dirty {
+                    continue;
+                }
+                let Ok(a) = file_ref.fs.getattr(file_ref.ino) else { continue };
+                if foff >= a.size {
+                    continue;
+                }
+                let rem = (a.size - foff) as usize;
+                let n = if rem < PAGE as usize { rem } else { PAGE as usize };
+                sf.read_bytes(0, &mut buf[..n]);
+                if file_ref.fs.write(file_ref.ino, foff, &buf[..n]).is_ok() && Shared::strong_count(&sf) <= 2 {
+                    let mut pc_g = PAGE_CACHE.lock_irqsave();
+                    let pc = &mut *pc_g;
+                    if let Some(sp) = pc.spaces.get_mut(&(fp, file_ref.ino)) {
+                        if let Some(ent) = sp.entries.get_mut(&foff) {
+                            if ent.dirty {
+                                ent.dirty = false;
+                                sp.dirty_count = sp.dirty_count.saturating_sub(1);
+                                pc.dirty_pages = pc.dirty_pages.saturating_sub(1);
+                                pc_sync_dirty_atomic(pc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    {
+        vfs::vops::drop_val(def);
+    }
+}
+
 #[derive(Clone)]
 pub struct Vma {
     pub start: u64,
@@ -5077,6 +6117,7 @@ pub struct Vma {
     pub sealed: bool,
     pub hugetlb: bool,
     pub anon_name: Option<Arc<String>>,
+    pub wr_guard: Option<Arc<WrMapGuard>>,
 }
 
 impl Vma {
@@ -5101,6 +6142,7 @@ impl Vma {
             sealed: self.sealed,
             hugetlb: self.hugetlb,
             anon_name: self.anon_name.clone(),
+            wr_guard: None,
         }
     }
 }
@@ -5225,6 +6267,598 @@ impl WfVmaTable {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone)]
+struct PageChunk {
+    slots: [Option<Shared<Frame>>; 64],
+    used: u8,
+}
+
+pub(crate) struct PageMap {
+    #[cfg(not(verus_keep_ghost))]
+    chunks: BTreeMap<u64, Arc<PageChunk>>,
+    #[cfg(not(verus_keep_ghost))]
+    hot: Option<(u64, Arc<PageChunk>)>,
+    #[cfg(not(verus_keep_ghost))]
+    recycled: Option<Arc<PageChunk>>,
+    #[cfg(not(verus_keep_ghost))]
+    count: usize,
+    #[cfg(verus_keep_ghost)]
+    inner: BTreeMap<u64, Shared<Frame>>,
+}
+
+impl PageMap {
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    fn new() -> Self {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            PageMap { chunks: BTreeMap::new(), hot: None, recycled: None, count: 0 }
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+            PageMap { inner: BTreeMap::new() }
+        }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    fn clone_map(&self) -> Self {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            PageMap {
+                chunks: self.chunks.clone(),
+                hot: self.hot.clone(),
+                recycled: None,
+                count: self.count,
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+            PageMap { inner: self.inner.clone() }
+        }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn len(&self) -> usize {
+        #[cfg(not(verus_keep_ghost))]
+        { self.count }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.len() }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn is_empty(&self) -> bool {
+        #[cfg(not(verus_keep_ghost))]
+        { self.count == 0 }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.is_empty() }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn contains_key(&self, va: &u64) -> bool {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count == 0 { return false; }
+            let ck = *va >> 18u64;
+            let sl = ((*va >> 12u64) & 63u64) as usize;
+            if let Some((hck, hch)) = &self.hot {
+                if *hck == ck {
+                    return hch.slots[sl].is_some();
+                }
+            }
+            match self.chunks.get(&ck) {
+                Some(c) => c.slots[sl].is_some(),
+                None => false,
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.contains_key(va) }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn get(&self, va: &u64) -> Option<&Shared<Frame>> {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count == 0 { return None; }
+            let ck = *va >> 18u64;
+            let sl = ((*va >> 12u64) & 63u64) as usize;
+            if let Some((hck, hch)) = &self.hot {
+                if *hck == ck {
+                    return hch.slots[sl].as_ref();
+                }
+            }
+            match self.chunks.get(&ck) {
+                Some(c) => c.slots[sl].as_ref(),
+                None => None,
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.get(va) }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn get_with_rc(&self, va: &u64) -> Option<(&Shared<Frame>, usize)> {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count == 0 { return None; }
+            let ck = *va >> 18u64;
+            let sl = ((*va >> 12u64) & 63u64) as usize;
+            if let Some((hck, hch)) = &self.hot {
+                if *hck == ck {
+                    return match hch.slots[sl].as_ref() {
+                        Some(f) => Some((f, Arc::strong_count(hch).saturating_mul(Shared::strong_count(f)))),
+                        None => None,
+                    };
+                }
+            }
+            match self.chunks.get(&ck) {
+                Some(c) => match c.slots[sl].as_ref() {
+                    Some(f) => Some((f, Arc::strong_count(c).saturating_mul(Shared::strong_count(f)))),
+                    None => None,
+                },
+                None => None,
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+            match self.inner.get(va) {
+                Some(f) => Some((f, Shared::strong_count(f))),
+                None => None,
+            }
+        }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn insert(&mut self, va: u64, f: Shared<Frame>) -> Option<Shared<Frame>> {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            let ck = va >> 18u64;
+            let sl = ((va >> 12u64) & 63u64) as usize;
+            if let Some((hck, arc_c)) = &mut self.hot {
+                if *hck == ck {
+                    let ch = Arc::make_mut(arc_c);
+                    let prev = ch.slots[sl].replace(f);
+                    if prev.is_none() {
+                        ch.used += 1;
+                        self.count += 1;
+                    }
+                    return prev;
+                }
+            }
+            if let Some((old_ck, old_arc)) = self.hot.take() {
+                self.chunks.insert(old_ck, old_arc);
+            }
+            let arc_c = match self.chunks.remove(&ck) {
+                Some(c) => c,
+                None => match self.recycled.take() {
+                    Some(rc) if Arc::strong_count(&rc) == 1 => rc,
+                    _ => Arc::new(PageChunk { slots: core::array::from_fn(|_| None), used: 0 }),
+                },
+            };
+            self.hot = Some((ck, arc_c));
+            if let Some((_, ref mut arc_hot)) = self.hot {
+                let ch = Arc::make_mut(arc_hot);
+                let prev = ch.slots[sl].replace(f);
+                if prev.is_none() {
+                    ch.used += 1;
+                    self.count += 1;
+                }
+                prev
+            } else {
+                None
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.insert(va, f) }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn remove(&mut self, va: &u64) -> Option<Shared<Frame>> {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count == 0 { return None; }
+            let ck = *va >> 18u64;
+            let sl = ((*va >> 12u64) & 63u64) as usize;
+            let hot_hit = match &self.hot {
+                Some((hck, _)) => *hck == ck,
+                None => false,
+            };
+            if hot_hit {
+                let mut hot_empty = false;
+                let prev = if let Some((_, ref mut arc_c)) = self.hot {
+                    if arc_c.slots[sl].is_none() {
+                        return None;
+                    }
+                    let ch = Arc::make_mut(arc_c);
+                    let prev = ch.slots[sl].take();
+                    if prev.is_some() {
+                        ch.used -= 1;
+                        self.count -= 1;
+                        if ch.used == 0 {
+                            hot_empty = true;
+                        }
+                    }
+                    prev
+                } else {
+                    None
+                };
+                if hot_empty {
+                    if let Some((_, old_arc)) = self.hot.take() {
+                        if self.recycled.is_none() && Arc::strong_count(&old_arc) == 1 {
+                            self.recycled = Some(old_arc);
+                        }
+                    }
+                }
+                return prev;
+            }
+            match self.chunks.get(&ck) {
+                Some(c) if c.slots[sl].is_some() => {}
+                _ => return None,
+            }
+            let mut rem_empty = false;
+            let prev = if let Some(arc_c) = self.chunks.get_mut(&ck) {
+                let ch = Arc::make_mut(arc_c);
+                let prev = ch.slots[sl].take();
+                if prev.is_some() {
+                    ch.used -= 1;
+                    self.count -= 1;
+                    if ch.used == 0 {
+                        rem_empty = true;
+                    }
+                }
+                prev
+            } else {
+                None
+            };
+            if rem_empty {
+                if let Some(old_arc) = self.chunks.remove(&ck) {
+                    if self.recycled.is_none() && Arc::strong_count(&old_arc) == 1 {
+                        self.recycled = Some(old_arc);
+                    }
+                }
+            }
+            prev
+        }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.remove(va) }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn remove_range_16(&mut self, start: u64, end: u64) -> (res: ([u64; 16], [Option<Shared<Frame>>; 16], usize))
+        ensures res.2 <= 16usize,
+    {
+        let mut out_vas = [0u64; 16];
+        let mut out_frames: [Option<Shared<Frame>>; 16] = [
+            None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None,
+        ];
+        let mut n: usize = 0;
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count == 0 || start >= end {
+                return (out_vas, out_frames, 0);
+            }
+            let ck_lo = start >> 18u64;
+            let ck_hi = end.saturating_sub(PAGE) >> 18u64;
+            let mut ck = ck_lo;
+            while ck <= ck_hi && n < 16usize {
+                let cbase = ck << 18u64;
+                let sl_lo = if start > cbase { ((start - cbase) >> 12u64) as usize } else { 0usize };
+                let cend = cbase.saturating_add(64u64 * PAGE);
+                let sl_hi = if end < cend { (((end - cbase) + PAGE - 1) >> 12u64).min(64) as usize } else { 64usize };
+                let hot_hit = match &self.hot {
+                    Some((hck, _)) => *hck == ck,
+                    None => false,
+                };
+                if hot_hit {
+                    let has_any = match &self.hot {
+                        Some((_, c)) => {
+                            let mut found = false;
+                            for sl in sl_lo..sl_hi {
+                                if c.slots[sl].is_some() {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            found
+                        }
+                        None => false,
+                    };
+                    if has_any {
+                        let mut hot_empty = false;
+                        if let Some((_, ref mut arc_c)) = self.hot {
+                            let ch = Arc::make_mut(arc_c);
+                            for sl in sl_lo..sl_hi {
+                                if n >= 16usize { break; }
+                                if let Some(f) = ch.slots[sl].take() {
+                                    out_vas[n] = cbase | ((sl as u64) << 12u64);
+                                    out_frames[n] = Some(f);
+                                    n += 1;
+                                    ch.used -= 1;
+                                    self.count -= 1;
+                                }
+                            }
+                            if ch.used == 0 {
+                                hot_empty = true;
+                            }
+                        }
+                        if hot_empty {
+                            if let Some((_, old_arc)) = self.hot.take() {
+                                if self.recycled.is_none() && Arc::strong_count(&old_arc) == 1 {
+                                    self.recycled = Some(old_arc);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let has_any = match self.chunks.get(&ck) {
+                        Some(c) => {
+                            let mut found = false;
+                            for sl in sl_lo..sl_hi {
+                                if c.slots[sl].is_some() {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            found
+                        }
+                        None => false,
+                    };
+                    if has_any {
+                        let mut rem_empty = false;
+                        if let Some(arc_c) = self.chunks.get_mut(&ck) {
+                            let ch = Arc::make_mut(arc_c);
+                            for sl in sl_lo..sl_hi {
+                                if n >= 16usize { break; }
+                                if let Some(f) = ch.slots[sl].take() {
+                                    out_vas[n] = cbase | ((sl as u64) << 12u64);
+                                    out_frames[n] = Some(f);
+                                    n += 1;
+                                    ch.used -= 1;
+                                    self.count -= 1;
+                                }
+                            }
+                            if ch.used == 0 {
+                                rem_empty = true;
+                            }
+                        }
+                        if rem_empty {
+                            if let Some(old_arc) = self.chunks.remove(&ck) {
+                                if self.recycled.is_none() && Arc::strong_count(&old_arc) == 1 {
+                                    self.recycled = Some(old_arc);
+                                }
+                            }
+                        }
+                    }
+                }
+                if ck == u64::MAX { break; }
+                ck += 1;
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+            let mut tmp_v: Vec<u64> = Vec::new();
+            vops::btree_keys_in_range_u64(&self.inner, start, end, &mut tmp_v);
+            let mut ti: usize = 0;
+            while ti < tmp_v.len() && n < 16usize
+                invariant
+                    0 <= ti <= tmp_v@.len(),
+                    0 <= n <= ti,
+                    n <= 16usize,
+                decreases tmp_v@.len() - ti,
+            {
+                let va = tmp_v[ti];
+                if let Some(f) = self.inner.remove(&va) {
+                    out_vas[n] = va;
+                    out_frames[n] = Some(f);
+                    n += 1;
+                }
+                ti += 1;
+            }
+        }
+        (out_vas, out_frames, n)
+    }
+
+    pub(crate) fn first_key_in_range(&self, start: u64, end: u64) -> Option<u64> {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count == 0 || start >= end { return None; }
+            let ck_lo = start >> 18u64;
+            let ck_hi = end.saturating_sub(1) >> 18u64;
+            let mut best: Option<u64> = None;
+            if let Some((hck, hch)) = &self.hot {
+                let ck = *hck;
+                if ck >= ck_lo && ck <= ck_hi {
+                    let cbase = ck << 18u64;
+                    let sl_lo = if start > cbase { ((start - cbase) >> 12u64) as usize } else { 0usize };
+                    let cend = cbase.saturating_add(64u64 * PAGE);
+                    let sl_hi = if end < cend { (((end - cbase) + PAGE - 1) >> 12u64).min(64) as usize } else { 64usize };
+                    for sl in sl_lo..sl_hi {
+                        if hch.slots[sl].is_some() {
+                            let va = cbase | ((sl as u64) << 12u64);
+                            if va >= start && va < end {
+                                best = Some(va);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            for (&ck, ch) in self.chunks.range(ck_lo..=ck_hi) {
+                let cbase = ck << 18u64;
+                let sl_lo = if start > cbase { ((start - cbase) >> 12u64) as usize } else { 0usize };
+                let cend = cbase.saturating_add(64u64 * PAGE);
+                let sl_hi = if end < cend { (((end - cbase) + PAGE - 1) >> 12u64).min(64) as usize } else { 64usize };
+                for sl in sl_lo..sl_hi {
+                    if ch.slots[sl].is_some() {
+                        let va = cbase | ((sl as u64) << 12u64);
+                        if va >= start && va < end {
+                            return Some(match best { Some(b) if b < va => b, _ => va });
+                        }
+                    }
+                }
+            }
+            best
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+            let mut tmp_v: Vec<u64> = Vec::new();
+            vops::btree_keys_in_range_u64(&self.inner, start, end, &mut tmp_v);
+            if !tmp_v.is_empty() { Some(tmp_v[0]) } else { None }
+        }
+    }
+
+    pub(crate) fn collect_keys_in_range(&self, start: u64, end: u64, out: &mut Vec<u64>) {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count == 0 || start >= end { return; }
+            let ck_lo = start >> 18u64;
+            let ck_hi = end.saturating_sub(1) >> 18u64;
+            let mut hot_rem = match &self.hot {
+                Some((hck, hch)) if *hck >= ck_lo && *hck <= ck_hi => Some((*hck, hch)),
+                _ => None,
+            };
+            for (&ck, ch) in self.chunks.range(ck_lo..=ck_hi) {
+                if let Some((hck, hch)) = hot_rem {
+                    if hck < ck {
+                        Self::push_chunk_keys_range(hck, hch, start, end, out);
+                        hot_rem = None;
+                    }
+                }
+                Self::push_chunk_keys_range(ck, ch, start, end, out);
+            }
+            if let Some((hck, hch)) = hot_rem {
+                Self::push_chunk_keys_range(hck, hch, start, end, out);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+            vops::btree_keys_in_range_u64(&self.inner, start, end, out);
+        }
+    }
+
+    pub(crate) fn collect_all_keys(&self, out: &mut Vec<u64>) {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count == 0 { return; }
+            out.reserve(self.count);
+            let mut hot_rem = match &self.hot {
+                Some((hck, hch)) => Some((*hck, hch)),
+                None => None,
+            };
+            for (&ck, ch) in self.chunks.iter() {
+                if let Some((hck, hch)) = hot_rem {
+                    if hck < ck {
+                        Self::push_chunk_keys_all(hck, hch, out);
+                        hot_rem = None;
+                    }
+                }
+                Self::push_chunk_keys_all(ck, ch, out);
+            }
+            if let Some((hck, hch)) = hot_rem {
+                Self::push_chunk_keys_all(hck, hch, out);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+            *out = vops::btree_keys(&self.inner);
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    #[inline]
+    fn push_chunk_keys_range(ck: u64, ch: &Arc<PageChunk>, start: u64, end: u64, out: &mut Vec<u64>) {
+        let cbase = ck << 18u64;
+        let sl_lo = if start > cbase { ((start - cbase) >> 12u64) as usize } else { 0usize };
+        let cend = cbase.saturating_add(64u64 * PAGE);
+        let sl_hi = if end < cend { (((end - cbase) + PAGE - 1) >> 12u64).min(64) as usize } else { 64usize };
+        for sl in sl_lo..sl_hi {
+            if ch.slots[sl].is_some() {
+                let va = cbase | ((sl as u64) << 12u64);
+                if va >= start && va < end {
+                    out.push(va);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    #[inline]
+    fn push_chunk_keys_all(ck: u64, ch: &Arc<PageChunk>, out: &mut Vec<u64>) {
+        let cbase = ck << 18u64;
+        for sl in 0..64usize {
+            if ch.slots[sl].is_some() {
+                out.push(cbase | ((sl as u64) << 12u64));
+            }
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    #[inline]
+    fn free_chunk_batch(arc_c: Arc<PageChunk>, batch: &mut [u64; 64], cnt: &mut usize) {
+        if Arc::strong_count(&arc_c) == 1 {
+            match Arc::try_unwrap(arc_c) {
+                Ok(mut ch) => {
+                    for slot in ch.slots.iter_mut() {
+                        if let Some(sf) = slot.take() {
+                            if Shared::strong_count(&sf) == 1 {
+                                match Shared::try_into_inner(sf) {
+                                    Ok(mut f) => {
+                                        if f.1.is_none() && f.2.is_none() && f.0 != 0 {
+                                            batch[*cnt] = p2v((f.0 as u64).wrapping_mul(PAGE));
+                                            *cnt += 1;
+                                            f.0 = 0;
+                                            if *cnt == 64 {
+                                                let _ = VM_EVENTS.pgfree.fetch_add_relaxed(*cnt as u64);
+                                                crate::memory::free_pages_batch_order0(&batch[..*cnt]);
+                                                *cnt = 0;
+                                            }
+                                        }
+                                    }
+                                    Err(shared_f) => drop(shared_f),
+                                }
+                            } else {
+                                drop(sf);
+                            }
+                        }
+                    }
+                }
+                Err(shared_c) => drop(shared_c),
+            }
+        } else {
+            drop(arc_c);
+        }
+    }
+
+    pub(crate) fn drop_and_batch_free(&mut self) {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            self.recycled = None;
+            let hot = self.hot.take();
+            if self.count == 0 {
+                return;
+            }
+            let chunks = core::mem::take(&mut self.chunks);
+            self.count = 0;
+            let mut batch = [0u64; 64];
+            let mut cnt: usize = 0;
+            if let Some((_, arc_c)) = hot {
+                Self::free_chunk_batch(arc_c, &mut batch, &mut cnt);
+            }
+            for (_, arc_c) in chunks {
+                Self::free_chunk_batch(arc_c, &mut batch, &mut cnt);
+            }
+            if cnt > 0 {
+                let _ = VM_EVENTS.pgfree.fetch_add_relaxed(cnt as u64);
+                crate::memory::free_pages_batch_order0(&batch[..cnt]);
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+            self.inner.clear();
+        }
+    }
+}
+
 pub struct Mm {
     pub id: u64,
     #[allow(dead_code)]
@@ -5234,7 +6868,7 @@ pub struct Mm {
     pub vmas: BTreeMap<u64, Vma>,
     pub(crate) vma_table: WfVmaTable,
     pub vmas_gen: u64,
-    pub(crate) pages: BTreeMap<u64, Shared<Frame>>,
+    pub(crate) pages: PageMap,
     pub(crate) zero_pages: BTreeMap<u64, ()>,
     pub(crate) swap_pages: BTreeMap<u64, u64>,
     pub(crate) thp_blocks: BTreeMap<u64, Shared<ThpBlock>>,
@@ -5264,6 +6898,10 @@ pub struct Mm {
     pub(crate) file_mapped_pages: usize,
     pub(crate) has_sealed: bool,
     pub(crate) vma_table_dirty: bool,
+    pub(crate) ro_runs: Vec<RoRun>,
+    pub(crate) ro_run_pages: usize,
+    pub(crate) last_l3_2m: u64,
+    pub(crate) last_l3_pfn: usize,
 }
 
 exec static MM_CLASS: LockClass = LockClass::new("mmap_lock");
@@ -5494,6 +7132,10 @@ impl Mm {
 
     fn thp_split_if_needed(&mut self, va: u64) {
         let base_2m = va & !(HUGE_PAGE_SIZE - 1);
+        if self.last_l3_2m == base_2m {
+            self.last_l3_2m = u64::MAX;
+            self.last_l3_pfn = 0;
+        }
         if let Some(blk) = self.thp_blocks.remove(&base_2m) {
             let root_pa = self.pt.root_pa();
             let prep = crate::memory::with_zone!(|z| self.pt.split_huge_2m_break(z, base_2m));
@@ -5838,9 +7480,9 @@ impl Mm {
             }
         }
         if !is_shared {
-            if let Some(f) = self.pages.get(&page).cloned() {
-                let sc_sub = Shared::strong_count(&f).saturating_sub(1);
-                let stored_refs = if sc_sub > 1 { sc_sub } else { 1 };
+            if let Some((f_ref, sc)) = self.pages.get_with_rc(&page) {
+                let f = f_ref.clone();
+                let stored_refs = if sc > 1 { sc } else { 1 };
                 if matches!(cow_write_decision(stored_refs), CowWriteAction::CopyToNewFrame) || f.is_file_backed() {
                     if stored_refs >= 2 {
                         let _ = cow_fault_unshare_refcount_step(stored_refs);
@@ -5901,12 +7543,12 @@ impl Mm {
         let only_pages = self.zero_pages.is_empty() && self.swap_pages.is_empty() && self.thp_subpages.is_empty();
         if only_pages {
             let mut out = Vec::new();
-            vops::btree_keys_in_range_u64(&self.pages, start, end, &mut out);
+            self.pages.collect_keys_in_range(start, end, &mut out);
             return out;
         }
         let mut set: BTreeMap<u64, ()> = BTreeMap::new();
         let mut tmp: Vec<u64> = Vec::new();
-        vops::btree_keys_in_range_u64(&self.pages, start, end, &mut tmp);
+        self.pages.collect_keys_in_range(start, end, &mut tmp);
         if !self.zero_pages.is_empty() {
             vops::btree_keys_in_range_u64(&self.zero_pages, start, end, &mut tmp);
         }
@@ -5950,7 +7592,7 @@ impl Mm {
         let root_pa = pt.root_pa();
         let mm_ref = Shared::new(Mutex::new_with_tag(&MM_CLASS, Mm {
             id, asid_token, text: Vec::new(), pt,
-            vmas: BTreeMap::new(), vma_table: WfVmaTable::new(), vmas_gen: 0, pages: BTreeMap::new(),
+            vmas: BTreeMap::new(), vma_table: WfVmaTable::new(), vmas_gen: 0, pages: PageMap::new(),
             zero_pages: BTreeMap::new(), swap_pages: BTreeMap::new(),
             thp_blocks: BTreeMap::new(), thp_subpages: BTreeMap::new(),
             vma_advice: BTreeMap::new(), committed_pages: 0,
@@ -5963,6 +7605,10 @@ impl Mm {
             hugetlb_priv_resv: BTreeSet::new(),
             hugetlb_priv_alloc: BTreeSet::new(), membarrier_state: 0, maxrss_pages: 0, file_mapped_pages: 0, has_sealed: false,
             vma_table_dirty: false,
+            ro_runs: Vec::new(),
+            ro_run_pages: 0,
+            last_l3_2m: u64::MAX,
+            last_l3_pfn: 0,
         }, root_pa));
         MM_REGISTRY.lock_irqsave().insert(id, Shared::downgrade(&mm_ref));
         Some(mm_ref)
@@ -5970,10 +7616,117 @@ impl Mm {
 
     pub fn has_page(&self, va: u64) -> bool {
         let p = page_down(va);
-        self.pages.contains_key(&p)
+        if self.pages.contains_key(&p)
             || self.zero_pages.contains_key(&p)
             || self.thp_subpages.contains_key(&p)
             || self.thp_blocks.contains_key(&(p & !(HUGE_PAGE_SIZE - 1)))
+        {
+            return true;
+        }
+        let mut ri: usize = 0;
+        while ri < self.ro_runs.len()
+            invariant 0 <= ri <= self.ro_runs@.len(),
+            decreases self.ro_runs@.len() - ri,
+        {
+            if self.ro_runs[ri].start <= p && p < self.ro_runs[ri].end {
+                return true;
+            }
+            ri += 1;
+        }
+        false
+    }
+
+    fn copy_from_ro_run(&self, page: u64, pg_off: usize, out: &mut [u8]) -> bool {
+        let mut ri: usize = 0;
+        while ri < self.ro_runs.len()
+            invariant 0 <= ri <= self.ro_runs@.len(),
+            decreases self.ro_runs@.len() - ri,
+        {
+            let run = &self.ro_runs[ri];
+            if run.start <= page && page < run.end {
+                let idx = ((page - run.start) >> 12u64) as usize;
+                if idx < run.len && idx < 16usize {
+                    if let Some(ref p) = run.pages[idx] {
+                        let s = p.as_slice();
+                        if pg_off <= s.len() && out.len() <= s.len() - pg_off {
+                            vops::slice_copy(out, &s[pg_off..pg_off + out.len()]);
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            ri += 1;
+        }
+        false
+    }
+
+    fn unmap_ro_runs_in_range(&mut self, start: u64, end: u64, out_inline: &mut Option<RoRun>, out_extra: &mut Vec<RoRun>) {
+        if self.ro_runs.is_empty() || start >= end {
+            return;
+        }
+        let mut min_s = u64::MAX;
+        let mut max_e = 0u64;
+        let mut any = false;
+        let mut i: usize = 0;
+        while i < self.ro_runs.len()
+            invariant 0 <= i <= self.ro_runs@.len(),
+            decreases self.ro_runs@.len() - i,
+        {
+            let hit = self.ro_runs[i].start < end && self.ro_runs[i].end > start;
+            if hit {
+                let r = self.ro_runs.swap_remove(i);
+                self.ro_run_pages = self.ro_run_pages.saturating_sub(r.len);
+                pt_unmap_contig_lockless(&mut self.pt, r.start, r.len);
+                if r.start < min_s { min_s = r.start; }
+                if r.end > max_e { max_e = r.end; }
+                any = true;
+                if out_inline.is_none() {
+                    *out_inline = Some(r);
+                } else {
+                    out_extra.push(r);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if any && min_s < max_e {
+            self.tlb_flush_range_fast(min_s, max_e, true);
+        }
+    }
+
+    fn unmap_ro_runs_for_inode(&mut self, sb: usize, ino: Ino, out_inline: &mut Option<RoRun>, out_extra: &mut Vec<RoRun>) {
+        if self.ro_runs.is_empty() {
+            return;
+        }
+        let mut min_s = u64::MAX;
+        let mut max_e = 0u64;
+        let mut any = false;
+        let mut i: usize = 0;
+        while i < self.ro_runs.len()
+            invariant 0 <= i <= self.ro_runs@.len(),
+            decreases self.ro_runs@.len() - i,
+        {
+            let hit = self.ro_runs[i].sb == sb && self.ro_runs[i].ino == ino;
+            if hit {
+                let r = self.ro_runs.swap_remove(i);
+                self.ro_run_pages = self.ro_run_pages.saturating_sub(r.len);
+                pt_unmap_contig_lockless(&mut self.pt, r.start, r.len);
+                if r.start < min_s { min_s = r.start; }
+                if r.end > max_e { max_e = r.end; }
+                any = true;
+                if out_inline.is_none() {
+                    *out_inline = Some(r);
+                } else {
+                    out_extra.push(r);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if any && min_s < max_e {
+            self.tlb_flush_range_fast(min_s, max_e, true);
+        }
     }
 
     pub fn install_uffd_page(&mut self, va: u64, f: Shared<Frame>) -> bool {
@@ -6102,13 +7855,14 @@ impl Mm {
             if wp { self.thp_split_if_needed(p); }
             if let Some((v_prot, is_shared)) = self.find(p).map(|v| (v.prot, v.shared || v.special.is_some())) {
                 let eff = if wp { cow_ro_prot(v_prot) } else { v_prot };
-                if let Some(f) = self.pages.get(&p).cloned() {
-                    if !wp && !is_shared && (eff & PROT_WRITE) != 0 && (Shared::strong_count(&f) > 1 || f.is_file_backed()) {
+                if let Some((f_ref, sc)) = self.pages.get_with_rc(&p) {
+                    let f = f_ref.clone();
+                    if !wp && !is_shared && (eff & PROT_WRITE) != 0 && (sc > 1 || f.is_file_backed()) {
                         let Some(nf) = Frame::new_uninit() else { return false };
                         nf.copy_from(&f);
                         if !self.map_frame_ex(p, Shared::new(nf), eff, false) { return false; }
                     } else {
-                        let tp = if !is_shared && (Shared::strong_count(&f) > 1 || f.is_file_backed()) { cow_ro_prot(eff) } else { eff };
+                        let tp = if !is_shared && (sc > 1 || f.is_file_backed()) { cow_ro_prot(eff) } else { eff };
                         if !self.map_frame_ex(p, f, tp, false) { return false; }
                     }
                 } else if let Some((pfn, blk)) = self.thp_subpages.get(&p).cloned() {
@@ -6143,8 +7897,9 @@ impl Mm {
             if rwp { self.thp_split_if_needed(p); }
             if let Some((v_prot, is_shared)) = self.find(p).map(|v| (v.prot, v.shared || v.special.is_some())) {
                 let eff = if rwp { 0u32 } else { self.eff_prot_for(p, v_prot) };
-                if let Some(f) = self.pages.get(&p).cloned() {
-                    let tp = if !rwp && !is_shared && (Shared::strong_count(&f) > 1 || f.is_file_backed()) {
+                if let Some((f_ref, sc)) = self.pages.get_with_rc(&p) {
+                    let f = f_ref.clone();
+                    let tp = if !rwp && !is_shared && (sc > 1 || f.is_file_backed()) {
                         cow_ro_prot(eff)
                     } else {
                         eff
@@ -6218,6 +7973,45 @@ impl Mm {
             }
         }
         old
+    }
+
+    /// Ultra-fast mapping path for fresh anonymous write faults where `thp_blocks`,
+    /// `zero_pages`, `thp_subpages`, `swap_pages`, and any prior mapping at `va` have
+    /// already been ruled out. Caches the most recent 2 MiB L3 page-table PFN on `Mm`.
+    fn map_fresh_anon_frame(&mut self, va: u64, f: Shared<Frame>, prot: u32) -> bool {
+        let pa = f.pa();
+        let attrs = user_attrs(prot);
+        let (zb, znp, zva) = crate::memory::zone_geom();
+        let ok = if znp > 0 {
+            let b2m = va & !(HUGE_PAGE_SIZE - 1);
+            let cached_l3 = if self.last_l3_2m == b2m && self.last_l3_pfn != 0 {
+                Some(self.last_l3_pfn)
+            } else {
+                let found = match self.pt.find_l3_table_geom(zb, znp, zva, va) {
+                    Some(l) => Some(l),
+                    None => crate::memory::with_zone!(|z| self.pt.ensure_l3_table(z, va)),
+                };
+                if let Some(l) = found {
+                    self.last_l3_2m = b2m;
+                    self.last_l3_pfn = l;
+                }
+                found
+            };
+            match cached_l3 {
+                Some(l3) => {
+                    self.pt.write_l3_leaf_geom(zb, znp, zva, l3, va, pa, attrs);
+                    true
+                }
+                None => crate::memory::with_zone!(|z| self.pt.map(z, va, pa, PAGE, attrs)),
+            }
+        } else {
+            crate::memory::with_zone!(|z| self.pt.map(z, va, pa, PAGE, attrs))
+        };
+        if ok {
+            self.pages.insert(va, f);
+            crate::sysreg::barrier_dsb_ishst_isb();
+        }
+        ok
     }
 
     fn map_frame_ex(&mut self, va: u64, f: Shared<Frame>, prot: u32, need_icache: bool) -> bool {
@@ -6416,33 +8210,267 @@ impl Mm {
 
     /// munmap() variant returning unmapped frames so callers can drop them outside `mm.lock()`.
     #[verifier::exec_allows_no_decreases_clause]
-    pub fn remove_range_deferred(&mut self, start: u64, end: u64) -> Vec<Shared<Frame>> {
-        if start >= end { return Vec::new(); }
-        // Fast path: exact single-page private anonymous VMA removal (no splits, no hugetlb, no file sync).
-        if end.saturating_sub(start) == PAGE {
+    pub fn remove_range_deferred(&mut self, start: u64, end: u64) -> UnmapDeferred {
+        if start >= end { return UnmapDeferred::empty(); }
+        let span_pages = end.saturating_sub(start) / PAGE;
+        // Fast path: exact single-VMA removal (1..=256 pages, no splits/hugetlb/aux maps/dirty file sync).
+        if span_pages >= 1 && span_pages <= 256
+            && self.thp_blocks.is_empty()
+            && self.thp_subpages.is_empty()
+            && self.swap_pages.is_empty()
+            && (self.guard_pages.is_empty() || !vops::btree_has_key_in_range_u64(&self.guard_pages, start, end))
+            && self.poisoned_map.is_empty()
+            && self.uffd_wp_map.is_empty()
+            && self.uffd_rwp_map.is_empty()
+        {
+            let dirty_shared_file = PAGE_CACHE_DIRTY_PAGES.load_relaxed() != 0;
+            let mut is_exact_end = false;
             let exact_fast = match self.vmas.get(&start) {
-                Some(v) => v.end == end && !v.shared && !v.hugetlb && v.file.is_none(),
+                Some(v) => {
+                    is_exact_end = v.end == end;
+                    let can_prefix_trim = v.end > end
+                        && v.file.is_none()
+                        && v.special.is_none()
+                        && v.sysv.is_none()
+                        && !v.grows_down
+                        && v.anon_name.is_none();
+                    (is_exact_end || can_prefix_trim)
+                        && !v.hugetlb
+                        && (self.zero_pages.is_empty()
+                            || v.file.is_some()
+                            || !vops::btree_has_key_in_range_u64(&self.zero_pages, start, end))
+                }
                 None => false,
             };
             if exact_fast {
-                if let Some(v) = self.vmas.remove(&start) {
-                    let sub_cp = if v.special.is_none() && (v.prot & PROT_WRITE) != 0 { 1u64 } else { 0u64 };
-                    if !self.vma_advice.is_empty() {
-                        let _ = self.vma_advice.remove(&start);
+                if let Some(mut v) = self.vmas.remove(&start) {
+                    let sync_shared_file: Option<(Arc<FileRef>, u64)> = if dirty_shared_file
+                        && v.shared
+                        && v.may_write
+                        && v.special.is_none()
+                    {
+                        match &v.file {
+                            Some((fr, off)) => Some((fr.clone(), *off)),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let sub_cp = if !v.shared && v.file.is_none() && v.special.is_none() && (v.prot & PROT_WRITE) != 0 {
+                        span_pages
+                    } else {
+                        0u64
+                    };
+                    let mut def = UnmapDeferred::empty();
+                    let is_file = v.file.is_some();
+                    let is_shared = v.shared;
+                    let cg_track = !(is_file && is_shared) && self.cg_owner_pid != 0;
+                    if is_exact_end {
+                        if !self.vma_advice.is_empty() {
+                            let _ = self.vma_advice.remove(&start);
+                        }
+                        def.vma = Some(v);
+                    } else {
+                        if !self.vma_advice.is_empty() {
+                            if let Some(adv) = self.vma_advice.remove(&start) {
+                                self.vma_advice.insert(end, adv);
+                            }
+                        }
+                        v.start = end;
+                        self.vmas.insert(end, v);
                     }
-                    if !self.guard_pages.is_empty() {
-                        let _ = self.guard_pages.remove(&start);
+                    if is_file && !self.ro_runs.is_empty() {
+                        self.unmap_ro_runs_in_range(start, end, &mut def.inline_ro, &mut def.extra_ro);
                     }
-                    if !self.poisoned_map.is_empty() {
-                        self.remove_poisoned(start);
+                    if !self.pages.is_empty() {
+                        if span_pages <= 16u64 {
+                            if span_pages == 1u64 {
+                                if let Some(f) = self.pages_remove(start) {
+                                    #[cfg(verus_keep_ghost)]
+                                    {
+                                        let sc_raw = Shared::strong_count(&f);
+                                        let sc = if sc_raw > 1 { sc_raw } else { 1 };
+                                        let _ = cow_unmap_refcount_step(sc);
+                                    }
+                                    if let Some((ref fr, base_off)) = sync_shared_file {
+                                        if Shared::strong_count(&f) <= 2 {
+                                            def.dirty_sync.push((fr.clone(), base_off, f.clone()));
+                                        }
+                                    }
+                                    def.inline_frames[0] = Some(f);
+                                    let b2m_s = start & !(HUGE_PAGE_SIZE - 1);
+                                    let cached_l3 = if self.last_l3_2m == b2m_s && self.last_l3_pfn != 0 {
+                                        Some(self.last_l3_pfn)
+                                    } else {
+                                        None
+                                    };
+                                    let (zb, znp, zva) = if cached_l3.is_some() {
+                                        crate::memory::zone_geom()
+                                    } else {
+                                        (0usize, 0usize, 0usize)
+                                    };
+                                    if let Some(l3) = cached_l3 {
+                                        if znp > 0 {
+                                            self.pt.write_l3_entry_geom(zb, znp, zva, l3, start, 0);
+                                        } else {
+                                            pt_unmap_slice_lockless(&mut self.pt, &[start]);
+                                        }
+                                    } else {
+                                        pt_unmap_slice_lockless(&mut self.pt, &[start]);
+                                    }
+                                    self.tlb_flush_range_fast(start, end, true);
+                                    if cg_track && self.cg_charged_bytes >= PAGE && self.cg_owner_pid != 0 {
+                                        self.cg_charged_bytes -= PAGE;
+                                        crate::cgroup::uncharge_anon(self.cg_owner_pid, PAGE);
+                                    }
+                                }
+                            } else {
+                                let (vas16, frames16, n_vas) = self.pages.remove_range_16(start, end);
+                                if n_vas > 0 {
+                                    def.inline_frames = frames16;
+                                    let last_va = end.saturating_sub(PAGE);
+                                    let b2m_s = start & !(HUGE_PAGE_SIZE - 1);
+                                    let b2m_e = last_va & !(HUGE_PAGE_SIZE - 1);
+                                    let cached_l3 = if b2m_s == b2m_e && self.last_l3_2m == b2m_s && self.last_l3_pfn != 0 {
+                                        Some(self.last_l3_pfn)
+                                    } else {
+                                        None
+                                    };
+                                    let (zb, znp, zva) = if cached_l3.is_some() {
+                                        crate::memory::zone_geom()
+                                    } else {
+                                        (0usize, 0usize, 0usize)
+                                    };
+                                    let fast_l3 = match cached_l3 {
+                                        Some(l3) if znp > 0 => Some(l3),
+                                        _ => None,
+                                    };
+                                    let mut file_dec: usize = 0;
+                                    let mut cg_pages: u64 = 0;
+                                    let mut ui: usize = 0;
+                                    while ui < n_vas
+                                        invariant
+                                            0 <= ui <= n_vas <= 16usize,
+                                            file_dec <= ui,
+                                            cg_pages <= ui as u64,
+                                        decreases n_vas - ui,
+                                    {
+                                        let p = vas16[ui];
+                                        if let Some(ref f) = def.inline_frames[ui] {
+                                            #[cfg(verus_keep_ghost)]
+                                            {
+                                                let sc_raw = Shared::strong_count(f);
+                                                let sc = if sc_raw > 1 { sc_raw } else { 1 };
+                                                let _ = cow_unmap_refcount_step(sc);
+                                            }
+                                            if f.3 || f.1.is_some() {
+                                                file_dec += 1;
+                                            }
+                                            if cg_track {
+                                                cg_pages += 1;
+                                            }
+                                            if let Some((ref fr, base_off)) = sync_shared_file {
+                                                if Shared::strong_count(f) <= 2 {
+                                                    def.dirty_sync.push((
+                                                        fr.clone(),
+                                                        base_off.saturating_add(p.saturating_sub(start)),
+                                                        f.clone(),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        if let Some(l3) = fast_l3 {
+                                            self.pt.write_l3_entry_geom(zb, znp, zva, l3, p, 0);
+                                        }
+                                        ui += 1;
+                                    }
+                                    if file_dec > 0 {
+                                        self.file_mapped_pages = self.file_mapped_pages.saturating_sub(file_dec);
+                                    }
+                                    let mut cg_uncharge_total = 0u64;
+                                    if cg_track && cg_pages > 0 {
+                                        let sub = cg_pages.saturating_mul(PAGE).min(self.cg_charged_bytes);
+                                        self.cg_charged_bytes -= sub;
+                                        cg_uncharge_total = sub;
+                                    }
+                                    if fast_l3.is_none() {
+                                        pt_unmap_slice_lockless(&mut self.pt, &vas16[..n_vas]);
+                                    }
+                                    self.tlb_flush_range_fast(start, end, true);
+                                    if cg_uncharge_total > 0 && self.cg_owner_pid != 0 {
+                                        crate::cgroup::uncharge_anon(self.cg_owner_pid, cg_uncharge_total);
+                                    }
+                                }
+                            }
+                        } else {
+                            {
+                                let mut vas = [0u64; 256];
+                                let mut n_vas: usize = 0;
+                                let mut tmp_v: Vec<u64> = Vec::new();
+                                self.pages.collect_keys_in_range(start, end, &mut tmp_v);
+                                while n_vas < tmp_v.len() && n_vas < 256usize
+                                    invariant 0 <= n_vas <= tmp_v@.len(), n_vas <= 256usize,
+                                    decreases 256usize - n_vas,
+                                {
+                                    let kv = tmp_v[n_vas];
+                                    vas[n_vas] = kv;
+                                    n_vas += 1;
+                                }
+                                if n_vas > 0 {
+                                    if n_vas > 16usize {
+                                        def.extra_frames.reserve(n_vas - 16usize);
+                                    }
+                                    let mut in_frames: [Option<Shared<Frame>>; 16] = [
+                                        None, None, None, None, None, None, None, None,
+                                        None, None, None, None, None, None, None, None,
+                                    ];
+                                    let mut slot: usize = 0;
+                                    let mut cg_uncharge_total = 0u64;
+                                    let mut ui: usize = 0;
+                                    while ui < n_vas
+                                        invariant 0 <= ui <= n_vas <= 256usize,
+                                        decreases n_vas - ui,
+                                    {
+                                        let p = vas[ui];
+                                        if let Some(f) = self.pages_remove(p) {
+                                            #[cfg(verus_keep_ghost)]
+                                            {
+                                                let sc_raw = Shared::strong_count(&f);
+                                                let sc = if sc_raw > 1 { sc_raw } else { 1 };
+                                                let _ = cow_unmap_refcount_step(sc);
+                                            }
+                                            if let Some((ref fr, base_off)) = sync_shared_file {
+                                                if Shared::strong_count(&f) <= 2 {
+                                                    def.dirty_sync.push((
+                                                        fr.clone(),
+                                                        base_off.saturating_add(p.saturating_sub(start)),
+                                                        f.clone(),
+                                                    ));
+                                                }
+                                            }
+                                            if slot < 16usize {
+                                                in_frames[slot] = Some(f);
+                                                slot += 1;
+                                            } else {
+                                                def.extra_frames.push(f);
+                                            }
+                                            if cg_track && self.cg_charged_bytes >= PAGE {
+                                                self.cg_charged_bytes -= PAGE;
+                                                cg_uncharge_total = cg_uncharge_total.saturating_add(PAGE);
+                                            }
+                                        }
+                                        ui += 1;
+                                    }
+                                    def.inline_frames = in_frames;
+                                    pt_unmap_slice_lockless(&mut self.pt, &vas[..n_vas]);
+                                    self.tlb_flush_range_fast(start, end, true);
+                                    if cg_uncharge_total > 0 && self.cg_owner_pid != 0 {
+                                        crate::cgroup::uncharge_anon(self.cg_owner_pid, cg_uncharge_total);
+                                    }
+                                }
+                            }
+                        }
                     }
-                    if !self.uffd_wp_map.is_empty() {
-                        self.remove_uffd_wp(start);
-                    }
-                    if !self.uffd_rwp_map.is_empty() {
-                        self.remove_uffd_rwp(start);
-                    }
-                    self.unmap_frame(start);
                     self.vma_table_dirty = true;
                     self.vmas_gen = self.vmas_gen.wrapping_add(1);
                     if end > self.free_hint {
@@ -6453,9 +8481,13 @@ impl Mm {
                         self.committed_pages -= d;
                         TOTAL_COMMITTED_PAGES.fetch_sub(d);
                     }
-                    return Vec::new();
+                    return def;
                 }
             }
+        }
+        let mut def = UnmapDeferred::empty();
+        if !self.ro_runs.is_empty() {
+            self.unmap_ro_runs_in_range(start, end, &mut def.inline_ro, &mut def.extra_ro);
         }
         let mut need_sync = false;
         let mut hit: Vec<u64> = Vec::new();
@@ -6593,12 +8625,11 @@ impl Mm {
         self.split_thp_range(start, end);
         let to_unmap = self.collect_vas_in_range(start, end);
         let bulk_tlbi = to_unmap.len() >= 2;
-        let reclaim_l3 = end.saturating_sub(start) >= HUGE_PAGE_SIZE || to_unmap.len() >= 128;
+        let reclaim_l3 = end.saturating_sub(start) >= HUGE_PAGE_SIZE;
         let mut touched_2m: Vec<u64> = Vec::new();
         let mut last_2m: u64 = u64::MAX;
-        let mut deferred: Vec<Shared<Frame>> = Vec::new();
         if bulk_tlbi {
-            deferred.reserve(to_unmap.len());
+            def.extra_frames.reserve(to_unmap.len());
             let mut pt_unmap_vas: Vec<u64> = Vec::with_capacity(to_unmap.len());
             let mut cg_uncharge_total = 0u64;
             let mut ui: usize = 0;
@@ -6612,11 +8643,14 @@ impl Mm {
                     }
                 }
                 if let Some(f) = self.pages_remove(p) {
-                    let sc_raw = Shared::strong_count(&f);
-                    let sc = if sc_raw > 1 { sc_raw } else { 1 };
-                    let _ = cow_unmap_refcount_step(sc);
+                    #[cfg(verus_keep_ghost)]
+                    {
+                        let sc_raw = Shared::strong_count(&f);
+                        let sc = if sc_raw > 1 { sc_raw } else { 1 };
+                        let _ = cow_unmap_refcount_step(sc);
+                    }
                     pt_unmap_vas.push(p);
-                    deferred.push(f);
+                    def.extra_frames.push(f);
                     if self.cg_charged_bytes >= PAGE && self.cg_owner_pid != 0 {
                         self.cg_charged_bytes -= PAGE;
                         cg_uncharge_total = cg_uncharge_total.saturating_add(PAGE);
@@ -6660,6 +8694,10 @@ impl Mm {
             let mut ti: usize = 0;
             while ti < touched_2m.len() {
                 let b2m = touched_2m[ti];
+                if self.last_l3_2m == b2m {
+                    self.last_l3_2m = u64::MAX;
+                    self.last_l3_pfn = 0;
+                }
                 let _ = crate::memory::with_zone!(|z| self.pt.free_empty_l3_at(z, b2m));
                 ti += 1;
             }
@@ -6681,7 +8719,7 @@ impl Mm {
                 TOTAL_COMMITTED_PAGES.fetch_sub(d);
             }
         }
-        deferred
+        def
     }
 
     pub fn set_vma_flag<F: Fn(&mut Vma)>(&mut self, start: u64, end: u64, apply: F) -> bool
@@ -6800,17 +8838,18 @@ impl Mm {
         let mv_end = old.saturating_add(mv_len);
         self.split_thp_range(old, mv_end);
         let root_pa = self.pt.root_pa();
-        let mut moved_pages: Vec<(u64, Shared<Frame>)> = Vec::new();
+        let mut moved_pages: Vec<(u64, Shared<Frame>, bool)> = Vec::new();
         {
-            let pkeys = vops::btree_keys(&self.pages);
+            let mut pkeys: Vec<u64> = Vec::new();
+            self.pages.collect_keys_in_range(old, mv_end, &mut pkeys);
             let mut pki: usize = 0;
             while pki < pkeys.len()
                 decreases pkeys@.len() - pki,
             {
                 let va = pkeys[pki];
                 if va >= old && va < mv_end {
-                    if let Some(f) = self.pages.get(&va) {
-                        moved_pages.push((va - old, f.clone()));
+                    if let Some((f, sc)) = self.pages.get_with_rc(&va) {
+                        moved_pages.push((va - old, f.clone(), sc > 1));
                     }
                 }
                 pki += 1;
@@ -6992,8 +9031,9 @@ impl Mm {
         {
             let off = moved_pages[mpi].0;
             let f = moved_pages[mpi].1.clone();
+            let was_shared = moved_pages[mpi].2;
             mpi += 1;
-            let tp = if !is_shared && (Shared::strong_count(&f) > 1 || f.is_file_backed()) { cow_ro_prot(nv_prot) } else { nv_prot };
+            let tp = if !is_shared && (was_shared || f.is_file_backed()) { cow_ro_prot(nv_prot) } else { nv_prot };
             self.map_frame_ex(new.saturating_add(off), f, tp, (nv_prot & PROT_EXEC) != 0);
         }
         let zpa = crate::sched::zero_page_pa();
@@ -7042,18 +9082,209 @@ impl Mm {
     /// madvise(MADV_DONTNEED / MADV_FREE): drop the pages, keep the VMAs.
     pub fn discard(&mut self, start: u64, end: u64) -> bool {
         let (ok, deferred) = self.discard_deferred(start, end);
-        vfs::vops::drop_val(deferred);
+        drop_unmap_deferred(deferred);
         ok
     }
 
     /// Discard variant returning unmapped frames so callers can drop them outside `mm.lock()`.
-    pub fn discard_deferred(&mut self, start: u64, end: u64) -> (bool, Vec<Shared<Frame>>) {
-        if start >= end { return (true, Vec::new()); }
-        if !self.is_mapped(start, end) { return (false, Vec::new()); }
+    pub fn discard_deferred(&mut self, start: u64, end: u64) -> (bool, UnmapDeferred) {
+        if start >= end { return (true, UnmapDeferred::empty()); }
+        let span_pages = end.saturating_sub(start) / PAGE;
+        // Fast single-VMA path for <= 64 pages (e.g. madvise_dontneed_64k, sust_mm_workset): zero heap Vecs.
+        if span_pages >= 1 && span_pages <= 64
+            && self.thp_blocks.is_empty()
+            && self.thp_subpages.is_empty()
+            && self.swap_pages.is_empty()
+        {
+            let fast_vma = match self.find(start) {
+                Some(v) => v.end >= end && v.special.is_none() && !v.shared
+                    && (self.zero_pages.is_empty() || v.file.is_some()),
+                None => false,
+            };
+            if fast_vma {
+                let mut def = UnmapDeferred::empty();
+                if !self.ro_runs.is_empty() {
+                    self.unmap_ro_runs_in_range(start, end, &mut def.inline_ro, &mut def.extra_ro);
+                }
+                if !self.pages.is_empty() {
+                    if span_pages <= 16u64 {
+                        if span_pages == 1u64 {
+                            if let Some(f) = self.pages_remove(start) {
+                                #[cfg(verus_keep_ghost)]
+                                {
+                                    let sc_raw = Shared::strong_count(&f);
+                                    let sc = if sc_raw > 1 { sc_raw } else { 1 };
+                                    let _ = cow_unmap_refcount_step(sc);
+                                }
+                                def.inline_frames[0] = Some(f);
+                                let b2m_s = start & !(HUGE_PAGE_SIZE - 1);
+                                let cached_l3 = if self.last_l3_2m == b2m_s && self.last_l3_pfn != 0 {
+                                    Some(self.last_l3_pfn)
+                                } else {
+                                    None
+                                };
+                                let (zb, znp, zva) = if cached_l3.is_some() {
+                                    crate::memory::zone_geom()
+                                } else {
+                                    (0usize, 0usize, 0usize)
+                                };
+                                if let Some(l3) = cached_l3 {
+                                    if znp > 0 {
+                                        self.pt.write_l3_entry_geom(zb, znp, zva, l3, start, 0);
+                                    } else {
+                                        pt_unmap_slice_lockless(&mut self.pt, &[start]);
+                                    }
+                                } else {
+                                    pt_unmap_slice_lockless(&mut self.pt, &[start]);
+                                }
+                                self.tlb_flush_range_fast(start, end, true);
+                                if self.cg_charged_bytes >= PAGE && self.cg_owner_pid != 0 {
+                                    self.cg_charged_bytes -= PAGE;
+                                    crate::cgroup::uncharge_anon(self.cg_owner_pid, PAGE);
+                                }
+                            }
+                        } else {
+                            let (vas16, frames16, n_vas) = self.pages.remove_range_16(start, end);
+                            if n_vas > 0 {
+                                def.inline_frames = frames16;
+                                let last_va = end.saturating_sub(PAGE);
+                                let b2m_s = start & !(HUGE_PAGE_SIZE - 1);
+                                let b2m_e = last_va & !(HUGE_PAGE_SIZE - 1);
+                                let cached_l3 = if b2m_s == b2m_e && self.last_l3_2m == b2m_s && self.last_l3_pfn != 0 {
+                                    Some(self.last_l3_pfn)
+                                } else {
+                                    None
+                                };
+                                let (zb, znp, zva) = if cached_l3.is_some() {
+                                    crate::memory::zone_geom()
+                                } else {
+                                    (0usize, 0usize, 0usize)
+                                };
+                                let fast_l3 = match cached_l3 {
+                                    Some(l3) if znp > 0 => Some(l3),
+                                    _ => None,
+                                };
+                                let mut file_dec: usize = 0;
+                                let mut cg_pages: u64 = 0;
+                                let cg_track = self.cg_owner_pid != 0;
+                                let mut zi: usize = 0;
+                                while zi < n_vas
+                                    invariant
+                                        0 <= zi <= n_vas <= 16usize,
+                                        file_dec <= zi,
+                                        cg_pages <= zi as u64,
+                                    decreases n_vas - zi,
+                                {
+                                    let va = vas16[zi];
+                                    if let Some(ref f) = def.inline_frames[zi] {
+                                        #[cfg(verus_keep_ghost)]
+                                        {
+                                            let sc_raw = Shared::strong_count(f);
+                                            let sc = if sc_raw > 1 { sc_raw } else { 1 };
+                                            let _ = cow_unmap_refcount_step(sc);
+                                        }
+                                        if f.3 || f.1.is_some() {
+                                            file_dec += 1;
+                                        }
+                                        if cg_track {
+                                            cg_pages += 1;
+                                        }
+                                    }
+                                    if let Some(l3) = fast_l3 {
+                                        self.pt.write_l3_entry_geom(zb, znp, zva, l3, va, 0);
+                                    }
+                                    zi += 1;
+                                }
+                                if file_dec > 0 {
+                                    self.file_mapped_pages = self.file_mapped_pages.saturating_sub(file_dec);
+                                }
+                                let mut cg_uncharge_total = 0u64;
+                                if cg_track && cg_pages > 0 {
+                                    let sub = cg_pages.saturating_mul(PAGE).min(self.cg_charged_bytes);
+                                    self.cg_charged_bytes -= sub;
+                                    cg_uncharge_total = sub;
+                                }
+                                if fast_l3.is_none() {
+                                    pt_unmap_slice_lockless(&mut self.pt, &vas16[..n_vas]);
+                                }
+                                self.tlb_flush_range_fast(start, end, true);
+                                if cg_uncharge_total > 0 && self.cg_owner_pid != 0 {
+                                    crate::cgroup::uncharge_anon(self.cg_owner_pid, cg_uncharge_total);
+                                }
+                            }
+                        }
+                    } else {
+                        let mut vas = [0u64; 64];
+                        let mut n_vas: usize = 0;
+                        {
+                            let mut tmp_v: Vec<u64> = Vec::new();
+                            self.pages.collect_keys_in_range(start, end, &mut tmp_v);
+                            while n_vas < tmp_v.len() && n_vas < 64usize
+                                invariant 0 <= n_vas <= tmp_v@.len(), n_vas <= 64usize,
+                                decreases 64usize - n_vas,
+                            {
+                                let kv = tmp_v[n_vas];
+                                vas[n_vas] = kv;
+                                n_vas += 1;
+                            }
+                        }
+                        if n_vas > 0 {
+                            if n_vas > 16usize {
+                                def.extra_frames.reserve(n_vas - 16usize);
+                            }
+                            let mut in_frames: [Option<Shared<Frame>>; 16] = [
+                                None, None, None, None, None, None, None, None,
+                                None, None, None, None, None, None, None, None,
+                            ];
+                            let mut slot: usize = 0;
+                            let mut cg_uncharge_total = 0u64;
+                            let mut zi: usize = 0;
+                            while zi < n_vas
+                                invariant 0 <= zi <= n_vas <= 64usize,
+                                decreases n_vas - zi,
+                            {
+                                let va = vas[zi];
+                                if let Some(f) = self.pages_remove(va) {
+                                    #[cfg(verus_keep_ghost)]
+                                    {
+                                        let sc_raw = Shared::strong_count(&f);
+                                        let sc = if sc_raw > 1 { sc_raw } else { 1 };
+                                        let _ = cow_unmap_refcount_step(sc);
+                                    }
+                                    if slot < 16usize {
+                                        in_frames[slot] = Some(f);
+                                        slot += 1;
+                                    } else {
+                                        def.extra_frames.push(f);
+                                    }
+                                    if self.cg_charged_bytes >= PAGE && self.cg_owner_pid != 0 {
+                                        self.cg_charged_bytes -= PAGE;
+                                        cg_uncharge_total = cg_uncharge_total.saturating_add(PAGE);
+                                    }
+                                }
+                                zi += 1;
+                            }
+                            def.inline_frames = in_frames;
+                            pt_unmap_slice_lockless(&mut self.pt, &vas[..n_vas]);
+                            self.tlb_flush_range_fast(start, end, true);
+                            if cg_uncharge_total > 0 && self.cg_owner_pid != 0 {
+                                crate::cgroup::uncharge_anon(self.cg_owner_pid, cg_uncharge_total);
+                            }
+                        }
+                    }
+                }
+                return (true, def);
+            }
+        }
+        if !self.is_mapped(start, end) { return (false, UnmapDeferred::empty()); }
+        let mut def = UnmapDeferred::empty();
+        if !self.ro_runs.is_empty() {
+            self.unmap_ro_runs_in_range(start, end, &mut def.inline_ro, &mut def.extra_ro);
+        }
         self.split_thp_range(start, end);
         let to_zap = self.collect_vas_in_range(start, end);
         if to_zap.len() >= 2 {
-            let mut deferred: Vec<Shared<Frame>> = Vec::with_capacity(to_zap.len());
+            def.extra_frames.reserve(to_zap.len());
             let mut pt_unmap_vas: Vec<u64> = Vec::with_capacity(to_zap.len());
             let mut cg_uncharge_total = 0u64;
             let mut zi: usize = 0;
@@ -7072,7 +9303,7 @@ impl Mm {
                     if let Some(f) = self.pages_remove(va) {
                         rmap_remove_entry(f.0, self.id, va);
                         pt_unmap_vas.push(va);
-                        deferred.push(f);
+                        def.extra_frames.push(f);
                     }
                     continue;
                 }
@@ -7080,11 +9311,14 @@ impl Mm {
                     self.thp_split_if_needed(va);
                 }
                 if let Some(f) = self.pages_remove(va) {
-                    let sc_raw = Shared::strong_count(&f);
-                    let sc = if sc_raw > 1 { sc_raw } else { 1 };
-                    let _ = cow_unmap_refcount_step(sc);
+                    #[cfg(verus_keep_ghost)]
+                    {
+                        let sc_raw = Shared::strong_count(&f);
+                        let sc = if sc_raw > 1 { sc_raw } else { 1 };
+                        let _ = cow_unmap_refcount_step(sc);
+                    }
                     pt_unmap_vas.push(va);
-                    deferred.push(f);
+                    def.extra_frames.push(f);
                     if self.cg_charged_bytes >= PAGE && self.cg_owner_pid != 0 {
                         self.cg_charged_bytes -= PAGE;
                         cg_uncharge_total = cg_uncharge_total.saturating_add(PAGE);
@@ -7107,7 +9341,7 @@ impl Mm {
             if cg_uncharge_total > 0 && self.cg_owner_pid != 0 {
                 crate::cgroup::uncharge_anon(self.cg_owner_pid, cg_uncharge_total);
             }
-            return (true, deferred);
+            return (true, def);
         }
         let root_pa = self.pt.root_pa();
         let mut zi: usize = 0;
@@ -7140,13 +9374,20 @@ impl Mm {
             }
             self.unmap_frame(va);
         }
-        (true, Vec::new())
+        (true, def)
     }
 
     /// mprotect().
     #[verifier::exec_allows_no_decreases_clause]
     pub fn protect(&mut self, start: u64, end: u64, prot: u32) -> bool {
         if start >= end { return true; }
+        if !self.ro_runs.is_empty() {
+            let mut ro_in: Option<RoRun> = None;
+            let mut ro_ex: Vec<RoRun> = Vec::new();
+            self.unmap_ro_runs_in_range(start, end, &mut ro_in, &mut ro_ex);
+            vfs::vops::drop_val(ro_in);
+            vfs::vops::drop_val(ro_ex);
+        }
         let exact_match = match self.vmas.get(&start) {
             Some(v) => v.end == end,
             None => false,
@@ -7159,6 +9400,19 @@ impl Mm {
                 let oc = if can_comm && (m.prot & PROT_WRITE) != 0 { npages } else { 0 };
                 let nc = if can_comm && (prot & PROT_WRITE) != 0 { npages } else { 0 };
                 m.prot = prot;
+                if m.shared && !m.hugetlb && m.special.is_none() {
+                    if (prot & PROT_WRITE) != 0 {
+                        if m.wr_guard.is_none() {
+                            if let Some((ref f, _)) = m.file {
+                                if is_memfs_rorun_fs(f.fs.name()) {
+                                    m.wr_guard = Some(WrMapGuard::new(f.fs.sb_id(), f.ino));
+                                }
+                            }
+                        }
+                    } else if m.wr_guard.is_some() {
+                        m.wr_guard = None;
+                    }
+                }
                 (oc, nc, m.shared, m.special.is_some(), m.hugetlb)
             };
             self.vma_try_merge(start);
@@ -7179,9 +9433,8 @@ impl Mm {
                 && (self.thp_subpages.is_empty() || !self.thp_subpages.contains_key(&start))
                 && !(v_shared && !v_hugetlb && !v_special)
             {
-                let page_info = match self.pages.get(&start) {
-                    Some(f) => {
-                        let sc = Shared::strong_count(f);
+                let page_info = match self.pages.get_with_rc(&start) {
+                    Some((f, sc)) => {
                         let stored_refs = if sc > 1 { sc } else { 1 };
                         Some((stored_refs, f.is_file_backed()))
                     }
@@ -7233,6 +9486,19 @@ impl Mm {
                     let mid_k = self.split_one_vma(v, start, end, adv);
                     if let Some(m) = self.vmas.get_mut(&mid_k) {
                         m.prot = prot;
+                        if m.shared && !m.hugetlb && m.special.is_none() {
+                            if (prot & PROT_WRITE) != 0 {
+                                if m.wr_guard.is_none() {
+                                    if let Some((ref f, _)) = m.file {
+                                        if is_memfs_rorun_fs(f.fs.name()) {
+                                            m.wr_guard = Some(WrMapGuard::new(f.fs.sb_id(), f.ino));
+                                        }
+                                    }
+                                }
+                            } else if m.wr_guard.is_some() {
+                                m.wr_guard = None;
+                            }
+                        }
                     }
                 }
             }
@@ -7285,25 +9551,41 @@ impl Mm {
         }
         let mut vas: Vec<u64> = Vec::new();
         if !self.pages.is_empty() {
-            vops::btree_keys_in_range_u64(&self.pages, start, end, &mut vas);
+            self.pages.collect_keys_in_range(start, end, &mut vas);
         }
         let bulk_tlbi = vas.len() >= 2;
         let mut need_asid_flush = false;
         let (zb, znp, zva) = crate::memory::zone_geom();
         let mut cached_2m: u64 = u64::MAX;
         let mut cached_l3: Option<usize> = None;
+        let mut cached_vma: Option<(u64, u64, bool, bool)> = None;
         let mut vi: usize = 0;
         while vi < vas.len() {
             let va = vas[vi];
             vi += 1;
             let eff = self.eff_prot_for(va, prot);
-            let (shared_file, is_shared) = match self.find(va) {
-                Some(v) => (v.shared && !v.hugetlb && v.special.is_none() && v.file.is_some(), v.shared || v.special.is_some()),
-                None => (false, false),
+            let (shared_file, is_shared) = {
+                let mut hit_c: Option<(bool, bool)> = None;
+                if let Some((vs, ve, sf, sh)) = cached_vma {
+                    if va >= vs && va < ve {
+                        hit_c = Some((sf, sh));
+                    }
+                }
+                match hit_c {
+                    Some(pair) => pair,
+                    None => match self.find(va) {
+                        Some(v) => {
+                            let sf = v.shared && !v.hugetlb && v.special.is_none() && v.file.is_some();
+                            let sh = v.shared || v.special.is_some();
+                            cached_vma = Some((v.start, v.end, sf, sh));
+                            (sf, sh)
+                        }
+                        None => (false, false),
+                    },
+                }
             };
-            let page_meta = match self.pages.get(&va) {
-                Some(f) => {
-                    let sc = Shared::strong_count(f);
+            let page_meta = match self.pages.get_with_rc(&va) {
+                Some((f, sc)) => {
                     let stored_refs = if sc > 1 { sc } else { 1 };
                     Some((stored_refs, f.is_file_backed(), f.pa()))
                 }
@@ -7404,13 +9686,23 @@ impl Mm {
     }
 
     #[verifier::exec_allows_no_decreases_clause]
-    fn record_maxrss(&mut self) {
+    fn record_maxrss(&mut self, maxrss_kb_opt: Option<&AtomicU64Cell>) {
         let res = self.resident_pages();
         if res <= self.maxrss_pages {
             return;
         }
         self.maxrss_pages = res;
         let kb = (res as u64).saturating_mul(4);
+        if let Some(cell) = maxrss_kb_opt {
+            let mut cur = cell.load_relaxed();
+            while kb > cur {
+                match cell.compare_exchange_weak(cur, kb) {
+                    Ok(_) => break,
+                    Err(x) => cur = x,
+                }
+            }
+            return;
+        }
         if let Some(p) = crate::process::current_process() {
             let mut cur = p.maxrss_kb.load_relaxed();
             while kb > cur {
@@ -7443,8 +9735,7 @@ impl Mm {
     #[verifier::exec_allows_no_decreases_clause]
     fn is_range_empty_for_thp(&self, base_2m: u64) -> bool {
         let end_2m = base_2m.saturating_add(HUGE_PAGE_SIZE);
-        let mut it1 = self.pages.keys();
-        while let Some(&k) = it1.next() { if k >= base_2m && k < end_2m { return false; } }
+        if self.pages.first_key_in_range(base_2m, end_2m).is_some() { return false; }
         let mut it2 = self.zero_pages.keys();
         while let Some(&k) = it2.next() { if k >= base_2m && k < end_2m { return false; } }
         let mut it3 = self.swap_pages.keys();
@@ -7464,9 +9755,9 @@ impl Mm {
         Ok(())
     }
 
-    pub fn madvise_deferred(&mut self, start: u64, end: u64, advice: u32) -> Result<Vec<Shared<Frame>>, i32> {
+    pub fn madvise_deferred(&mut self, start: u64, end: u64, advice: u32) -> Result<UnmapDeferred, i32> {
         if !madvise_is_known(advice) { return Err(vfs::errno::EINVAL); }
-        if start >= end { return Ok(Vec::new()); }
+        if start >= end { return Ok(UnmapDeferred::empty()); }
         match advice {
             0 | 1 | 2 => {
                 if !self.is_mapped(start, end) { return Err(vfs::errno::ENOMEM); }
@@ -7499,7 +9790,7 @@ impl Mm {
                     ki += 1;
                 }
                 self.vma_table_dirty = true;
-                Ok(Vec::new())
+                Ok(UnmapDeferred::empty())
             }
             3 => {
                 if !self.is_mapped(start, end) { return Err(vfs::errno::ENOMEM); }
@@ -7521,9 +9812,28 @@ impl Mm {
                         _ => break,
                     }
                 }
-                Ok(Vec::new())
+                Ok(UnmapDeferred::empty())
             }
             4 | 8 => {
+                let single_vma = match self.find(start) {
+                    Some(v) => {
+                        if v.end >= end {
+                            Some((v.sealed, v.shared, v.file.is_some(), v.prot, v.locked))
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                if let Some((sealed, shared, has_file, vprot, locked)) = single_vma {
+                    if sealed && (!shared || !has_file || (vprot & PROT_WRITE) == 0) {
+                        return Err(vfs::errno::EPERM);
+                    }
+                    if advice == 4 && locked { return Err(vfs::errno::EINVAL); }
+                    if advice == 8 && (shared || has_file) { return Err(vfs::errno::EINVAL); }
+                    let (_, deferred) = self.discard_deferred(start, end);
+                    return Ok(deferred);
+                }
                 if !self.is_mapped(start, end) { return Err(vfs::errno::ENOMEM); }
                 {
                     let mut vkeys: Vec<u64> = Vec::new();
@@ -7607,11 +9917,11 @@ impl Mm {
                     ki += 1;
                 }
                 self.vma_table_dirty = true;
-                Ok(Vec::new())
+                Ok(UnmapDeferred::empty())
             }
             16 | 17 => {
                 if self.set_vma_flag(start, end, |v: &mut Vma| { v.dontdump = advice == 16; }) {
-                    Ok(Vec::new())
+                    Ok(UnmapDeferred::empty())
                 } else {
                     Err(vfs::errno::ENOMEM)
                 }
@@ -7635,7 +9945,7 @@ impl Mm {
                     }
                 }
                 self.set_vma_flag(start, end, |v: &mut Vma| { v.wipe_on_fork = advice == 18; });
-                Ok(Vec::new())
+                Ok(UnmapDeferred::empty())
             }
             20 => {
                 if !self.is_mapped(start, end) { return Err(vfs::errno::ENOMEM); }
@@ -7711,23 +10021,17 @@ impl Mm {
                     }
                 }
                 self.vma_table_dirty = true;
-                Ok(Vec::new())
+                Ok(UnmapDeferred::empty())
             }
             21 => {
                 if !self.is_mapped(start, end) { return Err(vfs::errno::ENOMEM); }
+                let mut ro_def = UnmapDeferred::empty();
+                if !self.ro_runs.is_empty() {
+                    self.unmap_ro_runs_in_range(start, end, &mut ro_def.inline_ro, &mut ro_def.extra_ro);
+                }
                 self.split_thp_range(start, end);
                 let mut pages: Vec<u64> = Vec::new();
-                {
-                    let pkeys = vops::btree_keys(&self.pages);
-                    let mut pki: usize = 0;
-                    while pki < pkeys.len()
-                        decreases pkeys@.len() - pki,
-                    {
-                        let k = pkeys[pki];
-                        if k >= start && k < end { pages.push(k); }
-                        pki += 1;
-                    }
-                }
+                self.pages.collect_keys_in_range(start, end, &mut pages);
                 let root_pa = self.pt.root_pa();
                 let mut buf = [0u8; PAGE as usize];
                 let mut pi: usize = 0;
@@ -7747,10 +10051,10 @@ impl Mm {
                         None => continue,
                     };
                     if skip { continue; }
-                    let (is_anon, is_excl) = match self.pages.get(&va) {
-                        Some(fr) => (
+                    let (is_anon, is_excl) = match self.pages.get_with_rc(&va) {
+                        Some((fr, sc)) => (
                             is_anon_resident_page(v_shared, v_has_file, v_special, fr.is_file_backed()),
-                            Shared::strong_count(fr) == 1,
+                            sc == 1,
                         ),
                         None => continue,
                     };
@@ -7766,8 +10070,8 @@ impl Mm {
                                 if let Some(rm) = self.pages_remove(va) {
                                     rmap_remove_entry(rm.0, self.id, va);
                                 }
-                                let _ = VM_PGSCAN.fetch_add(1);
-                                let _ = VM_PGSTEAL.fetch_add(1);
+                                let _ = VM_EVENTS.pgscan.fetch_add(1);
+                                let _ = VM_EVENTS.pgsteal.fetch_add(1);
                                 tlb_flush_page(va, root_pa);
                                 self.swap_pages.insert(va, spte);
                                 swap_ref_inc(spte);
@@ -7833,8 +10137,8 @@ impl Mm {
                             let ok = crate::memory::with_zone!(|z| self.pt.write_l3_raw(z, va, spte));
                             if ok {
                                 let _ = self.thp_subpages.remove(&va);
-                                let _ = VM_PGSCAN.fetch_add(1);
-                                let _ = VM_PGSTEAL.fetch_add(1);
+                                let _ = VM_EVENTS.pgscan.fetch_add(1);
+                                let _ = VM_EVENTS.pgsteal.fetch_add(1);
                                 tlb_flush_page(va, root_pa);
                                 self.swap_pages.insert(va, spte);
                                 swap_ref_inc(spte);
@@ -7851,7 +10155,7 @@ impl Mm {
                         }
                     }
                 }
-                Ok(Vec::new())
+                Ok(ro_def)
             }
             22 | 23 => {
                 if !self.is_mapped(start, end) { return Err(vfs::errno::ENOMEM); }
@@ -7894,13 +10198,13 @@ impl Mm {
                         _ => break,
                     }
                 }
-                Ok(Vec::new())
+                Ok(UnmapDeferred::empty())
             }
             100 | 101 => {
-                if self.poison_range(start, end) { Ok(Vec::new()) } else { Err(vfs::errno::ENOMEM) }
+                if self.poison_range(start, end) { Ok(UnmapDeferred::empty()) } else { Err(vfs::errno::ENOMEM) }
             }
             102 | 103 => {
-                if self.set_guard(start, end, advice == 102) { Ok(Vec::new()) } else { Err(vfs::errno::ENOMEM) }
+                if self.set_guard(start, end, advice == 102) { Ok(UnmapDeferred::empty()) } else { Err(vfs::errno::ENOMEM) }
             }
             _ => Err(vfs::errno::EINVAL),
         }
@@ -8196,16 +10500,348 @@ impl Mm {
     /// Bring the page at `addr` in. Called with the mm locked.
     fn fault_in(&mut self, addr: u64, write: bool, exec: bool) -> Result<(), u32> {
         let mut none: Option<Shared<Frame>> = None;
-        self.fault_in_with(addr, write, exec, &mut none)
+        self.fault_in_with(addr, write, exec, &mut none, true, 0, None)
     }
 
     #[verifier::exec_allows_no_decreases_clause]
-    fn fault_in_with(&mut self, addr: u64, write: bool, exec: bool, pre_frame: &mut Option<Shared<Frame>>) -> Result<(), u32> {
+    fn fault_in_with(
+        &mut self,
+        addr: u64,
+        write: bool,
+        exec: bool,
+        pre_frame: &mut Option<Shared<Frame>>,
+        pre_zeroed: bool,
+        cur_pid: u32,
+        maxrss_kb_opt: Option<&AtomicU64Cell>,
+    ) -> Result<(), u32> {
         let page = page_down(addr);
         if !self.guard_pages.is_empty() && self.guard_pages.contains_key(&page) { return Err(crate::signal::SIGSEGV); }
         if !self.poisoned_pages.is_empty() && self.poisoned_pages.contains(&page) {
             crate::numa_mm::memory_failure_record(page / PAGE, false, false);
             return Err(crate::signal::SIGBUS);
+        }
+        // Unified fast path for private COW and fresh anonymous write faults
+        // (avoids `v.clone_meta()`, `current_process()`, parent Frame `Shared` clone/drop, and redundant PT walks).
+        if write && !exec
+            && !crate::numa_mm::PKEY_ACTIVE.load_relaxed()
+            && self.swap_pages.is_empty()
+            && (self.zero_pages.is_empty() || !self.zero_pages.contains_key(&page))
+            && self.thp_blocks.is_empty()
+            && self.thp_subpages.is_empty()
+            && self.uffd_wp_pages.is_empty()
+            && self.uffd_rwp_pages.is_empty()
+        {
+            let fast_vma: Option<(u32, bool)> = match self.find(addr) {
+                Some(v) if v.special.is_none()
+                    && !v.hugetlb
+                    && !v.shared
+                    && (v.prot & PROT_WRITE) != 0
+                    && (v.prot & PROT_EXEC) == 0
+                    && (v.file.is_none() || self.ro_runs.is_empty()) =>
+                {
+                    Some((v.prot, v.file.is_none() && v.end.saturating_sub(v.start) < HUGE_PAGE_SIZE))
+                }
+                _ => None,
+            };
+            if let Some((vp, anon_ok)) = fast_vma {
+                let mut cow_res: Option<(usize, Shared<Frame>)> = None;
+                let mut do_fresh_anon = false;
+                match self.pages.get_with_rc(&page) {
+                    Some((f_ref, sc)) => {
+                        let stored_refs = if sc > 1 { sc } else { 1 };
+                        let cow_shared = matches!(cow_write_decision(stored_refs), CowWriteAction::CopyToNewFrame)
+                            || f_ref.is_file_backed();
+                        if cow_shared {
+                            let nf_sh = match pre_frame.take() {
+                                Some(pf) => pf,
+                                None => Shared::new(Frame::new_uninit().ok_or(SIG_OOM_RETRY)?),
+                            };
+                            nf_sh.copy_from(f_ref);
+                            cow_res = Some((stored_refs, nf_sh));
+                        }
+                    }
+                    None => {
+                        if anon_ok && pre_frame.is_some() {
+                            do_fresh_anon = true;
+                        }
+                    }
+                }
+                if let Some((stored_refs, nf_sh)) = cow_res {
+                    if stored_refs >= 2 {
+                        let _ = cow_fault_unshare_refcount_step(stored_refs);
+                    }
+                    let nf_pa = nf_sh.pa();
+                    let attrs = user_attrs(vp);
+                    let (zb, znp, zva) = crate::memory::zone_geom();
+                    let cached_l3 = if znp > 0 {
+                        let b2m = page & !(HUGE_PAGE_SIZE - 1);
+                        if self.last_l3_2m == b2m && self.last_l3_pfn != 0 {
+                            Some(self.last_l3_pfn)
+                        } else {
+                            let found = self.pt.find_l3_table_geom(zb, znp, zva, page);
+                            if let Some(l) = found {
+                                self.last_l3_2m = b2m;
+                                self.last_l3_pfn = l;
+                            }
+                            found
+                        }
+                    } else {
+                        None
+                    };
+                    let ok = if let Some(l3) = cached_l3 {
+                        self.pt.write_l3_entry_geom(zb, znp, zva, l3, page, 0);
+                        self.tlb_flush_page_fast(page);
+                        self.pt.write_l3_leaf_geom(zb, znp, zva, l3, page, nf_pa, attrs);
+                        crate::sysreg::barrier_dsb_ishst_isb();
+                        true
+                    } else {
+                        crate::memory::with_zone!(|z| self.pt.unmap_page(z, page));
+                        self.tlb_flush_page_fast(page);
+                        let mapped = crate::memory::with_zone!(|z| self.pt.map(z, page, nf_pa, PAGE, attrs));
+                        if mapped {
+                            crate::sysreg::barrier_dsb_ishst_isb();
+                        }
+                        mapped
+                    };
+                    if ok {
+                        let _old = self.pages_insert(page, nf_sh);
+                        return Ok(());
+                    }
+                    return Err(SIG_OOM_RETRY);
+                }
+                if do_fresh_anon {
+                    let charge_pid = if cur_pid != 0 {
+                        cur_pid
+                    } else {
+                        match crate::process::current_process() {
+                            Some(p) => p.pid,
+                            None => 0u32,
+                        }
+                    };
+                    if charge_pid != 0 {
+                        if crate::cgroup::charge_anon(charge_pid, PAGE).is_err() {
+                            return Err(crate::signal::SIGSEGV);
+                        }
+                        self.cg_owner_pid = charge_pid;
+                        self.cg_charged_bytes = self.cg_charged_bytes.saturating_add(PAGE);
+                    }
+                    let Some(fr_sh) = pre_frame.take() else {
+                        return Err(SIG_OOM_RETRY);
+                    };
+                    if !pre_zeroed {
+                        fr_sh.zero_all();
+                    }
+                    let ok = self.map_fresh_anon_frame(page, fr_sh, vp);
+                    if ok {
+                        self.record_maxrss(maxrss_kb_opt);
+                        return Ok(());
+                    }
+                    return Err(SIG_OOM_RETRY);
+                }
+            }
+        }
+        if !write && !exec
+            && !crate::numa_mm::PKEY_ACTIVE.load_relaxed()
+            && self.swap_pages.is_empty()
+            && self.zero_pages.is_empty()
+            && self.thp_blocks.is_empty()
+            && self.thp_subpages.is_empty()
+            && self.guard_pages.is_empty()
+            && self.uffd_wp_pages.is_empty()
+            && self.uffd_rwp_pages.is_empty()
+            && self.ro_runs.len() < 64usize
+        {
+            let mut pages_arc: [Option<Arc<Vec<u8>>>; 16] = [
+                None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None,
+            ];
+            let ro_meta: Option<(usize, vfs::Ino, u64, u32, bool, bool, usize, usize, usize)> = match self.find(addr) {
+                Some(v) if v.special.is_none()
+                    && !v.hugetlb
+                    && (v.prot & (PROT_WRITE | PROT_EXEC)) == 0
+                    && (v.prot & PROT_READ) != 0 =>
+                {
+                    if let Some((ref f, off)) = v.file {
+                        let shm_sid = SHM_FS_SB_ID.load_relaxed();
+                        let fp = f.fs.sb_id();
+                        let is_shm_f = shm_sid != 0 && shm_sid == fp;
+                        let foff = off.saturating_add(page.saturating_sub(v.start));
+                        let partial_tail = !v.shared && v.file_end < foff.saturating_add(PAGE);
+                        if !partial_tail
+                            && (v.file_end > foff || is_shm_f || v.shared)
+                            && is_memfs_rorun_fs(f.fs.name())
+                            && !wr_map_inode_maybe_active(fp, f.ino)
+                            && !pc_inode_maybe_cached(fp, f.ino)
+                        {
+                            let mut max_end = page.saturating_add(16u64 * PAGE);
+                            if v.end < max_end { max_end = v.end; }
+                            if !v.shared && v.file_end < u64::MAX {
+                                let rem_f = v.file_end.saturating_sub(foff);
+                                let f_end_va = page.saturating_add(rem_f & !(PAGE - 1));
+                                if f_end_va < max_end { max_end = f_end_va; }
+                            }
+                            let mut r_overlap = false;
+                            if !self.ro_runs.is_empty() {
+                                let mut ri: usize = 0;
+                                while ri < self.ro_runs.len()
+                                    invariant 0 <= ri <= self.ro_runs@.len(),
+                                    decreases self.ro_runs@.len() - ri,
+                                {
+                                    if self.ro_runs[ri].end > page && self.ro_runs[ri].start < max_end {
+                                        if self.ro_runs[ri].start <= page {
+                                            r_overlap = true;
+                                            break;
+                                        } else {
+                                            max_end = self.ro_runs[ri].start;
+                                        }
+                                    }
+                                    ri += 1;
+                                }
+                            }
+                            let mut p_overlap = false;
+                            let mut want_pages: usize = 16usize;
+                            if !r_overlap {
+                                #[cfg(not(verus_keep_ghost))]
+                                {
+                                    if !self.pages.is_empty() {
+                                        if let Some(first_va) = self.pages.first_key_in_range(page, max_end) {
+                                            if first_va == page {
+                                                p_overlap = true;
+                                            } else if first_va < max_end {
+                                                max_end = first_va;
+                                            }
+                                        }
+                                    }
+                                    let span = (max_end.saturating_sub(page) >> 12u64) as usize;
+                                    want_pages = span.clamp(1, 16);
+                                }
+                                #[cfg(verus_keep_ghost)]
+                                {
+                                    if self.pages.contains_key(&page) {
+                                        p_overlap = true;
+                                    } else {
+                                        want_pages = 1usize;
+                                        while want_pages < 16usize
+                                            invariant 1 <= want_pages <= 16usize,
+                                            decreases 16usize - want_pages,
+                                        {
+                                            let nva = page.saturating_add((want_pages as u64) * PAGE);
+                                            if nva >= max_end || self.pages.contains_key(&nva) {
+                                                break;
+                                            }
+                                            want_pages += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            if !r_overlap && !p_overlap {
+                                if want_pages < 1usize { want_pages = 1usize; }
+                                if want_pages > 16usize { want_pages = 16usize; }
+                                match f.fs.read_pages_arc_fast(f.ino, (foff >> 12u64) as usize, &mut pages_arc[..want_pages]) {
+                                    Ok(Some((filled_pgs, file_len, _attr))) => {
+                                        Some((fp, f.ino, foff, v.prot, v.shared, v.file_end == u64::MAX && !is_shm_f, want_pages, filled_pgs, file_len))
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some((fp, ino, foff, v_prot, v_shared, need_size_check, want_pages, filled_pgs, file_len)) = ro_meta {
+                if need_size_check {
+                    let sz = file_len as u64;
+                    let aligned = sz.saturating_add(PAGE - 1) & !(PAGE - 1);
+                    if sz == 0 || foff >= aligned {
+                        return Err(crate::signal::SIGBUS);
+                    }
+                }
+                let max_by_len = if need_size_check {
+                    let rem_b = (file_len as u64).saturating_sub(foff);
+                    let p_rem = (rem_b.saturating_add(PAGE - 1) / PAGE) as usize;
+                    if p_rem < 1 { 1 } else { p_rem }
+                } else {
+                    want_pages
+                };
+                let mut n_load = filled_pgs.min(want_pages).min(max_by_len).min(16usize);
+                if n_load > 16usize { n_load = 16usize; }
+                if n_load >= 1usize {
+                    let mut pfns = [0usize; 16];
+                    let mut all_ok = true;
+                    let mut pi: usize = 0;
+                    while pi < n_load
+                        invariant 0 <= pi <= n_load <= 16usize,
+                        decreases n_load - pi,
+                    {
+                        if let Some(ref p) = pages_arc[pi] {
+                            if p.len() == (PAGE as usize) {
+                                #[cfg(not(verus_keep_ghost))]
+                                let pva = p.as_slice().as_ptr() as usize as u64;
+                                #[cfg(verus_keep_ghost)]
+                                let pva = crate::sched::slice_ptr_addr(p.as_slice());
+                                if (pva & (PAGE - 1)) != 0 || pva < crate::memory::LINEAR {
+                                    all_ok = false;
+                                    break;
+                                }
+                                pfns[pi] = (v2p(pva) / PAGE) as usize;
+                            } else {
+                                all_ok = false;
+                                break;
+                            }
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                        pi += 1;
+                    }
+                    if all_ok {
+                        let batch_prot = if v_shared { v_prot } else { cow_ro_prot(v_prot) };
+                        let batch_attrs = user_attrs(batch_prot);
+                        let mapped_n = pt_map_pfn_slice_fast(&mut self.pt, page, &pfns[..], n_load, batch_attrs, &mut self.last_l3_2m, &mut self.last_l3_pfn);
+                        if mapped_n == 0 || mapped_n > n_load {
+                            return Err(SIG_OOM_RETRY);
+                        }
+                        let mut di = mapped_n;
+                        while di < n_load
+                            invariant mapped_n <= di <= n_load <= 16usize,
+                            decreases n_load - di,
+                        {
+                            let _ = vops::mem_replace(&mut pages_arc[di], None);
+                            di += 1;
+                        }
+                        let run = RoRun::new(page, fp, ino, mapped_n, pfns, pages_arc);
+                        self.ro_runs.push(run);
+                        self.ro_run_pages = self.ro_run_pages.saturating_add(mapped_n);
+                        crate::sysreg::barrier_dsb_ishst_isb();
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if !self.ro_runs.is_empty() {
+            let mut ro_hit = false;
+            let mut ri: usize = 0;
+            while ri < self.ro_runs.len() {
+                if self.ro_runs[ri].start <= page && page < self.ro_runs[ri].end {
+                    ro_hit = true;
+                    break;
+                }
+                ri += 1;
+            }
+            if ro_hit {
+                let mut ro_in: Option<RoRun> = None;
+                let mut ro_ex: Vec<RoRun> = Vec::new();
+                self.unmap_ro_runs_in_range(page, page.saturating_add(PAGE), &mut ro_in, &mut ro_ex);
+                vfs::vops::drop_val(ro_in);
+                vfs::vops::drop_val(ro_ex);
+            }
         }
         let v = match self.find(addr) {
             Some(v) => v.clone_meta(),
@@ -8258,11 +10894,15 @@ impl Mm {
         if exec && (v.prot & PROT_EXEC) == 0 { return Err(crate::signal::SIGSEGV); }
         if !write && !exec && (v.prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0 { return Err(crate::signal::SIGSEGV); }
         if crate::numa_mm::PKEY_ACTIVE.load_relaxed() {
-            let cur_pid = match crate::process::current_process() {
-                Some(p) => p.pid,
-                None => 0u32,
+            let pid_chk = if cur_pid != 0 {
+                cur_pid
+            } else {
+                match crate::process::current_process() {
+                    Some(p) => p.pid,
+                    None => 0u32,
+                }
             };
-            if let Some(sig) = crate::numa_mm::check_pkey_fault(cur_pid, addr, write, exec) {
+            if let Some(sig) = crate::numa_mm::check_pkey_fault(pid_chk, addr, write, exec) {
                 return Err(sig as u32);
             }
         }
@@ -8285,7 +10925,7 @@ impl Mm {
             if sw_dt > 0 {
                 crate::psi::record_stall_ns(crate::psi::PsiResource::Memory, 0, sw_dt, sw_dt);
             }
-            let _ = VM_PGMAJFAULT.fetch_add(1);
+            let _ = VM_EVENTS.pgmajfault.fetch_add(1);
             if let Some(p) = crate::sched::current_process_fast() {
                 p.majflt.fetch_add(1);
                 p.zram_refaults.fetch_add(1);
@@ -8301,7 +10941,7 @@ impl Mm {
             self.swap_pages.remove(&page);
             let ok = self.map_frame_ex(page, Shared::new(frame), eff_prot, (eff_prot & PROT_EXEC) != 0);
             if ok {
-                self.record_maxrss();
+                self.record_maxrss(maxrss_kb_opt);
                 return Ok(());
             }
             return Err(SIG_OOM_RETRY);
@@ -8310,9 +10950,9 @@ impl Mm {
 
         // 2. Present 4 KiB frame: CoW break on write if shared/private-file,
         //    page_mkwrite dirty upgrade for MAP_SHARED file VMAs, else remap RO/RW.
-        if let Some(f) = self.pages.get(&page).cloned() {
-            let sc_sub = Shared::strong_count(&f).saturating_sub(1);
-            let stored_refs = if sc_sub > 1 { sc_sub } else { 1 };
+        if let Some((f_ref, sc)) = self.pages.get_with_rc(&page) {
+            let f = f_ref.clone();
+            let stored_refs = if sc > 1 { sc } else { 1 };
             let cow_shared = matches!(cow_write_decision(stored_refs), CowWriteAction::CopyToNewFrame) || f.is_file_backed();
             if write && !v.shared && v.special.is_none() && cow_shared {
                 if stored_refs >= 2 {
@@ -8381,11 +11021,14 @@ impl Mm {
                 return if ok { Ok(()) } else { Err(SIG_OOM_RETRY) };
             }
             let nf_sh = match pre_frame.take() {
-                Some(pf) => pf,
+                Some(pf) => {
+                    if !pre_zeroed { pf.zero_all(); }
+                    pf
+                }
                 None => Shared::new(Frame::new_zeroed().ok_or(SIG_OOM_RETRY)?),
             };
             if self.map_frame_ex(page, nf_sh, eff_prot, (eff_prot & PROT_EXEC) != 0) {
-                self.record_maxrss();
+                self.record_maxrss(maxrss_kb_opt);
                 return Ok(());
             }
             return Err(SIG_OOM_RETRY);
@@ -8509,28 +11152,44 @@ impl Mm {
                 } else {
                     Frame::new_zeroed().ok_or(crate::signal::SIGBUS)?
                 };
-                if let Some(p) = crate::process::current_process() {
-                    if crate::cgroup::charge_anon(p.pid, PAGE).is_err() { return Err(crate::signal::SIGSEGV); }
-                    self.cg_owner_pid = p.pid;
+                let charge_pid = if cur_pid != 0 {
+                    cur_pid
+                } else {
+                    match crate::process::current_process() {
+                        Some(p) => p.pid,
+                        None => 0u32,
+                    }
+                };
+                if charge_pid != 0 {
+                    if crate::cgroup::charge_anon(charge_pid, PAGE).is_err() { return Err(crate::signal::SIGSEGV); }
+                    self.cg_owner_pid = charge_pid;
                     self.cg_charged_bytes = self.cg_charged_bytes.saturating_add(PAGE);
                 }
                 let ok = self.map_frame_ex(page, Shared::new(frame), eff_prot, (eff_prot & PROT_EXEC) != 0);
                 if ok {
-                    self.record_maxrss();
+                    self.record_maxrss(maxrss_kb_opt);
                     return Ok(());
                 }
                 return Err(crate::signal::SIGSEGV);
             }
             if !self.alloc_priv_hugetlb_if_needed(page) { return Err(crate::signal::SIGBUS); }
             let frame = Frame::new_zeroed().ok_or(crate::signal::SIGBUS)?;
-            if let Some(p) = crate::process::current_process() {
-                if crate::cgroup::charge_anon(p.pid, PAGE).is_err() { return Err(crate::signal::SIGSEGV); }
-                self.cg_owner_pid = p.pid;
+            let charge_pid = if cur_pid != 0 {
+                cur_pid
+            } else {
+                match crate::process::current_process() {
+                    Some(p) => p.pid,
+                    None => 0u32,
+                }
+            };
+            if charge_pid != 0 {
+                if crate::cgroup::charge_anon(charge_pid, PAGE).is_err() { return Err(crate::signal::SIGSEGV); }
+                self.cg_owner_pid = charge_pid;
                 self.cg_charged_bytes = self.cg_charged_bytes.saturating_add(PAGE);
             }
             let ok = self.map_frame_ex(page, Shared::new(frame), eff_prot, (eff_prot & PROT_EXEC) != 0);
             if ok {
-                self.record_maxrss();
+                self.record_maxrss(maxrss_kb_opt);
                 return Ok(());
             }
             return Err(crate::signal::SIGSEGV);
@@ -8547,6 +11206,151 @@ impl Mm {
             let mark_dirty = v.shared && write && (eff_prot & PROT_WRITE) != 0;
             let need_size_check = v.file_end == u64::MAX && !is_shm_f;
             let mut size_checked = !need_size_check;
+            let aux_empty_warm = (self.guard_pages.is_empty()
+                || !vops::btree_has_key_in_range_u64(&self.guard_pages, page, page.saturating_add(16u64 * PAGE)))
+                && self.uffd_wp_pages.is_empty();
+            // Zero-Frame / Zero-PageCache RoRun fast path for clean tmpfs/ramfs PROT_READ faults.
+            if !write && !need_private_copy && !mark_dirty
+                && (eff_prot & (PROT_WRITE | PROT_EXEC)) == 0
+                && aux_empty_warm
+                && self.ro_runs.len() < 64usize
+                && is_memfs_rorun_fs(f.fs.name())
+                && !wr_map_inode_maybe_active(fp, f.ino)
+                && !pc_inode_maybe_cached(fp, f.ino)
+                && !self.pages.contains_key(&page)
+                && !self.has_thp_in_range(page, page.saturating_add(16u64 * PAGE))
+                && (v.file_end > foff || is_shm_f || v.shared)
+            {
+                let mut max_end = page.saturating_add(16u64 * PAGE);
+                if v.end < max_end { max_end = v.end; }
+                if !v.shared && v.file_end < u64::MAX {
+                    let rem_f = v.file_end.saturating_sub(foff);
+                    let f_end_va = page.saturating_add(rem_f & !(PAGE - 1));
+                    if f_end_va < max_end { max_end = f_end_va; }
+                }
+                let mut r_overlap = false;
+                let mut ri: usize = 0;
+                while ri < self.ro_runs.len() {
+                    if self.ro_runs[ri].end > page && self.ro_runs[ri].start < max_end {
+                        if self.ro_runs[ri].start <= page {
+                            r_overlap = true;
+                            break;
+                        } else {
+                            max_end = self.ro_runs[ri].start;
+                        }
+                    }
+                    ri += 1;
+                }
+                if !r_overlap {
+                    #[cfg(not(verus_keep_ghost))]
+                    let mut want_pages: usize = {
+                        let probe_lo = page.saturating_add(PAGE);
+                        if probe_lo < max_end {
+                            if let Some(next_va) = self.pages.first_key_in_range(probe_lo, max_end) {
+                                if next_va < max_end {
+                                    max_end = next_va;
+                                }
+                            }
+                        }
+                        let span = (max_end.saturating_sub(page) >> 12u64) as usize;
+                        span.clamp(1, 16)
+                    };
+                    #[cfg(verus_keep_ghost)]
+                    let mut want_pages: usize = 1;
+                    #[cfg(verus_keep_ghost)]
+                    {
+                        while want_pages < 16usize
+                            invariant 1 <= want_pages <= 16usize,
+                            decreases 16usize - want_pages,
+                        {
+                            let nva = page.saturating_add((want_pages as u64) * PAGE);
+                            if nva >= max_end || self.pages.contains_key(&nva) {
+                                break;
+                            }
+                            want_pages += 1;
+                        }
+                    }
+                    if want_pages < 1usize { want_pages = 1usize; }
+                    if want_pages > 16usize { want_pages = 16usize; }
+                    let mut pages_arc: [Option<Arc<Vec<u8>>>; 16] = [
+                        None, None, None, None, None, None, None, None,
+                        None, None, None, None, None, None, None, None,
+                    ];
+                    let rr = f.fs.read_pages_arc_fast(f.ino, (foff >> 12u64) as usize, &mut pages_arc[..want_pages]);
+                    if let Ok(Some((filled_pgs, file_len, _attr))) = rr {
+                        if need_size_check {
+                            let sz = file_len as u64;
+                            let aligned = sz.saturating_add(PAGE - 1) & !(PAGE - 1);
+                            if sz == 0 || foff >= aligned {
+                                return Err(crate::signal::SIGBUS);
+                            }
+                        }
+                        let max_by_len = if need_size_check {
+                            let rem_b = (file_len as u64).saturating_sub(foff);
+                            let p_rem = (rem_b.saturating_add(PAGE - 1) / PAGE) as usize;
+                            if p_rem < 1 { 1 } else { p_rem }
+                        } else {
+                            want_pages
+                        };
+                        let mut n_load = filled_pgs.min(want_pages).min(max_by_len).min(16usize);
+                        if n_load > 16usize { n_load = 16usize; }
+                        if n_load >= 1usize {
+                            let mut pfns = [0usize; 16];
+                            let mut all_ok = true;
+                            let mut pi: usize = 0;
+                            while pi < n_load
+                                invariant
+                                    0 <= pi <= n_load <= 16usize,
+                                decreases n_load - pi,
+                            {
+                                if let Some(ref p) = pages_arc[pi] {
+                                    if p.len() == (PAGE as usize) {
+                                        #[cfg(not(verus_keep_ghost))]
+                                        let pva = p.as_slice().as_ptr() as usize as u64;
+                                        #[cfg(verus_keep_ghost)]
+                                        let pva = crate::sched::slice_ptr_addr(p.as_slice());
+                                        if (pva & (PAGE - 1)) != 0 || pva < crate::memory::LINEAR {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                        let pfn_v = (v2p(pva) / PAGE) as usize;
+                                        pfns[pi] = pfn_v;
+                                    } else {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    all_ok = false;
+                                    break;
+                                }
+                                pi += 1;
+                            }
+                            if all_ok {
+                                let batch_prot = if v.shared { eff_prot } else { cow_ro_prot(eff_prot) };
+                                let batch_attrs = user_attrs(batch_prot);
+                                let mapped_n = pt_map_pfn_slice_fast(&mut self.pt, page, &pfns[..], n_load, batch_attrs, &mut self.last_l3_2m, &mut self.last_l3_pfn);
+                                if mapped_n == 0 || mapped_n > n_load {
+                                    return Err(SIG_OOM_RETRY);
+                                }
+                                let mut di = mapped_n;
+                                while di < n_load
+                                    invariant
+                                        mapped_n <= di <= n_load <= 16usize,
+                                    decreases n_load - di,
+                                {
+                                    let _ = vops::mem_replace(&mut pages_arc[di], None);
+                                    di += 1;
+                                }
+                                let run = RoRun::new(page, fp, f.ino, mapped_n, pfns, pages_arc);
+                                self.ro_runs.push(run);
+                                self.ro_run_pages = self.ro_run_pages.saturating_add(mapped_n);
+                                crate::sysreg::barrier_dsb_ishst_isb();
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
             let cached_fr = if v.file_end > foff || is_shm_f || v.shared {
                 let mut warm_frames: [Option<Shared<Frame>>; 16] = [
                     None, None, None, None, None, None, None, None,
@@ -8554,11 +11358,26 @@ impl Mm {
                 ];
                 let mut warm_cnt: usize = 0;
                 let mut cached_sz: Option<u64> = None;
-                let aux_empty_warm = self.zero_pages.is_empty()
-                    && self.thp_subpages.is_empty()
-                    && self.swap_pages.is_empty()
-                    && self.guard_pages.is_empty()
-                    && self.uffd_wp_pages.is_empty();
+                let mut warm_max: usize = 1;
+                if !need_private_copy && !mark_dirty && PAGE_CACHE_TOTAL_SPACES.load_relaxed() != 0 && pc_inode_maybe_cached(fp, f.ino) {
+                    #[cfg(not(verus_keep_ghost))]
+                    if aux_empty_warm {
+                        let mut max_end = page.saturating_add(16u64 * PAGE).min(v.end);
+                        if !v.shared && v.file_end < u64::MAX {
+                            let f_end_va = page.saturating_add(v.file_end.saturating_sub(foff) & !(PAGE - 1));
+                            if f_end_va < max_end { max_end = f_end_va; }
+                        }
+                        let probe_lo = page.saturating_add(PAGE);
+                        if probe_lo < max_end {
+                            if let Some(next_va) = self.pages.first_key_in_range(probe_lo, max_end) {
+                                if next_va < max_end { max_end = next_va; }
+                            }
+                        }
+                        warm_max = ((max_end.saturating_sub(page)) >> 12u64) as usize;
+                        if warm_max < 1 { warm_max = 1; }
+                        if warm_max > 16 { warm_max = 16; }
+                    }
+                }
                 if PAGE_CACHE_TOTAL_SPACES.load_relaxed() != 0 && pc_inode_maybe_cached(fp, f.ino) {
                     let mut pc_g = PAGE_CACHE.lock_irqsave();
                     let pc = &mut *pc_g;
@@ -8578,36 +11397,86 @@ impl Mm {
                             warm_frames[0] = Some(ent.frame.clone());
                             warm_cnt = 1;
                             // Single-lock warm fault-around: collect up to 15 contiguous cached frames
-                            // directly into stack array (zero heap Vec, zero second PAGE_CACHE lock).
+                            // directly into stack array (zero heap Vec, zero self.pages BTree probing under PC lock).
                             if !need_private_copy && !mark_dirty {
-                                let mut ahead: u64 = 1;
-                                while ahead <= 15u64
-                                    invariant
-                                        1 <= ahead <= 16u64,
-                                        warm_cnt == ahead as usize,
-                                    decreases 16u64 - ahead,
-                                {
-                                    let nva = page.saturating_add(ahead * PAGE);
-                                    let nfoff = foff.saturating_add(ahead * PAGE);
-                                    if nva >= v.end
-                                        || (!v.shared && nfoff.saturating_add(PAGE) > v.file_end)
-                                        || self.pages.contains_key(&nva)
-                                        || (!aux_empty_warm && (
-                                            (!self.zero_pages.is_empty() && self.zero_pages.contains_key(&nva))
-                                            || (!self.thp_subpages.is_empty() && self.thp_subpages.contains_key(&nva))
-                                            || (!self.swap_pages.is_empty() && self.swap_pages.contains_key(&nva))
-                                            || (!self.guard_pages.is_empty() && self.guard_pages.contains_key(&nva))
-                                            || (!self.uffd_wp_pages.is_empty() && self.uffd_wp_pages.contains(&nva))
-                                        ))
-                                    {
-                                        break;
-                                    }
-                                    if let Some(e) = sp.entries.get(&nfoff) {
-                                        warm_frames[warm_cnt] = Some(e.frame.clone());
-                                        warm_cnt += 1;
-                                        ahead += 1;
+                                #[cfg(not(verus_keep_ghost))]
+                                if aux_empty_warm {
+                                    if (foff & (PAGE - 1)) == 0 {
+                                        let base_pg = (foff >> 12u64) as usize;
+                                        if base_pg < PC_FAST_SLOTS && base_pg.saturating_add(warm_max) <= sp.entries.fast.len() {
+                                            let mut ahead: usize = 1;
+                                            while ahead < warm_max {
+                                                if let Some(ref e) = sp.entries.fast[base_pg + ahead] {
+                                                    warm_frames[warm_cnt] = Some(e.frame.clone());
+                                                    warm_cnt += 1;
+                                                    ahead += 1;
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                        } else {
+                                            let mut ahead: usize = 1;
+                                            while ahead < warm_max {
+                                                let nfoff = foff.saturating_add((ahead as u64) * PAGE);
+                                                if let Some(e) = sp.entries.get(&nfoff) {
+                                                    warm_frames[warm_cnt] = Some(e.frame.clone());
+                                                    warm_cnt += 1;
+                                                    ahead += 1;
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                        }
                                     } else {
-                                        break;
+                                        let mut ahead: usize = 1;
+                                        while ahead < warm_max {
+                                            let nfoff = foff.saturating_add((ahead as u64) * PAGE);
+                                            if let Some(e) = sp.entries.get(&nfoff) {
+                                                warm_frames[warm_cnt] = Some(e.frame.clone());
+                                                warm_cnt += 1;
+                                                ahead += 1;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                #[cfg(verus_keep_ghost)]
+                                let _ = warm_max;
+                                #[cfg(not(verus_keep_ghost))]
+                                let start_slow = !aux_empty_warm;
+                                #[cfg(verus_keep_ghost)]
+                                let start_slow = true;
+                                if start_slow {
+                                    let mut ahead: u64 = 1;
+                                    while ahead <= 15u64
+                                        invariant
+                                            1 <= ahead <= 16u64,
+                                            warm_cnt == ahead as usize,
+                                        decreases 16u64 - ahead,
+                                    {
+                                        let nva = page.saturating_add(ahead * PAGE);
+                                        let nfoff = foff.saturating_add(ahead * PAGE);
+                                        if nva >= v.end
+                                            || (!v.shared && nfoff.saturating_add(PAGE) > v.file_end)
+                                            || self.pages.contains_key(&nva)
+                                            || (!aux_empty_warm && (
+                                                (!self.zero_pages.is_empty() && self.zero_pages.contains_key(&nva))
+                                                || (!self.thp_subpages.is_empty() && self.thp_subpages.contains_key(&nva))
+                                                || (!self.swap_pages.is_empty() && self.swap_pages.contains_key(&nva))
+                                                || (!self.guard_pages.is_empty() && self.guard_pages.contains_key(&nva))
+                                                || (!self.uffd_wp_pages.is_empty() && self.uffd_wp_pages.contains(&nva))
+                                            ))
+                                        {
+                                            break;
+                                        }
+                                        if let Some(e) = sp.entries.get(&nfoff) {
+                                            warm_frames[warm_cnt] = Some(e.frame.clone());
+                                            warm_cnt += 1;
+                                            ahead += 1;
+                                        } else {
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -8662,7 +11531,7 @@ impl Mm {
                                 }
                             }
                             let batch_attrs = user_attrs(batch_prot);
-                            let mapped_n = pt_map_adj_opt_slice_fast(&mut self.pt, page, &warm_frames[..], warm_cnt, batch_attrs);
+                            let mapped_n = pt_map_adj_opt_slice_fast(&mut self.pt, page, &warm_frames[..], warm_cnt, batch_attrs, &mut self.last_l3_2m, &mut self.last_l3_pfn);
                             if mapped_n == 0 {
                                 return Err(SIG_OOM_RETRY);
                             }
@@ -8741,7 +11610,7 @@ impl Mm {
                             }
                             let probe_lo = page.saturating_add(PAGE);
                             if probe_lo < max_end {
-                                if let Some((&next_va, _)) = self.pages.range(probe_lo..max_end).next() {
+                                if let Some(next_va) = self.pages.first_key_in_range(probe_lo, max_end) {
                                     if next_va < max_end {
                                         max_end = next_va;
                                     }
@@ -8794,7 +11663,7 @@ impl Mm {
                             None, None, None, None, None, None, None, None,
                             None, None, None, None, None, None, None, None,
                         ];
-                        if let Ok(Some((filled_pgs, file_len, _attr))) = f.fs.read_pages_arc_into(f.ino, (foff >> 12u64) as usize, &mut pages_arc[..want_pages]) {
+                        if let Ok(Some((filled_pgs, file_len, _atime_sec))) = f.fs.read_pages_arc_fast(f.ino, (foff >> 12u64) as usize, &mut pages_arc[..want_pages]) {
                             if !size_checked {
                                 let sz = file_len as u64;
                                 let aligned = sz.saturating_add(PAGE - 1) & !(PAGE - 1);
@@ -8876,9 +11745,9 @@ impl Mm {
                                     let end_pg_idx = ((foff >> 12u64) as usize).saturating_add(prep_cnt);
                                     #[cfg(not(verus_keep_ghost))]
                                     {
-                                        let sp = pc.spaces.entry((fp, f.ino)).or_insert_with(|| {
+                                        if !pc.spaces.contains_key(&(fp, f.ino)) {
                                             let tag = pc_fs_tag(f.fs.name());
-                                            pc_inode_bloom_inc(fp, f.ino);
+                                            pc_inode_bloom_inc(pc, fp, f.ino);
                                             PAGE_CACHE_TOTAL_SPACES.store_relaxed(PAGE_CACHE_TOTAL_SPACES.load_relaxed().saturating_add(1));
                                             if tag == 1u8 {
                                                 PAGE_CACHE_MEMFS_SPACES.store_relaxed(PAGE_CACHE_MEMFS_SPACES.load_relaxed().saturating_add(1));
@@ -8887,15 +11756,16 @@ impl Mm {
                                             }
                                             let mut entries = PageCacheEntries::new();
                                             entries.reserve_fast(end_pg_idx);
-                                            AddressSpace {
+                                            pc.spaces.insert((fp, f.ino), AddressSpace {
                                                 fs: f.fs.downgrade(),
                                                 ino: f.ino,
                                                 fs_tag: tag,
                                                 entries,
                                                 dirty_count: 0,
                                                 cached_size: Some(file_len as u64),
-                                            }
-                                        });
+                                            });
+                                        }
+                                        if let Some(sp) = pc.spaces.get_mut(&(fp, f.ino)) {
                                         if sp.cached_size.is_none() {
                                             sp.cached_size = Some(file_len as u64);
                                         }
@@ -8978,6 +11848,7 @@ impl Mm {
                                                 }
                                                 qi += 1;
                                             }
+                                        }
                                         }
                                     }
                                     #[cfg(verus_keep_ghost)]
@@ -9079,7 +11950,7 @@ impl Mm {
                                         }
                                     }
                                     let batch_attrs = user_attrs(batch_prot);
-                                    let mapped_n = pt_map_adj_opt_slice_fast(&mut self.pt, page, &prepared[..], prep_cnt, batch_attrs);
+                                    let mapped_n = pt_map_adj_opt_slice_fast(&mut self.pt, page, &prepared[..], prep_cnt, batch_attrs, &mut self.last_l3_2m, &mut self.last_l3_pfn);
                                     if mapped_n == 0 {
                                         return Err(SIG_OOM_RETRY);
                                     }
@@ -9209,7 +12080,7 @@ impl Mm {
                                     built += 1;
                                 }
                                 if built > 0 {
-                                    let _ = VM_PGMAJFAULT.fetch_add(built as u64);
+                                    let _ = VM_EVENTS.pgmajfault.fetch_add(built as u64);
                                     let mut ev_frames: Vec<Shared<Frame>> = Vec::new();
                                     let mut ev_keys: Vec<(usize, Ino, u64)> = Vec::new();
                                     let mut ins_offs: [u64; 16] = [0u64; 16];
@@ -9291,7 +12162,7 @@ impl Mm {
                                         }
                                     }
                                     let batch_attrs = user_attrs(batch_prot);
-                                    let mapped_n = pt_map_adj_opt_slice_fast(&mut self.pt, page, &ra_frames[..], built, batch_attrs);
+                                    let mapped_n = pt_map_adj_opt_slice_fast(&mut self.pt, page, &ra_frames[..], built, batch_attrs, &mut self.last_l3_2m, &mut self.last_l3_pfn);
                                     if mapped_n == 0 {
                                         return Err(SIG_OOM_RETRY);
                                     }
@@ -9322,7 +12193,7 @@ impl Mm {
                             }
                         }
                         let fr_raw = Frame::new_uninit_file().ok_or(SIG_OOM_RETRY)?;
-                        let _ = VM_PGMAJFAULT.fetch_add(1);
+                        let _ = VM_EVENTS.pgmajfault.fetch_add(1);
                         let mut buf = [0u8; PAGE as usize];
                         let mut got = 0usize;
                         while got < PAGE as usize
@@ -9565,14 +12436,22 @@ impl Mm {
                     priv_fr.write_bytes(0, &buf[..keep]);
                 }
             }
-            if let Some(p) = crate::process::current_process() {
-                if crate::cgroup::charge_anon(p.pid, PAGE).is_err() { return Err(crate::signal::SIGSEGV); }
-                self.cg_owner_pid = p.pid;
+            let charge_pid = if cur_pid != 0 {
+                cur_pid
+            } else {
+                match crate::process::current_process() {
+                    Some(p) => p.pid,
+                    None => 0u32,
+                }
+            };
+            if charge_pid != 0 {
+                if crate::cgroup::charge_anon(charge_pid, PAGE).is_err() { return Err(crate::signal::SIGSEGV); }
+                self.cg_owner_pid = charge_pid;
                 self.cg_charged_bytes = self.cg_charged_bytes.saturating_add(PAGE);
             }
             let ok = self.map_frame_ex(page, Shared::new(priv_fr), eff_prot, (eff_prot & PROT_EXEC) != 0);
             if ok {
-                self.record_maxrss();
+                self.record_maxrss(maxrss_kb_opt);
                 return Ok(());
             }
             return Err(SIG_OOM_RETRY);
@@ -9605,12 +12484,16 @@ impl Mm {
                         let ok = crate::memory::with_zone!(|z| self.pt.map_huge_2m(z, base_2m, pa_2m, user_attrs(eff_prot)));
                         if ok {
                             tlb_flush_asid(self.pt.root_pa());
+                            if self.last_l3_2m == base_2m {
+                                self.last_l3_2m = u64::MAX;
+                                self.last_l3_pfn = 0;
+                            }
                             self.thp_blocks.insert(base_2m, Shared::new(ThpBlock { base_pfn: (pa_2m / PAGE) as usize }));
                             {
                                 let mut t = THP_SYSCTL.lock_irqsave();
                                 t.anon_alloc = t.anon_alloc.saturating_add(1);
                             }
-                            self.record_maxrss();
+                            self.record_maxrss(maxrss_kb_opt);
                             return Ok(());
                         } else {
                             crate::memory::free_pages(va_2m, 9);
@@ -9635,17 +12518,28 @@ impl Mm {
             return Err(SIG_OOM_RETRY);
         }
         let fr_sh = match pre_frame.take() {
-            Some(pf) => pf,
+            Some(pf) => {
+                if !pre_zeroed { pf.zero_all(); }
+                pf
+            }
             None => Shared::new(Frame::new_zeroed().ok_or(SIG_OOM_RETRY)?),
         };
-        if let Some(p) = crate::process::current_process() {
-            if crate::cgroup::charge_anon(p.pid, PAGE).is_err() { return Err(crate::signal::SIGSEGV); }
-            self.cg_owner_pid = p.pid;
+        let charge_pid = if cur_pid != 0 {
+            cur_pid
+        } else {
+            match crate::process::current_process() {
+                Some(p) => p.pid,
+                None => 0u32,
+            }
+        };
+        if charge_pid != 0 {
+            if crate::cgroup::charge_anon(charge_pid, PAGE).is_err() { return Err(crate::signal::SIGSEGV); }
+            self.cg_owner_pid = charge_pid;
             self.cg_charged_bytes = self.cg_charged_bytes.saturating_add(PAGE);
         }
         let ok = self.map_frame_ex(page, fr_sh, eff_prot, (eff_prot & PROT_EXEC) != 0);
         if ok {
-            self.record_maxrss();
+            self.record_maxrss(maxrss_kb_opt);
             Ok(())
         } else {
             Err(SIG_OOM_RETRY)
@@ -9663,11 +12557,11 @@ impl Mm {
         let start = self.find_free(total_len)?;
         self.insert(Vma { start, end: start.saturating_add(dlen), prot: PROT_READ, shared: true, file: None, grows_down: false, is_brk: false,
                           file_end: 0, sysv: None, special: Some(("[vvar]", vvar, 0)), locked: false,
-                          may_write: false, wipe_on_fork: false, dontdump: false, sealed: false, hugetlb: false, anon_name: None });
+                          may_write: false, wipe_on_fork: false, dontdump: false, sealed: false, hugetlb: false, anon_name: None, wr_guard: None });
         let vend = start.saturating_add(dlen);
         self.insert(Vma { start: vend, end: vend.saturating_add(tlen), prot: PROT_READ | PROT_EXEC, shared: true, file: None,
                           grows_down: false, is_brk: false, file_end: 0, sysv: None, special: Some(("[vdso]", v.text.clone(), 0)), locked: false,
-                          may_write: false, wipe_on_fork: false, dontdump: false, sealed: false, hugetlb: false, anon_name: None });
+                          may_write: false, wipe_on_fork: false, dontdump: false, sealed: false, hugetlb: false, anon_name: None, wr_guard: None });
         self.vdso = vend;
         Some(self.vdso)
     }
@@ -9703,17 +12597,7 @@ impl Mm {
             }
         }) else { return };
         let mut mapped: Vec<u64> = Vec::new();
-        {
-            let pkeys = vops::btree_keys(&self.pages);
-            let mut pki: usize = 0;
-            while pki < pkeys.len()
-                decreases pkeys@.len() - pki,
-            {
-                let va = pkeys[pki];
-                if va >= start && va < end { mapped.push(va); }
-                pki += 1;
-            }
-        }
+        self.pages.collect_keys_in_range(start, end, &mut mapped);
         let mut mi: usize = 0;
         while mi < mapped.len()
             decreases mapped@.len() - mi,
@@ -9723,28 +12607,162 @@ impl Mm {
         }
     }
 
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    fn fork_step_page(
+        va: u64,
+        f: &Shared<Frame>,
+        c: &mut Mm,
+        parent_pt: &mut PageTables,
+        parent_root: u64,
+        zb: usize,
+        znp: usize,
+        zva: usize,
+        can_clone_pages: bool,
+        cached_2m: &mut u64,
+        p_l3: &mut Option<usize>,
+        c_l3: &mut Option<usize>,
+        prev_prot: &mut u32,
+        prev_attrs: &mut Attrs,
+        cached_vma: &mut Option<(u64, u64, u32, bool, bool, bool, bool)>,
+        wp_count: &mut usize,
+        last_wp_va: &mut u64,
+        total_actual_wp: &mut usize,
+        last_actual_wp_va_all: &mut u64,
+    ) -> bool {
+        let vinfo = match *cached_vma {
+            Some((vs, ve, vp, vsh, vw, vh, vsf)) if va >= vs && va < ve => {
+                Some((vp, vsh, vw, vh, vsf))
+            }
+            _ => match c.find(va) {
+                Some(v) => {
+                    let is_sh = v.shared || v.special.is_some();
+                    let wipe = v.wipe_on_fork && !v.shared && v.file.is_none();
+                    let sh_file = v.shared && !v.hugetlb && v.special.is_none() && v.file.is_some();
+                    *cached_vma = Some((v.start, v.end, v.prot, is_sh, wipe, v.hugetlb, sh_file));
+                    Some((v.prot, is_sh, wipe, v.hugetlb, sh_file))
+                }
+                None => None,
+            },
+        };
+        let Some((v_prot, is_shared, wipe, v_hugetlb, sh_file)) = vinfo else {
+            if can_clone_pages {
+                let _ = c.pages_remove(va);
+            }
+            return true;
+        };
+        if wipe { return true; }
+        if v_hugetlb && !is_shared && (v_prot & PROT_WRITE) != 0 {
+            let va_hp = va & !(HUGE_PAGE_SIZE - 1);
+            if !c.hugetlb_priv_alloc.contains(&va_hp) {
+                let ok = {
+                    let mut pool = HUGE_POOL.lock_irqsave_inv();
+                    let ok = pool.borrow_mut().alloc_no_reserve().is_ok();
+                    pool.unlock();
+                    ok
+                };
+                if !ok { return false; }
+                c.hugetlb_priv_alloc.insert(va_hp);
+            }
+            let Some(nf) = Frame::new_uninit() else { return false };
+            nf.copy_from(f);
+            if !c.map_frame_ex(va, Shared::new(nf), v_prot, (v_prot & PROT_EXEC) != 0) { return false; }
+            return true;
+        }
+        let map_prot = if is_shared && !(sh_file && (v_prot & PROT_WRITE) != 0) { v_prot } else { cow_ro_prot(v_prot) };
+        if map_prot != *prev_prot {
+            *prev_prot = map_prot;
+            *prev_attrs = user_attrs(map_prot);
+        }
+        let attrs = *prev_attrs;
+        let need_wp = !is_shared && (v_prot & PROT_WRITE) != 0;
+        if need_wp {
+            #[cfg(verus_keep_ghost)]
+            {
+                let sc_raw = Shared::strong_count(f);
+                let sc = if sc_raw > 1 { sc_raw } else { 1 };
+                let _ = cow_fork_refcount_step(sc);
+            }
+            *wp_count = (*wp_count).saturating_add(1);
+            *last_wp_va = va;
+        }
+        let pa = f.pa();
+        if !can_clone_pages {
+            c.pages_insert(va, f.clone());
+        }
+        if znp > 0 {
+            let b2m = va & !(HUGE_PAGE_SIZE - 1);
+            if b2m != *cached_2m {
+                *cached_2m = b2m;
+                *p_l3 = parent_pt.find_l3_table_geom(zb, znp, zva, va);
+                *c_l3 = match c.pt.find_l3_table_geom(zb, znp, zva, va) {
+                    Some(l) => Some(l),
+                    None => crate::memory::with_zone!(|z| c.pt.ensure_l3_table(z, va)),
+                };
+            }
+            if let (Some(pl3), Some(cl3)) = (*p_l3, *c_l3) {
+                if parent_pt.cow_l3_leaf_geom(zb, znp, zva, pl3, cl3, va, pa, attrs, need_wp) {
+                    *total_actual_wp = (*total_actual_wp).saturating_add(1);
+                    *last_actual_wp_va_all = va;
+                }
+            } else {
+                if need_wp {
+                    let _ = crate::memory::with_zone!(|z| parent_pt.map(z, va, pa, PAGE, attrs));
+                    *total_actual_wp = (*total_actual_wp).saturating_add(1);
+                    *last_actual_wp_va_all = va;
+                }
+                if let Some(cl3) = *c_l3 {
+                    c.pt.write_l3_leaf_geom(zb, znp, zva, cl3, va, pa, attrs);
+                } else if !crate::memory::with_zone!(|z| c.pt.map(z, va, pa, PAGE, attrs)) {
+                    if *total_actual_wp == 1 {
+                        tlb_flush_page(*last_actual_wp_va_all, parent_root);
+                    } else if *total_actual_wp > 1 {
+                        tlb_flush_asid(parent_root);
+                    }
+                    return false;
+                }
+            }
+        } else {
+            if need_wp {
+                let _ = crate::memory::with_zone!(|z| parent_pt.map(z, va, pa, PAGE, attrs));
+                *total_actual_wp = (*total_actual_wp).saturating_add(1);
+                *last_actual_wp_va_all = va;
+            }
+            if !crate::memory::with_zone!(|z| c.pt.map(z, va, pa, PAGE, attrs)) {
+                if *total_actual_wp == 1 {
+                    tlb_flush_page(*last_actual_wp_va_all, parent_root);
+                } else if *total_actual_wp > 1 {
+                    tlb_flush_asid(parent_root);
+                }
+                return false;
+            }
+        }
+        true
+    }
+
     /// True CoW fork(): share pages read-only via `Shared<Frame>` + write-protect parent PTEs,
     /// clone zero-page/THP/swap references, skip `MADV_DONTFORK` and `wipe_on_fork` pages.
     #[verifier::exec_allows_no_decreases_clause]
     pub fn fork(&self) -> Option<MmRef> {
-        let oc = *OVERCOMMIT_SYSCTL.lock_irqsave();
-        if oc.mode == OVERCOMMIT_NEVER {
-            let mut add_kb: u64 = 0;
-            {
-                let mut it = self.vmas.iter();
-                while let Some((k, v)) = it.next() {
-                    let adv = match self.vma_advice.get(k) { Some(&a) => a, None => 0 };
-                    if (adv & ADV_DONTFORK) == 0 && !v.shared && v.file.is_none() && v.special.is_none() && (v.prot & PROT_WRITE) != 0 {
-                        add_kb = add_kb.saturating_add(v.end.saturating_sub(v.start) / 1024);
+        if OVERCOMMIT_MODE_FAST.load_relaxed() == OVERCOMMIT_NEVER {
+            let oc = *OVERCOMMIT_SYSCTL.lock_irqsave();
+            if oc.mode == OVERCOMMIT_NEVER {
+                let mut add_kb: u64 = 0;
+                {
+                    let mut it = self.vmas.iter();
+                    while let Some((k, v)) = it.next() {
+                        let adv = match self.vma_advice.get(k) { Some(&a) => a, None => 0 };
+                        if (adv & ADV_DONTFORK) == 0 && !v.shared && v.file.is_none() && v.special.is_none() && (v.prot & PROT_WRITE) != 0 {
+                            add_kb = add_kb.saturating_add(v.end.saturating_sub(v.start) / 1024);
+                        }
                     }
                 }
-            }
-            let total_kb = crate::memory::total_kb() as u64;
-            if total_kb > 0 {
-                let swap_kb = crate::zram::swap_totals_kb().0;
-                let committed_kb = TOTAL_COMMITTED_PAGES.load().saturating_mul(4);
-                if !overcommit_allowed(oc.mode, add_kb, committed_kb, total_kb, swap_kb, oc.ratio, oc.kbytes) {
-                    return None;
+                let total_kb = crate::memory::total_kb() as u64;
+                if total_kb > 0 {
+                    let swap_kb = crate::zram::swap_totals_kb().0;
+                    let committed_kb = TOTAL_COMMITTED_PAGES.load().saturating_mul(4);
+                    if !overcommit_allowed(oc.mode, add_kb, committed_kb, total_kb, swap_kb, oc.ratio, oc.kbytes) {
+                        return None;
+                    }
                 }
             }
         }
@@ -9761,7 +12779,7 @@ impl Mm {
         };
         let mut c = Mm {
             id, asid_token, text: self.text.clone(), pt,
-            vmas: BTreeMap::new(), vma_table: WfVmaTable::new(), vmas_gen: 0, pages: BTreeMap::new(),
+            vmas: BTreeMap::new(), vma_table: WfVmaTable::new(), vmas_gen: 0, pages: PageMap::new(),
             zero_pages: BTreeMap::new(), swap_pages: BTreeMap::new(),
             thp_blocks: BTreeMap::new(), thp_subpages: BTreeMap::new(),
             vma_advice: BTreeMap::new(), committed_pages: 0,
@@ -9775,6 +12793,10 @@ impl Mm {
             hugetlb_priv_alloc: BTreeSet::new(), membarrier_state: self.membarrier_state,
             maxrss_pages: 0, file_mapped_pages: 0, has_sealed: self.has_sealed,
             vma_table_dirty: true,
+            ro_runs: Vec::new(),
+            ro_run_pages: 0,
+            last_l3_2m: u64::MAX,
+            last_l3_pfn: 0,
         };
         let mut can_clone_pages = true;
         {
@@ -9816,89 +12838,84 @@ impl Mm {
         let parent_root = self.pt.root_pa();
         let mut parent_pt = PageTables { root: self.pt.root, tables: self.pt.tables };
         if can_clone_pages && !self.pages.is_empty() {
-            c.pages = self.pages.clone();
+            c.pages = self.pages.clone_map();
             c.file_mapped_pages = self.file_mapped_pages;
         }
-        {
-            // Batched CoW fork: cache VMA across sorted page iteration, update all parent+child
-            // PTEs under a single PAGE_ALLOC lock with L3 table caching, and flush parent's ASID once.
-            let mut batch: Vec<(u64, u64, u32, bool)> = Vec::with_capacity(self.pages.len());
+        if !self.pages.is_empty() {
+            // Lock-free page-table CoW fork via `zone_geom()`: walks `self.pages` once, caches L3
+            // table PFNs per 2 MiB block, and only locks `Zone` when allocating a missing child L3.
+            let (zb, znp, zva) = crate::memory::zone_geom();
+            let mut cached_2m: u64 = u64::MAX;
+            let mut p_l3: Option<usize> = None;
+            let mut c_l3: Option<usize> = None;
+            let mut prev_prot: u32 = u32::MAX;
+            let mut prev_attrs: Attrs = user_attrs(0);
             let mut cached_vma: Option<(u64, u64, u32, bool, bool, bool, bool)> = None;
             let mut wp_count: usize = 0;
             let mut last_wp_va: u64 = 0;
-            let mut pit = self.pages.iter();
-            while let Some((&va, f)) = pit.next() {
-                let vinfo = match cached_vma {
-                    Some((vs, ve, vp, vsh, vw, vh, vsf)) if va >= vs && va < ve => {
-                        Some((vp, vsh, vw, vh, vsf))
-                    }
-                    _ => match c.find(va) {
-                        Some(v) => {
-                            let is_sh = v.shared || v.special.is_some();
-                            let wipe = v.wipe_on_fork && !v.shared && v.file.is_none();
-                            let sh_file = v.shared && !v.hugetlb && v.special.is_none() && v.file.is_some();
-                            cached_vma = Some((v.start, v.end, v.prot, is_sh, wipe, v.hugetlb, sh_file));
-                            Some((v.prot, is_sh, wipe, v.hugetlb, sh_file))
+            let mut total_actual_wp: usize = 0;
+            let mut last_actual_wp_va_all: u64 = 0;
+            #[cfg(not(verus_keep_ghost))]
+            {
+                let mut chunks_it = self.pages.chunks.iter();
+                let mut next_chunk = chunks_it.next();
+                let mut hot_rem = self.pages.hot.as_ref().map(|(hck, hch)| (*hck, hch));
+                loop {
+                    let (ck, chunk): (u64, &Arc<PageChunk>) = match (hot_rem, next_chunk) {
+                        (Some((hck, hch)), Some((&bck, _))) if hck < bck => {
+                            hot_rem = None;
+                            (hck, hch)
                         }
-                        None => None,
-                    },
-                };
-                let Some((v_prot, is_shared, wipe, v_hugetlb, sh_file)) = vinfo else {
-                    if can_clone_pages {
-                        let _ = c.pages_remove(va);
-                    }
-                    continue;
-                };
-                if wipe { continue; }
-                if v_hugetlb && !is_shared && (v_prot & PROT_WRITE) != 0 {
-                    let va_hp = va & !(HUGE_PAGE_SIZE - 1);
-                    if !c.hugetlb_priv_alloc.contains(&va_hp) {
-                        let ok = {
-                            let mut pool = HUGE_POOL.lock_irqsave_inv();
-                            let ok = pool.borrow_mut().alloc_no_reserve().is_ok();
-                            pool.unlock();
-                            ok
-                        };
-                        if !ok { return None; }
-                        c.hugetlb_priv_alloc.insert(va_hp);
-                    }
-                    let nf = Frame::new_uninit()?;
-                    nf.copy_from(f);
-                    if !c.map_frame_ex(va, Shared::new(nf), v_prot, (v_prot & PROT_EXEC) != 0) { return None; }
-                    continue;
-                }
-                let map_prot = if is_shared && !(sh_file && (v_prot & PROT_WRITE) != 0) { v_prot } else { cow_ro_prot(v_prot) };
-                let need_wp = !is_shared && (v_prot & PROT_WRITE) != 0;
-                if need_wp {
-                    let sc_raw = Shared::strong_count(f);
-                    let sc = if sc_raw > 1 { sc_raw } else { 1 };
-                    let _ = cow_fork_refcount_step(sc);
-                    wp_count = wp_count.saturating_add(1);
-                    last_wp_va = va;
-                }
-                let pa = f.pa();
-                if !can_clone_pages {
-                    c.pages_insert(va, f.clone());
-                }
-                batch.push((va, pa, map_prot, need_wp));
-            }
-            if !batch.is_empty() {
-                let map_ok = crate::memory::with_zone!(|z| pt_fork_batch(&mut parent_pt, &mut c.pt, z, &batch));
-                if wp_count > 4 {
-                    tlb_flush_asid(parent_root);
-                } else if wp_count == 1 {
-                    tlb_flush_page(last_wp_va, parent_root);
-                } else if wp_count > 1 {
-                    let mut bi: usize = 0;
-                    while bi < batch.len() {
-                        if batch[bi].3 {
-                            tlb_flush_page(batch[bi].0, parent_root);
+                        (_, Some((&bck, bch))) => {
+                            next_chunk = chunks_it.next();
+                            (bck, bch)
                         }
-                        bi += 1;
+                        (Some((hck, hch)), None) => {
+                            hot_rem = None;
+                            (hck, hch)
+                        }
+                        (None, None) => break,
+                    };
+                    let cbase = ck << 18u64;
+                    let mut sl: usize = 0;
+                    while sl < 64usize {
+                        if let Some(ref f) = chunk.slots[sl] {
+                            let va = cbase | ((sl as u64) << 12u64);
+                            if !Self::fork_step_page(
+                                va, f, &mut c, &mut parent_pt, parent_root, zb, znp, zva,
+                                can_clone_pages, &mut cached_2m, &mut p_l3, &mut c_l3,
+                                &mut prev_prot, &mut prev_attrs, &mut cached_vma,
+                                &mut wp_count, &mut last_wp_va,
+                                &mut total_actual_wp, &mut last_actual_wp_va_all,
+                            ) {
+                                return None;
+                            }
+                        }
+                        sl += 1;
                     }
                 }
-                if !map_ok { return None; }
             }
+            #[cfg(verus_keep_ghost)]
+            {
+                let mut pit = self.pages.inner.iter();
+                while let Some((&va, f)) = pit.next() {
+                    if !Self::fork_step_page(
+                        va, f, &mut c, &mut parent_pt, parent_root, zb, znp, zva,
+                        can_clone_pages, &mut cached_2m, &mut p_l3, &mut c_l3,
+                        &mut prev_prot, &mut prev_attrs, &mut cached_vma,
+                        &mut wp_count, &mut last_wp_va,
+                        &mut total_actual_wp, &mut last_actual_wp_va_all,
+                    ) {
+                        return None;
+                    }
+                }
+            }
+            if total_actual_wp == 1 {
+                tlb_flush_page(last_actual_wp_va_all, parent_root);
+            } else if total_actual_wp > 1 {
+                tlb_flush_asid(parent_root);
+            }
+            let _ = (wp_count, last_wp_va);
         }
         let zpa = crate::sched::zero_page_pa();
         {
@@ -9965,7 +12982,133 @@ impl Mm {
     }
 
     pub fn resident_pages(&self) -> usize {
-        self.pages.len().saturating_add(self.thp_blocks.len().saturating_mul(512)).saturating_add(self.thp_subpages.len())
+        self.pages
+            .len()
+            .saturating_add(self.thp_blocks.len().saturating_mul(512))
+            .saturating_add(self.thp_subpages.len())
+            .saturating_add(self.ro_run_pages)
+    }
+
+    pub fn try_premap_rorun(&mut self, start: u64) {
+        if self.ro_runs.len() >= 64usize
+            || !self.uffd_wp_pages.is_empty()
+        {
+            return;
+        }
+        let info = match self.vmas.get(&start) {
+            Some(v) => {
+                let len = v.end.saturating_sub(v.start);
+                if (v.prot & (PROT_WRITE | PROT_EXEC)) != 0
+                    || (v.prot & PROT_READ) == 0
+                    || v.hugetlb
+                    || v.special.is_some()
+                    || len < PAGE
+                    || len > 16u64 * PAGE
+                    || (!self.guard_pages.is_empty() && vops::btree_has_key_in_range_u64(&self.guard_pages, v.start, v.end))
+                {
+                    None
+                } else if let Some((ref f, off)) = v.file {
+                    let sb = f.fs.sb_id();
+                    if is_memfs_rorun_fs(f.fs.name())
+                        && !wr_map_inode_maybe_active(sb, f.ino)
+                        && !pc_inode_maybe_cached(sb, f.ino)
+                    {
+                        Some((f.fs.clone(), sb, f.ino, off, len, v.prot, v.shared))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let Some((fs, fp, ino, off, len, prot, is_shared)) = info else { return };
+        let v_end = start.saturating_add(len);
+        if self.has_thp_in_range(start, v_end) {
+            return;
+        }
+        let mut ri: usize = 0;
+        while ri < self.ro_runs.len()
+            invariant 0 <= ri <= self.ro_runs@.len(),
+            decreases self.ro_runs@.len() - ri,
+        {
+            if self.ro_runs[ri].end > start && self.ro_runs[ri].start < v_end {
+                return;
+            }
+            ri += 1;
+        }
+        let want_pages = (len >> 12u64) as usize;
+        if want_pages < 1usize || want_pages > 16usize {
+            return;
+        }
+        let mut pages_arc: [Option<Arc<Vec<u8>>>; 16] = [
+            None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None,
+        ];
+        if let Ok(Some((filled_pgs, file_len, _atime_sec))) = fs.read_pages_arc_fast(ino, (off >> 12u64) as usize, &mut pages_arc[..want_pages]) {
+            let fsz = file_len as u64;
+            if fsz <= off {
+                return;
+            }
+            let rem_b = fsz.saturating_sub(off);
+            let p_rem = (rem_b.saturating_add(PAGE - 1) / PAGE) as usize;
+            let mut n_load = filled_pgs;
+            if want_pages < n_load { n_load = want_pages; }
+            if p_rem < n_load { n_load = p_rem; }
+            if n_load > 16usize { n_load = 16usize; }
+            if n_load == 0 {
+                return;
+            }
+            let mut pfns = [0usize; 16];
+            let mut all_ok = true;
+            let mut pi: usize = 0;
+            while pi < n_load
+                invariant 0 <= pi <= n_load <= 16usize,
+                decreases n_load - pi,
+            {
+                if let Some(ref p) = pages_arc[pi] {
+                    if p.len() == (PAGE as usize) {
+                        #[cfg(not(verus_keep_ghost))]
+                        let pva = p.as_slice().as_ptr() as usize as u64;
+                        #[cfg(verus_keep_ghost)]
+                        let pva = crate::sched::slice_ptr_addr(p.as_slice());
+                        if (pva & (PAGE - 1)) != 0 || pva < crate::memory::LINEAR {
+                            all_ok = false;
+                            break;
+                        }
+                        pfns[pi] = (v2p(pva) / PAGE) as usize;
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                } else {
+                    all_ok = false;
+                    break;
+                }
+                pi += 1;
+            }
+            if all_ok {
+                let batch_prot = if is_shared { prot } else { cow_ro_prot(prot) };
+                let batch_attrs = user_attrs(batch_prot);
+                let mapped_n = pt_map_pfn_slice_fast(&mut self.pt, start, &pfns[..], n_load, batch_attrs, &mut self.last_l3_2m, &mut self.last_l3_pfn);
+                if mapped_n == 0 || mapped_n > n_load {
+                    return;
+                }
+                let mut di = mapped_n;
+                while di < n_load
+                    invariant mapped_n <= di <= n_load <= 16usize,
+                    decreases n_load - di,
+                {
+                    let _ = vops::mem_replace(&mut pages_arc[di], None);
+                    di += 1;
+                }
+                let run = RoRun::new(start, fp, ino, mapped_n, pfns, pages_arc);
+                self.ro_runs.push(run);
+                self.ro_run_pages = self.ro_run_pages.saturating_add(mapped_n);
+                crate::sysreg::barrier_dsb_ishst_isb();
+            }
+        }
     }
 
     pub fn pfn_of(&self, va: u64) -> Option<u64> {
@@ -9975,6 +13118,20 @@ impl Mm {
         if let Some(&(pfn, _)) = self.thp_subpages.get(&p) { return Some(pfn as u64); }
         let b = p & !(HUGE_PAGE_SIZE - 1);
         if let Some(blk) = self.thp_blocks.get(&b) { return Some(blk.base_pfn.saturating_add(((p.saturating_sub(b)) / PAGE) as usize) as u64); }
+        let mut ri: usize = 0;
+        while ri < self.ro_runs.len()
+            invariant 0 <= ri <= self.ro_runs@.len(),
+            decreases self.ro_runs@.len() - ri,
+        {
+            let r = &self.ro_runs[ri];
+            if r.start <= p && p < r.end {
+                let idx = ((p - r.start) >> 12u64) as usize;
+                if idx < r.len && idx < 16usize {
+                    return Some(r.pfns[idx] as u64);
+                }
+            }
+            ri += 1;
+        }
         None
     }
 
@@ -10001,6 +13158,7 @@ impl Mm {
             }
             if let Some(f) = self.pages.get(&page) {
                 f.read_bytes(pg_off, &mut out[off..off + take]);
+            } else if !self.ro_runs.is_empty() && self.copy_from_ro_run(page, pg_off, &mut out[off..off + take]) {
             } else if self.zero_pages.contains_key(&page) {
                 vops::slice_fill(&mut out[off..off + take], 0u8);
             } else if let Some(&(pfn, _)) = self.thp_subpages.get(&page) {
@@ -10032,6 +13190,13 @@ impl Mm {
                 Some(v) => ((v.prot & PROT_EXEC) != 0, v.prot),
                 None => return Err(vfs::errno::EIO),
             };
+            if !self.ro_runs.is_empty() {
+                let mut ro_in: Option<RoRun> = None;
+                let mut ro_ex: Vec<RoRun> = Vec::new();
+                self.unmap_ro_runs_in_range(page, page.saturating_add(PAGE), &mut ro_in, &mut ro_ex);
+                vfs::vops::drop_val(ro_in);
+                vfs::vops::drop_val(ro_ex);
+            }
             if !self.has_page(page) {
                 match self.fault_in(page, (v_prot & PROT_WRITE) != 0, false) {
                     Ok(()) => {}
@@ -10078,6 +13243,7 @@ impl Mm {
             }
             if let Some(f) = self.pages.get(&page) {
                 f.read_bytes(pg_off, &mut out[off..off + take]);
+            } else if !self.ro_runs.is_empty() && self.copy_from_ro_run(page, pg_off, &mut out[off..off + take]) {
             } else if self.zero_pages.contains_key(&page) {
                 vops::slice_fill(&mut out[off..off + take], 0u8);
             } else if let Some(&(pfn, _)) = self.thp_subpages.get(&page) {
@@ -10112,6 +13278,13 @@ impl Mm {
                 None => (false, false, 0),
             };
             if !allowed { return if off > 0 { Ok(off) } else { Err(vfs::errno::EFAULT) }; }
+            if !self.ro_runs.is_empty() {
+                let mut ro_in: Option<RoRun> = None;
+                let mut ro_ex: Vec<RoRun> = Vec::new();
+                self.unmap_ro_runs_in_range(page, page.saturating_add(PAGE), &mut ro_in, &mut ro_ex);
+                vfs::vops::drop_val(ro_in);
+                vfs::vops::drop_val(ro_ex);
+            }
             if !self.has_page(page) && self.fault_in(page, true, false).is_err() {
                 return if off > 0 { Ok(off) } else { Err(vfs::errno::EFAULT) };
             }
@@ -10141,7 +13314,7 @@ impl Mm {
     #[verifier::exec_allows_no_decreases_clause]
     fn drop_inner(&mut self) {
         MM_REGISTRY.lock_irqsave().remove(&self.id);
-        if !self.pages.is_empty() {
+        if self.file_mapped_pages > 0 && PAGE_CACHE_DIRTY_PAGES.load_relaxed() != 0 {
             sync_range(self, 0, TASK_SIZE, true);
         }
         if self.committed_pages > 0 {
@@ -10163,7 +13336,9 @@ impl Mm {
         }
         self.vmas.clear();
         self.vma_table.clear();
-        self.pages.clear();
+        self.pages.drop_and_batch_free();
+        self.ro_runs.clear();
+        self.ro_run_pages = 0;
         self.file_mapped_pages = 0;
         self.zero_pages.clear();
         self.thp_subpages.clear();
@@ -10180,13 +13355,8 @@ impl Mm {
         let root_pa = self.pt.root_pa();
         {
             let mut st = ASID_STATE.lock_irqsave_inv();
-            let cur_gen = st.borrow().alloc.generation();
-            let mut dropped_asid = 0u64;
             if let Some(tok) = st.borrow_mut().pa_to_tok.remove(&root_pa) {
                 let a = crate::mmu::asid_of(tok);
-                if crate::mmu::is_same_asid_gen(tok, cur_gen) {
-                    dropped_asid = a as u64;
-                }
                 let _ = st.borrow_mut().asid_to_pa.remove(&a);
             }
             let mut c: usize = 0;
@@ -10199,54 +13369,144 @@ impl Mm {
                     st.borrow_mut().cpu_pa[c] = 0;
                     st.borrow_mut().cpu_asid[c] = 0;
                 }
+                if CPU_ACTIVE_PA[c].load_relaxed() == root_pa {
+                    CPU_ACTIVE_PA[c].store_relaxed(0);
+                    CPU_ACTIVE_GEN[c].store_relaxed(u64::MAX);
+                }
                 c += 1;
-            }
-            if dropped_asid != 0 {
-                let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::TlbiAside1is, dropped_asid << 48);
             }
             st.unlock();
         }
         // Free page-table levels iteratively (bottom up without recursive outside_fn).
-        let mut stack: Vec<(usize, usize)> = Vec::with_capacity(64);
-        let mut free_list: Vec<usize> = Vec::with_capacity(64);
-        let mut tbl_buf = [0u8; 4096];
-        stack.push((self.pt.root, 0usize));
-        while let Some((pfn, level)) = stack.pop() {
-            free_list.push(pfn);
-            if level < 3 {
-                let tbl_va = p2v((pfn as u64).saturating_mul(PAGE));
-                crate::memory::read_virt_bytes(tbl_va, &mut tbl_buf);
-                let mut i: usize = 0;
-                while i < 512
-                    invariant
-                        0 <= i <= 512,
-                        level < 3,
-                {
-                    let off = i * 8;
-                    let e = vops::u64_from_le([
-                        tbl_buf[off],
-                        tbl_buf[off + 1],
-                        tbl_buf[off + 2],
-                        tbl_buf[off + 3],
-                        tbl_buf[off + 4],
-                        tbl_buf[off + 5],
-                        tbl_buf[off + 6],
-                        tbl_buf[off + 7],
-                    ]);
-                    if (e & 3) == 3 {
-                        stack.push((((e & 0x0000_ffff_ffff_f000) / PAGE) as usize, level + 1));
+        let (zb, znp, zva) = crate::memory::zone_geom();
+        #[cfg(not(verus_keep_ghost))]
+        {
+            let mut stack: [(usize, usize); 64] = [(0usize, 0usize); 64];
+            let mut sp: usize = 1;
+            stack[0] = (self.pt.root, 0usize);
+            let mut extra_stack: Vec<(usize, usize)> = Vec::new();
+            let mut free_vas: [u64; 64] = [0u64; 64];
+            let mut f_cnt: usize = 0;
+            let mut children: [usize; 512] = [0usize; 512];
+            while sp > 0 || !extra_stack.is_empty() {
+                let (pfn, level) = if let Some(x) = extra_stack.pop() {
+                    x
+                } else {
+                    sp -= 1;
+                    stack[sp]
+                };
+                free_vas[f_cnt] = p2v((pfn as u64).wrapping_mul(PAGE));
+                f_cnt += 1;
+                if f_cnt == 64 {
+                    crate::memory::free_pages_batch_order0(&free_vas[..f_cnt]);
+                    f_cnt = 0;
+                }
+                if level < 3 {
+                    if znp > 0 {
+                        let cnt = self.pt.collect_table_children_geom(zb, znp, zva, pfn, &mut children);
+                        let mut ci: usize = 0;
+                        while ci < cnt {
+                            let nxt = (children[ci], level + 1);
+                            if sp < 64 {
+                                stack[sp] = nxt;
+                                sp += 1;
+                            } else {
+                                extra_stack.push(nxt);
+                            }
+                            ci += 1;
+                        }
+                    } else {
+                        let mut tbl_buf = [0u8; 4096];
+                        let tbl_va = p2v((pfn as u64).saturating_mul(PAGE));
+                        crate::memory::read_virt_bytes(tbl_va, &mut tbl_buf);
+                        let mut i: usize = 0;
+                        while i < 512 {
+                            let off = i * 8;
+                            let e = vops::u64_from_le([
+                                tbl_buf[off],
+                                tbl_buf[off + 1],
+                                tbl_buf[off + 2],
+                                tbl_buf[off + 3],
+                                tbl_buf[off + 4],
+                                tbl_buf[off + 5],
+                                tbl_buf[off + 6],
+                                tbl_buf[off + 7],
+                            ]);
+                            if (e & 3) == 3 {
+                                let nxt = ((((e & 0x0000_ffff_ffff_f000) / PAGE) as usize), level + 1);
+                                if sp < 64 {
+                                    stack[sp] = nxt;
+                                    sp += 1;
+                                } else {
+                                    extra_stack.push(nxt);
+                                }
+                            }
+                            i += 1;
+                        }
                     }
-                    i += 1;
                 }
             }
+            if f_cnt > 0 {
+                crate::memory::free_pages_batch_order0(&free_vas[..f_cnt]);
+            }
         }
-        let mut fi: usize = free_list.len();
-        while fi > 0
-            invariant
-                fi <= free_list@.len(),
+        #[cfg(verus_keep_ghost)]
         {
-            fi -= 1;
-            crate::memory::free_pages(p2v((free_list[fi] as u64).saturating_mul(PAGE)), 0);
+            let mut stack: Vec<(usize, usize)> = Vec::with_capacity(64);
+            let mut free_list: Vec<usize> = Vec::with_capacity(64);
+            let mut children: [usize; 512] = [0usize; 512];
+            stack.push((self.pt.root, 0usize));
+            while let Some((pfn, level)) = stack.pop() {
+                free_list.push(pfn);
+                if level < 3 {
+                    if znp > 0 {
+                        let cnt = self.pt.collect_table_children_geom(zb, znp, zva, pfn, &mut children);
+                        let mut ci: usize = 0;
+                        while ci < cnt
+                            invariant
+                                0 <= ci <= cnt <= 512usize,
+                                level < 3,
+                        {
+                            stack.push((children[ci], level + 1));
+                            ci += 1;
+                        }
+                    } else {
+                        let mut tbl_buf = [0u8; 4096];
+                        let tbl_va = p2v((pfn as u64).saturating_mul(PAGE));
+                        crate::memory::read_virt_bytes(tbl_va, &mut tbl_buf);
+                        let mut i: usize = 0;
+                        while i < 512
+                            invariant
+                                0 <= i <= 512,
+                                level < 3,
+                        {
+                            let off = i * 8;
+                            let e = vops::u64_from_le([
+                                tbl_buf[off],
+                                tbl_buf[off + 1],
+                                tbl_buf[off + 2],
+                                tbl_buf[off + 3],
+                                tbl_buf[off + 4],
+                                tbl_buf[off + 5],
+                                tbl_buf[off + 6],
+                                tbl_buf[off + 7],
+                            ]);
+                            if (e & 3) == 3 {
+                                stack.push((((e & 0x0000_ffff_ffff_f000) / PAGE) as usize, level + 1));
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            let mut fi: usize = free_list.len();
+            while fi > 0
+                invariant
+                    fi <= free_list@.len(),
+            {
+                fi -= 1;
+                crate::memory::free_pages(p2v((free_list[fi] as u64).saturating_mul(PAGE)), 0);
+            }
         }
     }
 }
@@ -10267,6 +13527,20 @@ pub fn root_of(m: &MmRef) -> u64 {
 /// Load `mm` into TTBR0 with its 16-bit hardware ASID (`[63:48]`) and `CnP` bit 0,
 /// flushing TLB only on ASID generation rollover (`tlbi vmalle1is`).
 pub fn activate(root_pa: Option<u64>) {
+    if let Some(pa) = root_pa {
+        if pa != 0 {
+            let f = crate::sysreg::irq_save();
+            let cpu = crate::percpu::this_cpu();
+            if cpu < crate::percpu::MAX_CPUS {
+                let gen = ASID_GEN_FAST.load_relaxed();
+                if CPU_ACTIVE_PA[cpu].load_relaxed() == pa && CPU_ACTIVE_GEN[cpu].load_relaxed() == gen {
+                    crate::sysreg::irq_restore(f);
+                    return;
+                }
+            }
+            crate::sysreg::irq_restore(f);
+        }
+    }
     let mut st = ASID_STATE.lock_irqsave_inv();
     let cpu = crate::percpu::this_cpu();
     let cnp = crate::mmu::has_cnp();
@@ -10275,6 +13549,8 @@ pub fn activate(root_pa: Option<u64>) {
             if cpu < crate::percpu::MAX_CPUS {
                 st.borrow_mut().cpu_pa[cpu] = 0;
                 st.borrow_mut().cpu_asid[cpu] = 0;
+                CPU_ACTIVE_PA[cpu].store_relaxed(0);
+                CPU_ACTIVE_GEN[cpu].store_relaxed(u64::MAX);
             }
             (crate::mmu::encode_ttbr0_cnp(0, crate::sched::empty_table_pa(), cnp), false)
         }
@@ -10290,9 +13566,12 @@ pub fn activate(root_pa: Option<u64>) {
                 let (tok, r) = asid_alloc_locked(st.borrow_mut(), pa);
                 (crate::mmu::asid_of(tok), r)
             };
+            let final_gen = st.borrow().alloc.generation();
             if cpu < crate::percpu::MAX_CPUS {
                 st.borrow_mut().cpu_pa[cpu] = pa;
                 st.borrow_mut().cpu_asid[cpu] = a;
+                CPU_ACTIVE_PA[cpu].store_relaxed(pa);
+                CPU_ACTIVE_GEN[cpu].store_relaxed(final_gen);
             }
             (crate::mmu::encode_ttbr0_cnp(a, pa, cnp), r)
         }
@@ -10322,6 +13601,8 @@ pub fn detach_boot_ttbr0() {
     if cpu < crate::percpu::MAX_CPUS {
         st.borrow_mut().cpu_pa[cpu] = 0;
         st.borrow_mut().cpu_asid[cpu] = 0;
+        CPU_ACTIVE_PA[cpu].store_relaxed(0);
+        CPU_ACTIVE_GEN[cpu].store_relaxed(u64::MAX);
     }
     let _ = crate::sysreg::cpu_op(
         crate::sysreg::CpuOp::WriteTtbr0El1(true),
@@ -10339,18 +13620,24 @@ enum UffdFaultAction {
 
 /// Handle a fault at `addr` for the current process, reclaiming or invoking badness-scored
 /// OOM killer + reap instead of ever returning SIGSEGV or panicking on OOM.
-#[verifier::exec_allows_no_decreases_clause]
 pub fn handle_fault(addr: u64, write: bool, exec: bool) -> Result<(), u32> {
-    let _ = VM_PGFAULT.fetch_add(1);
+    handle_fault_ex(addr, write, exec, false)
+}
+
+#[verifier::exec_allows_no_decreases_clause]
+pub fn handle_fault_ex(addr: u64, write: bool, exec: bool, is_perm: bool) -> Result<(), u32> {
+    let _ = VM_EVENTS.pgfault.fetch_add_relaxed(1);
     ensure_mm_hooks();
     let Some(proc_cur) = crate::process::current_process() else { return Err(crate::signal::SIGSEGV) };
     let mm = proc_cur.mm.lock_irqsave().clone();
     let page = page_down(addr);
-    // Pre-allocate and zero an anonymous write-fault frame OUTSIDE `mm.lock()`
-    // so multi-threaded page faults run per-CPU frame alloc + 4 KiB DC ZVA zeroing
-    // in parallel instead of serializing on `mm.lock()`.
+    let pre_zeroed = !is_perm;
+    // Pre-allocate an anonymous write-fault frame OUTSIDE `mm.lock()`.
+    // Skip 4 KiB DC ZVA zeroing on hardware permission (COW) faults because the
+    // full frame will immediately be overwritten from the shared parent frame.
     let mut pre_frame: Option<Shared<Frame>> = if write {
-        match Frame::new_zeroed() {
+        let f_opt = if is_perm { Frame::new_uninit() } else { Frame::new_zeroed() };
+        match f_opt {
             Some(f) => Some(Shared::new(f)),
             None => None,
         }
@@ -10402,10 +13689,10 @@ pub fn handle_fault(addr: u64, write: bool, exec: bool) -> Result<(), u32> {
                 UffdFaultAction::None
             } else {
                 let maj0 = proc_cur.majflt.load_relaxed();
-                match g.fault_in_with(addr, write, exec, &mut pre_frame) {
+                match g.fault_in_with(addr, write, exec, &mut pre_frame, pre_zeroed, proc_cur.pid, Some(&proc_cur.maxrss_kb)) {
                     Ok(()) => {
                         if proc_cur.majflt.load_relaxed() == maj0 {
-                            proc_cur.minflt.fetch_add(1);
+                            proc_cur.minflt.fetch_add_relaxed(1);
                         }
                         fast_res = Some(Ok(()));
                         UffdFaultAction::None
@@ -10533,12 +13820,18 @@ pub fn handle_fault(addr: u64, write: bool, exec: bool) -> Result<(), u32> {
                     loop {
                         let mut n = 0usize;
                         {
-                            let mut it = vg.pages.keys();
-                            while let Some(&va) = it.next()
+                            let mut pkeys: Vec<u64> = Vec::new();
+                            vg.pages.collect_all_keys(&mut pkeys);
+                            let mut pki: usize = 0;
+                            while pki < pkeys.len()
                                 invariant
+                                    0 <= pki <= pkeys@.len(),
                                     n <= 64,
                                     batch@.len() == 64,
+                                decreases pkeys@.len() - pki,
                             {
+                                let va = pkeys[pki];
+                                pki += 1;
                                 let priv_anon = match vg.find(va) {
                                     Some(v) => !v.shared && v.special.is_none() && v.file.is_none(),
                                     None => false,
@@ -10636,7 +13929,8 @@ pub fn handle_fault(addr: u64, write: bool, exec: bool) -> Result<(), u32> {
 pub fn user_fault(regs: &mut PtRegs, far: u64, esr: u64) {
     let exec = (esr >> 26) == 0x20;
     let write = !exec && (esr & (1 << 6)) != 0;
-    if let Err(sig) = handle_fault(far, write, exec) {
+    let is_perm = !exec && (esr & 0x3cu64) == 0x0cu64;
+    if let Err(sig) = handle_fault_ex(far, write, exec, is_perm) {
         let kill_pending = match crate::process::current_process() {
             Some(p) => (p.pending.load() & (1u64 << (crate::signal::SIGKILL - 1))) != 0,
             None => false,

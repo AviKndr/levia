@@ -18,7 +18,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::{AtomicU64Cell, AtomicUsizeCell};
+use sync::hooks::{AtomicBoolCell, AtomicU64Cell, AtomicUsizeCell};
 use sync::lockdep::LockClass;
 use sync::shared::{Shared, WeakShared};
 use sync::spin::SpinLock;
@@ -36,6 +36,7 @@ pub use image_proc::ipc::*;
 verus! {
 
 // ipc/msg.c and include/uapi/linux/msg.h
+exec static IPC_UNDO_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static MSGMNI: AtomicUsizeCell = AtomicUsizeCell::new(32000);
 exec static MSGMAX: AtomicUsizeCell = AtomicUsizeCell::new(8192);
 exec static MSGMNB: AtomicUsizeCell = AtomicUsizeCell::new(16384);
@@ -967,6 +968,7 @@ pub fn sys_semtimedop(semid: i32, sops: u64, nsops: u32, timeout: u64) -> R {
             };
             if let Some(u) = un {
                 st.undo.insert((pid, semid), u);
+                IPC_UNDO_ACTIVE.store(true);
             }
             match r {
                 Op::Done => {
@@ -1030,6 +1032,9 @@ pub fn sys_semop(semid: i32, sops: u64, nsops: u32) -> R {
 /// exit_sem(): a process's SEM_UNDO adjustments are applied as it goes,
 /// clamped into range.
 pub fn exit(pid: u32) {
+    if !IPC_UNDO_ACTIVE.load_relaxed() {
+        return;
+    }
     let pid = pid as i32;
     let ipc = current_ipc();
     let mut st = ipc.state.lock_irqsave();
@@ -1704,6 +1709,7 @@ pub fn sys_shmat(id: i32, addr: u64, flg: u32) -> R {
         sealed: false,
         hugetlb: is_hugetlb,
         anon_name: None,
+        wr_guard: None,
     });
     Ok(start as i64)
 }

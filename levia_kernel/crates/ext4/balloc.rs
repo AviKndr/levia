@@ -8,7 +8,7 @@ use crate::bitmap::{bitmap_find_contig_run, bitmap_set_range, mark_blk_if_in_bg}
 use crate::bitmap::spec_bitmap_bit;
 use crate::raw::*;
 use crate::superblock::{
-    bg_has_super_calc, gd_set_u32, gd_slice_bounds, gd_store_bitmap_csum,
+    bg_has_super_calc, block_group_and_bit, gd_set_u32, gd_slice_bounds, gd_store_bitmap_csum,
     gd_u32, gd_u64, gd_update_csum, inode_table_blocks, mark_bitmap_end_verified,
     num_base_meta_blocks_calc, sb_add_free_blocks_raw, sb_update_csum,
 };
@@ -319,6 +319,13 @@ impl<D: Disk> Ext4<D> {
                     }
             }),
     {
+        let mut start = start;
+        if self.blk_rover >= base && (self.blk_rover - base) < (limit as u64) {
+            let rs = (self.blk_rover - base) as usize;
+            if rs > start && (start >= limit || (bm[start / 8usize] & (1u8 << ((start % 8usize) as u8))) != 0u8) {
+                start = rs;
+            }
+        }
         let mut want_here: usize = want_eff as usize;
         if (free_cnt as usize) < want_here { want_here = free_cnt as usize; }
         if limit < want_here { want_here = limit; }
@@ -516,7 +523,7 @@ impl<D: Disk> Ext4<D> {
         let rem_b = self.blocks_count - base;
         let limit64 = if rem_b < (self.bpg as u64) { rem_b } else { self.bpg as u64 };
         let limit = limit64 as usize;
-        let start = match goal_opt {
+        let mut start = match goal_opt {
             Some(goal_c) => {
                 if goal_c >= base && (goal_c - base) <= (limit as u64) {
                     (goal_c - base) as usize
@@ -526,6 +533,25 @@ impl<D: Disk> Ext4<D> {
             }
             None => 0usize,
         };
+        if want_eff == 1u32 {
+            let has_act_f = match &self.active_txn {
+                Some(t) => !t.freed_blocks.is_empty(),
+                None => false,
+            };
+            let has_pend_f = match &self.journal {
+                Some(j) => !j.pending.freed_blocks.is_empty(),
+                None => false,
+            };
+            if (has_act_f || has_pend_f)
+                && self.blk_rover >= base
+                && (self.blk_rover - base) < (limit as u64)
+            {
+                let rs = (self.blk_rover - base) as usize;
+                if rs > start {
+                    start = rs;
+                }
+            }
+        }
         let defer_csum = self.csum && self.opts.defer_commit && self.journal.is_some() && g <= (u32::MAX as usize);
         if !is_uninit && defer_csum && self.active_txn.is_some() {
             let in_txn_run = match &self.active_txn {
@@ -555,19 +581,9 @@ impl<D: Disk> Ext4<D> {
                     self.gd_dirty = true;
                     sb_add_free_blocks_raw(self.sb.as_mut_slice(), -(got as i64));
                     self.sb_dirty = true;
+                    self.blk_rover = p0.saturating_add(got as u64);
                     if let Some(ref mut txn) = self.active_txn {
-                        let mut x: u64 = 0;
-                        while x < (got as u64)
-                            invariant
-                                0 <= x <= (got as u64),
-                                p0 + (got as u64) <= u64::MAX,
-                                txn.alloced_blocks.wf(),
-                                forall|prev: int| 0 <= prev < (x as int) ==> #[trigger] txn.alloced_blocks@.contains((p0 + prev) as u64),
-                            decreases (got as u64) - x,
-                        {
-                            txn.alloced_blocks.insert(p0 + x);
-                            x += 1;
-                        }
+                        txn.alloced_blocks.insert_range(p0, got as u64);
                     }
                     return Ok(Some((p0, got as u32)));
                 }
@@ -590,7 +606,10 @@ impl<D: Disk> Ext4<D> {
         };
         let p0 = base + (bit as u64);
         match self.commit_group_alloc(g, bb, free_cnt, p0, bm, bit, got) {
-            Ok(()) => Ok(Some((p0, got as u32))),
+            Ok(()) => {
+                self.blk_rover = p0.saturating_add(got as u64);
+                Ok(Some((p0, got as u32)))
+            }
             Err(er) => Err(er),
         }
     }
@@ -661,18 +680,7 @@ impl<D: Disk> Ext4<D> {
         sb_add_free_blocks_raw(self.sb.as_mut_slice(), -(got as i64));
         self.sb_dirty = true;
         if let Some(ref mut txn) = self.active_txn {
-            let mut x: u64 = 0;
-            while x < (got as u64)
-                invariant
-                    0 <= x <= (got as u64),
-                    p0 + (got as u64) <= u64::MAX,
-                    txn.alloced_blocks.wf(),
-                    forall|prev: int| 0 <= prev < (x as int) ==> #[trigger] txn.alloced_blocks@.contains((p0 + prev) as u64),
-                decreases (got as u64) - x,
-            {
-                txn.alloced_blocks.insert(p0 + x);
-                x += 1;
-            }
+            txn.alloced_blocks.insert_range(p0, got as u64);
         }
         Ok(())
     }
@@ -759,6 +767,90 @@ impl<D: Disk> Ext4<D> {
             }
         }
         Err(Error::NoSpace)
+    }
+
+    pub(crate) fn try_realloc_trunc_block(&mut self, p: u64) -> (res: Result<bool>)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).bs == old(self).bs,
+            final(self).groups == old(self).groups,
+            final(self).bpg == old(self).bpg,
+            final(self).ipg == old(self).ipg,
+            final(self).inode_size == old(self).inode_size,
+            final(self).desc_size == old(self).desc_size,
+            final(self).first_data_block == old(self).first_data_block,
+            final(self).blocks_count == old(self).blocks_count,
+            final(self).inodes_count == old(self).inodes_count,
+            final(self).journal.is_some() == old(self).journal.is_some(),
+            res matches Ok(true) ==> final(self).first_data_block <= p && p < final(self).blocks_count,
+    {
+        if p < self.first_data_block || p >= self.blocks_count {
+            return Ok(false);
+        }
+        let (g, bit) = block_group_and_bit(p, self.first_data_block, self.blocks_count, self.bpg, self.groups, self.bs);
+        let free_cnt = gd_u32(self.gdt.as_slice(), g, self.groups, self.desc_size, GD_FREE_BLOCKS_LO, GD_FREE_BLOCKS_HI);
+        if free_cnt == 0 {
+            return Ok(false);
+        }
+        let (s, e) = gd_slice_bounds(g, self.groups, self.desc_size, self.gdt.len());
+        if (le16(&self.gdt.as_slice()[s..e], GD_FLAGS) & BG_BLOCK_UNINIT) != 0 {
+            return Ok(false);
+        }
+        proof {
+            assert((g as int) * (self.bpg as int) <= ((self.groups as int) - 1) * (self.bpg as int))
+                by (nonlinear_arith)
+                requires g < self.groups, self.bpg > 0;
+        }
+        let base = self.first_data_block + (g as u64) * (self.bpg as u64);
+        let rem_b = self.blocks_count - base;
+        let limit64 = if rem_b < (self.bpg as u64) { rem_b } else { self.bpg as u64 };
+        let limit = limit64 as usize;
+        if bit >= limit {
+            return Ok(false);
+        }
+        let bb = gd_u64(self.gdt.as_slice(), g, self.groups, self.desc_size, GD_BLOCK_BITMAP_LO, GD_BLOCK_BITMAP_HI);
+        let mut bm = match self.read_block(bb) {
+            Ok(v) => v,
+            Err(er) => return Err(er),
+        };
+        if (bm[bit / 8usize] & (1u8 << ((bit % 8usize) as u8))) != 0u8 {
+            return Ok(false);
+        }
+        bitmap_set_range(bm.as_mut_slice(), bit, 1usize);
+        let defer_csum = self.csum && self.opts.defer_commit && self.journal.is_some() && g <= (u32::MAX as usize);
+        if !defer_csum {
+            gd_store_bitmap_csum(
+                self.gdt.as_mut_slice(), self.csum, self.csum_seed, g, self.groups, self.desc_size,
+                bm.as_slice(), self.bpg, self.ipg, true,
+            );
+        }
+        match self.write_block_owned(bb, bm) {
+            Ok(()) => {}
+            Err(er) => return Err(er),
+        }
+        let new_free = free_cnt - 1u32;
+        gd_set_u32(
+            self.gdt.as_mut_slice(), g, self.groups, self.desc_size,
+            GD_FREE_BLOCKS_LO, GD_FREE_BLOCKS_HI, new_free,
+        );
+        if defer_csum {
+            self.mark_bb_csum_dirty(g as u32);
+        } else {
+            gd_update_csum(self.gdt.as_mut_slice(), self.csum, self.csum_seed, g, self.groups, self.desc_size);
+        }
+        self.gd_dirty = true;
+        sb_add_free_blocks_raw(self.sb.as_mut_slice(), -1i64);
+        self.sb_dirty = true;
+        if let Some(ref mut txn) = self.active_txn {
+            let _ = txn.freed_blocks.remove(&p);
+            let _ = txn.revokes.remove(&p);
+        }
+        if let Some(ref mut jw) = self.journal {
+            let _ = jw.pending.freed_blocks.remove(&p);
+            let _ = jw.pending.revokes.remove(&p);
+        }
+        Ok(true)
     }
 
     /// One free block, preferring `goal` and then the groups after it.

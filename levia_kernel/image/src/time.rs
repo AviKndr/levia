@@ -202,11 +202,34 @@ pub const fn next_tick_step(now: u64, next_tick: u64, period: u64) -> (res: (u64
     itimerspec_next_expiry_sat(now, next_tick, period)
 }
 
+#[repr(C, align(128))]
+struct RealtimeCoarseCache {
+    sec: AtomicU64Cell,
+    ns: AtomicU64Cell,
+    packed: AtomicU64Cell,
+}
+
 exec static REALTIME_BASE: AtomicU64Cell = AtomicU64Cell::new(0);
 exec static REALTIME_BASE_SET: AtomicBoolCell = AtomicBoolCell::new(false);
-exec static REALTIME_SEC_CACHED: AtomicU64Cell = AtomicU64Cell::new(0);
+exec static RT_COARSE: RealtimeCoarseCache = RealtimeCoarseCache {
+    sec: AtomicU64Cell::new(0),
+    ns: AtomicU64Cell::new(0),
+    packed: AtomicU64Cell::new(0),
+};
 exec static REALTIME_INIT_CLASS: LockClass = LockClass::new("realtime_init");
 exec static REALTIME_INIT_LOCK: SpinLock<()> = SpinLock::new(&REALTIME_INIT_CLASS, ());
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+fn pack_realtime_coarse(ns: u64) -> u64 {
+    let sec = ns / 1_000_000_000;
+    let rem = (ns % 1_000_000_000) as u32;
+    let q = (rem / 4_000_000u32) * 4_000_000u32;
+    if sec != 0 && sec < (1u64 << 34) {
+        (sec << 30) | (q as u64)
+    } else {
+        0
+    }
+}
 
 /// CLOCK_REALTIME less CLOCK_MONOTONIC (the wall clock's offset).
 pub fn realtime_base() -> u64 {
@@ -226,8 +249,11 @@ pub fn realtime_base() -> u64 {
     let b = sec.saturating_mul(1_000_000_000).wrapping_sub(now_ns());
     REALTIME_BASE.store(b);
     if sec != 0 {
-        REALTIME_SEC_CACHED.store(sec);
+        RT_COARSE.sec.store(sec);
     }
+    let ns0 = sec.saturating_mul(1_000_000_000);
+    RT_COARSE.ns.store_relaxed(ns0);
+    RT_COARSE.packed.store_relaxed(pack_realtime_coarse(ns0));
     REALTIME_BASE_SET.store(true);
     b
 }
@@ -459,7 +485,7 @@ fn timer_pop_ready(q: &mut Vec<Timer>, now_cnt: u64, seq_limit: u64) -> Option<T
     }
 }
 
-fn timer_remove_by_seq(q: &mut Vec<Timer>, seq: u64) -> (bool, bool, u64) {
+fn timer_remove_by_seq(q: &mut Vec<Timer>, seq: u64) -> (bool, bool, u64, Option<Timer>) {
     let n = q.len();
     let mut i: usize = 0;
     while i < n
@@ -474,23 +500,27 @@ fn timer_remove_by_seq(q: &mut Vec<Timer>, seq: u64) -> (bool, bool, u64) {
             if i + 1 < n {
                 vec_swap_timer(q, i, n - 1);
             }
-            let _ = q.pop();
+            let popped = q.pop();
             if i < q.len() {
                 timer_sift_up(q, i);
                 timer_sift_down(q, i);
             }
-            return (true, was_head, exp);
+            return (true, was_head, exp, popped);
         }
         i += 1;
     }
-    (false, false, 0)
+    (false, false, 0, None)
 }
 
-const NOHZ_MAX_SLEEP_NS: u64 = 10_000_000_000;
+const NOHZ_MAX_SLEEP_NS: u64 = 30_000_000;
 
 pub struct CpuTime {
     next_tick: AtomicU64Cell,
     tick_stopped: AtomicBoolCell,
+    earliest_timer: AtomicU64Cell,
+    armed_cval: AtomicU64Cell,
+    need_reprog: AtomicBoolCell,
+    local_seq: AtomicU64Cell,
     timers: SpinLock<Vec<Timer>>,
     pub fired: AtomicU64Cell,
     hrtimer_ints: AtomicU64Cell,
@@ -498,12 +528,15 @@ pub struct CpuTime {
     last_hl_check_ns: AtomicU64Cell,
 }
 exec static TIMERS_CLASS: LockClass = LockClass::new("hrtimer_bases");
-exec static SEQ: AtomicU64Cell = AtomicU64Cell::new(1);
 
 const fn new_cpu_time(c: &'static LockClass) -> CpuTime {
     CpuTime {
         next_tick: AtomicU64Cell::new(0),
         tick_stopped: AtomicBoolCell::new(false),
+        earliest_timer: AtomicU64Cell::new(u64::MAX),
+        armed_cval: AtomicU64Cell::new(0),
+        need_reprog: AtomicBoolCell::new(false),
+        local_seq: AtomicU64Cell::new(1),
         timers: SpinLock::new(c, Vec::new()),
         fired: AtomicU64Cell::new(0),
         hrtimer_ints: AtomicU64Cell::new(0),
@@ -522,6 +555,7 @@ pub exec static CPU_TIME: PerCpu<CpuTime> = PerCpu::new(
 exec static NTP_CLASS: LockClass = LockClass::new("ntp_time");
 exec static NTP_STATE: SpinLock<sched::NtpState> = SpinLock::new(&NTP_CLASS, sched::NtpState::new());
 exec static NTP_SLEW_NS: AtomicI64Cell = AtomicI64Cell::new(0);
+exec static NTP_SLEW_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 
 exec static WATCHDOG_THRESH: AtomicU32Cell = AtomicU32Cell::new(10);
 exec static SOFT_WATCHDOG_ENABLED: AtomicBoolCell = AtomicBoolCell::new(true);
@@ -568,30 +602,47 @@ pub fn cpu_stop() {
     crate::sysreg::isb();
 }
 
-fn advance_timekeeper_ticks(cpu: usize, missed: u64) {
-    if cpu == crate::hotplug::timekeeper() {
-        let mono = now_ns();
-        {
+fn advance_timekeeper_ticks(cpu: usize, missed: u64, now_cnt: u64, mono_ns: u64) {
+    let tk = crate::hotplug::timekeeper();
+    let is_tk = cpu == tk;
+    let mut prev_j: u64 = 0;
+    let mut new_j: u64 = 0;
+    let mut slew_active = false;
+    if is_tk {
+        slew_active = NTP_SLEW_ACTIVE.load_relaxed();
+        if slew_active {
             let mut ntp = NTP_STATE.lock_irqsave();
-            let el = mono.saturating_sub(ntp.last_slew_ns);
+            let el = mono_ns.saturating_sub(ntp.last_slew_ns);
             if el > 0 {
-                let next_ntp = sched::ntp_slew_step(*ntp, el, mono);
+                let next_ntp = sched::ntp_slew_step(*ntp, el, mono_ns);
                 *ntp = next_ntp;
                 NTP_SLEW_NS.store(ntp.accum_slew_ns);
             }
         }
-        JIFFIES.fetch_add(missed.saturating_add(1));
-        if REALTIME_BASE_SET.load_relaxed() {
-            let rs = realtime_ns() / 1_000_000_000;
-            if rs != REALTIME_SEC_CACHED.load_relaxed() {
-                REALTIME_SEC_CACHED.store(rs);
-            }
+        let delta_j = missed.saturating_add(1);
+        prev_j = JIFFIES.fetch_add(delta_j);
+        new_j = prev_j.wrapping_add(delta_j);
+    }
+    if REALTIME_BASE_SET.load_relaxed()
+        && (is_tk || (tk < MAX_CPUS && CPU_TIME.on(tk).tick_stopped.load_relaxed()))
+    {
+        let rns = realtime_base()
+            .wrapping_add(mono_ns)
+            .wrapping_add(NTP_SLEW_NS.load() as u64);
+        RT_COARSE.ns.store_relaxed(rns);
+        RT_COARSE.packed.store_relaxed(pack_realtime_coarse(rns));
+        let rs = rns / 1_000_000_000;
+        if rs != RT_COARSE.sec.load_relaxed() {
+            RT_COARSE.sec.store(rs);
         }
-        crate::vdso::update();
+    }
+    if is_tk && (slew_active || (prev_j >> 5u64) != (new_j >> 5u64)) {
+        crate::vdso::update(now_cnt);
     }
 }
 
 /// Program the CPU's timer for its earliest event (respecting `NO_HZ_IDLE` tick stop).
+/// Lock-free: reads cached per-CPU `earliest_timer` updated under `timers` lock.
 pub fn reprogram() {
     let t = CPU_TIME.this();
     let mut next = if t.tick_stopped.load_relaxed() {
@@ -599,13 +650,22 @@ pub fn reprogram() {
     } else {
         t.next_tick.load()
     };
-    if let Some(exp) = timer_peek_expires(&t.timers.lock_irqsave()) {
-        if exp < next {
-            next = exp;
-        }
+    let exp = t.earliest_timer.load_relaxed();
+    if exp < next {
+        next = exp;
     }
+    if t.armed_cval.load_relaxed() == next {
+        return;
+    }
+    t.armed_cval.store_relaxed(next);
     let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteCntvCvalEl0, next);
     crate::sysreg::isb();
+}
+
+pub fn reprogram_if_needed() {
+    if CPU_TIME.this().need_reprog.swap(false) {
+        reprogram();
+    }
 }
 
 /// `tick_nohz_idle_enter()`: called from `sched::idle_loop()` with IRQs masked.
@@ -632,14 +692,27 @@ pub fn tick_nohz_idle_exit() {
     }
     let cpu = this_cpu();
     let now = counter();
+    let mono = cnt_to_ns(crate::clock::elapsed_cnt_safe(now, boot_cnt()));
     let nt = t.next_tick.load();
     if now >= nt {
         let p = tick_period_safe(freq());
         let (new_next, missed) = next_tick_step(now, nt, p);
         t.next_tick.store(new_next);
-        advance_timekeeper_ticks(cpu, missed);
+        advance_timekeeper_ticks(cpu, missed, now, mono);
+    } else if REALTIME_BASE_SET.load_relaxed() {
+        let tk = crate::hotplug::timekeeper_fast();
+        if cpu == tk || (tk < MAX_CPUS && CPU_TIME.on(tk).tick_stopped.load_relaxed()) {
+            let rns = realtime_base()
+                .wrapping_add(mono)
+                .wrapping_add(NTP_SLEW_NS.load() as u64);
+            RT_COARSE.ns.store_relaxed(rns);
+            RT_COARSE.packed.store_relaxed(pack_realtime_coarse(rns));
+            let rs = rns / 1_000_000_000;
+            if rs != RT_COARSE.sec.load_relaxed() {
+                RT_COARSE.sec.store(rs);
+            }
+        }
     }
-    let mono = now_ns();
     sched::CPUS.on(cpu).watchdog_touch_ns.store(mono);
     t.hrtimer_ints.fetch_add(1);
     reprogram();
@@ -653,10 +726,12 @@ pub fn start_timer_range_id(ns: u64, slack_ns: u64, action: Action) -> (usize, u
     let soft = counter().saturating_add(ticks);
     let slack_ticks = if ns == 0 || slack_ns == 0 { 0 } else { ns_to_cnt(slack_ns) };
     let align_grid = slack_ns >= 1_000_000 && ns >= 1_000_000 && slack_ticks > 0;
-    let seq = SEQ.fetch_add(1);
     let t = CPU_TIME.on(cpu);
-    let need_reprog = {
+    let (need_reprog, seq) = {
         let mut q = t.timers.lock_irqsave();
+        let seq = t.local_seq.load_relaxed();
+        let next_seq = if seq == u64::MAX { 1u64 } else { seq.wrapping_add(1) };
+        t.local_seq.store_relaxed(next_seq);
         let qv = &mut *q;
         let expires = if slack_ticks > 0 {
             let hard = soft.saturating_add(slack_ticks);
@@ -670,8 +745,13 @@ pub fn start_timer_range_id(ns: u64, slack_ns: u64, action: Action) -> (usize, u
             soft
         };
         timer_push_desc(qv, Timer { expires, seq, action });
+        let ne = match timer_peek_expires(qv) {
+            Some(e) => e,
+            None => u64::MAX,
+        };
+        t.earliest_timer.store_relaxed(ne);
         let is_head = qv.len() > 0 && qv[0].seq == seq;
-        is_head && (t.tick_stopped.load_relaxed() || expires < t.next_tick.load_relaxed())
+        (is_head && (t.tick_stopped.load_relaxed() || expires < t.next_tick.load_relaxed()), seq)
     };
     if need_reprog {
         reprogram();
@@ -690,16 +770,28 @@ pub fn cancel_timer(cpu: usize, seq: u64) -> bool {
     if seq == 0 || cpu >= MAX_CPUS {
         return false;
     }
-    let f = crate::sysreg::irq_save();
     let t = CPU_TIME.on(cpu);
-    let (removed, was_head, exp) = {
-        let mut q = t.timers.lock_irqsave();
-        timer_remove_by_seq(&mut q, seq)
-    };
-    if removed && was_head && cpu == this_cpu() && (t.tick_stopped.load_relaxed() || exp < t.next_tick.load_relaxed()) {
-        reprogram();
+    if t.earliest_timer.load_relaxed() == u64::MAX {
+        return false;
     }
-    crate::sysreg::irq_restore(f);
+    let (removed, was_head, exp, popped) = {
+        let mut q = t.timers.lock_irqsave();
+        let res = timer_remove_by_seq(&mut q, seq);
+        let ne = match timer_peek_expires(&q) {
+            Some(e) => e,
+            None => u64::MAX,
+        };
+        t.earliest_timer.store_relaxed(ne);
+        res
+    };
+    vfs::vops::drop_val(popped);
+    if removed && was_head && cpu == this_cpu() {
+        let f = crate::sysreg::irq_save();
+        if t.tick_stopped.load_relaxed() || exp < t.next_tick.load_relaxed() {
+            reprogram();
+        }
+        crate::sysreg::irq_restore(f);
+    }
     removed
 }
 
@@ -713,17 +805,19 @@ pub fn start_timer(ns: u64, action: Action) {
 pub fn timer_interrupt() {
     let cpu = this_cpu();
     let t = CPU_TIME.this();
+    t.armed_cval.store_relaxed(0);
     t.hrtimer_ints.fetch_add(1);
     let now = counter();
     let next_tick = t.next_tick.load();
+    let mut did_tick = false;
     if !t.tick_stopped.load_relaxed() && now >= next_tick {
         // Missed ticks are counted, not replayed one interrupt each.
         let p = tick_period_safe(freq());
         let (new_next, missed) = next_tick_step(now, next_tick, p);
         t.next_tick.store(new_next);
-        advance_timekeeper_ticks(cpu, missed);
+        let mono = cnt_to_ns(crate::clock::elapsed_cnt_safe(now, boot_cnt()));
+        advance_timekeeper_ticks(cpu, missed, now, mono);
         if sched::STARTED.load() {
-            let mono = now_ns();
             let thresh = WATCHDOG_THRESH.load();
             if SOFT_WATCHDOG_ENABLED.load() && thresh > 0 {
                 let touch = sched::CPUS.on(cpu).watchdog_touch_ns.load();
@@ -764,26 +858,46 @@ pub fn timer_interrupt() {
         if sched::STARTED.load_relaxed() && sched::CPUS.on(cpu).in_el1_irq.load_relaxed() {
             sched::account_current_stime_tick(1_000_000_000u64 / (HZ as u64));
         }
+        sched::CPUS.on(cpu).tick_now_ns.store_relaxed(mono);
         sched::tick();
         crate::pmu::handle_pmi_or_tick(cpu, true);
         crate::trace::poll_pipe_wake();
         crate::rcu::tick(cpu);
+        did_tick = true;
     }
-    let seq_limit = SEQ.load();
-    loop
-    {
-        let fire = {
-            let mut q = t.timers.lock_irqsave();
-            timer_pop_ready(&mut q, counter(), seq_limit)
-        };
-        let Some(timer) = fire else { break };
-        t.fired.fetch_add(1);
-        crate::trace::on_hrtimer_expire(timer.seq, now_ns());
-        match timer.action {
-            Action::Wake(task) => { sched::wake_up(&task); }
-            Action::Call(mut f) => { f.call_mut(); }
-            Action::TimerFd(w, gen, clock) => { crate::anon::timerfd_fire_cb(w, gen, clock); }
-            Action::Empty => {}
+    let et = t.earliest_timer.load_relaxed();
+    if et != u64::MAX {
+        let mut cur_cnt = if did_tick { counter() } else { now };
+        if et <= cur_cnt {
+            let seq_limit = t.local_seq.load_relaxed();
+            let mut first_iter = true;
+            loop
+            {
+                if first_iter {
+                    first_iter = false;
+                } else {
+                    cur_cnt = counter();
+                }
+                let fire = {
+                    let mut q = t.timers.lock_irqsave();
+                    let popped = timer_pop_ready(&mut q, cur_cnt, seq_limit);
+                    let ne = match timer_peek_expires(&q) {
+                        Some(e) => e,
+                        None => u64::MAX,
+                    };
+                    t.earliest_timer.store_relaxed(ne);
+                    popped
+                };
+                let Some(timer) = fire else { break };
+                t.fired.fetch_add(1);
+                crate::trace::on_hrtimer_expire(timer.seq, cnt_to_ns(crate::clock::elapsed_cnt_safe(cur_cnt, boot_cnt())));
+                match timer.action {
+                    Action::Wake(task) => { sched::wake_up(&task); }
+                    Action::Call(mut f) => { f.call_mut(); }
+                    Action::TimerFd(w, gen, clock) => { crate::anon::timerfd_fire_cb(w, gen, clock); }
+                    Action::Empty => {}
+                }
+            }
         }
     }
     reprogram();
@@ -798,7 +912,8 @@ pub fn timer_interrupt() {
 pub fn migrate_timers_to(target: usize) -> usize {
     let mut moved: Vec<Timer> = Vec::new();
     {
-        let mut guard = CPU_TIME.this().timers.lock_irqsave();
+        let this_t = CPU_TIME.this();
+        let mut guard = this_t.timers.lock_irqsave();
         let g = guard.borrow_mut();
         while g.len() > 0
             decreases g@.len(),
@@ -807,19 +922,32 @@ pub fn migrate_timers_to(target: usize) -> usize {
                 moved.push(t);
             }
         }
+        this_t.earliest_timer.store_relaxed(u64::MAX);
     }
     let n = moved.len();
     if n > 0 {
-        let mut dst = CPU_TIME.on(target).timers.lock_irqsave();
+        let tgt_t = CPU_TIME.on(target);
+        let mut dst = tgt_t.timers.lock_irqsave();
+        let mut cur_seq = tgt_t.local_seq.load_relaxed();
         while moved.len() > 0
             decreases moved.len(),
         {
             if let Some(t) = moved.pop() {
+                if t.seq >= cur_seq {
+                    cur_seq = t.seq.saturating_add(1);
+                }
                 timer_push_desc(&mut dst, t);
             }
         }
+        tgt_t.local_seq.store_relaxed(cur_seq);
+        let ne = match timer_peek_expires(&dst) {
+            Some(e) => e,
+            None => u64::MAX,
+        };
+        tgt_t.earliest_timer.store_relaxed(ne);
+        tgt_t.need_reprog.store(true);
     }
-    crate::gic::send_ipi(target, crate::gic::IPI_RESCHEDULE); // reprograms on arrival
+    crate::gic::send_ipi(target, crate::gic::IPI_RESCHEDULE); // reprograms on arrival if needed
     n
 }
 
@@ -838,9 +966,10 @@ pub fn sleep_ns(ns: u64) {
         let me = sched::current_arc();
         let f = crate::sysreg::irq_save();
         me.state.store(sched::SLEEPING);
-        start_timer(cnt_to_ns(deadline - now), Action::Wake(me));
+        let (tcpu, tseq) = start_timer_id(cnt_to_ns(deadline - now), Action::Wake(me));
         crate::sysreg::irq_restore(f);
         sched::schedule();
+        let _ = cancel_timer(tcpu, tseq);
     }
 }
 
@@ -909,31 +1038,40 @@ pub fn realtime_ns() -> u64 {
 
 #[cfg_attr(not(verus_keep_ghost), inline)]
 pub fn realtime_sec_fast() -> u64 {
-    let tk = crate::hotplug::timekeeper();
-    if tk < MAX_CPUS && CPU_TIME.on(tk).tick_stopped.load_relaxed() {
-        let s = realtime_ns() / 1_000_000_000;
-        if s != 0 {
-            REALTIME_SEC_CACHED.store(s);
-        }
-        return s;
-    }
-    let c = REALTIME_SEC_CACHED.load_relaxed();
+    let c = RT_COARSE.sec.load_relaxed();
     if c != 0 {
         c
     } else {
         let s = realtime_ns() / 1_000_000_000;
         if s != 0 {
-            REALTIME_SEC_CACHED.store(s);
+            RT_COARSE.sec.store(s);
         }
         s
     }
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+pub fn realtime_coarse_sec_nsec() -> (i64, u32) {
+    let p = RT_COARSE.packed.load_relaxed();
+    if p != 0 {
+        return ((p >> 30) as i64, (p & 0x3fff_ffffu64) as u32);
+    }
+    let ns = realtime_ns();
+    if ns != 0 {
+        RT_COARSE.ns.store_relaxed(ns);
+        RT_COARSE.packed.store_relaxed(pack_realtime_coarse(ns));
+    }
+    let rem = (ns % 1_000_000_000) as u32;
+    ((ns / 1_000_000_000) as i64, (rem / 4_000_000u32) * 4_000_000u32)
 }
 
 pub fn set_realtime_ns(ns: u64) {
     {
         let _g = REALTIME_INIT_LOCK.lock_irqsave();
         REALTIME_BASE.store(ns.wrapping_sub(now_ns()));
-        REALTIME_SEC_CACHED.store(ns / 1_000_000_000);
+        RT_COARSE.sec.store(ns / 1_000_000_000);
+        RT_COARSE.ns.store_relaxed(ns);
+        RT_COARSE.packed.store_relaxed(pack_realtime_coarse(ns));
         REALTIME_BASE_SET.store(true);
     }
     {
@@ -942,7 +1080,7 @@ pub fn set_realtime_ns(ns: u64) {
         ntp.last_slew_ns = now_ns();
         NTP_SLEW_NS.store(0);
     }
-    crate::vdso::update();
+    crate::vdso::update(0);
 }
 
 /// Apply `adjtimex(2)` / `clock_adjtime(2)` modes with NTP slewing state & validation.
@@ -985,7 +1123,8 @@ pub fn adjtimex_apply(
         (updated, sched::ntp_adjtime_state(&updated))
     };
     if modes != 0 {
-        crate::vdso::update();
+        NTP_SLEW_ACTIVE.store(true);
+        crate::vdso::update(0);
     }
     let off_out = if (modes & sched::ADJ_ADJTIME) != 0 {
         st.singleshot_adj_ns / 1000

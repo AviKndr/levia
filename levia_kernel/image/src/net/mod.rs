@@ -540,9 +540,14 @@ impl Common {
     }
 
     pub fn wake(&self) {
-        self.edge_gen.fetch_add(1);
-        self.wq.wake_all();
-        self.hub.notify();
+        self.edge_gen.fetch_add_relaxed(1);
+        crate::sysreg::fence_seq_cst();
+        if self.wq.has_waiters_relaxed() {
+            self.wq.wake_all_nofence();
+        }
+        if self.hub.sub_count.load_relaxed() != 0 {
+            self.hub.notify_mask_nofence(0xffff_ffffu32);
+        }
     }
 }
 
@@ -1083,10 +1088,7 @@ pub fn sys_socket(family: u32, ty: u32, proto: u32) -> R {
     if (family as u16 == AF_INET || family as u16 == AF_INET6)
         && (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & (1u64 << 2u64)) != 0
     {
-        let raw_cg = match crate::process::current_process() {
-            Some(p) => p.cg_v2_raw.load_relaxed(),
-            None => 0,
-        };
+        let raw_cg = crate::sched::current_cg_v2_raw();
         if crate::cgroup::v2_raw_has_bpf_type(raw_cg, 2) {
             let mut ctx = [0u8; 80];
             vfs::vops::slice_copy(&mut ctx[4..8], &vfs::vops::u32_to_le(family));
@@ -1160,10 +1162,7 @@ fn cgroup_sock_addr_hook(attach_type: u32, sock_family: u16, sock_type: u32, add
     if attach_type >= 64 || (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & (1u64 << (attach_type as u64))) == 0 {
         return Ok(true);
     }
-    let raw_cg = match crate::process::current_process() {
-        Some(p) => p.cg_v2_raw.load_relaxed(),
-        None => 0,
-    };
+    let raw_cg = crate::sched::current_cg_v2_raw();
     if !crate::cgroup::v2_raw_has_bpf_type(raw_cg, attach_type) {
         return Ok(true);
     }
@@ -1386,22 +1385,14 @@ fn cgroup_skb_allow(family: u16, attach_type: u32, payload_len: usize) -> Result
     if family != AF_INET && family != AF_INET6 {
         return Ok(true);
     }
-    let raw_cg = match crate::process::current_process() {
-        Some(p) => p.cg_v2_raw.load_relaxed(),
-        None => 0,
-    };
+    let raw_cg = crate::sched::current_cg_v2_raw();
     if !crate::cgroup::v2_raw_has_bpf_type(raw_cg, attach_type) {
         return Ok(true);
     }
     let cg_id = crate::cgroup::enc_dir_pub(raw_cg);
-    let mut ctx = [0u8; 256];
     #[verifier::truncate]
     let plen32 = payload_len as u32;
-    let le_len = vfs::vops::u32_to_le(plen32);
-    vfs::vops::slice_copy(&mut ctx[0..4], &le_len);
-    let le_fam = vfs::vops::u32_to_le(family as u32);
-    vfs::vops::slice_copy(&mut ctx[16..20], &le_fam);
-    let allow = crate::bpf::run_cgroup_bpf_hook(cg_id, attach_type, &mut ctx)?;
+    let allow = crate::bpf::run_cgroup_skb_fast(cg_id, attach_type, plen32, family as u32)?;
     Ok(allow != 0)
 }
 
@@ -1730,13 +1721,16 @@ pub fn sys_sendmsg(fd: i32, msg: u64, flags: u32) -> R {
                 return Err(EFAULT);
             }
             let mut fast_ok = true;
-            let mut rights = Vec::new();
+            let mut right0: Option<Shared<File>> = None;
+            let mut rights_extra: Vec<Shared<File>> = Vec::new();
+            let mut r_cnt: usize = 0;
             if m.control != 0 && m.controllen >= 16 {
                 let clen = m.controllen;
                 let mut cbuf = [0u8; 64];
                 if copy_from_user(&mut cbuf[..clen], m.control).is_err() {
                     return Err(EFAULT);
                 }
+                let mut ft_opt: Option<Shared<crate::process::FilesTable>> = None;
                 let mut off: usize = 0;
                 while off <= clen && clen - off >= 16
                     invariant 0 <= off <= clen, clen <= 64,
@@ -1745,14 +1739,29 @@ pub fn sys_sendmsg(fd: i32, msg: u64, flags: u32) -> R {
                     let (len, level, ty, next_off) = parse_cmsg_hdr(&cbuf[..clen], off)?;
                     if level == SOL_SOCKET && ty == SCM_RIGHTS {
                         let d = &cbuf[off + 16..off + len];
-                        let cnt = scm_rights_count(d.len(), rights.len())?;
+                        let cnt = scm_rights_count(d.len(), r_cnt)?;
+                        if cnt > 0 && ft_opt.is_none() {
+                            ft_opt = Some(crate::syscall::files()?);
+                        }
                         let mut k: usize = 0;
                         while k < cnt
                             invariant 0 <= k <= cnt, (cnt * 4) <= d@.len(),
                             decreases cnt - k,
                         {
                             let fdn = vfs::vops::i32_from_le([d[4 * k], d[4 * k + 1], d[4 * k + 2], d[4 * k + 3]]);
-                            rights.push(crate::syscall::file(fdn)?);
+                            let rf = match &ft_opt {
+                                Some(ft) => ft.get_fd(fdn)?,
+                                None => return Err(EBADF),
+                            };
+                            if r_cnt == 0 {
+                                right0 = Some(rf);
+                            } else {
+                                if let Some(r0) = right0.take() {
+                                    rights_extra.push(r0);
+                                }
+                                rights_extra.push(rf);
+                            }
+                            r_cnt = r_cnt.saturating_add(1);
                             k += 1;
                         }
                     } else if level == SOL_SOCKET && ty == SCM_CREDENTIALS {
@@ -1765,7 +1774,16 @@ pub fn sys_sendmsg(fd: i32, msg: u64, flags: u32) -> R {
             }
             if fast_ok {
                 let nb = f.nonblock() || flags & MSG_DONTWAIT != 0;
-                return match s.send(&sbuf[..il], None, flags, nb, rights) {
+                let res = if let SocketHandle::Unix(ref u) = s {
+                    u.get().send_fast_scm(&sbuf[..il], flags, nb, right0, rights_extra)
+                } else {
+                    let mut rv = rights_extra;
+                    if let Some(r0) = right0 {
+                        rv.push(r0);
+                    }
+                    s.send(&sbuf[..il], None, flags, nb, rv)
+                };
+                return match res {
                     Ok(n) => Ok(n as i64),
                     Err(e) => Err(sigpipe(e, flags)),
                 };
@@ -1970,7 +1988,16 @@ pub fn sys_recvmsg(fd: i32, msg: u64, flags: u32) -> R {
         if il <= 256 {
             let mut rbuf = [0u8; 256];
             let nb = f.nonblock() || flags & MSG_DONTWAIT != 0;
-            let (n_raw, full, _from, rights) = s.recv(&mut rbuf[..il], flags, nb)?;
+            let (n_raw, full, right0, rights_extra) = if let SocketHandle::Unix(ref u) = s {
+                u.get().recv_fast_scm(&mut rbuf[..il], flags, nb)?
+            } else {
+                let (nr, fl, _fr, mut rv) = s.recv(&mut rbuf[..il], flags, nb)?;
+                if rv.len() == 1 {
+                    (nr, fl, rv.pop(), Vec::new())
+                } else {
+                    (nr, fl, None, rv)
+                }
+            };
             let n = min_usize(n_raw, il);
             if n > 0 && copy_to_user(ib, &rbuf[..n]).is_err() {
                 return Err(EFAULT);
@@ -1980,14 +2007,33 @@ pub fn sys_recvmsg(fd: i32, msg: u64, flags: u32) -> R {
                 oflags |= MSG_TRUNC;
             }
             let mut clen: usize = 0;
-            if !rights.is_empty() && s.common().passrights.load_relaxed() {
-                let need = 16usize.saturating_add(4usize.saturating_mul(rights.len()));
+            let r_cnt = rights_extra.len().saturating_add(if right0.is_some() { 1usize } else { 0usize });
+            if r_cnt > 0 && s.common().passrights.load_relaxed() {
+                let need = 16usize.saturating_add(4usize.saturating_mul(r_cnt));
                 if m.control == 0 || !cmsg_fits(0, need, m.controllen) {
                     oflags |= 8; // MSG_CTRUNC
-                } else if rights.len() <= 8 {
+                } else if r_cnt == 1 {
+                    let Some(r0) = right0 else { return Err(EINVAL); };
                     let t = crate::syscall::files()?;
-                    let rlen = rights.len();
-                    let fds = t.alloc_many(rights.as_slice(), flags & MSG_CMSG_CLOEXEC != 0)?;
+                    let new_fd = t.alloc(0, crate::process::Fd { file: r0, cloexec: flags & MSG_CMSG_CLOEXEC != 0 })?;
+                    let mut cbuf = [0u8; 24];
+                    vfs::vops::slice_copy(&mut cbuf[0..8], &vfs::vops::u64_to_le(need as u64));
+                    vfs::vops::slice_copy(&mut cbuf[8..12], &vfs::vops::u32_to_le(SOL_SOCKET));
+                    vfs::vops::slice_copy(&mut cbuf[12..16], &vfs::vops::u32_to_le(SCM_RIGHTS));
+                    vfs::vops::slice_copy(&mut cbuf[16..20], &vfs::vops::i32_to_le(new_fd));
+                    let a8 = match align8(need) { Some(v) => v, None => need };
+                    clen = min_usize(min_usize(a8, m.controllen), 24);
+                    if copy_to_user(m.control, &cbuf[..clen]).is_err() {
+                        return Err(EFAULT);
+                    }
+                } else if r_cnt <= 8 {
+                    let mut rv = rights_extra;
+                    if let Some(r0) = right0 {
+                        rv.push(r0);
+                    }
+                    let t = crate::syscall::files()?;
+                    let rlen = rv.len();
+                    let fds = t.alloc_many(rv.as_slice(), flags & MSG_CMSG_CLOEXEC != 0)?;
                     let mut cbuf = [0u8; 48];
                     vfs::vops::slice_copy(&mut cbuf[0..8], &vfs::vops::u64_to_le(need as u64));
                     vfs::vops::slice_copy(&mut cbuf[8..12], &vfs::vops::u32_to_le(SOL_SOCKET));
@@ -2008,9 +2054,13 @@ pub fn sys_recvmsg(fd: i32, msg: u64, flags: u32) -> R {
                         return Err(EFAULT);
                     }
                 } else {
+                    let mut rv = rights_extra;
+                    if let Some(r0) = right0 {
+                        rv.push(r0);
+                    }
                     let t = crate::syscall::files()?;
                     let mut cmsg_buf = Vec::with_capacity(need.saturating_add(8));
-                    let fds = t.alloc_many(rights.as_slice(), flags & MSG_CMSG_CLOEXEC != 0)?;
+                    let fds = t.alloc_many(rv.as_slice(), flags & MSG_CMSG_CLOEXEC != 0)?;
                     vfs::vops::vec_extend_from_slice(&mut cmsg_buf, &vfs::vops::u64_to_le(need as u64));
                     vfs::vops::vec_extend_from_slice(&mut cmsg_buf, &vfs::vops::u32_to_le(SOL_SOCKET));
                     vfs::vops::vec_extend_from_slice(&mut cmsg_buf, &vfs::vops::u32_to_le(SCM_RIGHTS));
@@ -2031,11 +2081,10 @@ pub fn sys_recvmsg(fd: i32, msg: u64, flags: u32) -> R {
                 }
             }
             let Some(p_clen) = msg.checked_add(40) else { return Err(EFAULT); };
-            if write_val(p_clen, &(clen as u64)).is_err() {
-                return Err(EFAULT);
-            }
-            let Some(p_flags) = msg.checked_add(48) else { return Err(EFAULT); };
-            if write_val(p_flags, &oflags).is_err() {
+            let mut tail = [0u8; 12];
+            vfs::vops::slice_copy(&mut tail[0..8], &vfs::vops::u64_to_le(clen as u64));
+            vfs::vops::slice_copy(&mut tail[8..12], &vfs::vops::u32_to_le(oflags));
+            if copy_to_user(p_clen, &tail).is_err() {
                 return Err(EFAULT);
             }
             return Ok(if flags & MSG_TRUNC != 0 { full } else { n } as i64);
@@ -2584,11 +2633,15 @@ pub fn sys_shutdown(fd: i32, how: u32) -> R {
 
 /// The caller's (pid, uid, gid), for SO_PEERCRED.
 pub fn cred() -> (u32, u32, u32) {
-    let p = process::current_process();
-    match p {
-        Some(ref pr) => (pr.pid, pr.cred().euid, pr.cred().egid),
-        None => (0, 0, 0),
+    let pid = (crate::sched::current_syscall_fast_flags() >> 32) as u32;
+    if pid != 0 {
+        return (
+            pid,
+            crate::perm::current_euid(),
+            crate::perm::current_egid(),
+        );
     }
+    (0, 0, 0)
 }
 
 // ---- interface ioctls (net/core/dev_ioctl.c) ------------------------------------------
@@ -5478,6 +5531,7 @@ fn sysctl_net_write(rel: &str, rb: &[u8], net: &ns::NetNs, mode: u16, b: &[u8]) 
     }
     if vfs::vops::bytes_eq(rb, b"ipv4/ip_local_reserved_ports") {
         let Ok(r) = image_net::iface::parse_reserved_ports_spec(sb) else { return Err(EINVAL); };
+        net.sysctl.ip_local_reserved_ports_nonempty.store(!r.is_empty());
         *net.sysctl.ip_local_reserved_ports.lock_irqsave() = r;
         return Ok((String::new(), wlen));
     }
@@ -5592,6 +5646,10 @@ fn sysctl_net_write(rel: &str, rb: &[u8], net: &ns::NetNs, mode: u16, b: &[u8]) 
     else if vfs::vops::bytes_eq(rb, b"ipv6/auto_flowlabels") { net.sysctl.auto_flowlabels.store(x); }
     else if vfs::vops::bytes_eq(rb, b"ipv6/ioam6_id") { net.ioam6_id.store(x as u32); }
     else {
+        if vfs::vops::bytes_eq(rb, b"ipv4/tcp_max_tw_buckets") {
+            let v = if x < 0 { 0usize } else { x as usize };
+            net.sysctl.tcp_max_tw_buckets.store(v);
+        }
         if (vfs::vops::bytes_eq(rb, b"ipv4/route/min_pmtu")
             || vfs::vops::bytes_eq(rb, b"ipv4/route/mtu_expires")
             || vfs::vops::bytes_eq(rb, b"ipv6/route/mtu_expires")

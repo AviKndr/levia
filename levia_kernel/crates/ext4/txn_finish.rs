@@ -14,7 +14,7 @@ use verus_erase::verus;
 verus! {
 
 impl<D: Disk> Ext4<D> {
-    fn txn_rollback_snapshot(
+    pub(crate) fn txn_rollback_snapshot(
         &mut self,
         sb_snap: Vec<u8>,
         gdt_snap: Vec<u8>,
@@ -58,10 +58,15 @@ impl<D: Disk> Ext4<D> {
             }
         }
         self.dirty_inodes = jbd2::VSet::new();
+        self.last_dirty_ino = 0;
         self.inode_cache.clear();
+        #[cfg(not(verus_keep_ghost))]
+        { self.read_fast_ino = 0u32; }
+        self.dir_sort_cache.clear();
+        proof { Self::lemma_dir_sort_cache_empty_wf(self.dir_sort_cache@, self.bs); }
     }
 
-    fn txn_stage_deferred_metas(&mut self, metas: &mut Vec<(u64, Vec<u8>)>, now_sec: i64)
+    pub(crate) fn txn_stage_deferred_metas(&mut self, metas: &mut Vec<(u64, Vec<u8>)>, now_sec: i64)
         requires
             old(self).wf(),
             old(self).journal.is_some(),
@@ -89,12 +94,7 @@ impl<D: Disk> Ext4<D> {
             let arc = Arc::new(data);
             if let Some(ref mut jw) = self.journal {
                 let p = &mut jw.pending;
-                if p.meta_blocks.is_empty()
-                    && p.revokes.is_empty()
-                    && p.freed_blocks.is_empty()
-                    && p.alloced_blocks.is_empty()
-                    && !p.ordered_data_dirty
-                {
+                if p.started_sec == 0 {
                     p.started_sec = now_sec;
                 }
                 p.revokes.remove(&b);
@@ -105,9 +105,9 @@ impl<D: Disk> Ext4<D> {
         }
     }
 
-    fn txn_stage_deferred_sets(
+    pub(crate) fn txn_stage_deferred_sets(
         &mut self,
-        alloced_blocks: jbd2::VSet<u64>,
+        alloced_blocks: jbd2::VBlockSet,
         freed_blocks: jbd2::VSet<u64>,
         revokes: jbd2::VSet<u64>,
         discard_ranges: Vec<(u64, u64)>,
@@ -126,31 +126,12 @@ impl<D: Disk> Ext4<D> {
     {
         let bs = self.bs;
         if !alloced_blocks.is_empty() {
-            let a_elems = alloced_blocks.elems();
-            let mut ai: usize = 0;
-            while ai < a_elems.len()
-                invariant
-                    0 <= ai <= a_elems@.len(),
-                    bs == self.bs,
-                    self.wf(),
-                    self.spec_same_geom(old(self)),
-                    self.journal.is_some(),
-                decreases a_elems@.len() - ai,
-            {
-                let b = a_elems[ai];
-                if let Some(ref mut jw) = self.journal {
-                    let p = &mut jw.pending;
-                    if p.meta_blocks.is_empty()
-                        && p.revokes.is_empty()
-                        && p.freed_blocks.is_empty()
-                        && p.alloced_blocks.is_empty()
-                        && !p.ordered_data_dirty
-                    {
-                        p.started_sec = now_sec;
-                    }
-                    p.alloced_blocks.insert(b);
+            if let Some(ref mut jw) = self.journal {
+                let p = &mut jw.pending;
+                if p.started_sec == 0 {
+                    p.started_sec = now_sec;
                 }
-                ai += 1;
+                p.alloced_blocks.merge_from(alloced_blocks);
             }
         }
         if !freed_blocks.is_empty() {
@@ -170,12 +151,7 @@ impl<D: Disk> Ext4<D> {
                 let revoke_b = revokes.contains(&b);
                 if let Some(ref mut jw) = self.journal {
                     let p = &mut jw.pending;
-                    if p.meta_blocks.is_empty()
-                        && p.revokes.is_empty()
-                        && p.freed_blocks.is_empty()
-                        && p.alloced_blocks.is_empty()
-                        && !p.ordered_data_dirty
-                    {
+                    if p.started_sec == 0 {
                         p.started_sec = now_sec;
                     }
                     p.meta_blocks.remove(&b);
@@ -194,27 +170,23 @@ impl<D: Disk> Ext4<D> {
         if let Some(ref mut jw) = self.journal {
             vec_append_pair_u64(&mut jw.pending.discard_ranges, &discard_ranges);
             if ordered_data_dirty {
-                if jw.pending.meta_blocks.is_empty()
-                    && jw.pending.revokes.is_empty()
-                    && jw.pending.freed_blocks.is_empty()
-                    && jw.pending.alloced_blocks.is_empty()
-                    && !jw.pending.ordered_data_dirty
-                {
+                if jw.pending.started_sec == 0 {
                     jw.pending.started_sec = now_sec;
                 }
                 jw.pending.ordered_data_dirty = true;
             }
             let cap = jbd2::journal_ring_cap(jw.first, jw.maxlen) as usize;
             let cap4 = cap / 4;
-            let c_min = if cap4 < 128 { cap4 } else { 128 };
+            let c_min = if cap4 < 512 { cap4 } else { 512 };
             let limit = if c_min > 8 { c_min } else { 8 };
             let gdt_blks = if self.gd_dirty { (self.gdt.len() + bs - 1) / bs } else { 0 };
             let est_meta = jw.pending.meta_blocks.len().saturating_add(gdt_blks).saturating_add(if self.sb_dirty { 1 } else { 0 });
             let need = jbd2::journal_txn_blocks(est_meta, jw.pending.revokes.len(), bs, jw.incompat);
             let timed_out = self.opts.commit_secs > 0
+                && jw.pending.started_sec > 0
                 && now_sec >= jw.pending.started_sec
                 && ((now_sec as i128) - (jw.pending.started_sec as i128)) >= (self.opts.commit_secs as i128);
-            let freed_cap = jw.pending.freed_blocks.len() >= 512;
+            let freed_cap = jw.pending.freed_blocks.len() >= 8192;
             need >= limit || timed_out || freed_cap
         } else {
             false

@@ -173,7 +173,7 @@ pub struct Udp {
 
 exec static UDP_CLASS: LockClass = LockClass::new("udp_sock");
 exec static TABLE_CLASS: LockClass = LockClass::new("udp_table");
-exec static TABLE: SpinLock<Vec<WeakShared<Udp>>> = SpinLock::new(&TABLE_CLASS, Vec::new());
+exec static TABLE: SpinLock<Vec<(u16, WeakShared<Udp>)>> = SpinLock::new(&TABLE_CLASS, Vec::new());
 
 pub fn create_proto(family: u16, proto: u8) -> super::SocketHandle {
     let s = Shared::new_cyclic(|me| {
@@ -222,10 +222,10 @@ fn bound() -> Vec<Shared<Udp>> {
     while !rev.is_empty()
         decreases rev@.len(),
     {
-        if let Some(w) = rev.pop() {
+        if let Some((pt, w)) = rev.pop() {
             if w.strong_count() > 0 {
                 if let Some(s) = w.upgrade() { out.push(s); }
-                t.push(w);
+                t.push((pt, w));
             }
         }
     }
@@ -320,17 +320,21 @@ impl Udp {
         let mut found = false;
         let mut k: usize = 0;
         {
-            let tref = t.borrow();
+            let tref = t.borrow_mut();
             while k < tref.len()
                 invariant
                     0 <= k <= tref@.len(),
                 decreases tref@.len() - k,
             {
-                if tref[k].id() == self.id { found = true; break; }
+                if tref[k].1.id() == self.id {
+                    tref[k].0 = p;
+                    found = true;
+                    break;
+                }
                 k += 1;
             }
         }
-        if !found { t.borrow_mut().push(self.me.clone()); }
+        if !found { t.borrow_mut().push((p, self.me.clone())); }
         Ok(())
     }
 
@@ -364,7 +368,7 @@ impl Udp {
             }
             let ip_opts: &[u8] = match &meta.opts { Some(v) => v.as_slice(), None => &opts_buf[..opts_len] };
             let fwmark = match meta.mark { Some(m) => m, None => self.common.mark.load_relaxed() };
-            let uid = crate::perm::current().uid;
+            let uid = crate::perm::current_uid();
             let res = ip::output_opts_full_mark(
                 net,
                 inet::v4_of(src),
@@ -414,7 +418,7 @@ impl Udp {
             let md = self.ip6.mtu_discover.load_relaxed();
             let forbid_frag = md == 2 || md == 3 || md == 4;
             let fwmark = match meta.mark { Some(m) => m, None => self.common.mark.load_relaxed() };
-            let uid = crate::perm::current().uid;
+            let uid = crate::perm::current_uid();
             let res = super::ipv6::output_tc_mc_mark(net, src, dst, self.proto, u, self.hop(dst, meta), tc, rt_ref, oif, self.ip6.mtu.load_relaxed(), self.ip6.mc_loop.load_relaxed(), forbid_frag, fwmark, uid);
             if res == Err(EMSGSIZE) && self.ip6.has_flag(25) {
                 let mut mtu = match net.route_mtu6(dst, oif) { Some(m) => m, None => 1500 };
@@ -445,11 +449,143 @@ impl Udp {
     fn output(&self, src: Addr, sport: u16, dst: Addr, dport: u16, data: &[u8], meta: &SendMeta) -> Result<(), i32> {
         let net = &self.common.ns;
         let is_v4 = inet::is_v4(dst);
-        if data.len() > udp_max_payload(is_v4) { return Err(EMSGSIZE); }
-        let len = 8 + data.len();
         let bdev = self.common.bound_dev.load_relaxed();
         let uif = if is_v4 { self.ip.unicast_if.load_relaxed() } else { 0 };
         let mut oif = match meta.oif { Some(o) => o, None => if bdev != 0 { bdev } else { uif } };
+        if self.proto == ip::PROTO_UDP
+            && meta.opts.is_none()
+            && meta.src.is_none()
+            && meta.mark.is_none()
+            && (oif == 0 || oif == net.lo.index)
+            && data.len() <= udp_max_payload(is_v4)
+            && !net.has_custom_rules.load_relaxed()
+            && !net.lo_route_custom.load_relaxed()
+            && net.lo.up()
+            && !super::xfrm::XFRM_ACTIVE.load_relaxed()
+            && !super::BPF_SOCKMAP_ACTIVE.load_relaxed()
+            && !crate::sched::in_atomic_uaccess()
+        {
+            let lo_ok = if is_v4 {
+                (inet::v4_of(dst) >> 24) == 127
+                    && net.lo.has_127_slash8.load_relaxed()
+                    && !super::packet::PKT_LO_IPV4.load_relaxed()
+                    && super::raw::RAW4_UDP_ACTIVE.load_relaxed() == 0
+            } else {
+                dst == 1u128
+                    && !self.ip6.has_sticky_pktinfo.load_relaxed()
+                    && !self.ip6.has_rthdr.load_relaxed()
+                    && net.lo.has_lo6.load_relaxed()
+                    && !super::packet::PKT_LO_IPV6.load_relaxed()
+                    && super::raw::RAW6_UDP_ACTIVE.load_relaxed() == 0
+            };
+            if lo_ok {
+                let dsrc = if !inet::is_any(src) {
+                    src
+                } else if is_v4 {
+                    inet::v4(iface::LOOP4)
+                } else {
+                    1u128
+                };
+                let ifindex = net.lo.index;
+                let mut c0: Option<Shared<Udp>> = None;
+                let mut ncand: usize = 0;
+                {
+                    let t = TABLE.lock();
+                    let tref = t.borrow();
+                    let mut ti: usize = 0;
+                    while ti < tref.len()
+                        invariant
+                            0 <= ti <= tref@.len(),
+                        decreases tref@.len() - ti,
+                    {
+                        if tref[ti].0 == dport {
+                            if let Some(s) = tref[ti].1.upgrade() {
+                                if s.common.ns.id == net.id && s.proto == ip::PROTO_UDP {
+                                    let sbdev = s.common.bound_dev.load_relaxed();
+                                    if sbdev == 0 || sbdev == ifindex {
+                                        if ncand == 0 {
+                                            c0 = Some(s);
+                                        }
+                                        ncand = ncand.saturating_add(1);
+                                        if ncand > 1 {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ti += 1;
+                    }
+                }
+                if ncand == 1 {
+                    if let Some(rs) = c0 {
+                        if !rs.common.has_filter.load_relaxed() {
+                            let sfam = rs.family.load_relaxed();
+                            let sv6 = sfam == AF_INET6 && rs.ip6.v6only.load();
+                            let limit = rs.common.rcvbuf.load_relaxed() as usize;
+                            let charge = udp_dgram_charge(data.len());
+                            let ttl_v = self.hop(dst, meta);
+                            let tos_v = if is_v4 {
+                                match meta.tos { Some(t) => t, None => self.ip.tos.load_relaxed() as u8 }
+                            } else {
+                                match meta.tos { Some(t) => t, None => self.ip6.tclass.load_relaxed() as u8 }
+                            };
+                            let mut rg = rs.inner.lock();
+                            let rref = rg.borrow_mut();
+                            let matched = rref.lport == dport
+                                && inet::accepts(rref.lip, sfam, sv6, dst)
+                                && (rref.rport == 0 || (rref.rip == dsrc && rref.rport == sport));
+                            if matched {
+                                if udp_can_enqueue(rref.rx_bytes, charge, limit, rref.rx.len(), rref.shut_rd) {
+                                    rref.rx_bytes += charge;
+                                    rref.rx.push_back(Dgram {
+                                        data: DgramBuf::from_slice(data),
+                                        src: dsrc,
+                                        sport,
+                                        dst,
+                                        dport,
+                                        ifindex,
+                                        ttl: ttl_v,
+                                        tos: tos_v,
+                                        frag_max: 0,
+                                        ip_opts: Vec::new(),
+                                    });
+                                }
+                                vfs::vops::drop_val(rg);
+                                let ip_hdr_b: u64 = if is_v4 { 20u64 } else { 40u64 };
+                                let pkt_b = (data.len() as u64).saturating_add(8u64 + ip_hdr_b);
+                                net.lo.stats.tx_packets.fetch_add_relaxed(1);
+                                net.lo.stats.tx_bytes.fetch_add_relaxed(pkt_b);
+                                net.lo.stats.rx_packets.fetch_add_relaxed(1);
+                                net.lo.stats.rx_bytes.fetch_add_relaxed(pkt_b);
+                                if is_v4 {
+                                    net.snmp.udp_out_datagrams.fetch_add_relaxed(1);
+                                    net.snmp.ip_out_requests.fetch_add_relaxed(1);
+                                    net.snmp.ip_in_receives.fetch_add_relaxed(1);
+                                    net.snmp.ip_in_delivers.fetch_add_relaxed(1);
+                                    net.snmp.udp_in_datagrams.fetch_add_relaxed(1);
+                                } else {
+                                    net.snmp.udp6_out_datagrams.fetch_add_relaxed(1);
+                                    net.snmp.ip6_out_requests.fetch_add_relaxed(1);
+                                    net.snmp.ip6_in_receives.fetch_add_relaxed(1);
+                                    net.snmp.ip6_in_delivers.fetch_add_relaxed(1);
+                                    net.snmp.udp6_in_datagrams.fetch_add_relaxed(1);
+                                }
+                                rs.common.wake();
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if is_v4 {
+            let max4 = MAX4;
+            if data.len() > max4 { return Err(EMSGSIZE); }
+        } else if data.len() > MAX6 {
+            return Err(EMSGSIZE);
+        }
+        let len = 8 + data.len();
         if oif == 0 && inet::is_multicast(dst) {
             oif = if is_v4 { self.ip.mc_if.load_relaxed() } else { self.ip6.mc_if.load() };
         }
@@ -464,7 +600,7 @@ impl Udp {
             }
         }
         let fwmark = match meta.mark { Some(m) => m, None => self.common.mark.load_relaxed() };
-        let uid = crate::perm::current().uid;
+        let uid = crate::perm::current_uid();
         let src = if let Some(ms) = meta.src {
             ms
         } else if let Some((sa, _)) = sticky6 {
@@ -667,11 +803,11 @@ pub fn rcv_meta(net: &super::ns::NetNs, src: Addr, dst: Addr, d: &[u8], ifindex:
                     0 <= ti <= tref@.len(),
                 decreases tref@.len() - ti,
             {
-                if let Some(s) = tref[ti].upgrade() {
-                    if s.lport_fast.load_relaxed() == dport
-                        && s.common.ns.id == net.id
-                        && s.proto == proto
-                    {
+                if tref[ti].0 == dport {
+                    if let Some(s) = tref[ti].1.upgrade() {
+                        if s.common.ns.id == net.id
+                            && s.proto == proto
+                        {
                         let bdev = s.common.bound_dev.load_relaxed();
                         if bdev == 0 || ifindex == 0 || bdev == ifindex {
                             if ncand == 0 {
@@ -687,6 +823,7 @@ pub fn rcv_meta(net: &super::ns::NetNs, src: Addr, dst: Addr, d: &[u8], ifindex:
                             if ncand > 4 {
                                 break;
                             }
+                        }
                         }
                     }
                 }
@@ -1011,7 +1148,7 @@ impl Socket for Udp {
         };
         { let mut g = self.inner.lock(); g.lip = ip; g.lport = port; g.bound_addr = !inet::is_any(ip); }
         self.lport_fast.store(port);
-        TABLE.lock().push(self.me.clone());
+        TABLE.lock().push((port, self.me.clone()));
         Ok(())
     }
 
@@ -1027,7 +1164,7 @@ impl Socket for Udp {
         }
         let Some((ip, port)) = udp_parse_dest(a, fam, v6only)? else { return Err(EINVAL); };
         let fwmark = self.common.mark.load();
-        let uid = crate::perm::current().uid;
+        let uid = crate::perm::current_uid();
         let Some(src) = ip::route_src_mark(&self.common.ns, ip, fwmark, uid) else { return Err(ENETUNREACH); };
         if inet::is_v4(ip) && self.common.ns.is_broadcast(inet::v4_of(ip)) && !self.common.broadcast.load() {
             return Err(EACCES);
@@ -1526,8 +1663,8 @@ impl Socket for Udp {
         while !rev.is_empty()
             decreases rev@.len(),
         {
-            if let Some(w) = rev.pop() {
-                if w.id() != self.id { t.push(w); }
+            if let Some((pt, w)) = rev.pop() {
+                if w.id() != self.id { t.push((pt, w)); }
             }
         }
         self.inner.lock().cork = None; // udp_flush_pending_frames()

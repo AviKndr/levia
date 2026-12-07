@@ -57,7 +57,7 @@ pub enum Kind {
 pub struct File {
     pub file_id: u64,
     pub kind: Kind,
-    pub off: SpinLock<u64>,
+    pub off: AtomicU64Cell,
     pub pos_lock: Mutex<()>,
     pub flags: AtomicU32Cell,
     /// A directory stream's position is an entry index; this caches the
@@ -76,10 +76,13 @@ pub struct File {
     pub parent_inotify: SpinLock<Option<((usize, u64), String, bool)>>,
     pub pinned_ns: Option<crate::nsproxy::PinnedNs>,
     pub psi: Option<Shared<crate::psi::PsiTriggerState>>,
+    pub has_file_lock: AtomicBoolCell,
+    pub has_dir_cache: AtomicBoolCell,
+    pub atime_skip_sec: AtomicU64Cell,
+    pub inotify_clean_gen: AtomicU64Cell,
 }
 
 exec static NEXT_FILE_ID: AtomicU64Cell = AtomicU64Cell::new(1);
-exec static FILE_CLASS: LockClass = LockClass::new("file_pos");
 exec static FILE_POS_LOCK_CLASS: LockClass = LockClass::new("file_pos_lock");
 exec static DIR_CLASS: LockClass = LockClass::new("file_dir");
 exec static FILE_INO_CLASS: LockClass = LockClass::new("file_parent_ino");
@@ -178,7 +181,7 @@ impl File {
         Shared::new(File {
             file_id: NEXT_FILE_ID.fetch_add(1),
             kind: Kind::Inode { ns, loc, fs },
-            off: SpinLock::new(&FILE_CLASS, 0),
+            off: AtomicU64Cell::new(0),
             pos_lock: Mutex::new(&FILE_POS_LOCK_CLASS, ()),
             flags: AtomicU32Cell::new(flags),
             dir: SpinLock::new(&DIR_CLASS, None),
@@ -195,6 +198,10 @@ impl File {
             parent_inotify: SpinLock::new(&FILE_INO_CLASS, parent_inotify),
             pinned_ns: None,
             psi,
+            has_file_lock: AtomicBoolCell::new(false),
+            has_dir_cache: AtomicBoolCell::new(false),
+            atime_skip_sec: AtomicU64Cell::new(0),
+            inotify_clean_gen: AtomicU64Cell::new(0),
         })
     }
 
@@ -289,7 +296,7 @@ impl File {
         Shared::new(File {
             file_id: NEXT_FILE_ID.fetch_add(1),
             kind,
-            off: SpinLock::new(&FILE_CLASS, 0),
+            off: AtomicU64Cell::new(0),
             pos_lock: Mutex::new(&FILE_POS_LOCK_CLASS, ()),
             flags: AtomicU32Cell::new(flags),
             dir: SpinLock::new(&DIR_CLASS, None),
@@ -306,6 +313,10 @@ impl File {
             parent_inotify: SpinLock::new(&FILE_INO_CLASS, parent_inotify),
             pinned_ns,
             psi: psi_st,
+            has_file_lock: AtomicBoolCell::new(false),
+            has_dir_cache: AtomicBoolCell::new(false),
+            atime_skip_sec: AtomicU64Cell::new(0),
+            inotify_clean_gen: AtomicU64Cell::new(0),
         })
     }
     /// An O_PATH descriptor can be neither: it names a file, nothing more.
@@ -321,7 +332,7 @@ impl File {
     }
 
     fn drop_inner(&mut self) {
-        if crate::locks::has_any_locks() {
+        if self.has_file_lock.load_relaxed() && crate::locks::has_any_locks() {
             crate::locks::release_file_locks(self);
         }
         match &self.kind {
@@ -330,7 +341,9 @@ impl File {
                 if !is_path {
                     let writable = self.writable();
                     let close_mask = if writable { 0x8 } else { 0x10 }; // IN_CLOSE_WRITE | IN_CLOSE_NOWRITE
-                    let want_in = crate::anon::has_inotify_mask(close_mask);
+                    let in_gen = crate::anon::INOTIFY_GEN.load();
+                    let want_in = crate::anon::has_inotify_mask(close_mask)
+                        && self.inotify_clean_gen.load_relaxed() != in_gen;
                     let want_fan = !self.no_fanotify.load_relaxed() && crate::fanotify::has_marks();
                     if writable || want_in || want_fan {
                         let fs_id = fs.sb_id();
@@ -347,9 +360,19 @@ impl File {
                             None => None,
                         };
                         if want_in && crate::anon::inotify_may_match((fs_id, loc.ino), pkey, close_mask) {
-                            let (is_dir, unlinked) = match fs.getattr(loc.ino) {
-                                Ok(a) => (vfs::is_dir(a.mode), a.nlink == 0),
-                                Err(_) => (false, true),
+                            let (is_dir, unlinked) = if crate::anon::has_inotify_excl_unlink() || parent.is_none() {
+                                match fs.getattr(loc.ino) {
+                                    Ok(a) => (vfs::is_dir(a.mode), a.nlink == 0),
+                                    Err(_) => (
+                                        match &parent { Some(x) => x.2, None => false },
+                                        true,
+                                    ),
+                                }
+                            } else {
+                                (
+                                    match &parent { Some(x) => x.2, None => false },
+                                    false,
+                                )
                             };
                             let pname = match &parent {
                                 Some((_, n, _)) => n.as_str(),
@@ -388,7 +411,10 @@ impl File {
                             crate::fanotify::notify_file(ns, *loc, par_opt, mask, is_dir);
                         }
                     }
-                    let _ = fs.fs_ctl(loc.ino, vfs::FsOp::FlushFile(0));
+                    let fnm = fs.name();
+                    if vfs::vops::str_eq(fnm, "fuse") || vfs::vops::str_eq(fnm, "overlay") {
+                        let _ = fs.fs_ctl(loc.ino, vfs::FsOp::FlushFile(0));
+                    }
                 }
                 fs.release(loc.ino);
             }
@@ -1032,8 +1058,13 @@ impl Pipe {
                     let n = b.read_slice(out);
                     self.buf_len.store_relaxed(b.len());
                     vfs::vops::drop_val(b);
-                    self.wq.wake_all();
-                    self.hub.notify();
+                    crate::sysreg::fence_seq_cst();
+                    if self.wq.has_waiters_relaxed() {
+                        self.wq.wake_all_nofence();
+                    }
+                    if self.hub.sub_count.load_relaxed() != 0 {
+                        self.hub.notify_mask_nofence(4u32);
+                    }
                     return Ok(n);
                 }
                 if self.writers.load_relaxed() == 0 { return Ok(0); }
@@ -1052,15 +1083,45 @@ impl Pipe {
         loop {
             {
                 let mut b = self.buf.lock();
+                if count == 1 {
+                    let ring = b.borrow_mut();
+                    if ring.pages_len == 0 && ring.len == 1 {
+                        let dlen = ring.data.len();
+                        if dlen > 0 {
+                            let h = if ring.head < dlen { ring.head } else { ring.head % dlen };
+                            if h < dlen {
+                                let ch = ring.data[h];
+                                if crate::uaccess::write_val(ubuf, &ch).is_err() {
+                                    return Err(EFAULT);
+                                }
+                                ring.len = 0;
+                                ring.head = 0;
+                                self.buf_len.store(0);
+                                vfs::vops::drop_val(b);
+                                if self.wq.has_waiters_seqcst() {
+                                    self.wq.wake_all_nofence();
+                                }
+                                if self.hub.sub_count.load_relaxed() != 0 {
+                                    self.hub.notify_mask_nofence(4u32);
+                                }
+                                return Ok(1);
+                            }
+                        }
+                    }
+                }
                 if b.len() != 0 {
                     let n = match b.read_to_user(ubuf, count) {
                         Ok(n) => n,
                         Err(()) => return Err(EFAULT),
                     };
-                    self.buf_len.store_relaxed(b.len());
+                    self.buf_len.store(b.len());
                     vfs::vops::drop_val(b);
-                    self.wq.wake_all();
-                    self.hub.notify();
+                    if self.wq.has_waiters_seqcst() {
+                        self.wq.wake_all_nofence();
+                    }
+                    if self.hub.sub_count.load_relaxed() != 0 {
+                        self.hub.notify_mask_nofence(4u32);
+                    }
                     return Ok(n);
                 }
                 if self.writers.load_relaxed() == 0 { return Ok(0); }
@@ -1120,9 +1181,20 @@ impl Pipe {
                     self.buf_len.store_relaxed(b.len());
                     done += n;
                     vfs::vops::drop_val(b);
-                    self.edge_gen.fetch_add(1);
-                    self.wq.wake_all_sync();
-                    self.hub.notify();
+                    if self.hub.sub_count.load_relaxed() != 0 {
+                        self.edge_gen.fetch_add(1);
+                    }
+                    crate::sysreg::fence_seq_cst();
+                    if self.wq.has_waiters_seqcst() {
+                        if data.len() <= 256 {
+                            self.wq.wake_all_sync_nofence();
+                        } else {
+                            self.wq.wake_all_nofence();
+                        }
+                    }
+                    if self.hub.sub_count.load_relaxed() != 0 {
+                        self.hub.notify_mask_nofence(1u32);
+                    }
                     if self.has_async.load_relaxed() {
                         let async_targets = collect_pipe_async_targets(&self.async_files);
                         let mut ti: usize = 0;
@@ -1146,6 +1218,44 @@ impl Pipe {
     #[verifier::exec_allows_no_decreases_clause]
     pub fn write_from_user(&self, ubuf: u64, count: usize, nonblock: bool) -> Result<usize, i32> {
         if count == 0 { return Ok(0); }
+        if count == 1 && self.readers.load_relaxed() != 0 {
+            let ch: u8 = match crate::uaccess::read_val(ubuf) {
+                Ok(v) => v,
+                Err(_) => return Err(EFAULT),
+            };
+            let mut fast_done = false;
+            {
+                let mut b = self.buf.lock();
+                let ring = b.borrow_mut();
+                if ring.pages_len == 0 && ring.len == 0 && !ring.data.is_empty() && self.capacity() >= 1 {
+                    ring.head = 0;
+                    ring.data[0] = ch;
+                    ring.len = 1;
+                    self.buf_len.store(1);
+                    fast_done = true;
+                }
+            }
+            if fast_done {
+                if self.hub.sub_count.load_relaxed() != 0 {
+                    self.edge_gen.fetch_add(1);
+                }
+                if self.wq.has_waiters_seqcst() {
+                    self.wq.wake_all_sync_nofence();
+                }
+                if self.hub.sub_count.load_relaxed() != 0 {
+                    self.hub.notify_mask_nofence(1u32);
+                }
+                if self.has_async.load_relaxed() {
+                    let async_targets = collect_pipe_async_targets(&self.async_files);
+                    let mut ti: usize = 0;
+                    while ti < async_targets.len() {
+                        crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO);
+                        ti += 1;
+                    }
+                }
+                return Ok(1);
+            }
+        }
         let mut done: usize = 0;
         while done < count
             invariant
@@ -1165,12 +1275,22 @@ impl Pipe {
                         Ok(n) => n,
                         Err(()) => return if done > 0 { Ok(done) } else { Err(EFAULT) },
                     };
-                    self.buf_len.store_relaxed(b.len());
+                    self.buf_len.store(b.len());
                     done += n;
                     vfs::vops::drop_val(b);
-                    self.edge_gen.fetch_add(1);
-                    self.wq.wake_all_sync();
-                    self.hub.notify();
+                    if self.hub.sub_count.load_relaxed() != 0 {
+                        self.edge_gen.fetch_add(1);
+                    }
+                    if self.wq.has_waiters_seqcst() {
+                        if count <= 256 {
+                            self.wq.wake_all_sync_nofence();
+                        } else {
+                            self.wq.wake_all_nofence();
+                        }
+                    }
+                    if self.hub.sub_count.load_relaxed() != 0 {
+                        self.hub.notify_mask_nofence(1u32);
+                    }
                     if self.has_async.load_relaxed() {
                         let async_targets = collect_pipe_async_targets(&self.async_files);
                         let mut ti: usize = 0;
@@ -1546,6 +1666,216 @@ impl FilesTable {
         }
     }
 
+    /// Zero-clone 1-byte uncontended pipe write fast path (`pipe_pingpong` hot path).
+    pub fn try_pipe_write_1byte(&self, fd: i32, ch: u8) -> Option<Result<usize, i32>> {
+        if fd < 0 {
+            return None;
+        }
+        let idx = fd as usize;
+        let s = fd_stripe_idx(idx);
+        let sub = idx >> 4usize;
+        let mut wake_pipe: Option<Arc<Pipe>> = None;
+        let mut did_write = false;
+        {
+            let g = self.stripes[s].slots.lock();
+            let sv = &*g;
+            if sub < sv.len() {
+                if let Some(f) = &sv[sub] {
+                    if f.writable() {
+                        if let Kind::PipeWrite(p) | Kind::PipeRW(p) = &f.kind {
+                            if p.readers.load_relaxed() != 0
+                                && p.hub.sub_count.load_relaxed() == 0
+                                && !p.has_async.load_relaxed()
+                            {
+                                let done_inner = if let Some(mut b) = p.buf.try_lock() {
+                                    let ring = b.borrow_mut();
+                                    if ring.pages_len == 0
+                                        && ring.len == 0
+                                        && !ring.data.is_empty()
+                                        && p.capacity() >= 1
+                                    {
+                                        ring.head = 0;
+                                        ring.data[0] = ch;
+                                        ring.len = 1;
+                                        p.buf_len.store(1);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if done_inner {
+                                    did_write = true;
+                                    if p.wq.has_waiters_seqcst() {
+                                        wake_pipe = Some(p.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if did_write {
+            if let Some(pw) = wake_pipe {
+                pw.wq.wake_all_sync_nofence();
+            }
+            return Some(Ok(1));
+        }
+        None
+    }
+
+    /// Zero-clone fast path for 1-byte pipe reads.
+    /// Returns `(Some(res), None)` if completed inline, `(None, Some((pipe, nonblock)))`
+    /// if `fd` is a readable pipe that needs the blocking loop, or `(None, None)` on miss.
+    pub fn try_pipe_read_1byte(
+        &self,
+        fd: i32,
+        ubuf: u64,
+    ) -> (Option<Result<usize, i32>>, Option<(Arc<Pipe>, bool)>) {
+        if fd < 0 {
+            return (None, None);
+        }
+        let idx = fd as usize;
+        let s = fd_stripe_idx(idx);
+        let sub = idx >> 4usize;
+        let mut wake_pipe: Option<Arc<Pipe>> = None;
+        let mut slow_pipe: Option<(Arc<Pipe>, bool)> = None;
+        let mut did_read = false;
+        {
+            let g = self.stripes[s].slots.lock();
+            let sv = &*g;
+            if sub < sv.len() {
+                if let Some(f) = &sv[sub] {
+                    if f.readable() {
+                        if let Kind::PipeRead(p) | Kind::PipeRW(p) = &f.kind {
+                            if p.buf_len.load_relaxed() == 1 && p.hub.sub_count.load_relaxed() == 0 {
+                                if let Some(mut b) = p.buf.try_lock() {
+                                    let ring = b.borrow_mut();
+                                    if ring.pages_len == 0 && ring.len == 1 {
+                                        let dlen = ring.data.len();
+                                        if dlen > 0 {
+                                            let h = if ring.head < dlen { ring.head } else { ring.head % dlen };
+                                            if h < dlen {
+                                                let ch = ring.data[h];
+                                                crate::sched::preempt_disable();
+                                                let wr_ok = crate::uaccess::write_val(ubuf, &ch).is_ok();
+                                                crate::sched::preempt_enable();
+                                                if wr_ok {
+                                                    ring.len = 0;
+                                                    ring.head = 0;
+                                                    p.buf_len.store(0);
+                                                    did_read = true;
+                                                    if p.wq.has_waiters_seqcst() {
+                                                        wake_pipe = Some(p.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !did_read {
+                                slow_pipe = Some((p.clone(), (f.flags.load_relaxed() & O_NONBLOCK) != 0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if did_read {
+            if let Some(pw) = wake_pipe {
+                pw.wq.wake_all_nofence();
+            }
+            return (Some(Ok(1)), None);
+        }
+        (None, slow_pipe)
+    }
+
+    /// Stripe-grouped pipe readiness check across one 64-bit fd_set word (`fd < 64`).
+    /// Locks each stripe at most once for all set FDs `{s, s+16, s+32, s+48}` in that stripe.
+    /// Returns `None` if any FD is non-pipe, `Some(Err(EBADF))` if closed/invalid,
+    /// or `Some(Ok((ro, wo, ready_n)))`.
+    pub fn poll_pipes_word(&self, ri: u64, wi: u64, xi: u64, nfds: usize) -> Option<Result<(u64, u64, usize), i32>> {
+        let mut bits = ri | wi | xi;
+        if nfds < 64 {
+            let sh = nfds as u64;
+            proof {
+                assert(sh < 64u64 ==> ((1u64 << sh) >= 1u64)) by (bit_vector);
+            }
+            bits &= (1u64 << sh) - 1u64;
+        }
+        let mut smask: u32 = ((bits | (bits >> 16) | (bits >> 32) | (bits >> 48)) & 0xffffu64) as u32;
+        let mut ro: u64 = 0;
+        let mut wo: u64 = 0;
+        let mut ready_n: usize = 0;
+        while smask != 0
+            decreases smask,
+        {
+            let s = smask.trailing_zeros() as usize;
+            if s >= 16 {
+                break;
+            }
+            proof {
+                assert(smask > 0u32 ==> (smask & sub(smask, 1u32)) < smask) by (bit_vector);
+            }
+            smask &= smask - 1u32;
+            let g = self.stripes[s].slots.lock();
+            let sv = &*g;
+            let mut sub: usize = 0;
+            while sub < 4
+                invariant
+                    0 <= sub <= 4,
+                    s < 16,
+                decreases 4 - sub,
+            {
+                let fd = s + sub * 16;
+                let b = 1u64 << (fd as u64);
+                if (bits & b) != 0 {
+                    if sub >= sv.len() {
+                        return Some(Err(EBADF));
+                    }
+                    let raw: u16 = match &sv[sub] {
+                        None => return Some(Err(EBADF)),
+                        Some(f) => match &f.kind {
+                            Kind::PipeRead(p) => {
+                                let mut r: u16 = 0;
+                                if p.buf_len.load_relaxed() != 0 { r |= 1u16; }
+                                if p.writers.load_relaxed() == 0 { r |= 16u16; }
+                                r
+                            }
+                            Kind::PipeWrite(p) => {
+                                let mut r: u16 = 0;
+                                if p.capacity().saturating_sub(p.buf_len.load_relaxed()) >= 4096 { r |= 4u16; }
+                                if p.readers.load_relaxed() == 0 { r |= 8u16; }
+                                r
+                            }
+                            Kind::PipeRW(p) => {
+                                let mut r: u16 = 0;
+                                let n = p.buf_len.load_relaxed();
+                                if n > 0 { r |= 1u16; }
+                                if p.capacity().saturating_sub(n) >= 4096 { r |= 4u16; }
+                                r
+                            }
+                            _ => return None,
+                        },
+                    };
+                    if (ri & b) != 0 && (raw & (1u16 | 16u16 | 8u16)) != 0 {
+                        ro |= b;
+                        ready_n = ready_n.saturating_add(1);
+                    }
+                    if (wi & b) != 0 && (raw & (4u16 | 8u16)) != 0 {
+                        wo |= b;
+                        ready_n = ready_n.saturating_add(1);
+                    }
+                }
+                sub += 1;
+            }
+        }
+        Some(Ok((ro, wo, ready_n)))
+    }
+
     pub fn alloc_with_limits(&self, from: usize, fd: Fd, nr_open: u32, rlim: u64) -> Result<i32, i32> {
         let mut g = self.meta.lock();
         let gm = &mut *g;
@@ -1567,9 +1897,10 @@ impl FilesTable {
 
     pub fn alloc(&self, from: usize, fd: Fd) -> Result<i32, i32> {
         let nr_open = crate::storage::NR_OPEN.load_relaxed();
-        let rlim = match current_process() {
-            Some(p) => p.rlimit_nofile.load_relaxed(),
-            None => NOFILE as u64,
+        let rlim = if crate::sched::STARTED.load_relaxed() {
+            crate::sched::current_rlimit_nofile_fast()
+        } else {
+            NOFILE as u64
         };
         self.alloc_with_limits(from, fd, nr_open, rlim)
     }
@@ -1603,9 +1934,10 @@ impl FilesTable {
 
     pub fn alloc_many(&self, files: &[Shared<File>], cloexec: bool) -> Result<Vec<i32>, i32> {
         let nr_open = crate::storage::NR_OPEN.load_relaxed();
-        let rlim = match current_process() {
-            Some(p) => p.rlimit_nofile.load_relaxed(),
-            None => NOFILE as u64,
+        let rlim = if crate::sched::STARTED.load_relaxed() {
+            crate::sched::current_rlimit_nofile_fast()
+        } else {
+            NOFILE as u64
         };
         let mut out: Vec<i32> = Vec::with_capacity(files.len());
         let mut g = self.meta.lock();
@@ -1825,12 +2157,12 @@ impl FilesTable {
         dropped_vecs
     }
 
-    pub fn release_owner_and_clear(&self) -> Vec<Vec<Option<Shared<File>>>> {
+    pub fn release_owner_and_clear(&self) -> (Vec<Vec<Option<Shared<File>>>>, bool) {
         let prev = self.owners.fetch_sub(1);
         if prev == 1 {
-            self.clear_all()
+            (self.clear_all(), true)
         } else {
-            Vec::new()
+            (Vec::new(), false)
         }
     }
 
@@ -2049,27 +2381,38 @@ pub struct Thread {
     pub robust_list_len: AtomicU64Cell,
     /// Per-thread EL0 `FEAT_PAuth` keys: `[APIA_lo/hi, APIB_lo/hi, APDA_lo/hi, APDB_lo/hi, APGA_lo/hi]`.
     pub pac_keys: [AtomicU64Cell; 10],
+    /// Monotonic generation ID identifying `pac_keys` (`0` = unset/force-load; shared across forked/cloned threads with identical keys).
+    pub pac_key_id: AtomicU64Cell,
     /// Currently executing userspace syscall state for `/proc/<pid>/[task/<tid>/]syscall`.
     pub cur_syscall_nr: AtomicU64Cell,
     pub cur_syscall_a0: AtomicU64Cell,
     pub cur_syscall_a1: AtomicU64Cell,
     pub cur_syscall_sp: AtomicU64Cell,
     pub cur_syscall_pc: AtomicU64Cell,
+    pub rchar: AtomicU64Cell,
+    pub wchar: AtomicU64Cell,
+    pub syscr: AtomicU64Cell,
+    pub syscw: AtomicU64Cell,
 }
 
 pub struct Process {
     pub pid: u32,
     pub mm: SpinLock<MmRef>,
     pub mm_id: AtomicU64Cell,
+    pub mm_ttbr0: AtomicU64Cell,
+    pub vdso_base: AtomicU64Cell,
     pub files: SpinLock<Shared<FilesTable>>,
     pub files_init: Shared<FilesTable>,
     pub files_unshared: AtomicBoolCell,
     pub fs: SpinLock<FsCtx>,
     pub sighand: SpinLock<Shared<SpinLock<[uapi::Sigaction; 65]>>>,
+    pub sighand_unshared: AtomicBoolCell,
+    pub sig_caught_mask: AtomicU64Cell,
     pub pending: AtomicU64Cell,
     pub parent: SpinLock<u32>,
     pub children: SpinLock<Vec<Arc<Process>>>,
     pub threads: SpinLock<Vec<Arc<Thread>>>,
+    pub thread_count: AtomicU32Cell,
     pub exit_status: AtomicI32Cell,
     pub zombie: AtomicBoolCell,
     pub exiting: AtomicBoolCell,
@@ -2091,6 +2434,7 @@ pub struct Process {
     pub stime_ns: AtomicU64Cell,
     pub cstime_ns: AtomicU64Cell,
     pub rlimit_stack: AtomicU64Cell,
+    pub rlimit_as: AtomicU64Cell,
     pub rlimit_nofile: AtomicU64Cell,
     pub rlimit_fsize: AtomicU64Cell,
     pub rlimit_cpu_soft: AtomicU64Cell,
@@ -2135,6 +2479,8 @@ pub struct Process {
     pub landlock: SpinLock<Vec<Arc<crate::landlock::LandlockLayer>>>,
     pub selinux: SpinLock<crate::selinux::ProcSecAttr>,
     pub seccomp_mode: AtomicU32Cell,
+    pub seccomp_allow_bitmap: [AtomicU64Cell; 8],
+    pub seccomp_bitmap_ready: AtomicBoolCell,
     pub seccomp_filters: SpinLock<Arc<Vec<Shared<Vec<crate::seccomp::SockFilter>>>>>,
     pub aio: SpinLock<BTreeMap<u64, Arc<crate::aio::AioCtx>>>,
     pub pidfd_id: u64,
@@ -2177,6 +2523,22 @@ pub struct Process {
     pub write_bytes: AtomicU64Cell,
     pub zram_refaults: AtomicU64Cell,
     pub zram_refault_ns: AtomicU64Cell,
+    /// Lock-free mirrors of hot `cred` fields (synced under `cred` lock / init).
+    pub cred_uid: AtomicU32Cell,
+    pub cred_euid: AtomicU32Cell,
+    pub cred_fsuid: AtomicU32Cell,
+    pub cred_gid: AtomicU32Cell,
+    pub cred_egid: AtomicU32Cell,
+    pub cred_fsgid: AtomicU32Cell,
+    pub cred_userns: AtomicU32Cell,
+    pub cred_cap_eff: AtomicU64Cell,
+    /// Per-process mount-ns / pid-ns / chroot isolation state (avoids global distro fallback).
+    pub ns_is_init_mnt: AtomicBoolCell,
+    pub ns_is_init_pid: AtomicBoolCell,
+    pub ns_is_all_init: AtomicBoolCell,
+    pub posix_lock_bloom: AtomicU64Cell,
+    pub has_chroot: AtomicBoolCell,
+    pub umask: AtomicU32Cell,
 }
 
 #[derive(Clone, Copy)]
@@ -2293,6 +2655,8 @@ pub fn set_last_pid(val: u32) -> Result<(), i32> {
     Ok(())
 }
 
+exec static PAC_KEY_SEQ: AtomicU64Cell = AtomicU64Cell::new(1);
+
 impl Thread {
     pub fn task_get(&self) -> Option<Arc<Task>> {
         let id = self.task_id.load();
@@ -2328,6 +2692,7 @@ impl Thread {
             self.pac_keys[i].store(w | 1u64);
             i += 1;
         }
+        self.pac_key_id.store(PAC_KEY_SEQ.fetch_add(1));
     }
 
     /// Inherit parent EL0 `FEAT_PAuth` keys across `fork()` / `clone()`.
@@ -2340,6 +2705,7 @@ impl Thread {
             self.pac_keys[i].store(parent.pac_keys[i].load_relaxed());
             i += 1;
         }
+        self.pac_key_id.store(parent.pac_key_id.load_relaxed());
     }
 
     fn drop_inner(&mut self) {
@@ -2359,6 +2725,18 @@ impl Drop for Thread {
 
 /// The calling task's thread, if it has a user half.
 impl Process {
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    pub fn sync_cred_mirrors(&self, c: &crate::perm::Cred) {
+        self.cred_uid.store_relaxed(c.uid);
+        self.cred_euid.store_relaxed(c.euid);
+        self.cred_fsuid.store_relaxed(c.fsuid);
+        self.cred_gid.store_relaxed(c.gid);
+        self.cred_egid.store_relaxed(c.egid);
+        self.cred_fsgid.store_relaxed(c.fsgid);
+        self.cred_userns.store_relaxed(c.userns);
+        self.cred_cap_eff.store_relaxed(c.cap_eff);
+    }
+
     pub fn cred(&self) -> crate::perm::Cred { *self.cred.lock_irqsave() }
 
     pub fn parent_proc(&self) -> Option<Arc<Process>> {
@@ -2454,15 +2832,34 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
                ns: crate::nsproxy::NsProxy) -> Arc<Process> {
     let _ = TOTAL_FORKS.fetch_add(1);
     let mm_id = Shared::id(&mm);
+    let mm_ttbr0 = crate::usermm::root_of(&mm);
+    let ns_is_init_mnt = ns.mnt.is_none();
+    let ns_is_init_pid = ns.pid.id == 0;
+    let ns_is_all_init = ns_is_init_mnt
+        && ns.uts.id == 0
+        && ns.ipc.id == 0
+        && ns.net.id == 0
+        && ns_is_init_pid
+        && ns.pid_for_children.id == 0
+        && ns.cgroup.id == 0
+        && ns.user.id == 0
+        && ns.time.id == 0
+        && ns.time_for_children.id == 0;
     let files_init = files.clone();
+    let fs_umask = fs.umask;
     Arc::new(Process {
         pid, mm: SpinLock::new(&P_MM, mm), mm_id: AtomicU64Cell::new(mm_id),
+        mm_ttbr0: AtomicU64Cell::new(mm_ttbr0),
+        vdso_base: AtomicU64Cell::new(0),
         files: SpinLock::new(&P_FILES, files),
         files_init,
         files_unshared: AtomicBoolCell::new(false),
         fs: SpinLock::new(&P_FS, fs), sighand: SpinLock::new(&P_SIGHAND, sighand),
+        sighand_unshared: AtomicBoolCell::new(true),
+        sig_caught_mask: AtomicU64Cell::new(0),
         pending: AtomicU64Cell::new(0), parent: SpinLock::new(&P_PARENT, parent),
         children: SpinLock::new(&P_CHILDREN, Vec::new()), threads: SpinLock::new(&P_THREADS, Vec::new()),
+        thread_count: AtomicU32Cell::new(0),
         exit_status: AtomicI32Cell::new(0), zombie: AtomicBoolCell::new(false), exiting: AtomicBoolCell::new(false),
         mm_exiting: AtomicU32Cell::new(0),
         exec_tid: AtomicU32Cell::new(0),
@@ -2473,7 +2870,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         exe: SpinLock::new(&P_EXE, String::new()), exe_loc: SpinLock::new(&P_EXE_LOC, None), start_ns: crate::time::now_ns(),
         utime_ns: AtomicU64Cell::new(0), cutime_ns: AtomicU64Cell::new(0),
         stime_ns: AtomicU64Cell::new(0), cstime_ns: AtomicU64Cell::new(0),
-        rlimit_stack: AtomicU64Cell::new(crate::usermm::STACK_MAX), rlimit_nofile: AtomicU64Cell::new(NOFILE as u64),
+        rlimit_stack: AtomicU64Cell::new(crate::usermm::STACK_MAX), rlimit_as: AtomicU64Cell::new(u64::MAX), rlimit_nofile: AtomicU64Cell::new(NOFILE as u64),
         rlimit_fsize: AtomicU64Cell::new(u64::MAX),
         rlimit_cpu_soft: AtomicU64Cell::new(u64::MAX), rlimit_cpu_hard: AtomicU64Cell::new(u64::MAX), rlimit_cpu_sent: AtomicU64Cell::new(0),
         rlimits: SpinLock::new(&P_RLIMITS, default_rlimits()),
@@ -2496,11 +2893,29 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         ptrace_siginfo: SpinLock::new(&P_PTRACE_SI, [0u8; 128]),
         ptrace_wq: WaitQueue::with_class(&P_PTRACE_WQ),
         ptraced: SpinLock::new(&P_PTRACED, Vec::new()),
-        cred: SpinLock::new(&P_CRED, cred), itimers: SpinLock::new(&P_ITIMER, [(0, 0, 0); 3]), oom_score_adj: AtomicI32Cell::new(0), prctl: SpinLock::new(&P_PRCTL, BTreeMap::new()), sigq: SpinLock::new(&P_SIGQ, Vec::new()), timers: SpinLock::new(&P_TIMERS, BTreeMap::new()),
+        cred: SpinLock::new(&P_CRED, cred),
+        cred_uid: AtomicU32Cell::new(cred.uid),
+        cred_euid: AtomicU32Cell::new(cred.euid),
+        cred_fsuid: AtomicU32Cell::new(cred.fsuid),
+        cred_gid: AtomicU32Cell::new(cred.gid),
+        cred_egid: AtomicU32Cell::new(cred.egid),
+        cred_fsgid: AtomicU32Cell::new(cred.fsgid),
+        cred_userns: AtomicU32Cell::new(cred.userns),
+        cred_cap_eff: AtomicU64Cell::new(cred.cap_eff),
+        ns_is_init_mnt: AtomicBoolCell::new(ns_is_init_mnt),
+        ns_is_init_pid: AtomicBoolCell::new(ns_is_init_pid),
+        ns_is_all_init: AtomicBoolCell::new(ns_is_all_init),
+        posix_lock_bloom: AtomicU64Cell::new(0),
+        has_chroot: AtomicBoolCell::new(false), umask: AtomicU32Cell::new(fs_umask), itimers: SpinLock::new(&P_ITIMER, [(0, 0, 0); 3]), oom_score_adj: AtomicI32Cell::new(0), prctl: SpinLock::new(&P_PRCTL, BTreeMap::new()), sigq: SpinLock::new(&P_SIGQ, Vec::new()), timers: SpinLock::new(&P_TIMERS, BTreeMap::new()),
         ns: SpinLock::new(&P_NS, ns),
         landlock: SpinLock::new(&P_LANDLOCK, Vec::new()),
         selinux: SpinLock::new(&P_SELINUX, crate::selinux::ProcSecAttr::new()),
         seccomp_mode: AtomicU32Cell::new(0),
+        seccomp_allow_bitmap: [
+            AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+            AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+        ],
+        seccomp_bitmap_ready: AtomicBoolCell::new(false),
         seccomp_filters: SpinLock::new(&P_SECCOMP, Arc::new(Vec::new())),
         aio: SpinLock::new(&P_AIO, BTreeMap::new()),
         pidfd_id: NEXT_PIDFD_ID.fetch_add(1),
@@ -2568,11 +2983,16 @@ fn new_thread(tid: u32, p: Arc<Process>, sigmask: u64) -> Arc<Thread> {
             AtomicU64Cell::new(0x632b_e59b_d9b4_e019), AtomicU64Cell::new(0xa076_1d64_78bd_642f),
             AtomicU64Cell::new(0xe703_7ed1_a0b4_28db), AtomicU64Cell::new(0x8ebc_6af0_9c88_c6e3),
         ],
+        pac_key_id: AtomicU64Cell::new(0),
         cur_syscall_nr: AtomicU64Cell::new(u64::MAX),
         cur_syscall_a0: AtomicU64Cell::new(0),
         cur_syscall_a1: AtomicU64Cell::new(0),
         cur_syscall_sp: AtomicU64Cell::new(0),
         cur_syscall_pc: AtomicU64Cell::new(0),
+        rchar: AtomicU64Cell::new(0),
+        wchar: AtomicU64Cell::new(0),
+        syscr: AtomicU64Cell::new(0),
+        syscw: AtomicU64Cell::new(0),
     })
 }
 
@@ -2608,6 +3028,7 @@ pub fn exec_init(path: &str, argv: &[&str], envp: &[&str]) -> i32 {
                         crate::nsproxy::NsProxy::init());
     let t = new_thread(pid, p.clone(), 0);
     p.threads.lock_irqsave().push(t.clone());
+    p.thread_count.store(1);
     PROCS.lock_irqsave().insert(pid, p.clone());
     TIDS.lock_irqsave().insert(pid, t.clone());
     let me = sched::current_arc();
@@ -2680,7 +3101,7 @@ pub fn unshare_files(p: &Arc<Process>) -> Result<(), i32> {
         *pf = next;
         prev
     };
-    let dropped = old.release_owner_and_clear();
+    let (dropped, _) = old.release_owner_and_clear();
     vops::drop_val(dropped);
     Ok(())
 }
@@ -2731,16 +3152,20 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     let (proc_, new_proc) = if flags & CLONE_THREAD != 0 {
         (p.clone(), false)
     } else {
-        let mm = if flags & CLONE_VM != 0 { let m = p.mm.lock_irqsave().clone(); m } else {
+        let (mm, forked_rss_kb) = if flags & CLONE_VM != 0 {
+            let m = p.mm.lock_irqsave().clone();
+            (m, p.maxrss_kb.load_relaxed())
+        } else {
             let cur = p.mm.lock_irqsave().clone();
             let g = cur.lock();
+            let parent_rss = g.resident_pages();
             match g.fork() {
                 Some(m) => {
                     vfs::vops::drop_val(g);
                     if child_ns.time.id != parent_time_id {
                         m.lock().set_timens_vvar(child_ns.time.vvar_page.clone());
                     }
-                    m
+                    (m, (parent_rss as u64).saturating_mul(4))
                 }
                 None => {
                     child_ns.pid.clone().unregister_host_id(tid);
@@ -2760,7 +3185,10 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
             let f = p.fs.lock_irqsave();
             FsCtx { cwd: f.cwd, root: f.root, umask: f.umask, failfs_root: f.failfs_root, failfs_cwd: f.failfs_cwd }
         };
-        let sighand = if flags & CLONE_SIGHAND != 0 { p.sighand.lock_irqsave().clone() } else {
+        let sighand = if flags & CLONE_SIGHAND != 0 {
+            p.sighand_unshared.store(false);
+            p.sighand.lock_irqsave().clone()
+        } else {
             let sh_ref = p.sighand.lock_irqsave().clone();
             let s = *sh_ref.lock_irqsave();
             Shared::new(SpinLock::new(&SIGHAND_CLASS, s))
@@ -2768,8 +3196,14 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         let parent_pid = if flags & CLONE_PARENT != 0 { *p.parent.lock_irqsave() } else { p.pid };
         let np = new_process(tid, mm, files, fs, parent_pid, sighand, p.pgid.load(), p.sid.load(), child_cred,
                              child_ns);
+        if flags & CLONE_SIGHAND != 0 {
+            np.sighand_unshared.store(false);
+        }
+        np.sig_caught_mask.store_relaxed(p.sig_caught_mask.load_relaxed());
+        np.vdso_base.store_relaxed(p.vdso_base.load_relaxed());
         np.exit_signal.store((flags & 0xff) as u32);
-        np.refresh_maxrss();
+        np.has_chroot.store(p.has_chroot.load());
+        np.maxrss_kb.store_relaxed(forked_rss_kb);
         // one lock at a time: parent and child fields share a class
         let comm = me.comm.lock_irqsave().clone();
         *np.comm.lock_irqsave() = comm;
@@ -2792,6 +3226,7 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         };
         *np.selinux.lock_irqsave() = se;
         np.rlimit_stack.store(p.rlimit_stack.load());
+        np.rlimit_as.store(p.rlimit_as.load());
         np.rlimit_nofile.store(p.rlimit_nofile.load());
         np.rlimit_fsize.store(p.rlimit_fsize.load());
         np.rlimit_cpu_soft.store(p.rlimit_cpu_soft.load());
@@ -2813,8 +3248,10 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         } else {
             np.sched_policy.store(pol);
             np.sched_prio.store(p.sched_prio.load());
-            let dl = *p.sched_dl.lock_irqsave();
-            *np.sched_dl.lock_irqsave() = dl;
+            if (pol & 0x3fff_ffff) == sched::SCHED_DEADLINE {
+                let dl = *p.sched_dl.lock_irqsave();
+                *np.sched_dl.lock_irqsave() = dl;
+            }
             np.nice.store(p_nice);
             np.uclamp_min.store(p.uclamp_min.load());
             np.uclamp_max.store(p.uclamp_max.load());
@@ -2832,11 +3269,27 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         pr.insert(0x10029, cur_slack);
         *np.prctl.lock_irqsave() = pr;
         np.timerslack_ns.store(cur_slack);
-        let ll = p.landlock.lock_irqsave().clone();
-        *np.landlock.lock_irqsave() = ll;
-        np.seccomp_mode.store(p.seccomp_mode.load());
-        let sf = p.seccomp_filters.lock_irqsave().clone();
-        *np.seccomp_filters.lock_irqsave() = sf;
+        if crate::landlock::is_active() {
+            let ll = p.landlock.lock_irqsave().clone();
+            *np.landlock.lock_irqsave() = ll;
+        }
+        let smode = p.seccomp_mode.load();
+        np.seccomp_mode.store(smode);
+        if smode == 2 {
+            let mut sbi: usize = 0;
+            while sbi < 8
+                invariant 0 <= sbi <= 8,
+                decreases 8 - sbi,
+            {
+                np.seccomp_allow_bitmap[sbi].store(p.seccomp_allow_bitmap[sbi].load());
+                sbi += 1;
+            }
+            np.seccomp_bitmap_ready.store(p.seccomp_bitmap_ready.load());
+        }
+        if smode != 0 {
+            let sf = p.seccomp_filters.lock_irqsave().clone();
+            *np.seccomp_filters.lock_irqsave() = sf;
+        }
         if flags & CLONE_FS != 0 { np.fs_id.store(p.fs_id.load()); }
         if flags & 0x8000_0000 != 0 { np.io_id.store(p.io_id.load()); }
         if flags & crate::nsproxy::CLONE_SYSVSEM != 0 { np.sysvsem_id.store(p.sysvsem_id.load()); }
@@ -2857,14 +3310,17 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     if !new_proc {
         t.nice.store(me.nice.load());
     }
-    t.fp_restore(&me.fp_snapshot());
     crate::sched::save_fp_now(&me);
     t.fp_restore(&me.fp_snapshot());
     let tpidr_val = if flags & CLONE_SETTLS != 0 { tls } else { crate::sched::read_tpidr_el0() };
     t.tpidr.store(tpidr_val);
     t.copy_pac_keys_from(&me);
     if flags & CLONE_CHILD_CLEARTID != 0 { t.clear_child_tid.store(ctid); }
-    proc_.threads.lock_irqsave().push(t.clone());
+    {
+        let mut ths = proc_.threads.lock_irqsave();
+        ths.push(t.clone());
+        proc_.thread_count.store(ths.len() as u32);
+    }
     TIDS.lock_irqsave().insert(tid, t.clone());
     // the child's registers: the parent's, returning 0, on its own stack
     let mut cregs = *regs;
@@ -2917,6 +3373,7 @@ pub fn promote_to_leader(p: &Arc<Process>, me: &Arc<Thread>) -> Arc<Thread> {
         let mut next: Vec<Arc<Thread>> = Vec::new();
         next.push(leader.clone());
         *ths.borrow_mut() = next;
+        p.thread_count.store(1);
     }
     sched::preempt_disable();
     sched::current_arc().set_thread(Some(leader.clone()));
@@ -3015,25 +3472,41 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
     let rlen = t.robust_list_len.swap(0);
     crate::futex::exit_robust_list(t.tid, rhead, rlen);
     p.mm_exiting.fetch_add(1);
+    let tr = t.rchar.load_relaxed();
+    if tr != 0 { let _ = p.rchar.fetch_add(tr); }
+    let tw = t.wchar.load_relaxed();
+    if tw != 0 { let _ = p.wchar.fetch_add(tw); }
+    let tsr = t.syscr.load_relaxed();
+    if tsr != 0 { let _ = p.syscr.fetch_add(tsr); }
+    let tsw = t.syscw.load_relaxed();
+    if tsw != 0 { let _ = p.syscw.fetch_add(tsw); }
     let last = {
         let mut th = p.threads.lock_irqsave();
-        let mut kept: Vec<Arc<Thread>> = Vec::new();
-        {
-            let thr = th.borrow();
-            let mut i: usize = 0;
-            while i < thr.len()
-                invariant
-                    0 <= i <= thr@.len(),
+        if th.borrow().len() == 1 && th.borrow()[0].tid == t.tid {
+            th.borrow_mut().clear();
+            p.thread_count.store(0);
+            true
+        } else {
+            let mut kept: Vec<Arc<Thread>> = Vec::new();
             {
-                if thr[i].tid != t.tid {
-                    kept.push(thr[i].clone());
+                let thr = th.borrow();
+                let mut i: usize = 0;
+                while i < thr.len()
+                    invariant
+                        0 <= i <= thr@.len(),
+                {
+                    if thr[i].tid != t.tid {
+                        kept.push(thr[i].clone());
+                    }
+                    i += 1;
                 }
-                i += 1;
             }
+            let empty = kept.is_empty();
+            let cnt = kept.len() as u32;
+            *th.borrow_mut() = kept;
+            p.thread_count.store(cnt);
+            empty
         }
-        let empty = kept.is_empty();
-        *th.borrow_mut() = kept;
-        empty
     };
     TIDS.lock_irqsave().remove(&t.tid);
     vfork_release(&p);
@@ -3064,16 +3537,13 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
         // the process goes: its reference to the descriptor table goes
         // (exit_files()); the files close with the table's last holder --
         // a CLONE_FILES sibling may still be using them
-        p.refresh_maxrss();
+        if p.maxrss_kb.load_relaxed() == 0 {
+            p.refresh_maxrss();
+        }
         crate::acct::on_process_exit(&p);
         p.files_unshared.store(true);
-        let files = {
-            let mut pf = p.files.lock_irqsave();
-            let old = pf.clone();
-            *pf = Shared::new(FilesTable::new());
-            old
-        };
-        if crate::locks::has_any_locks() {
+        let files = p.files.lock_irqsave().clone();
+        if p.posix_lock_bloom.load_relaxed() != 0 && crate::locks::has_any_locks() {
             let snap_files = files.snapshot_files();
             let mut posix_keys: Vec<crate::locks::InodeKey> = Vec::new();
             let mut fi: usize = 0;
@@ -3089,90 +3559,70 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             vops::drop_val(snap_files);
             let mut pki: usize = 0;
             while pki < posix_keys.len() {
-                crate::locks::release_posix_locks(p.pid, posix_keys[pki]);
+                crate::locks::release_posix_locks_for_proc(&p, posix_keys[pki]);
                 pki += 1;
             }
         }
-        let dropped_fds = files.release_owner_and_clear();
+        let (dropped_fds, was_last_owner) = files.release_owner_and_clear();
         vfs::vops::drop_val(dropped_fds);
+        if !was_last_owner {
+            *p.files.lock_irqsave() = Shared::new(FilesTable::new());
+        }
         vfs::vops::drop_val(files);
         // children go to nearest live subreaper ancestor, or namespace/host init
         let kids: Vec<Arc<Process>> = {
             let mut ch = p.children.lock_irqsave();
-            vops::mem_replace(&mut *ch, Vec::new())
+            if ch.is_empty() {
+                Vec::new()
+            } else {
+                vops::mem_replace(&mut *ch, Vec::new())
+            }
         };
-        let mut ki: usize = 0;
-        while ki < kids.len() {
-            let k = &kids[ki];
-            let sig = match k.prctl.lock_irqsave().get(&1) {
-                Some(v) => *v as u32,
-                None => 0,
-            };
-            if sig > 0 && sig <= 64 {
-                crate::signal::send_process_info(k, sig, crate::signal::info_from_current(sig, crate::signal::SI_USER));
-            }
-            ki += 1;
-        }
-        let mut subreaper = None;
-        let mut anc = p.parent_proc();
-        let mut depth = 0usize;
-        while let Some(a) = anc {
-            depth = depth.saturating_add(1);
-            if depth > 4096 || a.pid == p.pid { break; }
-            let prctl_sub = match a.prctl.lock_irqsave().get(&36) {
-                Some(v) => *v,
-                None => 0,
-            };
-            if !a.exiting.load()
-                && !a.zombie.load()
-                && prctl_sub != 0
-            {
-                subreaper = Some(a);
-                break;
-            }
-            if (pns.id != 0 && pns.is_ns_init(a.pid)) || a.pid == 1 { break; }
-            anc = a.parent_proc();
-        }
-        let reaper = match subreaper {
-            Some(s) => Some(s),
-            None => {
-                if pns.id != 0 && !pns.is_ns_init(p.pid) {
-                    let ns_init = match pns.host_of(1) {
-                        Some(hid) => find_process(hid),
-                        None => None,
-                    };
-                    match ns_init {
-                        Some(x) => Some(x),
-                        None => find_process(1),
-                    }
-                } else {
-                    find_process(1)
+        if !kids.is_empty() {
+            let mut ki: usize = 0;
+            while ki < kids.len() {
+                let k = &kids[ki];
+                let sig = match k.prctl.lock_irqsave().get(&1) {
+                    Some(v) => *v as u32,
+                    None => 0,
+                };
+                if sig > 0 && sig <= 64 {
+                    crate::signal::send_process_info(k, sig, crate::signal::info_from_current(sig, crate::signal::SI_USER));
                 }
+                ki += 1;
             }
-        };
+        }
         // Release any tracees if this exiting process was tracing others.
         let to_release: Vec<Arc<Process>> = {
             let pt_pids: Vec<u32> = {
                 let mut pt = p.ptraced.lock_irqsave();
-                vops::mem_replace(&mut *pt, Vec::new())
+                if pt.is_empty() {
+                    Vec::new()
+                } else {
+                    vops::mem_replace(&mut *pt, Vec::new())
+                }
             };
-            let mut v: Vec<Arc<Process>> = Vec::new();
-            let mut pi: usize = 0;
-            while pi < pt_pids.len() {
-                if let Some(tr) = find_process(pt_pids[pi]) {
-                    v.push(tr);
+            if pt_pids.is_empty() && kids.is_empty() {
+                Vec::new()
+            } else {
+                let mut v: Vec<Arc<Process>> = Vec::new();
+                let mut pi: usize = 0;
+                while pi < pt_pids.len() {
+                    if let Some(tr) = find_process(pt_pids[pi]) {
+                        v.push(tr);
+                    }
+                    pi += 1;
                 }
-                pi += 1;
-            }
-            let mut kci: usize = 0;
-            while kci < kids.len() {
-                let k = &kids[kci];
-                if k.ptracer_pid.load() == p.pid && !vec_has_proc_pid(&v, k.pid) {
-                    v.push(k.clone());
+                let mut kci: usize = 0;
+                while kci < kids.len() {
+                    let k = &kids[kci];
+                    if k.ptracer_pid.load() == p.pid && !vec_has_proc_pid(&v, k.pid) {
+                        v.push(k.clone());
+                    }
+                    kci += 1;
                 }
-                kci += 1;
+                v
             }
-            v
         };
         let mut tri: usize = 0;
         while tri < to_release.len() {
@@ -3195,29 +3645,68 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
                 tracer.child_wq.wake_all();
             }
         }
-        if let Some(init) = reaper {
-            if init.pid != p.pid {
-                let mut has_zombie = false;
-                let mut rki: usize = 0;
-                while rki < kids.len() {
-                    let k = &kids[rki];
-                    *k.parent.lock_irqsave() = init.pid;
-                    if k.zombie.load() {
-                        has_zombie = true;
-                    }
-                    rki += 1;
-                }
+        if !kids.is_empty() {
+            let mut subreaper = None;
+            let mut anc = p.parent_proc();
+            let mut depth = 0usize;
+            while let Some(a) = anc {
+                depth = depth.saturating_add(1);
+                if depth > 4096 || a.pid == p.pid { break; }
+                let prctl_sub = match a.prctl.lock_irqsave().get(&36) {
+                    Some(v) => *v,
+                    None => 0,
+                };
+                if !a.exiting.load()
+                    && !a.zombie.load()
+                    && prctl_sub != 0
                 {
-                    let mut ic = init.children.lock_irqsave();
-                    let mut rkj: usize = 0;
-                    while rkj < kids.len() {
-                        ic.push(kids[rkj].clone());
-                        rkj += 1;
+                    subreaper = Some(a);
+                    break;
+                }
+                if (pns.id != 0 && pns.is_ns_init(a.pid)) || a.pid == 1 { break; }
+                anc = a.parent_proc();
+            }
+            let reaper = match subreaper {
+                Some(s) => Some(s),
+                None => {
+                    if pns.id != 0 && !pns.is_ns_init(p.pid) {
+                        let ns_init = match pns.host_of(1) {
+                            Some(hid) => find_process(hid),
+                            None => None,
+                        };
+                        match ns_init {
+                            Some(x) => Some(x),
+                            None => find_process(1),
+                        }
+                    } else {
+                        find_process(1)
                     }
                 }
-                if has_zombie {
-                    init.child_wq.wake_all();
-                    crate::signal::send_process(&init, crate::signal::SIGCHLD);
+            };
+            if let Some(init) = reaper {
+                if init.pid != p.pid {
+                    let mut has_zombie = false;
+                    let mut rki: usize = 0;
+                    while rki < kids.len() {
+                        let k = &kids[rki];
+                        *k.parent.lock_irqsave() = init.pid;
+                        if k.zombie.load() {
+                            has_zombie = true;
+                        }
+                        rki += 1;
+                    }
+                    {
+                        let mut ic = init.children.lock_irqsave();
+                        let mut rkj: usize = 0;
+                        while rkj < kids.len() {
+                            ic.push(kids[rkj].clone());
+                            rkj += 1;
+                        }
+                    }
+                    if has_zombie {
+                        init.child_wq.wake_all();
+                        crate::signal::send_process(&init, crate::signal::SIGCHLD);
+                    }
                 }
             }
         }
@@ -3302,6 +3791,115 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
         None => return Err(ECHILD),
     };
     loop {
+        if !nowait
+            && (options & WEXITED) != 0
+            && (options & (WSTOPPED | WCONTINUED)) == 0
+            && (pid == -1 || pid > 0)
+            && me.ptraced.lock_irqsave().borrow().is_empty()
+        {
+            let mut ch = me.children.lock_irqsave();
+            let ch_len: usize;
+            let mut any_match = false;
+            let mut has_ptrace_stop = false;
+            let mut zombie_pid: u32 = 0;
+            let mut found_z: Option<Arc<Process>> = None;
+            {
+                let chr = ch.borrow();
+                ch_len = chr.len();
+                let mut i: usize = 0;
+                while i < ch_len
+                    invariant
+                        0 <= i <= chr@.len(),
+                        ch_len == chr@.len(),
+                    decreases ch_len - i,
+                {
+                    let k = &chr[i];
+                    if pid == -1 || (k.pid as i64) == pid {
+                        any_match = true;
+                        if k.zombie.load() {
+                            zombie_pid = k.pid;
+                            found_z = Some(k.clone());
+                            break;
+                        }
+                        if k.ptracer_pid.load_relaxed() == me.pid
+                            && k.ptrace_stopped.load()
+                            && !k.ptrace_stop_reported.load()
+                        {
+                            has_ptrace_stop = true;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            if let Some(z) = found_z {
+                vec_remove_proc_by_pid(&mut *ch, zombie_pid);
+                vfs::vops::drop_val(ch);
+                let vpid = me.ns.lock_irqsave().pid.vpid_of(z.pid);
+                let z_ut = z.utime_ns.load();
+                let z_st_raw = z.stime_ns.load();
+                let z_st = if z_st_raw < z_ut { z_st_raw } else { z_ut };
+                let z_ru = proc_child_rusage(&z);
+                PROCS.lock_irqsave().remove(&z.pid);
+                z.ns.lock_irqsave().pid.clone().unregister_host_id(z.pid);
+                me.cutime_ns.fetch_add(z_ut.saturating_add(z.cutime_ns.load()));
+                me.cstime_ns.fetch_add(z_st.saturating_add(z.cstime_ns.load()));
+                me.cmaxrss_kb.fetch_max(z_ru.maxrss_kb);
+                me.cminflt.fetch_add(z_ru.minflt);
+                me.cmajflt.fetch_add(z_ru.majflt);
+                me.cinblock.fetch_add(z_ru.inblock);
+                me.coublock.fetch_add(z_ru.oublock);
+                me.cnvcsw.fetch_add(z_ru.nvcsw);
+                me.cnivcsw.fetch_add(z_ru.nivcsw);
+                return Ok((vpid, z.exit_status.load(), z_ut, z_st, z.cred().uid, z_ru));
+            }
+            vfs::vops::drop_val(ch);
+            if !has_ptrace_stop {
+                if !any_match {
+                    return Err(ECHILD);
+                }
+                if options & WNOHANG != 0 {
+                    return Ok((0, 0, 0, 0, 0, ChildRusage::zero()));
+                }
+                if crate::signal::pending_for_current() {
+                    return Err(crate::signal::ERESTARTSYS);
+                }
+                me.child_wq.wait_until(|| -> bool {
+                    let ch_hit = {
+                        let ch = me.children.lock_irqsave();
+                        let chr = ch.borrow();
+                        let mut hit = chr.len() != ch_len;
+                        if !hit {
+                            let mut j: usize = 0;
+                            while j < chr.len()
+                                invariant
+                                    0 <= j <= chr@.len(),
+                                decreases chr@.len() - j,
+                            {
+                                let k = &chr[j];
+                                if k.zombie.load()
+                                    || (k.ptracer_pid.load() == me.pid
+                                        && k.ptrace_stopped.load()
+                                        && !k.ptrace_stop_reported.load())
+                                {
+                                    hit = true;
+                                    break;
+                                }
+                                j += 1;
+                            }
+                        }
+                        hit
+                    };
+                    let pt_hit = if ch_hit {
+                        false
+                    } else {
+                        !me.ptraced.lock_irqsave().borrow().is_empty()
+                    };
+                    ch_hit || pt_hit || crate::signal::pending_for_current()
+                });
+                continue;
+            }
+        }
         let ch_list: Vec<Arc<Process>> = me.children.lock_irqsave().clone();
         let ch_len = ch_list.len();
         let (pt_list, pt_len): (Vec<Arc<Process>>, usize) = {

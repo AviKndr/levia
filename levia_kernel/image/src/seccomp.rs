@@ -404,6 +404,191 @@ pub fn set_mode_strict() -> Result<i64, i32> {
     Ok(0)
 }
 
+fn eval_seccomp_nr_untainted(insns: &[SockFilter], nr: usize) -> bool {
+    let mut hdr8 = [0u8; 8];
+    let nr_le = u32_to_le(nr as u32);
+    let arch_le = u32_to_le(AUDIT_ARCH_AARCH64);
+    hdr8[0] = nr_le[0]; hdr8[1] = nr_le[1]; hdr8[2] = nr_le[2]; hdr8[3] = nr_le[3];
+    hdr8[4] = arch_le[0]; hdr8[5] = arch_le[1]; hdr8[6] = arch_le[2]; hdr8[7] = arch_le[3];
+    let mut a: u32 = 0;
+    let mut a_tainted = false;
+    let mut x: u32 = 0;
+    let mut x_tainted = false;
+    let mut mem = [0u32; 16];
+    let mut mem_t = [false; 16];
+    let n = insns.len();
+    let mut pc: usize = 0;
+    let mut steps: usize = 0;
+    while pc < n && steps < 256
+        invariant
+            n == insns@.len(),
+            0 <= steps <= 256usize,
+        decreases 256usize - steps,
+    {
+        steps += 1;
+        let f = insns[pc];
+        let cls = f.code & 0x07;
+        let src_x = (f.code & 0x08) != 0;
+        let rhs = if src_x { x } else { f.k };
+        let rhs_t = if src_x { x_tainted } else { false };
+        match cls {
+            0x00 => {
+                let sz = f.code & 0x18;
+                let mode = f.code & 0xe0;
+                if mode == 0x00 {
+                    a = f.k;
+                    a_tainted = false;
+                } else if mode == 0x20 || mode == 0x40 {
+                    let off_opt: Option<usize> = if mode == 0x20 {
+                        Some(f.k as usize)
+                    } else if x_tainted {
+                        None
+                    } else {
+                        let sum = (x as u64) + (f.k as u64);
+                        Some((sum & 0xffff_ffffu64) as usize)
+                    };
+                    match off_opt {
+                        Some(off) if sz == 0x00 && off <= 4 => {
+                            a = (hdr8[off] as u32)
+                                | ((hdr8[off + 1] as u32) << 8)
+                                | ((hdr8[off + 2] as u32) << 16)
+                                | ((hdr8[off + 3] as u32) << 24);
+                            a_tainted = false;
+                        }
+                        Some(off) if sz == 0x08 && off <= 6 => {
+                            a = (hdr8[off] as u32) | ((hdr8[off + 1] as u32) << 8);
+                            a_tainted = false;
+                        }
+                        Some(off) if sz == 0x10 && off < 8 => {
+                            a = hdr8[off] as u32;
+                            a_tainted = false;
+                        }
+                        _ => {
+                            a_tainted = true;
+                        }
+                    }
+                } else if mode == 0x60 {
+                    let ki = f.k as usize;
+                    if ki >= 16 { return false; }
+                    a = mem[ki];
+                    a_tainted = mem_t[ki];
+                } else if mode == 0x80 {
+                    a = 64;
+                    a_tainted = false;
+                }
+            }
+            0x01 => {
+                let mode = f.code & 0xe0;
+                if mode == 0x00 {
+                    x = f.k;
+                    x_tainted = false;
+                } else if mode == 0x60 {
+                    let ki = f.k as usize;
+                    if ki >= 16 { return false; }
+                    x = mem[ki];
+                    x_tainted = mem_t[ki];
+                } else if mode == 0x80 {
+                    x = 64;
+                    x_tainted = false;
+                } else {
+                    x_tainted = true;
+                }
+            }
+            0x02 => {
+                let ki = f.k as usize;
+                if ki >= 16 { return false; }
+                mem[ki] = a;
+                mem_t[ki] = a_tainted;
+            }
+            0x03 => {
+                let ki = f.k as usize;
+                if ki >= 16 { return false; }
+                mem[ki] = x;
+                mem_t[ki] = x_tainted;
+            }
+            0x04 => {
+                if a_tainted || rhs_t {
+                    a_tainted = true;
+                } else {
+                    let op = f.code & 0xf0;
+                    a = eval_alu(op, a, rhs);
+                }
+            }
+            0x05 => {
+                let op = f.code & 0x70;
+                if op == 0x00 {
+                    let Some(b) = pc.checked_add(1) else { return false; };
+                    let Some(tgt) = b.checked_add(f.k as usize) else { return false; };
+                    if tgt >= n { return false; }
+                    pc = tgt;
+                    continue;
+                }
+                if a_tainted || rhs_t {
+                    return false;
+                }
+                let cond = if op == 0x10 {
+                    a == rhs
+                } else if op == 0x20 {
+                    a > rhs
+                } else if op == 0x30 {
+                    a >= rhs
+                } else if op == 0x40 {
+                    (a & rhs) != 0
+                } else {
+                    false
+                };
+                let step = if cond { f.jt as usize } else { f.jf as usize };
+                let Some(b) = pc.checked_add(1) else { return false; };
+                let Some(tgt) = b.checked_add(step) else { return false; };
+                if tgt >= n { return false; }
+                pc = tgt;
+                continue;
+            }
+            0x06 => {
+                let rsrc = f.code & 0x18;
+                return if rsrc == 0x10 {
+                    !a_tainted && a == SECCOMP_RET_ALLOW
+                } else if rsrc == 0x08 {
+                    !x_tainted && x == SECCOMP_RET_ALLOW
+                } else {
+                    f.k == SECCOMP_RET_ALLOW
+                };
+            }
+            0x07 => {
+                if (f.code & 0x80) != 0 {
+                    a = x;
+                    a_tainted = x_tainted;
+                } else {
+                    x = a;
+                    x_tainted = a_tainted;
+                }
+            }
+            _ => return false,
+        }
+        pc += 1;
+    }
+    false
+}
+
+fn compute_filter_allow_bitmap(insns: &[SockFilter]) -> [u64; 8] {
+    let mut bm = [0u64; 8];
+    let mut nr: usize = 0;
+    while nr < 512usize
+        invariant 0 <= nr <= 512usize,
+        decreases 512usize - nr,
+    {
+        if eval_seccomp_nr_untainted(insns, nr) {
+            let wi = nr >> 6usize;
+            let bi = nr & 63usize;
+            if wi < 8usize && bi < 64usize {
+                bm[wi] = bm[wi] | (1u64 << bi);
+            }
+        }
+        nr += 1;
+    }
+    bm
+}
+
 pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
     validate_filter_flags(flags)?;
     let insns = read_sock_fprog_insns(uargs)?;
@@ -440,6 +625,7 @@ pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
         let _ = check_filter_chain_budget(total_insns, verified_insns.len())?;
     }
     let shared_filter = Shared::new(verified_insns);
+    let filter_bm = compute_filter_allow_bitmap(&*shared_filter);
     let key = Shared::id(&shared_filter);
     let weak_listener = if (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0 {
         let inner = Shared::new(SeccompNotifInner {
@@ -506,6 +692,25 @@ pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
         }
         next.push(shared_filter);
         *g = alloc::sync::Arc::new(next);
+        if new_mode == 2 {
+            let had_bm = p.seccomp_bitmap_ready.load();
+            let mut bi: usize = 0;
+            while bi < 8usize
+                invariant 0 <= bi <= 8usize,
+                decreases 8usize - bi,
+            {
+                let v = if had_bm {
+                    p.seccomp_allow_bitmap[bi].load() & filter_bm[bi]
+                } else {
+                    filter_bm[bi]
+                };
+                p.seccomp_allow_bitmap[bi].store(v);
+                bi += 1;
+            }
+            if !had_bm {
+                p.seccomp_bitmap_ready.store(true);
+            }
+        }
     }
     if (flags & SECCOMP_FILTER_FLAG_TSYNC) != 0 && !no_new_privs {
         let mut pg = p.prctl.lock_irqsave();

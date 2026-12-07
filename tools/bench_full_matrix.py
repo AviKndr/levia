@@ -247,7 +247,14 @@ def parse_bench_lines(txt: str) -> tuple[dict[str, float], dict[str, str], bool]
         if ln.startswith("BENCH "):
             parts = ln.split()
             if len(parts) == 5:
-                vals[parts[1]] = float(parts[4])
+                try:
+                    iters = float(parts[2])
+                    total_ns = float(parts[3])
+                    ns_op = float(parts[4])
+                    if iters > 0 and abs((total_ns / iters) - ns_op) <= max(0.05, 0.01 * ns_op):
+                        vals[parts[1]] = ns_op
+                except ValueError:
+                    pass
         elif ln.startswith("BENCH_SKIP "):
             parts = ln.split(None, 2)
             if len(parts) >= 2:

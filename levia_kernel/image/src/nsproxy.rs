@@ -573,7 +573,13 @@ impl NsProxy {
 
 pub fn current() -> NsProxy {
     match process::current_process() {
-        Some(p) => p.ns.lock_irqsave().clone(),
+        Some(p) => {
+            if p.ns_is_all_init.load_relaxed() {
+                NsProxy::init()
+            } else {
+                p.ns.lock_irqsave().clone()
+            }
+        }
         None => NsProxy::init(),
     }
 }
@@ -727,7 +733,13 @@ pub fn vpid_for_current(host_id: u32) -> u32 {
     if NON_INIT_PID_NS.load_relaxed() == 0 {
         return host_id;
     }
-    current().pid.vpid_of(host_id)
+    if let Some(p) = process::current_process() {
+        if p.ns_is_init_pid.load_relaxed() {
+            return host_id;
+        }
+        return p.ns.lock_irqsave().pid.vpid_of(host_id);
+    }
+    host_id
 }
 
 pub fn host_pid_for_current(vpid: u32) -> Option<u32> {
@@ -954,8 +966,24 @@ pub fn sys_unshare(flags: u64) -> Result<i64, i32> {
     if (f & CLONE_SYSVSEM) != 0 {
         p.sysvsem_id.store(process::alloc_kcmp_id());
     }
+    let is_init_mnt = n.mnt.is_none();
+    let is_init_pid = n.pid.id == 0;
+    let is_all_init = is_init_mnt
+        && n.uts.id == 0
+        && n.ipc.id == 0
+        && n.net.id == 0
+        && is_init_pid
+        && n.pid_for_children.id == 0
+        && n.cgroup.id == 0
+        && n.user.id == 0
+        && n.time.id == 0
+        && n.time_for_children.id == 0;
     *p.ns.lock_irqsave() = n;
+    p.ns_is_init_mnt.store(is_init_mnt);
+    p.ns_is_init_pid.store(is_init_pid);
+    p.ns_is_all_init.store(is_all_init);
     *p.cred.lock_irqsave() = c;
+    p.sync_cred_mirrors(&c);
     Ok(0)
 }
 
@@ -1055,6 +1083,7 @@ pub fn sys_setns(fd: i32, nstype: u64) -> (res: Result<i64, i32>)
                     g.user = tgt.user.clone();
                 }
                 if (nstype & CLONE_NEWNS) != 0 {
+                    me.ns_is_init_mnt.store(tgt.mnt.is_none());
                     g.mnt = tgt.mnt.clone();
                 }
                 if (nstype & CLONE_NEWUTS) != 0 {
@@ -1076,6 +1105,17 @@ pub fn sys_setns(fd: i32, nstype: u64) -> (res: Result<i64, i32>)
                     g.time = tgt.time.clone();
                     g.time_for_children = tgt.time.clone();
                 }
+                let all_init = g.mnt.is_none()
+                    && g.uts.id == 0
+                    && g.ipc.id == 0
+                    && g.net.id == 0
+                    && g.pid.id == 0
+                    && g.pid_for_children.id == 0
+                    && g.cgroup.id == 0
+                    && g.user.id == 0
+                    && g.time.id == 0
+                    && g.time_for_children.id == 0;
+                me.ns_is_all_init.store(all_init);
             }
             if joining_user {
                 let mut c = *me.cred.lock_irqsave();
@@ -1085,6 +1125,7 @@ pub fn sys_setns(fd: i32, nstype: u64) -> (res: Result<i64, i32>)
                 c.cap_eff = perm::CAP_FULL;
                 c.cap_bnd = perm::CAP_FULL;
                 *me.cred.lock_irqsave() = c;
+                me.sync_cred_mirrors(&c);
             }
             if (nstype & CLONE_NEWTIME) != 0 {
                 let mm = me.mm.lock_irqsave().clone();
@@ -1152,6 +1193,7 @@ pub fn sys_setns(fd: i32, nstype: u64) -> (res: Result<i64, i32>)
         if me.threads.lock_irqsave().len() > 1 {
             return Err(EINVAL);
         }
+        me.ns_is_init_mnt.store(target.is_none());
         me.ns.lock_irqsave().mnt = target;
     } else if vfs::vops::str_eq(kind, "uts") {
         let target = if let Some(PinnedNs::Uts(ref u)) = f.pinned_ns {
@@ -1269,6 +1311,7 @@ pub fn sys_setns(fd: i32, nstype: u64) -> (res: Result<i64, i32>)
         c.cap_eff = perm::CAP_FULL;
         c.cap_bnd = perm::CAP_FULL;
         *me.cred.lock_irqsave() = c;
+        me.sync_cred_mirrors(&c);
     } else if vfs::vops::str_eq(kind, "pid") || vfs::vops::str_eq(kind, "pid_for_children") {
         let target = if let Some(PinnedNs::Pid(ref p)) = f.pinned_ns {
             p.clone()
@@ -1338,6 +1381,20 @@ pub fn sys_setns(fd: i32, nstype: u64) -> (res: Result<i64, i32>)
         mm.lock().set_timens_vvar(target.vvar_page.clone());
     } else {
         return Err(EINVAL);
+    }
+    {
+        let g = me.ns.lock_irqsave();
+        let all_init = g.mnt.is_none()
+            && g.uts.id == 0
+            && g.ipc.id == 0
+            && g.net.id == 0
+            && g.pid.id == 0
+            && g.pid_for_children.id == 0
+            && g.cgroup.id == 0
+            && g.user.id == 0
+            && g.time.id == 0
+            && g.time_for_children.id == 0;
+        me.ns_is_all_init.store(all_init);
     }
     Ok(0)
 }
@@ -1552,14 +1609,29 @@ pub fn write_timens_offsets(p: &process::Process, data: &[u8]) -> Result<usize, 
 
 /// A host id, as the calling process's user namespace sees it.
 pub fn uid_to_ns(id: u32) -> u32 {
+    if let Some(p) = process::current_process() {
+        if p.cred_userns.load_relaxed() == 0 {
+            return id;
+        }
+    }
     let u = current().user;
     if u.id == 0 { id } else { u.from_host(id, false) }
 }
 pub fn gid_to_ns(id: u32) -> u32 {
+    if let Some(p) = process::current_process() {
+        if p.cred_userns.load_relaxed() == 0 {
+            return id;
+        }
+    }
     let u = current().user;
     if u.id == 0 { id } else { u.from_host(id, true) }
 }
 pub fn gid_from_ns(id: u32) -> Option<u32> {
+    if let Some(p) = process::current_process() {
+        if p.cred_userns.load_relaxed() == 0 {
+            return Some(id);
+        }
+    }
     let u = current().user;
     if u.id == 0 { Some(id) } else { u.to_host(id, true) }
 }

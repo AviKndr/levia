@@ -2,6 +2,7 @@
 //! Verified eBPF verifier path analyzer, BTF/map validators, bytecode interpreter, and AArch64 JIT core.
 extern crate alloc;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use image_sec::bpf::{
     BPF_ABS,
@@ -296,6 +297,22 @@ fn normalize_scalar(mut b: ScalarBounds) -> (res: Option<ScalarBounds>)
     Some(b)
 }
 
+fn scalar_join(a: ScalarBounds, b: ScalarBounds) -> (res: ScalarBounds)
+    requires
+        spec_scalar_wf(a),
+        spec_scalar_wf(b),
+    ensures
+        spec_scalar_wf(res),
+{
+    ScalarBounds {
+        tnum: Tnum { value: 0, mask: u64::MAX },
+        umin: if a.umin < b.umin { a.umin } else { b.umin },
+        umax: if a.umax > b.umax { a.umax } else { b.umax },
+        smin: if a.smin < b.smin { a.smin } else { b.smin },
+        smax: if a.smax > b.smax { a.smax } else { b.smax },
+    }
+}
+
 fn scalar_subsumes(gen: ScalarBounds, spec_b: ScalarBounds) -> bool {
     gen.umin <= spec_b.umin
         && gen.umax >= spec_b.umax
@@ -524,7 +541,7 @@ fn spills_get(sp: StackSpills, sl: u8, _nmaps: usize) -> (res: Option<RegVal>)
     None
 }
 
-fn spills_subsumes(gen: StackSpills, spec_s: StackSpills) -> bool {
+fn spills_subsumes(gen: &StackSpills, spec_s: &StackSpills) -> bool {
     let mut i: usize = 0;
     while i < gen.n && i < 8
         invariant
@@ -605,7 +622,7 @@ struct PathState {
     spills: StackSpills,
     active_rb: u32,
     frames: Vec<CallFrame>,
-    ancestors: Vec<(usize, Box<PathSnap>)>,
+    ancestors: Vec<(usize, Arc<PathSnap>)>,
 }
 
 impl PathState {
@@ -621,7 +638,29 @@ impl PathState {
     }
 }
 
-fn state_snap(s: &PathState, _nmaps: usize) -> (out: PathSnap)
+#[inline(never)]
+fn make_init_state_box(_n: usize, _nmaps: usize) -> (out: Box<PathState>)
+    requires
+        _n >= 1,
+    ensures
+        out.spec_wf(_n as nat, _nmaps as nat),
+{
+    let mut init_regs = [RegVal::NotInit; 11];
+    init_regs[1] = RegVal::Ctx(0);
+    init_regs[10] = RegVal::Stack(0);
+    Box::new(PathState {
+        pc: 0,
+        regs: init_regs,
+        stack_init: 0,
+        spills: empty_spills(),
+        active_rb: 0,
+        frames: Vec::new(),
+        ancestors: Vec::new(),
+    })
+}
+
+#[inline(never)]
+fn state_snap_arc(s: &PathState, _nmaps: usize) -> (out: Arc<PathSnap>)
     requires
         spec_regs_wf(s.regs, _nmaps as nat),
         spec_r10_frame_ptr(s.regs),
@@ -632,25 +671,35 @@ fn state_snap(s: &PathState, _nmaps: usize) -> (out: PathSnap)
 {
     #[verifier::truncate]
     let d = s.frames.len() as u8;
-    PathSnap {
+    Arc::new(PathSnap {
         regs: s.regs,
         stack_init: s.stack_init,
         active_rb: s.active_rb,
         call_depth: d,
         spills: s.spills,
-    }
+    })
 }
 
-fn clone_state(s: &PathState, _n: usize, _nmaps: usize) -> (out: PathState)
+#[inline(never)]
+fn clone_state_with_update(
+    s: &PathState,
+    new_pc: usize,
+    dst: usize,
+    new_reg: RegVal,
+    new_rb: u32,
+    push_anc: Option<(usize, Arc<PathSnap>)>,
+    _n: usize,
+    _nmaps: usize,
+) -> (out: Box<PathState>)
     requires
         s.spec_wf(_n as nat, _nmaps as nat),
+        new_pc < _n,
+        dst < 11,
+        spec_reg_wf(new_reg, _nmaps as nat),
+        new_rb <= 8,
+        push_anc matches Some(p) ==> p.1.spec_wf(_nmaps as nat),
     ensures
         out.spec_wf(_n as nat, _nmaps as nat),
-        out.regs == s.regs,
-        out.stack_init == s.stack_init,
-        out.spills == s.spills,
-        out.active_rb == s.active_rb,
-        out.pc == s.pc,
 {
     let mut frames_c: Vec<CallFrame> = Vec::with_capacity(s.frames.len());
     let mut i: usize = 0;
@@ -668,9 +717,10 @@ fn clone_state(s: &PathState, _n: usize, _nmaps: usize) -> (out: PathState)
         frames_c.push(s.frames[i]);
         i += 1;
     }
-    let mut anc_c: Vec<(usize, Box<PathSnap>)> = Vec::with_capacity(s.ancestors.len());
-    let mut j: usize = 0;
     let alen = s.ancestors.len();
+    let anc_cap = if push_anc.is_some() && alen < usize::MAX { alen + 1 } else { alen };
+    let mut anc_c: Vec<(usize, Arc<PathSnap>)> = Vec::with_capacity(anc_cap);
+    let mut j: usize = 0;
     while j < alen
         invariant
             0 <= j <= alen,
@@ -681,22 +731,31 @@ fn clone_state(s: &PathState, _n: usize, _nmaps: usize) -> (out: PathState)
         decreases alen - j,
     {
         let entry = &s.ancestors[j];
-        anc_c.push((entry.0, Box::new(*entry.1)));
+        anc_c.push((entry.0, Arc::clone(&entry.1)));
         j += 1;
     }
-    PathState {
-        pc: s.pc,
-        regs: s.regs,
+    if let Some((apc, bsn)) = push_anc {
+        anc_c.push((apc, bsn));
+    }
+    let mut regs_c = s.regs;
+    if dst < 10 {
+        regs_c[dst] = new_reg;
+    }
+    Box::new(PathState {
+        pc: new_pc,
+        regs: regs_c,
         stack_init: s.stack_init,
         spills: s.spills,
-        active_rb: s.active_rb,
+        active_rb: new_rb,
         frames: frames_c,
         ancestors: anc_c,
-    }
+    })
 }
 
-fn snap_eq(a: &PathSnap, b: &PathSnap) -> bool {
-    if a.stack_init != b.stack_init || a.active_rb != b.active_rb || a.call_depth != b.call_depth {
+fn snap_eq_state(a: &PathSnap, s: &PathState) -> bool {
+    #[verifier::truncate]
+    let d = s.frames.len() as u8;
+    if a.stack_init != s.stack_init || a.active_rb != s.active_rb || a.call_depth != d {
         return false;
     }
     let mut r: usize = 0;
@@ -705,7 +764,7 @@ fn snap_eq(a: &PathSnap, b: &PathSnap) -> bool {
             0 <= r <= 11,
         decreases 11 - r,
     {
-        if !reg_eq(a.regs[r], b.regs[r]) {
+        if !reg_eq(a.regs[r], s.regs[r]) {
             return false;
         }
         r += 1;
@@ -713,8 +772,10 @@ fn snap_eq(a: &PathSnap, b: &PathSnap) -> bool {
     true
 }
 
-fn snap_subsumes(gen: &PathSnap, spec_s: &PathSnap) -> bool {
-    if gen.call_depth != spec_s.call_depth || gen.active_rb != spec_s.active_rb {
+fn snap_subsumes_state(gen: &PathSnap, spec_s: &PathState) -> bool {
+    #[verifier::truncate]
+    let d = spec_s.frames.len() as u8;
+    if gen.call_depth != d || gen.active_rb != spec_s.active_rb {
         return false;
     }
     if (gen.stack_init & !spec_s.stack_init) != 0 {
@@ -731,12 +792,12 @@ fn snap_subsumes(gen: &PathSnap, spec_s: &PathSnap) -> bool {
         }
         r += 1;
     }
-    spills_subsumes(gen.spills, spec_s.spills)
+    spills_subsumes(&gen.spills, &spec_s.spills)
 }
 
 enum WorkItem {
     Visit(Box<PathState>),
-    Finish(usize, Box<PathSnap>),
+    Finish(usize, Arc<PathSnap>),
 }
 
 spec fn spec_work_wf(w: WorkItem, n: nat, nmaps: nat) -> bool {
@@ -754,6 +815,28 @@ fn make_vec_bool(n: usize, v: bool) -> (out: Vec<bool>)
         forall|i: int| 0 <= i < n ==> out@[i] == v,
 {
     let mut out: Vec<bool> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            out@.len() == i,
+            forall|k: int| 0 <= k < i ==> out@[k] == v,
+        decreases n - i,
+    {
+        out.push(v);
+        i += 1;
+    }
+    out
+}
+
+fn make_vec_u32(n: usize, v: u32) -> (out: Vec<u32>)
+    requires
+        n <= 65536,
+    ensures
+        out@.len() == n,
+        forall|i: int| 0 <= i < n ==> out@[i] == v,
+{
+    let mut out: Vec<u32> = Vec::with_capacity(n);
     let mut i: usize = 0;
     while i < n
         invariant
@@ -1807,6 +1890,7 @@ pub open spec fn spec_helper_call_typesafe(
     }
 }
 
+#[inline(never)]
 fn check_helper_call(
     helper_id: i32,
     prog_type: u32,
@@ -2121,6 +2205,7 @@ fn check_helper_call(
     }
 }
 
+#[inline(never)]
 fn step_alu_insn(
     ins: BpfInsn,
     pc: usize,
@@ -2353,6 +2438,7 @@ fn verified_mem_bytes(sz: u8) -> (res: Result<i64, i32>)
     }
 }
 
+#[inline(never)]
 fn step_mem_insn(
     ins: BpfInsn,
     pc: usize,
@@ -2517,6 +2603,126 @@ fn step_mem_insn(
     Ok(())
 }
 
+#[inline(never)]
+fn widen_state_against_prev(
+    st: &mut PathState,
+    prev: &PathSnap,
+    aggressive: bool,
+    _n: usize,
+    _nmaps: usize,
+)
+    requires
+        old(st).spec_wf(_n as nat, _nmaps as nat),
+        prev.spec_wf(_nmaps as nat),
+    ensures
+        final(st).spec_wf(_n as nat, _nmaps as nat),
+        final(st).pc == old(st).pc,
+{
+    let mut r: usize = 0;
+    while r < 10
+        invariant
+            0 <= r <= 10,
+            st.spec_wf(_n as nat, _nmaps as nat),
+            st.pc == old(st).pc,
+            prev.spec_wf(_nmaps as nat),
+        decreases 10 - r,
+    {
+        match (prev.regs[r], st.regs[r]) {
+            (RegVal::Scalar(pb), RegVal::Scalar(sb)) => {
+                if !scalar_subsumes(pb, sb) {
+                    st.regs[r] = RegVal::Scalar(if aggressive {
+                        scalar_unknown()
+                    } else {
+                        scalar_join(pb, sb)
+                    });
+                }
+            }
+            _ => {}
+        }
+        r += 1;
+    }
+    if aggressive {
+        let mut si: usize = 0;
+        let slen = st.spills.n;
+        while si < slen && si < 8
+            invariant
+                0 <= si <= 8,
+                slen == st.spills.n,
+                st.spec_wf(_n as nat, _nmaps as nat),
+                st.pc == old(st).pc,
+            decreases 8 - si,
+        {
+            if matches!(st.spills.val[si], RegVal::Scalar(_)) {
+                st.spills.val[si] = RegVal::NotInit;
+            }
+            si += 1;
+        }
+    }
+}
+
+#[inline(never)]
+fn compute_cfg_flags(insns: &[BpfInsn], is_ld_imm_hi: &[bool]) -> (res: (Vec<bool>, Vec<bool>))
+    requires
+        1 <= insns@.len() && insns@.len() <= MAX_BPF_INSNS,
+        is_ld_imm_hi@.len() == insns@.len(),
+    ensures
+        res.0@.len() == insns@.len(),
+        res.1@.len() == insns@.len(),
+{
+    let n = insns.len();
+    let mut is_join = make_vec_bool(n, false);
+    let mut is_loop_hdr = make_vec_bool(n, false);
+    let mut pc: usize = 0;
+    while pc < n
+        invariant
+            0 <= pc <= n,
+            n == insns@.len(),
+            n <= MAX_BPF_INSNS,
+            is_ld_imm_hi@.len() == n,
+            is_join@.len() == n,
+            is_loop_hdr@.len() == n,
+        decreases n - pc,
+    {
+        if !is_ld_imm_hi[pc] {
+            let ins = insns[pc];
+            let cls = ins.class();
+            if cls == BPF_JMP || cls == BPF_JMP32 {
+                let op = ins.op();
+                if op == BPF_JA {
+                    let tgt_opt = if cls == BPF_JMP {
+                        branch_target(pc, ins.off, n)
+                    } else {
+                        branch_target_i32(pc, ins.imm, n)
+                    };
+                    if let Some(t) = tgt_opt {
+                        vfs::vops::vec_set(&mut is_join, t, true);
+                        if t <= pc {
+                            vfs::vops::vec_set(&mut is_loop_hdr, t, true);
+                        }
+                    }
+                } else if op == BPF_CALL {
+                    if ins.src() == BPF_PSEUDO_CALL {
+                        if let Some(t) = branch_target_i32(pc, ins.imm, n) {
+                            vfs::vops::vec_set(&mut is_join, t, true);
+                            vfs::vops::vec_set(&mut is_loop_hdr, t, true);
+                        }
+                    }
+                } else if op != BPF_EXIT {
+                    if let Some(t) = branch_target(pc, ins.off, n) {
+                        vfs::vops::vec_set(&mut is_join, t, true);
+                        if t <= pc {
+                            vfs::vops::vec_set(&mut is_loop_hdr, t, true);
+                        }
+                    }
+                }
+            }
+        }
+        pc += 1;
+    }
+    (is_join, is_loop_hdr)
+}
+
+#[inline(never)]
 fn step_jmp_insn(
     ins: BpfInsn,
     pc: usize,
@@ -2524,29 +2730,28 @@ fn step_jmp_insn(
     dst: usize,
     src: usize,
     prog_type: u32,
-    cur_snap: PathSnap,
     map_metas: &[BpfMapMeta],
-    mut st: PathState,
+    st: &mut PathState,
     work: &mut Vec<WorkItem>,
     seen_exit: &mut bool,
     log: &mut Vec<u8>,
-) -> (res: Result<(), i32>)
+) -> (res: Result<bool, i32>)
     requires
         dst < 11 && src < 11,
         ins.spec_dst() == dst && ins.spec_src() == src,
         ins.spec_class() == BPF_JMP || ins.spec_class() == BPF_JMP32,
         pc < n && n <= MAX_BPF_INSNS,
-        cur_snap.spec_wf(map_metas@.len()),
-        st.spec_wf(n as nat, map_metas@.len()),
+        old(st).spec_wf(n as nat, map_metas@.len()),
         forall|k: int| 0 <= k < map_metas@.len() ==> (#[trigger] map_metas@[k]).spec_valid(),
         forall|w: int| 0 <= w < old(work)@.len() ==> spec_work_wf(#[trigger] old(work)@[w], n as nat, map_metas@.len()),
     ensures
         forall|w: int| 0 <= w < final(work)@.len() ==> spec_work_wf(#[trigger] final(work)@[w], n as nat, map_metas@.len()),
         (*final(seen_exit) && !*old(seen_exit)) ==> (ins.spec_class() == BPF_JMP && ins.spec_op() == BPF_EXIT),
+        res.is_ok() ==> final(st).spec_wf(n as nat, map_metas@.len()),
         res.is_ok() ==> (
             (ins.spec_op() == BPF_CALL && ins.spec_class() == BPF_JMP && src != BPF_PSEUDO_CALL) ==> (
                 spec_helper_id_valid(ins.imm, prog_type)
-                && spec_helper_call_typesafe(ins.imm, prog_type, st.regs, st.active_rb, map_metas@)
+                && spec_helper_call_typesafe(ins.imm, prog_type, old(st).regs, old(st).active_rb, map_metas@)
             )
         ),
 {
@@ -2578,7 +2783,7 @@ fn step_jmp_insn(
             }
             st.regs[0] = ret_v;
             st.pc = fr.ret_pc;
-            work.push(WorkItem::Visit(Box::new(st)));
+            Ok(true)
         } else {
             if matches!(st.regs[0], RegVal::NotInit) {
                 log_str(log, b"R0 !read_ok on BPF_EXIT\n");
@@ -2589,6 +2794,7 @@ fn step_jmp_insn(
                 return Err(EINVAL);
             }
             *seen_exit = true;
+            Ok(false)
         }
     } else if op == BPF_CALL {
         if ins.class() != BPF_JMP || pc + 1 >= n {
@@ -2601,6 +2807,11 @@ fn step_jmp_insn(
             }
             let Some(tgt) = branch_target_i32(pc, ins.imm, n) else {
                 return Err(EINVAL);
+            };
+            let call_snap = if st.ancestors.len() < 128 {
+                Some(state_snap_arc(st, nmaps))
+            } else {
+                None
             };
             let fr = CallFrame {
                 ret_pc: pc + 1,
@@ -2620,10 +2831,10 @@ fn step_jmp_insn(
             st.stack_init = 0;
             st.spills = empty_spills();
             st.pc = tgt;
-            if st.ancestors.len() < 128 {
-                st.ancestors.push((pc, Box::new(cur_snap)));
+            if let Some(csn) = call_snap {
+                st.ancestors.push((pc, csn));
             }
-            work.push(WorkItem::Visit(Box::new(st)));
+            Ok(true)
         } else {
             let ret_r = check_helper_call(
                 ins.imm,
@@ -2661,7 +2872,7 @@ fn step_jmp_insn(
                 r += 1;
             }
             st.pc = pc + 1;
-            work.push(WorkItem::Visit(Box::new(st)));
+            Ok(true)
         }
     } else if op == BPF_JA {
         let tgt_opt = if ins.class() == BPF_JMP {
@@ -2671,10 +2882,11 @@ fn step_jmp_insn(
         };
         let Some(tgt) = tgt_opt else { return Err(EINVAL); };
         if tgt <= pc && st.ancestors.len() < 128 {
-            st.ancestors.push((pc, Box::new(cur_snap)));
+            let snap = state_snap_arc(st, nmaps);
+            st.ancestors.push((pc, snap));
         }
         st.pc = tgt;
-        work.push(WorkItem::Visit(Box::new(st)));
+        Ok(true)
     } else {
         if pc + 1 >= n {
             return Err(EINVAL);
@@ -2685,53 +2897,56 @@ fn step_jmp_insn(
             log_str(log, b"jump comparing uninitialized register\n");
             return Err(EACCES);
         }
-        let cur_regs = st.regs;
-        let mut ft_st = clone_state(&st, n, nmaps);
-        let mut br_st = st;
-        ft_st.pc = pc + 1;
-        br_st.pc = tgt;
-        if tgt <= pc && br_st.ancestors.len() < 128 {
-            br_st.ancestors.push((pc, Box::new(cur_snap)));
-        }
+        let cur_dst = st.regs[dst];
+        let cur_src = st.regs[src];
+        let back_snap = if tgt <= pc && st.ancestors.len() < 128 {
+            Some(state_snap_arc(st, nmaps))
+        } else {
+            None
+        };
 
+        let mut ft_reg = cur_dst;
+        let mut br_reg = cur_dst;
+        let mut ft_rb = st.active_rb;
+        let mut br_rb = st.active_rb;
         let mut ft_ok = true;
         let mut br_ok = true;
 
         if dst != 10 && !ins.is_src_reg() && ins.imm == 0 {
-            match br_st.regs[dst] {
+            match cur_dst {
                 RegVal::MapValOrNull(midx) => {
                     let nn = RegVal::MapVal { map_idx: midx, off_min: 0, off_max: 0 };
                     let zero = RegVal::Scalar(scalar_const(0));
                     if op == BPF_JEQ {
-                        br_st.regs[dst] = zero;
-                        ft_st.regs[dst] = nn;
+                        br_reg = zero;
+                        ft_reg = nn;
                     } else if op == BPF_JNE {
-                        br_st.regs[dst] = nn;
-                        ft_st.regs[dst] = zero;
+                        br_reg = nn;
+                        ft_reg = zero;
                     }
                 }
                 RegVal::RingbufOrNull { size } => {
                     let nn = RegVal::Ringbuf { size, off: 0 };
                     let zero = RegVal::Scalar(scalar_const(0));
                     if op == BPF_JEQ {
-                        br_st.regs[dst] = zero;
-                        if br_st.active_rb > 0 { br_st.active_rb -= 1; }
-                        ft_st.regs[dst] = nn;
+                        br_reg = zero;
+                        if br_rb > 0 { br_rb -= 1; }
+                        ft_reg = nn;
                     } else if op == BPF_JNE {
-                        br_st.regs[dst] = nn;
-                        ft_st.regs[dst] = zero;
-                        if ft_st.active_rb > 0 { ft_st.active_rb -= 1; }
+                        br_reg = nn;
+                        ft_reg = zero;
+                        if ft_rb > 0 { ft_rb -= 1; }
                     }
                 }
                 RegVal::SockOrNull(midx) => {
                     let nn = RegVal::SockPtr(midx);
                     let zero = RegVal::Scalar(scalar_const(0));
                     if op == BPF_JEQ {
-                        br_st.regs[dst] = zero;
-                        ft_st.regs[dst] = nn;
+                        br_reg = zero;
+                        ft_reg = nn;
                     } else if op == BPF_JNE {
-                        br_st.regs[dst] = nn;
-                        ft_st.regs[dst] = zero;
+                        br_reg = nn;
+                        ft_reg = zero;
                     }
                 }
                 _ => {}
@@ -2739,13 +2954,13 @@ fn step_jmp_insn(
         }
 
         if dst != 10 && ins.is_src_reg() {
-            match (cur_regs[dst], cur_regs[src]) {
+            match (cur_dst, cur_src) {
                 (RegVal::Packet { off_min, off_max, range }, RegVal::PacketEnd) => {
                     let new_r = if off_max > range { off_max } else { range };
                     if op == BPF_JGT {
-                        ft_st.regs[dst] = RegVal::Packet { off_min, off_max, range: new_r };
+                        ft_reg = RegVal::Packet { off_min, off_max, range: new_r };
                     } else if op == BPF_JLE {
-                        br_st.regs[dst] = RegVal::Packet { off_min, off_max, range: new_r };
+                        br_reg = RegVal::Packet { off_min, off_max, range: new_r };
                     }
                 }
                 _ => {}
@@ -2755,31 +2970,76 @@ fn step_jmp_insn(
         if dst != 10 {
             let cmp_const: Option<i64> = if !ins.is_src_reg() {
                 Some(ins.imm as i64)
-            } else if let RegVal::Scalar(sb) = cur_regs[src] {
+            } else if let RegVal::Scalar(sb) = cur_src {
                 if sb.smin == sb.smax { Some(sb.smin) } else { None }
             } else {
                 None
             };
-            if let (RegVal::Scalar(db), Some(cval)) = (cur_regs[dst], cmp_const) {
+            if let (RegVal::Scalar(db), Some(cval)) = (cur_dst, cmp_const) {
                 match refine_scalar_const(op, db, cval, false, is32) {
-                    Some(nb) => ft_st.regs[dst] = RegVal::Scalar(nb),
+                    Some(nb) => ft_reg = RegVal::Scalar(nb),
                     None => ft_ok = false,
                 }
                 match refine_scalar_const(op, db, cval, true, is32) {
-                    Some(nb) => br_st.regs[dst] = RegVal::Scalar(nb),
+                    Some(nb) => br_reg = RegVal::Scalar(nb),
                     None => br_ok = false,
                 }
             }
         }
 
-        if ft_ok {
-            work.push(WorkItem::Visit(Box::new(ft_st)));
-        }
-        if br_ok {
-            work.push(WorkItem::Visit(Box::new(br_st)));
+        if ft_ok && br_ok {
+            if work.len() >= 4096 {
+                log_str(log, b"BPF verifier worklist limit exceeded\n");
+                return Err(E2BIG);
+            }
+            if op == BPF_JNE && tgt > pc {
+                work.push(WorkItem::Visit(clone_state_with_update(
+                    st, pc + 1, dst, ft_reg, ft_rb, None, n, nmaps,
+                )));
+                st.pc = tgt;
+                if dst < 10 {
+                    st.regs[dst] = br_reg;
+                }
+                st.active_rb = br_rb;
+                if let Some(bsn) = back_snap {
+                    st.ancestors.push((pc, bsn));
+                }
+            } else {
+                let b_anc = match back_snap {
+                    Some(bsn) => Some((pc, bsn)),
+                    None => None,
+                };
+                work.push(WorkItem::Visit(clone_state_with_update(
+                    st, tgt, dst, br_reg, br_rb, b_anc, n, nmaps,
+                )));
+                st.pc = pc + 1;
+                if dst < 10 {
+                    st.regs[dst] = ft_reg;
+                }
+                st.active_rb = ft_rb;
+            }
+            Ok(true)
+        } else if ft_ok {
+            st.pc = pc + 1;
+            if dst < 10 {
+                st.regs[dst] = ft_reg;
+            }
+            st.active_rb = ft_rb;
+            Ok(true)
+        } else if br_ok {
+            st.pc = tgt;
+            if dst < 10 {
+                st.regs[dst] = br_reg;
+            }
+            st.active_rb = br_rb;
+            if let Some(bsn) = back_snap {
+                st.ancestors.push((pc, bsn));
+            }
+            Ok(true)
+        } else {
+            Ok(false)
         }
     }
-    Ok(())
 }
 
 pub open spec fn spec_ebpf_program_sound(
@@ -2838,24 +3098,13 @@ pub fn verify_program_core(
     }
     validate_insn_table(insns, is_ld_imm_hi, pc_to_map, map_metas, prog_type, log)?;
 
-    let mut init_regs = [RegVal::NotInit; 11];
-    init_regs[1] = RegVal::Ctx(0);
-    init_regs[10] = RegVal::Stack(0);
-    let init_state = PathState {
-        pc: 0,
-        regs: init_regs,
-        stack_init: 0,
-        spills: empty_spills(),
-        active_rb: 0,
-        frames: Vec::new(),
-        ancestors: Vec::new(),
-    };
-
     let nmaps = map_metas.len();
+    let (is_join, is_loop_hdr) = compute_cfg_flags(insns, is_ld_imm_hi);
+    let mut pc_visits = make_vec_u32(n, 0);
     let mut completed_head = make_vec_usize(n, usize::MAX);
-    let mut completed_nodes: Vec<(Box<PathSnap>, usize)> = Vec::new();
+    let mut completed_nodes: Vec<(Arc<PathSnap>, usize)> = Vec::new();
     let mut work: Vec<WorkItem> = Vec::new();
-    work.push(WorkItem::Visit(Box::new(init_state)));
+    work.push(WorkItem::Visit(make_init_state_box(n, nmaps)));
 
     let mut steps: usize = 0;
     let mut verified_insns: u32 = 0;
@@ -2867,6 +3116,9 @@ pub fn verify_program_core(
             n == insns@.len(),
             1 <= n <= MAX_BPF_INSNS,
             nmaps == map_metas@.len(),
+            is_join@.len() == n,
+            is_loop_hdr@.len() == n,
+            pc_visits@.len() == n,
             completed_head@.len() == n,
             pc_to_map@.len() == n,
             is_ld_imm_hi@.len() == n,
@@ -2888,10 +3140,10 @@ pub fn verify_program_core(
             ),
         decreases 65536usize - steps,
     {
-        steps += 1;
         let item = work.pop().unwrap();
         let mut st = match item {
             WorkItem::Finish(fpc, fsnap) => {
+                steps += 1;
                 let old_head = completed_head[fpc];
                 let new_id = completed_nodes.len();
                 completed_nodes.push((fsnap, old_head));
@@ -2900,146 +3152,197 @@ pub fn verify_program_core(
             }
             WorkItem::Visit(s) => *s,
         };
-        let pc = st.pc;
-        if is_ld_imm_hi[pc] {
-            log_str(log, b"jump into middle of ld_imm64\n");
-            return Err(EINVAL);
-        }
-        let cur_snap = state_snap(&st, nmaps);
-
-        let mut ai: usize = 0;
-        let alen = st.ancestors.len();
-        while ai < alen
+        let ghost start_steps = steps;
+        let mut keep_going = true;
+        while keep_going && steps < 65536usize
             invariant
-                0 <= ai <= alen,
-                alen == st.ancestors@.len(),
-            decreases alen - ai,
+                n == insns@.len(),
+                1 <= n <= MAX_BPF_INSNS,
+                nmaps == map_metas@.len(),
+                is_join@.len() == n,
+                is_loop_hdr@.len() == n,
+                pc_visits@.len() == n,
+                completed_head@.len() == n,
+                pc_to_map@.len() == n,
+                is_ld_imm_hi@.len() == n,
+                start_steps < 65536usize,
+                steps >= start_steps,
+                steps <= 65536usize,
+                !keep_going ==> steps > start_steps,
+                (verified_insns as int) <= (steps as int),
+                0 < ctx_sz && ctx_sz <= 4096,
+                st.spec_wf(n as nat, nmaps as nat),
+                forall|k: int| 0 <= k < map_metas@.len() ==> (#[trigger] map_metas@[k]).spec_valid(),
+                forall|pc: int| 0 <= pc < n ==> spec_insn_static_sound(
+                    insns@, is_ld_imm_hi@, pc_to_map@, map_metas@, prog_type, pc
+                ),
+                forall|w: int| 0 <= w < work@.len() ==> spec_work_wf(#[trigger] work@[w], n as nat, nmaps as nat),
+                forall|c: int| 0 <= c < completed_nodes@.len() ==> (#[trigger] completed_nodes@[c]).0.spec_wf(nmaps as nat),
+                seen_exit ==> (
+                    1 <= verified_insns
+                    && 0 <= witness_exit_pc && witness_exit_pc < n
+                    && !is_ld_imm_hi@[witness_exit_pc]
+                    && insns@[witness_exit_pc].spec_class() == BPF_JMP
+                    && insns@[witness_exit_pc].spec_op() == BPF_EXIT
+                ),
+            decreases 65536usize - steps,
         {
-            let apc = st.ancestors[ai].0;
-            let asnap = &*st.ancestors[ai].1;
-            if apc == pc && snap_eq(asnap, &cur_snap) {
-                log_str(log, b"infinite loop detected at pc ");
-                log_u64(log, pc as u64);
-                log_str(log, b"\n");
+            let pc = st.pc;
+            if is_ld_imm_hi[pc] {
+                log_str(log, b"jump into middle of ld_imm64\n");
                 return Err(EINVAL);
             }
-            ai += 1;
-        }
-
-        if st.frames.len() == 0 {
-            let mut cur_node = completed_head[pc];
-            let mut csteps: usize = 0;
-            let mut pruned = false;
-            while cur_node < completed_nodes.len() && csteps < 64
-                invariant
-                    0 <= csteps <= 64,
-                decreases 64 - csteps,
-            {
-                if snap_subsumes(&*completed_nodes[cur_node].0, &cur_snap) {
-                    pruned = true;
-                    break;
-                }
-                cur_node = completed_nodes[cur_node].1;
-                csteps += 1;
-            }
-            if pruned {
-                continue;
-            }
-            work.push(WorkItem::Finish(pc, Box::new(cur_snap)));
-        }
-
-        if verified_insns >= 65536u32 {
-            log_str(log, b"BPF program exceeds verifier complexity limit (65536 insns)\n");
-            return Err(E2BIG);
-        }
-        verified_insns += 1;
-        let ins = insns[pc];
-        if !ins.regs_valid() {
-            return Err(EINVAL);
-        }
-        let dst = ins.dst();
-        let src = ins.src();
-
-        if ins.code == 0x18 {
-            if pc + 2 >= n || dst == 10 {
-                log_str(log, b"fallthrough out of bounds after ld_imm64\n");
-                return Err(EINVAL);
-            }
-            if src == BPF_PSEUDO_MAP_FD {
-                let midx = pc_to_map[pc];
-                if midx >= map_metas.len() {
-                    return Err(EBADF);
-                }
-                st.regs[dst] = RegVal::MapPtr(midx);
-            } else if src == BPF_PSEUDO_MAP_VALUE {
-                let midx = pc_to_map[pc];
-                if midx >= map_metas.len() {
-                    return Err(EBADF);
-                }
-                st.regs[dst] = RegVal::MapVal { map_idx: midx, off_min: 0, off_max: 0 };
-            } else {
-                #[verifier::truncate]
-                let lo_w = ins.imm as u32;
-                #[verifier::truncate]
-                let hi_w = insns[pc + 1].imm as u32;
-                let lo = lo_w as u64;
-                let hi = hi_w as u64;
-                #[verifier::truncate]
-                let imm64 = (lo | (hi << 32)) as i64;
-                st.regs[dst] = RegVal::Scalar(scalar_const(imm64));
-            }
-            st.pc = pc + 2;
-            work.push(WorkItem::Visit(Box::new(st)));
-            continue;
-        }
-
-        match ins.class() {
-            BPF_ALU | BPF_ALU64 => {
-                if pc + 1 >= n || dst == 10 {
-                    return Err(EINVAL);
-                }
-                step_alu_insn(ins, pc, n, dst, src, ctx_sz, map_metas, &mut st, log)?;
-                work.push(WorkItem::Visit(Box::new(st)));
-            }
-            BPF_LDX | BPF_ST | BPF_STX => {
-                if pc + 1 >= n || (ins.class() == BPF_LDX && dst == 10) {
-                    return Err(EINVAL);
-                }
-                step_mem_insn(ins, pc, n, dst, src, prog_type, ctx_sz, map_metas, &mut st, log)?;
-                work.push(WorkItem::Visit(Box::new(st)));
-            }
-            BPF_LD => {
-                if pc + 1 >= n || !matches!(st.regs[6], RegVal::Ctx(_)) {
-                    log_str(log, b"LD_ABS/IND requires R6=ctx\n");
-                    return Err(EACCES);
-                }
-                if ins.mode() == BPF_IND && !matches!(st.regs[src], RegVal::Scalar(_)) {
-                    return Err(EACCES);
-                }
-                st.regs[0] = RegVal::Scalar(scalar_unknown());
-                let mut r: usize = 1;
-                while r <= 5
+            if !st.ancestors.is_empty() {
+                let mut ai: usize = 0;
+                let alen = st.ancestors.len();
+                while ai < alen
                     invariant
-                        1 <= r <= 6,
-                        st.spec_wf(n as nat, nmaps as nat),
-                    decreases 6 - r,
+                        0 <= ai <= alen,
+                        alen == st.ancestors@.len(),
+                    decreases alen - ai,
                 {
-                    st.regs[r] = RegVal::NotInit;
-                    r += 1;
+                    let apc = st.ancestors[ai].0;
+                    let asnap = &*st.ancestors[ai].1;
+                    if apc == pc && snap_eq_state(asnap, &st) {
+                        log_str(log, b"infinite loop detected at pc ");
+                        log_u64(log, pc as u64);
+                        log_str(log, b"\n");
+                        return Err(EINVAL);
+                    }
+                    ai += 1;
                 }
-                st.pc = pc + 1;
-                work.push(WorkItem::Visit(Box::new(st)));
             }
-            BPF_JMP | BPF_JMP32 => {
-                let _prev_seen = seen_exit;
-                step_jmp_insn(ins, pc, n, dst, src, prog_type, cur_snap, map_metas, st, &mut work, &mut seen_exit, log)?;
-                proof {
-                    if seen_exit && !_prev_seen {
-                        witness_exit_pc = pc as int;
+
+            let mut pruned = false;
+            if st.frames.len() == 0 && is_join[pc] {
+                let mut cur_node = completed_head[pc];
+                let mut csteps: usize = 0;
+                while cur_node < completed_nodes.len() && csteps < 64
+                    invariant
+                        0 <= csteps <= 64,
+                    decreases 64 - csteps,
+                {
+                    if snap_subsumes_state(&*completed_nodes[cur_node].0, &st) {
+                        pruned = true;
+                        break;
+                    }
+                    cur_node = completed_nodes[cur_node].1;
+                    csteps += 1;
+                }
+                if !pruned {
+                    let vcnt = pc_visits[pc];
+                    let next_vcnt = if vcnt < u32::MAX { vcnt + 1 } else { u32::MAX };
+                    vfs::vops::vec_set(&mut pc_visits, pc, next_vcnt);
+                    if !is_loop_hdr[pc] && vcnt >= 2u32 {
+                        let hidx = completed_head[pc];
+                        if hidx < completed_nodes.len() {
+                            widen_state_against_prev(&mut st, &*completed_nodes[hidx].0, vcnt >= 6u32, n, nmaps);
+                        }
+                    }
+                    work.push(WorkItem::Finish(pc, state_snap_arc(&st, nmaps)));
+                }
+            }
+
+            if pruned {
+                steps += 1;
+                keep_going = false;
+            } else {
+                steps += 1;
+                if verified_insns >= 65536u32 {
+                    log_str(log, b"BPF program exceeds verifier complexity limit (65536 insns)\n");
+                    return Err(E2BIG);
+                }
+                verified_insns += 1;
+                let ins = insns[pc];
+                if !ins.regs_valid() {
+                    return Err(EINVAL);
+                }
+                let dst = ins.dst();
+                let src = ins.src();
+
+                if ins.code == 0x18 {
+                    if pc + 2 >= n || dst == 10 {
+                        log_str(log, b"fallthrough out of bounds after ld_imm64\n");
+                        return Err(EINVAL);
+                    }
+                    if src == BPF_PSEUDO_MAP_FD {
+                        let midx = pc_to_map[pc];
+                        if midx >= map_metas.len() {
+                            return Err(EBADF);
+                        }
+                        st.regs[dst] = RegVal::MapPtr(midx);
+                    } else if src == BPF_PSEUDO_MAP_VALUE {
+                        let midx = pc_to_map[pc];
+                        if midx >= map_metas.len() {
+                            return Err(EBADF);
+                        }
+                        st.regs[dst] = RegVal::MapVal { map_idx: midx, off_min: 0, off_max: 0 };
+                    } else {
+                        #[verifier::truncate]
+                        let lo_w = ins.imm as u32;
+                        #[verifier::truncate]
+                        let hi_w = insns[pc + 1].imm as u32;
+                        let lo = lo_w as u64;
+                        let hi = hi_w as u64;
+                        #[verifier::truncate]
+                        let imm64 = (lo | (hi << 32)) as i64;
+                        st.regs[dst] = RegVal::Scalar(scalar_const(imm64));
+                    }
+                    st.pc = pc + 2;
+                } else {
+                    match ins.class() {
+                        BPF_ALU | BPF_ALU64 => {
+                            if pc + 1 >= n || dst == 10 {
+                                return Err(EINVAL);
+                            }
+                            step_alu_insn(ins, pc, n, dst, src, ctx_sz, map_metas, &mut st, log)?;
+                        }
+                        BPF_LDX | BPF_ST | BPF_STX => {
+                            if pc + 1 >= n || (ins.class() == BPF_LDX && dst == 10) {
+                                return Err(EINVAL);
+                            }
+                            step_mem_insn(ins, pc, n, dst, src, prog_type, ctx_sz, map_metas, &mut st, log)?;
+                        }
+                        BPF_LD => {
+                            if pc + 1 >= n || !matches!(st.regs[6], RegVal::Ctx(_)) {
+                                log_str(log, b"LD_ABS/IND requires R6=ctx\n");
+                                return Err(EACCES);
+                            }
+                            if ins.mode() == BPF_IND && !matches!(st.regs[src], RegVal::Scalar(_)) {
+                                return Err(EACCES);
+                            }
+                            st.regs[0] = RegVal::Scalar(scalar_unknown());
+                            let mut r: usize = 1;
+                            while r <= 5
+                                invariant
+                                    1 <= r <= 6,
+                                    st.spec_wf(n as nat, nmaps as nat),
+                                decreases 6 - r,
+                            {
+                                st.regs[r] = RegVal::NotInit;
+                                r += 1;
+                            }
+                            st.pc = pc + 1;
+                        }
+                        BPF_JMP | BPF_JMP32 => {
+                            let _prev_seen = seen_exit;
+                            let cont = step_jmp_insn(ins, pc, n, dst, src, prog_type, map_metas, &mut st, &mut work, &mut seen_exit, log)?;
+                            proof {
+                                if seen_exit && !_prev_seen {
+                                    witness_exit_pc = pc as int;
+                                }
+                            }
+                            if !cont {
+                                keep_going = false;
+                            }
+                        }
+                        _ => return Err(EINVAL),
                     }
                 }
             }
-            _ => return Err(EINVAL),
+        }
+        proof {
+            assert(steps > start_steps);
         }
     }
     if steps >= 65536usize && work.len() > 0 {

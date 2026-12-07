@@ -32,9 +32,29 @@ pub fn current() -> Cred {
     }
 }
 
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_uid() -> u32 {
+    crate::sched::current_cred_uid_fast()
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_euid() -> u32 {
+    crate::sched::current_cred_euid_fast()
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_egid() -> u32 {
+    crate::sched::current_cred_egid_fast()
+}
+
 /// capable(): the caller's effective set has `cap` and Landlock ABI v12 allows it.
 pub fn has(cap: u32) -> bool {
-    current().has(cap) && crate::landlock::landlock_may_capability(cap).is_ok()
+    if cap >= 64u32 {
+        return false;
+    }
+    let cap_eff = crate::sched::current_cred_cap_eff_fast();
+    ((cap_eff >> (cap as u64)) & 1u64) != 0u64
+        && crate::landlock::landlock_may_capability(cap).is_ok()
 }
 
 fn cred_wrt_inode(p: &crate::process::Process, c: &Cred, a: &Attr) -> (eff: Cred)
@@ -108,6 +128,40 @@ pub fn capable_wrt_inode(a: &Attr, cap: u32) -> bool {
         }
         None => Cred::root().has(cap),
     }
+}
+
+/// Lock-free `inode_permission()` fast path for the current process in init userns without Landlock.
+pub fn check_fast_current(a: &Attr, mask: u32) -> (res: Result<(), i32>)
+    ensures
+        (mask <= 7u32 && ((((a.mode >> 6) & (a.mode >> 3) & a.mode) & mask) == mask)) ==> res.is_ok(),
+        res.is_err() ==> res.unwrap_err() == EACCES,
+{
+    if mask <= 7 && ((((a.mode >> 6) & (a.mode >> 3) & a.mode) & mask) == mask) {
+        return Ok(());
+    }
+    if crate::sched::STARTED.load_relaxed()
+        && crate::sched::current_cred_userns_fast() == 0
+        && !crate::landlock::is_active()
+    {
+        let fsuid = crate::sched::current_cred_fsuid_fast();
+        let mode = a.mode;
+        if fsuid == a.uid && (((mode >> 6) & 7) & mask) == mask {
+            return Ok(());
+        }
+        let cap_eff = crate::sched::current_cred_cap_eff_fast();
+        let isdir = (mode & vfs::S_IFMT) == vfs::S_IFDIR;
+        if ((cap_eff >> (CAP_DAC_OVERRIDE as u64)) & 1u64) != 0
+            && ((mask & vfs::MAY_EXEC) == 0 || isdir || (mode & 0o111) != 0)
+        {
+            return Ok(());
+        }
+        if ((cap_eff >> (CAP_DAC_READ_SEARCH as u64)) & 1u64) != 0
+            && (mask == vfs::MAY_READ || (isdir && (mask & vfs::MAY_WRITE) == 0))
+        {
+            return Ok(());
+        }
+    }
+    check(a, mask)
 }
 
 /// inode_permission() with the caller's fs ids.
@@ -228,7 +282,7 @@ impl vfs::PermHooks for KernelPermHooks {
         sticky_cred(&c, dir, victim)
     }
     fn root(&self) -> Option<Loc> {
-        if !crate::syscall_fs::CHROOT_ACTIVE.load_relaxed() {
+        if !crate::syscall_fs::CHROOT_ACTIVE.load_relaxed() || crate::sched::current_can_walk_same_fs() {
             return None;
         }
         match current_process() {
@@ -405,30 +459,34 @@ pub fn setfsuid(u: u32) -> u32 {
     };
     let uns = crate::nsproxy::current().user;
     let has_cap = crate::nsproxy::ns_capable(&uns, CAP_SETUID);
-    let mut g = p.cred.lock_irqsave();
-    let c = &mut *g;
-    normalize_cred_caps(c);
-    let old = c.fsuid;
-    let old_ns = if uns.id == 0 { old } else { uns.from_host(old, false) };
-    if u != NOCHANGE {
-        let host_u = if uns.id == 0 { Some(u) } else { uns.to_host(u, false) };
-        if let Some(hu) = host_u {
-            let ns_uid = uns.from_host(c.uid, false);
-            let ns_euid = uns.from_host(c.euid, false);
-            let ns_suid = uns.from_host(c.suid, false);
-            c.apply_setfsuid(
-                hu,
-                u,
-                ns_uid,
-                ns_euid,
-                ns_suid,
-                old_ns,
-                secbits,
-                has_cap,
-                uns.id != 0,
-            );
+    let old_ns = {
+        let mut g = p.cred.lock_irqsave();
+        let c = &mut *g;
+        normalize_cred_caps(c);
+        let old = c.fsuid;
+        let old_ns = if uns.id == 0 { old } else { uns.from_host(old, false) };
+        if u != NOCHANGE {
+            let host_u = if uns.id == 0 { Some(u) } else { uns.to_host(u, false) };
+            if let Some(hu) = host_u {
+                let ns_uid = uns.from_host(c.uid, false);
+                let ns_euid = uns.from_host(c.euid, false);
+                let ns_suid = uns.from_host(c.suid, false);
+                c.apply_setfsuid(
+                    hu,
+                    u,
+                    ns_uid,
+                    ns_euid,
+                    ns_suid,
+                    old_ns,
+                    secbits,
+                    has_cap,
+                    uns.id != 0,
+                );
+            }
         }
-    }
+        p.sync_cred_mirrors(c);
+        old_ns
+    };
     old_ns
 }
 
@@ -436,15 +494,19 @@ pub fn setfsgid(x: u32) -> u32 {
     let Some(p) = current_process() else { return 0 };
     let uns = crate::nsproxy::current().user;
     let has_cap = crate::nsproxy::ns_capable(&uns, CAP_SETGID);
-    let mut g = p.cred.lock_irqsave();
-    let old = g.fsgid;
-    let old_ns = if uns.id == 0 { old } else { uns.from_host(old, true) };
-    if x != NOCHANGE {
-        let host_x = if uns.id == 0 { Some(x) } else { uns.to_host(x, true) };
-        if let Some(hx) = host_x {
-            (&mut *g).apply_setfsgid(hx, has_cap);
+    let old_ns = {
+        let mut g = p.cred.lock_irqsave();
+        let old = g.fsgid;
+        let old_ns = if uns.id == 0 { old } else { uns.from_host(old, true) };
+        if x != NOCHANGE {
+            let host_x = if uns.id == 0 { Some(x) } else { uns.to_host(x, true) };
+            if let Some(hx) = host_x {
+                (&mut *g).apply_setfsgid(hx, has_cap);
+            }
         }
-    }
+        p.sync_cred_mirrors(&*g);
+        old_ns
+    };
     old_ns
 }
 
@@ -561,6 +623,7 @@ pub fn apply_filecaps_on_exec(
             )?
         };
         *c = new;
+        p.sync_cred_mirrors(c);
         outcome
     };
 
@@ -603,7 +666,9 @@ pub fn capset(eff: u64, prm: u64, inh: u64) -> Result<(), i32> {
             assert((cur_amb & !(g_prm & g_inh)) == 0u64) by (bit_vector)
                 requires cur_amb == (old_amb & g_prm & g_inh);
         }
-        apply_capset_cred(c, cur_amb, eff, prm, inh)?
+        let res_amb = apply_capset_cred(c, cur_amb, eff, prm, inh)?;
+        p.sync_cred_mirrors(c);
+        res_amb
     };
     {
         let mut pr = p.prctl.lock_irqsave();

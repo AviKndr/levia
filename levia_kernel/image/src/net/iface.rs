@@ -18,7 +18,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::{AtomicBoolCell, AtomicI32Cell, AtomicU32Cell, AtomicU64Cell, AtomicU8Cell};
+use sync::hooks::{AtomicBoolCell, AtomicI32Cell, AtomicU32Cell, AtomicU64Cell, AtomicU8Cell, AtomicUsizeCell};
 use sync::lockdep::LockClass;
 use sync::shared::{Shared, WeakShared};
 use sync::spin::SpinLock;
@@ -551,6 +551,8 @@ pub struct Iface {
     pub addrs: SpinLock<Vec<IfAddr4>>,
     /// Lock-free hint: `true` iff `addrs` has an IPv4 address matching `127/8` (`prefix <= 8`).
     pub has_127_slash8: AtomicBoolCell,
+    /// Lock-free hint: `true` iff `addrs6` has `::1`.
+    pub has_lo6: AtomicBoolCell,
     /// IPv6 addresses and prefix lengths.
     pub addrs6: SpinLock<Vec<(u128, u8)>>,
     pub addrs6_meta: SpinLock<Vec<Addr6Meta>>,
@@ -935,6 +937,7 @@ impl Iface {
                     }
                 }
                 if !has_lo6 { vec_push_front_addr6(&mut *a6.borrow_mut(), (LOOP6, 128)); }
+                self.has_lo6.store(true);
             } else {
                 let disable_v6 = match self.net() {
                     Some(n) => n.conf6(self.name().as_str(), "disable_ipv6") != 0,
@@ -987,6 +990,7 @@ impl Iface {
         } else if !up && was && !self.is_loopback() {
             // addrconf_ifdown(): the autoconfigured addresses go
             self.addrs6.lock_irqsave().clear();
+            self.has_lo6.store(false);
         }
     }
 
@@ -1133,6 +1137,7 @@ pub struct NetSysctl {
     pub ip_local_port_range: SpinLock<(u16, u16)>,
     pub ip_unprivileged_port_start: AtomicI32Cell,
     pub ip_local_reserved_ports: SpinLock<Vec<(u16, u16)>>,
+    pub ip_local_reserved_ports_nonempty: AtomicBoolCell,
     pub ping_group_range: SpinLock<(u32, u32)>,
     pub ip_forward_use_pmtu: AtomicI32Cell,
     pub ip_forward_update_priority: AtomicI32Cell,
@@ -1151,6 +1156,7 @@ pub struct NetSysctl {
     pub tcp_ehash_entries: AtomicI32Cell,
     pub udp_hash_entries: AtomicI32Cell,
     pub tcp_tw_reuse: AtomicI32Cell,
+    pub tcp_max_tw_buckets: AtomicUsizeCell,
     pub tcp_child_ehash_entries: AtomicI32Cell,
     pub fib_sync_mem: AtomicI32Cell,
     pub tcp_mem: SpinLock<[i32; 3]>,
@@ -1213,6 +1219,7 @@ impl Default for NetSysctl {
             ip_local_port_range: SpinLock::new(&ND_CLASS, (32768, 60999)),
             ip_unprivileged_port_start: AtomicI32Cell::new(1024),
             ip_local_reserved_ports: SpinLock::new(&ND_CLASS, Vec::new()),
+            ip_local_reserved_ports_nonempty: AtomicBoolCell::new(false),
             ping_group_range: SpinLock::new(&ND_CLASS, (1, 0)),
             ip_forward_use_pmtu: AtomicI32Cell::new(0),
             ip_forward_update_priority: AtomicI32Cell::new(1),
@@ -1231,6 +1238,7 @@ impl Default for NetSysctl {
             tcp_ehash_entries: AtomicI32Cell::new(4096),
             udp_hash_entries: AtomicI32Cell::new(1024),
             tcp_tw_reuse: AtomicI32Cell::new(2),
+            tcp_max_tw_buckets: AtomicUsizeCell::new(16384),
             tcp_child_ehash_entries: AtomicI32Cell::new(0),
             fib_sync_mem: AtomicI32Cell::new(524288),
             tcp_mem: SpinLock::new(&ND_CLASS, [4096, 8192, 16384]),
@@ -1471,6 +1479,7 @@ pub struct NetNs {
     pub route_metrics_nonempty: AtomicBoolCell,
     pub route_mtu_nonempty: AtomicBoolCell,
     pub route6_mtu_nonempty: AtomicBoolCell,
+    pub lo_route_custom: AtomicBoolCell,
     pub addr_labels: SpinLock<Vec<AddrLabelEntry>>,
     pub flowlabels: SpinLock<Vec<FlowLabelEntry>>,
     pub ioam_namespaces: SpinLock<Vec<IoamNsEntry>>,
@@ -1491,6 +1500,7 @@ pub struct NetNs {
     pub sysctl: NetSysctl,
     pub(crate) fib_rules: SpinLock<Vec<FibRule>>,
     pub(crate) has_custom_rules: AtomicBoolCell,
+    pub tw_count: AtomicUsizeCell,
 }
 
 impl NetNs {
@@ -1616,6 +1626,7 @@ fn make_iface_ex(
         ifalias: SpinLock::new(&IF_ALIAS_CLASS, String::new()),
         addrs: SpinLock::new(&ADDR_CLASS, Vec::new()),
         has_127_slash8: AtomicBoolCell::new(false),
+        has_lo6: AtomicBoolCell::new(false),
         addrs6: SpinLock::new(&ADDR6_CLASS, Vec::new()),
         addrs6_meta: SpinLock::new(&ADDR6_META_CLASS, Vec::new()),
         ra_routes: SpinLock::new(&RA_ROUTES_CLASS, Vec::new()),
@@ -1922,6 +1933,7 @@ impl NetNs {
             route_metrics_nonempty: AtomicBoolCell::new(false),
             route_mtu_nonempty: AtomicBoolCell::new(false),
             route6_mtu_nonempty: AtomicBoolCell::new(false),
+            lo_route_custom: AtomicBoolCell::new(false),
             addr_labels: SpinLock::new(&RT6_CLASS, init_labels),
             flowlabels: SpinLock::new(&ND_CLASS, Vec::new()),
             ioam_namespaces: SpinLock::new(&ND_CLASS, Vec::new()),
@@ -1942,6 +1954,7 @@ impl NetNs {
             sysctl,
             fib_rules: SpinLock::new(&FIB_RULES_CLASS, default_fib_rules()),
             has_custom_rules: AtomicBoolCell::new(false),
+            tw_count: AtomicUsizeCell::new(0),
         });
         register_netns(&n);
         n
@@ -2041,6 +2054,7 @@ impl NetNs {
                 }
             }
             if !has_lo6 { vec_push_front_addr6(a6_g.borrow_mut(), (LOOP6, 128)); }
+            i.has_lo6.store(true);
         } else {
             let ll = link_local(i.mac());
             let mut a6_g = i.addrs6.lock_irqsave();
@@ -2340,6 +2354,7 @@ impl NetNs {
         removed.set_up(false);
         removed.addrs.lock_irqsave().borrow_mut().clear();
         removed.has_127_slash8.store(false);
+        removed.has_lo6.store(false);
         removed.addrs6.lock_irqsave().borrow_mut().clear();
         {
             let mut rts_lock = self.routes.lock_irqsave();
@@ -2758,7 +2773,19 @@ impl NetNs {
         }
         match removed {
             Some(r) => {
-                self.has_custom_rules.store(true);
+                let mut custom = false;
+                let mut gi: usize = 0;
+                while gi < g.len()
+                    invariant gi <= g@.len(),
+                    decreases g@.len() - gi,
+                {
+                    if !g[gi].permanent {
+                        custom = true;
+                        break;
+                    }
+                    gi += 1;
+                }
+                self.has_custom_rules.store(custom);
                 Ok(r)
             }
             None => Err(if permanent_hit { vfs::errno::EOPNOTSUPP } else { vfs::errno::ENOENT }),
@@ -2768,6 +2795,9 @@ impl NetNs {
     pub fn add_route_opts(&self, r: Route, replace: bool, append: bool) -> Result<(), i32> {
         if r.mtu != 0 {
             self.route_mtu_nonempty.store(true);
+            if r.ifindex == self.lo.index || (r.dst >> 24) == 127 {
+                self.lo_route_custom.store(true);
+            }
         }
         let mut g_lock = self.routes.lock_irqsave();
         let g = g_lock.borrow_mut();
@@ -3126,12 +3156,18 @@ impl NetNs {
             if found {
                 if replace && r.mtu != 0 {
                     self.route6_mtu_nonempty.store(true);
+                    if r.ifindex == self.lo.index || r.dst == 1u128 {
+                        self.lo_route_custom.store(true);
+                    }
                 }
                 return if replace { Ok(()) } else { Err(vfs::errno::EEXIST) };
             }
         }
         if r.mtu != 0 {
             self.route6_mtu_nonempty.store(true);
+            if r.ifindex == self.lo.index || r.dst == 1u128 {
+                self.lo_route_custom.store(true);
+            }
         }
         g.push(r);
         Ok(())
@@ -3199,6 +3235,9 @@ impl NetNs {
 
     fn resolve_local6(&self, dst: u128, oif: u32) -> Option<(Shared<Iface>, u128, u128)> {
         if dst == 1u128 && (oif == 0 || oif == 1) && self.lo.up() {
+            if self.lo.has_lo6.load_relaxed() {
+                return Some((self.lo.clone(), 1u128, 1u128));
+            }
             let mut matched = false;
             {
                 let a6_g = self.lo.addrs6.lock_irqsave();
@@ -3216,6 +3255,7 @@ impl NetNs {
                     ai += 1;
                 }
             }
+            self.lo.has_lo6.store(matched);
             if matched {
                 return Some((self.lo.clone(), 1u128, 1u128));
             }
@@ -3519,6 +3559,7 @@ pub fn init_net(owner: Arc<UserNs>) -> Shared<NetNs> {
         route_metrics_nonempty: AtomicBoolCell::new(false),
         route_mtu_nonempty: AtomicBoolCell::new(false),
         route6_mtu_nonempty: AtomicBoolCell::new(false),
+        lo_route_custom: AtomicBoolCell::new(false),
         addr_labels: SpinLock::new(&RT6_CLASS, default_addr_labels()),
         flowlabels: SpinLock::new(&ND_CLASS, Vec::new()),
         ioam_namespaces: SpinLock::new(&ND_CLASS, Vec::new()),
@@ -3539,6 +3580,7 @@ pub fn init_net(owner: Arc<UserNs>) -> Shared<NetNs> {
         sysctl: NetSysctl::default(),
         fib_rules: SpinLock::new(&FIB_RULES_CLASS, default_fib_rules()),
         has_custom_rules: AtomicBoolCell::new(false),
+        tw_count: AtomicUsizeCell::new(0),
     });
     register_netns(&n);
     *g = Some(n.clone());

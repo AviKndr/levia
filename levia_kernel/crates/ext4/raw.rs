@@ -507,7 +507,7 @@ pub(crate) const EXT_MAGIC: u16 = EXT4_EH_MAGIC;
 pub const EXT4_MAX_EXTENT_DEPTH: u16 = 5;
 
 pub(crate) const CACHE_BLOCKS: usize = 8192;
-pub(crate) const DIRTY_DATA_MAX: usize = 2048;
+pub(crate) const DIRTY_DATA_MAX: usize = 32768;
 pub(crate) const INODE_CACHE_MAX: usize = 32768;
 
 /// `ext4_dir_entry_2.file_type`.
@@ -570,6 +570,7 @@ pub struct StatExt {
     pub btime_sec: i64,
     pub btime_nsec: u32,
     pub flags: u32,
+    pub has_xattrs: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

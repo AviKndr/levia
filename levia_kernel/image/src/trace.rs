@@ -33,15 +33,23 @@ verus! {
 pub const TRACEFS_MAGIC: u64 = 0x7472_6163;
 pub const DEBUGFS_MAGIC: u64 = 0x6462_6720;
 
-/// Controlled via `/proc/sys/kernel/stack_tracer_enabled`.
-pub exec static STACK_TRACER_ENABLED: AtomicU32Cell = AtomicU32Cell::new(0);
+#[repr(C, align(128))]
+pub struct TraceHotFlags {
+    pub stack_tracer: AtomicU32Cell,
+    pub mask: AtomicU32Cell,
+}
+
+/// Read-mostly trace enable flags isolated on their own 128-byte cache line.
+pub exec static TRACE_HOT: TraceHotFlags = TraceHotFlags {
+    stack_tracer: AtomicU32Cell::new(0),
+    mask: AtomicU32Cell::new(0),
+};
 /// Controlled via `/proc/sys/kernel/ftrace_enabled`.
 pub exec static FTRACE_ENABLED: AtomicU32Cell = AtomicU32Cell::new(1);
 /// Controlled via `/proc/sys/kernel/kptr_restrict` (0=visible, 1=CAP_SYSLOG, 2=masked).
 pub exec static KPTR_RESTRICT: AtomicU32Cell = AtomicU32Cell::new(0);
 
 
-exec static TRACE_MASK: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static FILTER_BITS: AtomicU64Cell = AtomicU64Cell::new(0);
 exec static NOTRACE_BITS: AtomicU64Cell = AtomicU64Cell::new(0);
 
@@ -1267,7 +1275,7 @@ fn trace_recompute_mask() {
     }
     let lock_on = on && (inst_on || EV_ENABLED[49].load() != 0 || EV_ENABLED[50].load() != 0);
     sync::lockdep::lock_trace_set_enabled(lock_on);
-    TRACE_MASK.store(m);
+    TRACE_HOT.mask.store(m);
 }
 
 fn trace_task_info() -> (res: (&'static str, u32, usize, u64)) {
@@ -1337,7 +1345,10 @@ fn trace_push_root_only(cpu: usize, seq: u64, bytes: &[u8]) {
 }
 
 pub fn poll_pipe_wake() {
-    if PIPE_WAKE_PENDING.swap(false) && crate::sched::locks_held() == 0 {
+    if PIPE_WAKE_PENDING.load_relaxed()
+        && PIPE_WAKE_PENDING.swap(false)
+        && crate::sched::locks_held() == 0
+    {
         PIPE_WQ.wake_all();
     }
 }
@@ -1591,7 +1602,7 @@ fn trace_emit_func(name: &str, mode_override: Option<bool>) {
 
 #[inline(always)]
 pub fn on_func(name: &str) {
-    if TRACE_MASK.load_relaxed() & BIT_FUNC == 0 { return; }
+    if TRACE_HOT.mask.load_relaxed() & BIT_FUNC == 0 { return; }
     trace_emit_func(name, None);
 }
 
@@ -2098,7 +2109,7 @@ fn push_hex_alt_u32(out: &mut String, v: u32) {
 
 #[inline(always)]
 pub fn on_openat(dfd: i32, path: &str, flags: u32, mode: u32) {
-    let mask = TRACE_MASK.load_relaxed();
+    let mask = TRACE_HOT.mask.load_relaxed();
     if mask & (BIT_FUNC | BIT_SYSCALL_OPENAT | BIT_KPROBE) == 0 { return; }
     if mask & BIT_FUNC != 0 {
         trace_emit_func("do_sys_openat2", None);
@@ -2172,7 +2183,7 @@ pub fn on_openat(dfd: i32, path: &str, flags: u32, mode: u32) {
 #[inline(always)]
 pub fn on_sched_switch(prev_name: &str, prev_pid: u32, next_name: &str, next_pid: u32) {
     crate::anon::perf_record_event(crate::anon::PERF_TYPE_SOFTWARE, crate::anon::PERF_COUNT_SW_CONTEXT_SWITCHES, crate::percpu::this_cpu(), prev_pid, &[]);
-    let mask = TRACE_MASK.load();
+    let mask = TRACE_HOT.mask.load();
     if mask & (BIT_FUNC | BIT_SCHED_SWITCH | BIT_KPROBE) == 0 { return; }
     if mask & BIT_FUNC != 0 { trace_emit_func("schedule", None); }
     let cpu = crate::percpu::this_cpu();
@@ -2242,7 +2253,7 @@ pub fn on_sched_switch(prev_name: &str, prev_pid: u32, next_name: &str, next_pid
 pub fn on_signal_generate(sig: u32, errno: i32, code: i32, comm_fn: impl FnOnce() -> String, pid: u32, grp: i32, res: i32)
     requires comm_fn.requires(()),
 {
-    if TRACE_MASK.load() & BIT_EVENT_ANY == 0 { return; }
+    if TRACE_HOT.mask.load() & BIT_EVENT_ANY == 0 { return; }
     let comm = comm_fn();
     let mut fields = String::from("sig=");
     push_dec_u64(&mut fields, sig as u64);
@@ -2266,8 +2277,8 @@ pub fn on_signal_generate(sig: u32, errno: i32, code: i32, comm_fn: impl FnOnce(
 }
 
 #[inline(always)]
-fn fast_ev_active(idx: usize) -> bool {
-    if (TRACE_MASK.load_relaxed() & BIT_EVENT_ANY) == 0 {
+pub(crate) fn fast_ev_active(idx: usize) -> bool {
+    if (TRACE_HOT.mask.load_relaxed() & BIT_EVENT_ANY) == 0 {
         return false;
     }
     if idx < NUM_EVENTS && EV_ENABLED[idx].load_relaxed() != 0 {
@@ -2514,7 +2525,7 @@ pub fn register_irq_hook() {
 
 #[inline(always)]
 pub fn sample_stack() {
-    if STACK_TRACER_ENABLED.load_relaxed() == 0 { return; }
+    if TRACE_HOT.stack_tracer.load_relaxed() == 0 { return; }
     let t = match crate::sched::try_current() {
         Some(v) => v,
         None => return,

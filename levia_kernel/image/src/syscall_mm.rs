@@ -4,7 +4,7 @@ extern crate alloc;
 #[allow(unused_imports)]
 use crate::process::{self, current_process, Kind};
 use crate::syscall::{
-    brk_addr_in_bounds, efault, file, ns, page_up, read_iovecs, require_cap, valid_madvise_advice,
+    brk_addr_in_bounds, efault, file, page_up, read_iovecs, require_cap, valid_madvise_advice,
     validate_madvise_args, validate_mincore_args, validate_mlock_args, validate_mmap_fixed_bounds,
     validate_mmap_post_fd, validate_mmap_pre_fd, validate_mprotect_bounds, validate_mremap_args,
     validate_mseal_args, validate_munmap_bounds, validate_munmap_hugetlb, MAP_LOCKED_FLAG, R,
@@ -213,8 +213,11 @@ fn proc_rlim_stack_as() -> (u64, u64) {
 }
 
 fn proc_rlim_as() -> u64 {
+    if crate::sched::STARTED.load_relaxed() {
+        return crate::sched::current_rlimit_as_fast();
+    }
     match current_process() {
-        Some(p) => p.rlimits.lock_irqsave()[usermm::LINUX_RLIMIT_AS][0],
+        Some(p) => p.rlimit_as.load_relaxed(),
         None => u64::MAX,
     }
 }
@@ -228,57 +231,65 @@ pub(crate) fn sys_brk(addr: u64) -> R {
         Some(m) => m,
         None => return Err(ENOMEM),
     };
-    let mut g = mm.lock();
-    let cur = g.brk;
-    if !brk_addr_in_bounds(g.brk_start, addr) {
-        return Ok(cur as i64);
-    }
-    let old_end = page_up(cur);
-    let new_end = page_up(addr);
-    if new_end > old_end {
-        if rlim_as < u64::MAX {
-            let cur_as = vmas_total_bytes(&g.vmas);
-            if cur_as.saturating_add(new_end - old_end) > rlim_as {
+    let deferred = {
+        let mut g = mm.lock();
+        let cur = g.brk;
+        if !brk_addr_in_bounds(g.brk_start, addr) {
+            return Ok(cur as i64);
+        }
+        let old_end = page_up(cur);
+        let new_end = page_up(addr);
+        let mut deferred: Option<usermm::UnmapDeferred> = None;
+        if new_end > old_end {
+            if rlim_as < u64::MAX {
+                let cur_as = vmas_total_bytes(&g.vmas);
+                if cur_as.saturating_add(new_end - old_end) > rlim_as {
+                    return Ok(cur as i64);
+                }
+            }
+            if vmas_any_overlap(&g.vmas, old_end, new_end) {
                 return Ok(cur as i64);
             }
+            if !usermm::check_overcommit((new_end - old_end) / 1024, false) {
+                return Ok(cur as i64);
+            }
+            let lock_fut = g.mlockall_flags & 2 != 0;
+            let onfault = g.mlockall_flags & 4 != 0;
+            if lock_fut && !cap_ipc_lock && ((g.locked_pages() as u64).saturating_mul(PAGE)).saturating_add(new_end - old_end) > rlim {
+                return Ok(cur as i64);
+            }
+            g.insert_disjoint(Vma {
+                start: old_end,
+                end: new_end,
+                prot: PROT_READ | PROT_WRITE,
+                shared: false,
+                file: None,
+                grows_down: false,
+                is_brk: true,
+                file_end: 0,
+                sysv: None,
+                special: None,
+                locked: false,
+                may_write: true,
+                wipe_on_fork: false,
+                dontdump: false,
+                sealed: false,
+                hugetlb: false,
+                anon_name: None,
+                wr_guard: None,
+            });
+            if lock_fut {
+                let _ = g.mlock_range(old_end, new_end, true, onfault, rlim, cap_ipc_lock);
+            }
+        } else if new_end < old_end {
+            deferred = Some(g.remove_range_deferred(new_end, old_end));
         }
-        if vmas_any_overlap(&g.vmas, old_end, new_end) {
-            return Ok(cur as i64);
-        }
-        if !usermm::check_overcommit((new_end - old_end) / 1024, false) {
-            return Ok(cur as i64);
-        }
-        let lock_fut = g.mlockall_flags & 2 != 0;
-        let onfault = g.mlockall_flags & 4 != 0;
-        if lock_fut && !cap_ipc_lock && ((g.locked_pages() as u64).saturating_mul(PAGE)).saturating_add(new_end - old_end) > rlim {
-            return Ok(cur as i64);
-        }
-        g.insert(Vma {
-            start: old_end,
-            end: new_end,
-            prot: PROT_READ | PROT_WRITE,
-            shared: false,
-            file: None,
-            grows_down: false,
-            is_brk: true,
-            file_end: 0,
-            sysv: None,
-            special: None,
-            locked: false,
-            may_write: true,
-            wipe_on_fork: false,
-            dontdump: false,
-            sealed: false,
-            hugetlb: false,
-            anon_name: None,
-        });
-        if lock_fut {
-            let _ = g.mlock_range(old_end, new_end, true, onfault, rlim, cap_ipc_lock);
-        }
-    } else if new_end < old_end {
-        g.remove_range(new_end, old_end);
+        g.brk = addr;
+        deferred
+    };
+    if let Some(def) = deferred {
+        usermm::drop_unmap_deferred(def);
     }
-    g.brk = addr;
     Ok(addr as i64)
 }
 
@@ -336,10 +347,7 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
                     }
                     let path = match &f.path {
                         Some(p) => p.clone(),
-                        None => match ns().path_of(*loc) {
-                            Ok(p) => p,
-                            Err(_) => String::new(),
-                        },
+                        None => String::new(),
                     };
                     (Some((usermm::FileRef::new(fs.clone(), loc.ino, loc.mnt, path), off)), None)
                 }
@@ -434,7 +442,23 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
     } else {
         (None, None)
     };
-    let (rlim, rlim_as) = proc_rlim_stack_as();
+    let wr_guard = if is_shared && !is_hugetlb && special.is_none() && (prot & PROT_WRITE) != 0 {
+        if let Some((ref f, _)) = file_ref {
+            if usermm::is_memfs_rorun_fs(f.fs.name()) {
+                let sb = f.fs.sb_id();
+                let ino = f.ino;
+                let wg = usermm::WrMapGuard::new(sb, ino);
+                usermm::invalidate_ro_runs(sb, ino);
+                Some(wg)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mm = match process::current_mm() {
         Some(m) => m,
         None => return Err(ENOMEM),
@@ -449,6 +473,7 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
         if flags & MAP_FIXED != 0 && g.range_sealed(addr, end) {
             return Err(EPERM);
         }
+        let rlim_as = crate::sched::current_rlimit_as_fast();
         if rlim_as < u64::MAX {
             let cur_as = vmas_total_bytes(&g.vmas);
             let overlap = if flags & MAP_FIXED != 0 {
@@ -491,7 +516,12 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
     let lock_fut = g.mlockall_flags & 2 != 0;
     let onfault = g.mlockall_flags & 4 != 0;
     let want_lock = lock_fut || (flags & MAP_LOCKED_FLAG != 0);
-    let cap_ipc_lock = if want_lock { crate::perm::has(14) } else { false };
+    let (cap_ipc_lock, rlim) = if want_lock {
+        let (ml, _) = proc_rlim_stack_as();
+        (crate::perm::has(14), ml)
+    } else {
+        (false, u64::MAX)
+    };
     if want_lock {
         if !cap_ipc_lock && ((g.locked_pages() as u64).saturating_mul(PAGE)).saturating_add(len) > rlim {
             return Err(ENOMEM);
@@ -579,6 +609,15 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
             }
         }
     }
+    let can_premap = !want_lock
+        && !is_hugetlb
+        && special.is_none()
+        && file_ref.is_some()
+        && (flags & 0x8000u32) != 0
+        && (prot & (PROT_WRITE | usermm::PROT_EXEC)) == 0
+        && (prot & PROT_READ) != 0
+        && len >= PAGE
+        && len <= 16u64 * PAGE;
     let shared = is_shared || special.is_some();
     let new_vma = Vma {
         start,
@@ -598,6 +637,7 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
         sealed: false,
         hugetlb: is_hugetlb,
         anon_name: None,
+        wr_guard,
     };
     if fixed {
         g.insert(new_vma);
@@ -606,6 +646,8 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
     }
     if want_lock {
         g.mlock_range(start, start + len, true, lock_fut && onfault, rlim, cap_ipc_lock)?;
+    } else if can_premap {
+        g.try_premap_rorun(start);
     }
     if let Some(ref bdev) = binder_chr_dev {
         crate::binder::set_mmap_va(bdev, start);
@@ -816,6 +858,7 @@ pub(crate) fn sys_remap_file_pages(start: u64, size: u64, prot: u64, pgoff: u64)
         sealed: false,
         hugetlb: false,
         anon_name: None,
+        wr_guard: None,
     });
     Ok(0)
 }
@@ -833,7 +876,7 @@ pub(crate) fn sys_munmap(addr: u64, len: u64) -> (res: R)
     let deferred = {
         let mut g = mm.lock();
         let exact_clean = match g.vmas.get(&addr) {
-            Some(v) => v.end == end && !v.sealed && !v.hugetlb,
+            Some(v) => v.end >= end && !v.sealed && !v.hugetlb,
             None => false,
         };
         if !exact_clean {
@@ -849,7 +892,7 @@ pub(crate) fn sys_munmap(addr: u64, len: u64) -> (res: R)
         }
         g.remove_range_deferred(addr, end)
     };
-    vfs::vops::drop_val(deferred);
+    usermm::drop_unmap_deferred(deferred);
     Ok(0)
 }
 
@@ -866,17 +909,68 @@ pub(crate) fn sys_mprotect(addr: u64, len: u64, prot: u32) -> (res: R)
         Some(m) => m,
         None => return Err(EINVAL),
     };
-    let mut g = mm.lock();
-    if g.range_sealed(addr, end) {
-        return Err(EPERM);
-    }
-    if prot & PROT_WRITE != 0 {
-        let add_bytes = vmas_mprotect_check_write(&g.vmas, addr, end)?;
-        if add_bytes > 0 && !usermm::check_overcommit(add_bytes / 1024, false) {
-            return Err(ENOMEM);
+    let mut inv_targets: [(usize, vfs::Ino); 4] = [(0, 0); 4];
+    let mut inv_cnt: usize = 0;
+    let mut inv_extra: Vec<(usize, vfs::Ino)> = Vec::new();
+    let prot_ok = {
+        let mut g = mm.lock();
+        if g.range_sealed(addr, end) {
+            return Err(EPERM);
         }
+        if prot & PROT_WRITE != 0 {
+            let add_bytes = vmas_mprotect_check_write(&g.vmas, addr, end)?;
+            if add_bytes > 0 && !usermm::check_overcommit(add_bytes / 1024, false) {
+                return Err(ENOMEM);
+            }
+        }
+        let ok = g.protect(addr, end, prot);
+        if ok && (prot & PROT_WRITE) != 0 && usermm::has_any_ro_runs() {
+            let mut keys: Vec<u64> = Vec::new();
+            g.collect_overlapping_vma_keys(addr, end, &mut keys);
+            let mut ki: usize = 0;
+            while ki < keys.len()
+                invariant
+                    0 <= ki <= keys@.len(),
+                    inv_cnt <= 4usize,
+                decreases keys@.len() - ki,
+            {
+                if let Some(v) = g.vmas.get(&keys[ki]) {
+                    if v.shared && !v.hugetlb && v.special.is_none() {
+                        if let Some((ref f, _)) = v.file {
+                            if usermm::is_memfs_rorun_fs(f.fs.name()) {
+                                let pair = (f.fs.sb_id(), f.ino);
+                                if inv_cnt < 4usize {
+                                    inv_targets[inv_cnt] = pair;
+                                    inv_cnt += 1;
+                                } else {
+                                    inv_extra.push(pair);
+                                }
+                            }
+                        }
+                    }
+                }
+                ki += 1;
+            }
+        }
+        ok
+    };
+    let mut ii: usize = 0;
+    while ii < inv_cnt
+        invariant 0 <= ii <= inv_cnt <= 4usize,
+        decreases inv_cnt - ii,
+    {
+        usermm::invalidate_ro_runs(inv_targets[ii].0, inv_targets[ii].1);
+        ii += 1;
     }
-    if g.protect(addr, end, prot) {
+    let mut ei: usize = 0;
+    while ei < inv_extra.len()
+        invariant 0 <= ei <= inv_extra@.len(),
+        decreases inv_extra@.len() - ei,
+    {
+        usermm::invalidate_ro_runs(inv_extra[ei].0, inv_extra[ei].1);
+        ei += 1;
+    }
+    if prot_ok {
         Ok(0)
     } else {
         Err(ENOMEM)
@@ -904,30 +998,41 @@ pub(crate) fn sys_madvise(addr: u64, len: u64, advice: u32) -> (res: R)
     };
     let deferred = {
         let mut g = mm.lock();
-        if !g.is_mapped(addr, end) {
-            return Err(ENOMEM);
-        }
         match advice {
             MADV_HWPOISON => {
+                if !g.is_mapped(addr, end) {
+                    return Err(ENOMEM);
+                }
                 require_cap(crate::perm::has(crate::perm::CAP_SYS_ADMIN))?;
                 g.poison_range(addr, end);
                 crate::numa_mm::memory_failure_record(addr / PAGE, false, true);
-                Vec::new()
+                usermm::UnmapDeferred::empty()
             }
             MADV_SOFT_OFFLINE => {
+                if !g.is_mapped(addr, end) {
+                    return Err(ENOMEM);
+                }
                 require_cap(crate::perm::has(crate::perm::CAP_SYS_ADMIN))?;
                 crate::numa_mm::memory_failure_record(addr / PAGE, true, true);
-                Vec::new()
+                usermm::UnmapDeferred::empty()
             }
             MADV_GUARD_INSTALL | MADV_GUARD_REMOVE => {
+                if !g.is_mapped(addr, end) {
+                    return Err(ENOMEM);
+                }
                 g.set_guard(addr, end, advice == MADV_GUARD_INSTALL);
-                Vec::new()
+                usermm::UnmapDeferred::empty()
             }
-            22 | 23 => Vec::new(),
+            22 | 23 => {
+                if !g.is_mapped(addr, end) {
+                    return Err(ENOMEM);
+                }
+                usermm::UnmapDeferred::empty()
+            }
             _ => g.madvise_deferred(addr, end, advice)?,
         }
     };
-    vfs::vops::drop_val(deferred);
+    usermm::drop_unmap_deferred(deferred);
     Ok(0)
 }
 
@@ -1061,7 +1166,7 @@ pub(crate) fn sys_process_madvise(
                             } else {
                                 g.poison_range(base, end);
                                 crate::numa_mm::memory_failure_record(base / PAGE, false, true);
-                                Ok(Vec::new())
+                                Ok(usermm::UnmapDeferred::empty())
                             }
                         }
                         MADV_SOFT_OFFLINE => {
@@ -1069,21 +1174,21 @@ pub(crate) fn sys_process_madvise(
                                 Err(EPERM)
                             } else {
                                 crate::numa_mm::memory_failure_record(base / PAGE, true, true);
-                                Ok(Vec::new())
+                                Ok(usermm::UnmapDeferred::empty())
                             }
                         }
                         MADV_GUARD_INSTALL | MADV_GUARD_REMOVE => {
                             g.set_guard(base, end, behavior == MADV_GUARD_INSTALL);
-                            Ok(Vec::new())
+                            Ok(usermm::UnmapDeferred::empty())
                         }
-                        22 | 23 | MADV_COLLAPSE => Ok(Vec::new()),
+                        22 | 23 | MADV_COLLAPSE => Ok(usermm::UnmapDeferred::empty()),
                         _ => g.madvise_deferred(base, end, behavior),
                     }
                 }
             };
             match deferred_res {
                 Ok(def) => {
-                    vfs::vops::drop_val(def);
+                    usermm::drop_unmap_deferred(def);
                     if psi_t0 != 0 {
                         let dt = crate::time::now_ns().saturating_sub(psi_t0);
                         if dt > 0 {

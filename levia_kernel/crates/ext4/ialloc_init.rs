@@ -85,6 +85,8 @@ impl<D: Disk> Ext4<D> {
             }
             if self.dirty_inodes.is_empty() {
                 self.inode_cache.clear();
+                #[cfg(not(verus_keep_ghost))]
+                { self.read_fast_ino = 0u32; }
             }
             let (s, e) = gd_slice_bounds(g, self.groups, self.desc_size, self.gdt.len());
             let f = le16(&self.gdt.as_slice()[s..e], GD_FLAGS) | BG_INODE_ZEROED;

@@ -1562,7 +1562,11 @@ pub fn pick_port_ns<F: Fn(u16) -> bool>(net: &super::ns::NetNs, sock_range: u32,
         }
     }
     if lo == 0 || lo > hi { lo = EPHEMERAL.0; hi = EPHEMERAL.1; }
-    let reserved = net.sysctl.ip_local_reserved_ports.lock_irqsave().clone();
+    let reserved = if net.sysctl.ip_local_reserved_ports_nonempty.load() {
+        net.sysctl.ip_local_reserved_ports.lock_irqsave().clone()
+    } else {
+        Vec::new()
+    };
     let span = (hi - lo + 1) as u32;
     let base = NEXT_PORT.fetch_add(1);
     let mut off: u32 = 0;

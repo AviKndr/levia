@@ -459,9 +459,99 @@ struct IrqNames {
     names: [Option<&'static str>; MAX_IRQ],
 }
 
+exec static HANDLERS_CLASS: LockClass = LockClass::new("gic_handlers");
+exec static HANDLERS: SpinLock<Vec<Option<IrqSlot>>> = SpinLock::new(&HANDLERS_CLASS, Vec::new());
+
 struct IrqCounts {
-    vals: [u64; MAX_IRQ],
+    vals: [AtomicU64Cell; MAX_IRQ],
 }
+
+impl IrqCounts {
+    const fn new() -> Self {
+        IrqCounts {
+            vals: [
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+                AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+            ],
+        }
+    }
+}
+
+exec static COUNTS: PerCpu<IrqCounts> = PerCpu::new(
+    IrqCounts::new(),
+    IrqCounts::new(),
+    IrqCounts::new(),
+    IrqCounts::new(),
+    IrqCounts::new(),
+    IrqCounts::new(),
+    IrqCounts::new(),
+    IrqCounts::new(),
+);
+exec static HANDLER_MASK: [AtomicU64Cell; 4] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+];
 
 struct V2m {
     doorbell_pa: u64,
@@ -513,20 +603,6 @@ exec static IRQ_NAMES_CLASS: LockClass = LockClass::new("gic_irq_names");
 exec static IRQ_NAMES: SpinLock<IrqNames> =
     SpinLock::new(&IRQ_NAMES_CLASS, IrqNames { names: [None; MAX_IRQ] });
 
-exec static HANDLERS_CLASS: LockClass = LockClass::new("gic_handlers");
-exec static HANDLERS: SpinLock<Vec<Option<IrqSlot>>> = SpinLock::new(&HANDLERS_CLASS, Vec::new());
-
-exec static COUNTS_CLASS: LockClass = LockClass::new("gic_counts");
-exec static COUNTS: PerCpu<SpinLock<IrqCounts>> = PerCpu::new(
-    SpinLock::new(&COUNTS_CLASS, IrqCounts { vals: [0u64; MAX_IRQ] }),
-    SpinLock::new(&COUNTS_CLASS, IrqCounts { vals: [0u64; MAX_IRQ] }),
-    SpinLock::new(&COUNTS_CLASS, IrqCounts { vals: [0u64; MAX_IRQ] }),
-    SpinLock::new(&COUNTS_CLASS, IrqCounts { vals: [0u64; MAX_IRQ] }),
-    SpinLock::new(&COUNTS_CLASS, IrqCounts { vals: [0u64; MAX_IRQ] }),
-    SpinLock::new(&COUNTS_CLASS, IrqCounts { vals: [0u64; MAX_IRQ] }),
-    SpinLock::new(&COUNTS_CLASS, IrqCounts { vals: [0u64; MAX_IRQ] }),
-    SpinLock::new(&COUNTS_CLASS, IrqCounts { vals: [0u64; MAX_IRQ] }),
-);
 pub exec static TOTAL_IRQS: PerCpu<AtomicU64Cell> = PerCpu::new(
     AtomicU64Cell::new(0),
     AtomicU64Cell::new(0),
@@ -1028,7 +1104,7 @@ fn snapshot_irq_counts(n: usize) -> (all_counts: Vec<[u64; 8]>)
             all_counts@.len() == MAX_IRQ,
         decreases n - c,
     {
-        let cg = COUNTS.on(c).lock_irqsave();
+        let cg = COUNTS.on(c);
         let mut irq: usize = 0;
         while irq < MAX_IRQ
             invariant
@@ -1038,7 +1114,7 @@ fn snapshot_irq_counts(n: usize) -> (all_counts: Vec<[u64; 8]>)
             decreases MAX_IRQ - irq,
         {
             let mut row = all_counts[irq];
-            row[c] = cg.vals[irq];
+            row[c] = cg.vals[irq].load_relaxed();
             vfs::vops::vec_set(&mut all_counts, irq, row);
             irq += 1;
         }
@@ -1298,7 +1374,18 @@ pub fn register_irq<H: IrqHandler + 'static>(intid: u32, tag: &'static str, h: &
     let idx = intid as usize;
     let stored = {
         let mut hg = HANDLERS.lock_irqsave();
-        insert_irq_slot(&mut *hg, idx, tag, hd)
+        let ok = insert_irq_slot(&mut *hg, idx, tag, hd);
+        if ok {
+            proof {
+                assert((idx >> 6usize) < 4usize && ((idx & 63usize) as u64) < 64u64) by (bit_vector)
+                    requires idx < 256usize;
+            }
+            let w = idx >> 6usize;
+            let bit = 1u64 << ((idx & 63usize) as u64);
+            let old_m = HANDLER_MASK[w].load_relaxed();
+            HANDLER_MASK[w].store(old_m | bit);
+        }
+        ok
     };
     if !stored {
         let mut kl = KLine::new();
@@ -1386,15 +1473,15 @@ pub fn handle_irq() {
             crate::clock::counter() ^ ((intid as u64).rotate_left(13)),
         );
         let cpu = crate::percpu::this_cpu();
-        let _ = LAST_IRQ_ID.on(cpu).store(intid);
-        let _ = TOTAL_IRQS.on(cpu).fetch_add(1);
-        if !is_sgi(intid) && (intid as u64) != TIMER_IRQ.load() {
-            let _ = DEVICE_IRQS.fetch_add(1);
+        LAST_IRQ_ID.on(cpu).store_relaxed(intid);
+        let _ = TOTAL_IRQS.on(cpu).fetch_add_relaxed(1);
+        let timer_irq = TIMER_IRQ.load_relaxed();
+        if !is_sgi(intid) && (intid as u64) != timer_irq {
+            let _ = DEVICE_IRQS.fetch_add_relaxed(1);
         }
         if per_cpu_irq_count_idx(cpu, intid).is_some() {
             let idx = intid as usize;
-            let mut cg = COUNTS.on(cpu).lock_irqsave();
-            cg.vals[idx] = cg.vals[idx].wrapping_add(1);
+            let _ = COUNTS.on(cpu).vals[idx].fetch_add_relaxed(1);
         }
         if let Some(th) = IRQ_TRACE_HOOK.get() {
             th.on_irq_entry(intid);
@@ -1410,38 +1497,46 @@ pub fn handle_irq() {
             continue;
         }
         if (intid as usize) < MAX_IRQ {
-            let mut local: [Option<&'static dyn IrqHandler>; SHARE] = [
-                None, None, None, None, None, None, None, None,
-                None, None, None, None, None, None, None, None,
-            ];
-            let n_handlers = {
-                let hg = HANDLERS.lock_irqsave();
-                collect_irq_handlers(&*hg, intid as usize, &mut local)
-            };
-            if n_handlers > 0 {
-                let mut hi: usize = 0;
-                while hi < n_handlers
-                    invariant
-                        0 <= hi <= n_handlers <= SHARE,
-                    decreases n_handlers - hi,
-                {
-                    if let Some(h) = local[hi] {
-                        h.handle();
+            let idx = intid as usize;
+            proof {
+                assert((idx >> 6usize) < 4usize && ((idx & 63usize) as u64) < 64u64) by (bit_vector)
+                    requires idx < 256usize;
+            }
+            let may_have_dyn = (HANDLER_MASK[idx >> 6usize].load_relaxed() & (1u64 << ((idx & 63usize) as u64))) != 0;
+            if may_have_dyn {
+                let mut local: [Option<&'static dyn IrqHandler>; SHARE] = [
+                    None, None, None, None, None, None, None, None,
+                    None, None, None, None, None, None, None, None,
+                ];
+                let n_handlers = {
+                    let hg = HANDLERS.lock_irqsave();
+                    collect_irq_handlers(&*hg, idx, &mut local)
+                };
+                if n_handlers > 0 {
+                    let mut hi: usize = 0;
+                    while hi < n_handlers
+                        invariant
+                            0 <= hi <= n_handlers <= SHARE,
+                        decreases n_handlers - hi,
+                    {
+                        if let Some(h) = local[hi] {
+                            h.handle();
+                        }
+                        hi += 1;
                     }
-                    hi += 1;
+                    send_eoi_for(intid);
+                    if let Some(th) = IRQ_TRACE_HOOK.get() {
+                        th.on_irq_exit(intid, true);
+                    }
+                    continue;
                 }
-                send_eoi_for(intid);
-                if let Some(th) = IRQ_TRACE_HOOK.get() {
-                    th.on_irq_exit(intid, true);
-                }
-                continue;
             }
         }
         let mut handled = true;
-        if (intid as u64) == TIMER_IRQ.load() {
+        if (intid as u64) == timer_irq {
             crate::timer::handle_irq();
-        } else if (intid as u64) == UART_IRQ.load() {
-            crate::uart::handle_irq(UART_BASE.load());
+        } else if (intid as u64) == UART_IRQ.load_relaxed() {
+            crate::uart::handle_irq(UART_BASE.load_relaxed());
         } else {
             handled = false;
             let mut kl = KLine::new();

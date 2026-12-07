@@ -534,7 +534,7 @@ fn any_route6_has_mtu(net: &NetNs) -> bool {
 
 /// Direct IPv6 loopback TCP delivery fast path (mirrors `ip::try_loopback_tcp_fast`).
 pub(super) fn try_loopback_tcp_fast6(
-    net: &NetNs,
+    net: &Shared<NetNs>,
     src: Addr,
     dst: Addr,
     payload_len: usize,
@@ -542,7 +542,7 @@ pub(super) fn try_loopback_tcp_fast6(
 ) -> Option<(Shared<NetNs>, Addr, Addr)> {
     if dst != 1u128
         || (src >> 120) == 0xff
-        || super::packet::PKT_NONEMPTY.load_relaxed()
+        || super::packet::PKT_LO_IPV6.load_relaxed()
         || super::raw::RAW6_ACTIVE.load_relaxed() != 0
         || super::xfrm::XFRM_ACTIVE.load_relaxed()
         || crate::sched::in_atomic_uaccess()
@@ -569,7 +569,7 @@ pub(super) fn try_loopback_tcp_fast6(
     if payload_len > 65535 || 40usize.saturating_add(payload_len) > mtu {
         return None;
     }
-    let Some(rx_net) = i.net() else { return None; };
+    let rx_net = net.clone();
     let eff_src = if inet::is_any(src) { rsrc } else { src };
     net.snmp.ip6_out_requests.fetch_add(1);
     let tot_len = (40usize.saturating_add(payload_len)) as u64;

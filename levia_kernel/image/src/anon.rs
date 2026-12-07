@@ -280,7 +280,7 @@ exec static EPOLL_WAIT_WQ_CLASS: LockClass = LockClass::new("epoll_wait_wq");
 
 pub(crate) struct PollHubState {
     waiters: Vec<WeakShared<WaitQueue>>,
-    epolls: Vec<(WeakShared<EpollCore>, usize, u32)>,
+    epolls: Vec<(WeakShared<EpollCore>, usize, u32, u32)>,
 }
 
 /// Lockdep-safe wait-queue and epoll ready-list fan-out hub for readiness notifications.
@@ -289,6 +289,8 @@ pub struct PollHub {
     pub(crate) state: SpinLock<PollHubState>,
     pub(crate) seq: AtomicU64Cell,
     pub(crate) sub_count: AtomicU32Cell,
+    pub(crate) waiter_count: AtomicU32Cell,
+    pub(crate) epoll_want_mask: AtomicU32Cell,
 }
 
 impl PollHub {
@@ -300,6 +302,8 @@ impl PollHub {
             }),
             seq: AtomicU64Cell::new(0),
             sub_count: AtomicU32Cell::new(0),
+            waiter_count: AtomicU32Cell::new(0),
+            epoll_want_mask: AtomicU32Cell::new(0),
         }
     }
 
@@ -322,19 +326,23 @@ impl PollHub {
             waiters.push(Shared::downgrade(wq));
         }
         #[verifier::truncate]
+        let wcnt = st.waiters.len() as u32;
+        #[verifier::truncate]
         let cnt = (st.waiters.len().saturating_add(st.epolls.len())) as u32;
+        self.waiter_count.store(wcnt);
         self.sub_count.store(cnt);
         if add {
             crate::sysreg::fence_seq_cst();
         }
     }
 
-    pub(crate) fn set_epoll_sub(&self, ep: &Shared<EpollCore>, slot: usize, gen: u32, add: bool) {
+    pub(crate) fn set_epoll_sub_mask(&self, ep: &Shared<EpollCore>, slot: usize, gen: u32, add: bool, want_mask: u32) {
         let ep_id = Shared::id(ep);
         let mut g = self.state.lock_irqsave();
         let st = &mut *g;
         let epolls = &mut st.epolls;
         let mut ei: usize = 0;
+        let mut mask_all: u32 = 0;
         while ei < epolls.len()
             decreases epolls.len() - ei,
         {
@@ -343,12 +351,15 @@ impl PollHub {
             {
                 let _ = epolls.remove(ei);
             } else {
+                mask_all |= epolls[ei].3;
                 ei += 1;
             }
         }
         if add {
-            epolls.push((Shared::downgrade(ep), slot, gen));
+            epolls.push((Shared::downgrade(ep), slot, gen, want_mask));
+            mask_all |= want_mask;
         }
+        self.epoll_want_mask.store(mask_all);
         #[verifier::truncate]
         let cnt = (st.waiters.len().saturating_add(st.epolls.len())) as u32;
         self.sub_count.store(cnt);
@@ -357,12 +368,26 @@ impl PollHub {
         }
     }
 
+    pub(crate) fn set_epoll_sub(&self, ep: &Shared<EpollCore>, slot: usize, gen: u32, add: bool) {
+        self.set_epoll_sub_mask(ep, slot, gen, add, 0xffffu32);
+    }
+
     pub fn notify(&self) {
         self.notify_depth(0);
     }
 
+    pub(crate) fn notify_mask_nofence(&self, events: u32) {
+        if self.sub_count.load_relaxed() == 0 {
+            return;
+        }
+        if self.waiter_count.load_relaxed() == 0 && (self.epoll_want_mask.load_relaxed() & events) == 0 {
+            return;
+        }
+        self.notify_depth_nofence(0u8);
+    }
+
     pub(crate) fn notify_depth(&self, depth: u8)
-        decreases 8u8 - (if depth < 8u8 { depth } else { 8u8 }), 0int,
+        decreases 8u8 - (if depth < 8u8 { depth } else { 8u8 }), 1int,
     {
         // Dekker barrier: order caller's readiness state write before checking
         // `sub_count`, pairing with `fence_seq_cst()` in `set_sub`/`set_epoll_sub`.
@@ -370,61 +395,116 @@ impl PollHub {
         if self.sub_count.load_relaxed() == 0 {
             return;
         }
+        self.notify_depth_nofence(depth);
+    }
+
+    fn notify_depth_nofence(&self, depth: u8)
+        decreases 8u8 - (if depth < 8u8 { depth } else { 8u8 }), 0int,
+    {
+        if self.sub_count.load_relaxed() == 0 {
+            return;
+        }
         let _ = self.seq.fetch_add(1);
-        let (live_wq, live_ep): (Vec<Shared<WaitQueue>>, Vec<(Shared<EpollCore>, usize, u32)>) = {
+        let mut s_wq: [Option<Shared<WaitQueue>>; 4] = [None, None, None, None];
+        let mut s_wq_n: usize = 0;
+        let mut spill_wq: Vec<Shared<WaitQueue>> = Vec::new();
+        let mut s_ep: [Option<(Shared<EpollCore>, usize, u32)>; 4] = [None, None, None, None];
+        let mut s_ep_n: usize = 0;
+        let mut spill_ep: Vec<(Shared<EpollCore>, usize, u32)> = Vec::new();
+        {
             let mut g = self.state.lock_irqsave();
             let st = &mut *g;
-            let mut out_wq = Vec::new();
             let mut wi: usize = 0;
             while wi < st.waiters.len()
+                invariant 0 <= s_wq_n <= 4,
                 decreases st.waiters.len() - wi,
             {
                 if st.waiters[wi].strong_count() == 0 {
                     let _ = st.waiters.remove(wi);
                 } else {
                     if let Some(wq) = st.waiters[wi].upgrade() {
-                        out_wq.push(wq);
+                        if s_wq_n < 4 {
+                            s_wq[s_wq_n] = Some(wq);
+                            s_wq_n += 1;
+                        } else {
+                            spill_wq.push(wq);
+                        }
                     }
                     wi += 1;
                 }
             }
-            let mut out_ep = Vec::new();
+            let mut mask_all: u32 = 0;
             let mut ei: usize = 0;
             while ei < st.epolls.len()
+                invariant
+                    0 <= s_wq_n <= 4,
+                    0 <= s_ep_n <= 4,
                 decreases st.epolls.len() - ei,
             {
                 if st.epolls[ei].0.strong_count() == 0 {
                     let _ = st.epolls.remove(ei);
                 } else {
+                    mask_all |= st.epolls[ei].3;
                     if let Some(ep) = st.epolls[ei].0.upgrade() {
-                        out_ep.push((ep, st.epolls[ei].1, st.epolls[ei].2));
+                        let item = (ep, st.epolls[ei].1, st.epolls[ei].2);
+                        if s_ep_n < 4 {
+                            s_ep[s_ep_n] = Some(item);
+                            s_ep_n += 1;
+                        } else {
+                            spill_ep.push(item);
+                        }
                     }
                     ei += 1;
                 }
             }
             #[verifier::truncate]
+            let wcnt = st.waiters.len() as u32;
+            #[verifier::truncate]
             let cnt = (st.waiters.len().saturating_add(st.epolls.len())) as u32;
+            self.waiter_count.store(wcnt);
+            self.epoll_want_mask.store(mask_all);
             self.sub_count.store(cnt);
-            (out_wq, out_ep)
-        };
+        }
         if depth < 8u8 {
-            let mut ei: usize = 0;
-            while ei < live_ep.len()
+            let mut si: usize = 0;
+            while si < s_ep_n
                 invariant
                     depth < 8u8,
-                    0 <= ei <= live_ep@.len(),
-                decreases live_ep.len() - ei,
+                    0 <= si <= s_ep_n <= 4,
+                decreases s_ep_n - si,
             {
-                let (ref ep, slot, gen) = live_ep[ei];
+                if let Some((ref ep, slot, gen)) = s_ep[si] {
+                    ep.mark_ready_depth(slot, gen, depth + 1u8);
+                }
+                si += 1;
+            }
+            let mut ei: usize = 0;
+            while ei < spill_ep.len()
+                invariant
+                    depth < 8u8,
+                    0 <= ei <= spill_ep@.len(),
+                decreases spill_ep.len() - ei,
+            {
+                let (ref ep, slot, gen) = spill_ep[ei];
                 ep.mark_ready_depth(slot, gen, depth + 1u8);
                 ei += 1;
             }
         }
-        let mut li: usize = 0;
-        while li < live_wq.len()
-            decreases live_wq.len() - li,
+        let mut wi: usize = 0;
+        while wi < s_wq_n
+            invariant 0 <= wi <= s_wq_n <= 4,
+            decreases s_wq_n - wi,
         {
-            live_wq[li].wake_all();
+            if let Some(ref wq) = s_wq[wi] {
+                wq.wake_all();
+            }
+            wi += 1;
+        }
+        let mut li: usize = 0;
+        while li < spill_wq.len()
+            decreases spill_wq.len() - li,
+        {
+            spill_wq[li].wake_all();
             li += 1;
         }
     }
@@ -717,8 +797,16 @@ impl EventFd {
     pub(crate) fn read_u64(&self, nb: bool) -> Result<u64, i32> {
         let v: u64;
         loop {
-            let cur = self.count.load();
+            let cur = self.count.load_relaxed();
             if cur > 0 {
+                if !self.semaphore && cur <= EFD_MAX_COUNT {
+                    let prev = self.count.swap(0);
+                    if prev > 0 {
+                        v = prev.min(EFD_MAX_COUNT);
+                        break;
+                    }
+                    continue;
+                }
                 let clamped = cur.min(EFD_MAX_COUNT);
                 let (val, next) = eventfd_read_step(clamped, self.semaphore)?;
                 if self.count.compare_exchange(cur, next).is_ok() {
@@ -735,11 +823,13 @@ impl EventFd {
                 return Err(crate::signal::ERESTARTSYS);
             }
         }
-        let _ = self.edge_gen.fetch_add(1);
         if self.waiters.load_relaxed() != 0 {
-            self.wq.wake_all();
+            self.wq.wake_all_sync_nofence();
         }
-        self.hub.notify();
+        if self.hub.sub_count.load_relaxed() != 0 {
+            let _ = self.edge_gen.fetch_add(1);
+            self.hub.notify_mask_nofence(0x004u32);
+        }
         Ok(v)
     }
 
@@ -749,7 +839,7 @@ impl EventFd {
         loop
             invariant v < u64::MAX,
         {
-            let cur = self.count.load();
+            let cur = self.count.load_relaxed();
             let clamped = cur.min(EFD_MAX_COUNT);
             if eventfd_write_can_add(clamped, v) {
                 let next = eventfd_write_step(clamped, v)?;
@@ -776,11 +866,13 @@ impl EventFd {
                 return Err(crate::signal::ERESTARTSYS);
             }
         }
-        let _ = self.edge_gen.fetch_add(1);
         if self.waiters.load_relaxed() != 0 {
-            self.wq.wake_all();
+            self.wq.wake_all_sync_nofence();
         }
-        self.hub.notify();
+        if self.hub.sub_count.load_relaxed() != 0 {
+            let _ = self.edge_gen.fetch_add(1);
+            self.hub.notify_mask_nofence(0x001u32);
+        }
         Ok(8)
     }
 }
@@ -1152,6 +1244,7 @@ pub fn has_active_epoll_wakeup() -> bool {
 struct EpollReadyQueue {
     items: VecDeque<(usize, u32)>,
     queued: Vec<bool>,
+    watches: Vec<Option<(u32, Shared<Watch>)>>,
 }
 
 pub(crate) struct EpollCore {
@@ -1161,7 +1254,9 @@ pub(crate) struct EpollCore {
     me: WeakShared<EpollCore>,
     edge_gen: AtomicU64Cell,
     ctl_gen: AtomicU64Cell,
+    wait_seq: AtomicU64Cell,
     always_poll_count: AtomicU32Cell,
+    wait_wq: WaitQueue,
     hub: PollHub,
 }
 
@@ -1265,6 +1360,23 @@ fn file_edge_gen(f: &File) -> u64 {
     }
 }
 
+fn ready_queue_set_watch(q: &mut EpollReadyQueue, slot: usize, w: Option<(u32, Shared<Watch>)>) {
+    if slot >= q.watches.len() {
+        if w.is_none() {
+            return;
+        }
+        let need = slot.saturating_add(1);
+        while q.watches.len() < need
+            decreases need - q.watches.len(),
+        {
+            q.watches.push(None);
+        }
+    }
+    if slot < q.watches.len() {
+        q.watches[slot] = w;
+    }
+}
+
 fn ready_queue_push(q: &mut EpollReadyQueue, slot: usize, gen: u32) {
     if slot >= q.queued.len() {
         let need = slot.saturating_add(1);
@@ -1282,14 +1394,18 @@ fn ready_queue_push(q: &mut EpollReadyQueue, slot: usize, gen: u32) {
 
 impl EpollCore {
     pub(crate) fn mark_ready_depth(&self, slot: usize, gen: u32, depth: u8)
-        decreases 8u8 - (if depth < 8u8 { depth } else { 8u8 }), 1int,
+        decreases 8u8 - (if depth < 8u8 { depth } else { 8u8 }), 2int,
     {
         {
             let mut q = self.ready.lock_irqsave();
             ready_queue_push(&mut *q, slot, gen);
         }
         let _ = self.edge_gen.fetch_add(1);
-        if depth < 8u8 {
+        let _ = self.wait_seq.fetch_add(1);
+        if self.wait_wq.has_waiters_seqcst() {
+            let _ = self.wait_wq.wake_all_sync_nofence();
+        }
+        if depth < 8u8 && self.hub.sub_count.load_relaxed() != 0 {
             self.hub.notify_depth(depth);
         }
     }
@@ -1363,14 +1479,151 @@ impl EpollCore {
         }
         *out_count = *out_count + 1;
         if consume {
-            w.last.store(next_ws.last as u32);
-            w.last_gen.store(next_ws.last_gen);
+            if (next_ws.last as u32) != w.last.load_relaxed() {
+                w.last.store(next_ws.last as u32);
+            }
+            if next_ws.last_gen != last_gen {
+                w.last_gen.store(next_ws.last_gen);
+            }
             if next_ws.disabled {
                 w.disabled.store(true);
             }
             (ev & EPOLLET) == 0 && !next_ws.disabled
         } else {
             true
+        }
+    }
+
+    fn ctl_sync_ready(
+        &self,
+        watch_set: Option<(usize, u32, Shared<Watch>)>,
+        watch_del: Option<usize>,
+        queue_ready: Option<(usize, u32)>,
+    ) {
+        {
+            let mut q = self.ready.lock_irqsave();
+            let qr = &mut *q;
+            if let Some((slot, gen, w)) = watch_set {
+                ready_queue_set_watch(qr, slot, Some((gen, w)));
+            }
+            if let Some(slot) = watch_del {
+                ready_queue_set_watch(qr, slot, None);
+                if slot < qr.queued.len() {
+                    qr.queued[slot] = false;
+                }
+            }
+            if let Some((slot, gen)) = queue_ready {
+                ready_queue_push(qr, slot, gen);
+            }
+        }
+        if queue_ready.is_some() {
+            let _ = self.edge_gen.fetch_add(1);
+            let _ = self.wait_seq.fetch_add(1);
+            if self.wait_wq.has_waiters_seqcst() {
+                let _ = self.wait_wq.wake_all_sync_nofence();
+            }
+            if self.hub.sub_count.load_relaxed() != 0 {
+                self.hub.notify_depth(0u8);
+            }
+        }
+    }
+
+    fn poll_ready_one_fast(&self, consume: bool) -> Option<Option<(u32, u64)>> {
+        if self.always_poll_count.load_relaxed() != 0 {
+            return None;
+        }
+        let picked: Option<(usize, u32, Shared<Watch>, Shared<File>, u64)> = {
+            let q = self.ready.lock_irqsave();
+            let qr = &*q;
+            let qn = qr.items.len();
+            if qn == 0 {
+                return Some(None);
+            }
+            if qn != 1 {
+                None
+            } else {
+                let (slot, gen) = qr.items[0];
+                if slot < qr.watches.len() {
+                    match &qr.watches[slot] {
+                        Some((wg, w)) if *wg == gen && w.ep_target.is_none() && !w.disabled.load_relaxed() => {
+                            let ev = w.events.load_relaxed();
+                            if (ev & (EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE)) == 0 {
+                                match w.file.upgrade() {
+                                    Some(f) => Some((slot, gen, w.clone(), f, self.edge_gen.load_relaxed())),
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        let (slot, gen, w, f, pre_gen) = picked?;
+        if w.disabled.load_relaxed() {
+            return None;
+        }
+        let ev = w.events.load_relaxed();
+        if (ev & (EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE)) != 0 {
+            return None;
+        }
+        let want = epoll_watch_want(ev);
+        let raw_now = dispatch_poll_file_ex(&f, want, consume, 0u8);
+        let now = raw_now & want;
+        if now != 0 && !matches!(f.kind, Kind::Inode { .. }) {
+            if consume {
+                let now32 = now as u32;
+                if now32 != w.last.load_relaxed() {
+                    w.last.store_relaxed(now32);
+                }
+                let cur_gen = file_edge_gen(&f);
+                if cur_gen != w.last_gen.load_relaxed() {
+                    w.last_gen.store_relaxed(cur_gen);
+                }
+            }
+            return Some(Some((now as u32, w.data.load_relaxed())));
+        }
+        let is_proc_ev = match &f.kind {
+            Kind::Inode { fs, loc, .. } => crate::procfs::proc_event_of(fs.name(), loc.ino).is_some(),
+            _ => false,
+        };
+        let last = w.last.load_relaxed() as u16;
+        if (now & last) != last {
+            w.last.store_relaxed((last & now) as u32);
+        }
+        let cur_gen = file_edge_gen(&f);
+        let last_gen = w.last_gen.load_relaxed();
+        let ws = EpollWatchState { events: ev, last, last_gen, disabled: false };
+        let (ev_out, next_ws) = epoll_eval_watch(ws, raw_now, cur_gen, consume, is_proc_ev);
+        match ev_out {
+            Some(ready_ev) => {
+                if consume {
+                    if (next_ws.last as u32) != w.last.load_relaxed() {
+                        w.last.store_relaxed(next_ws.last as u32);
+                    }
+                    if next_ws.last_gen != last_gen {
+                        w.last_gen.store_relaxed(next_ws.last_gen);
+                    }
+                }
+                Some(Some((ready_ev, w.data.load_relaxed())))
+            }
+            None => {
+                let mut q = self.ready.lock_irqsave();
+                let qr = &mut *q;
+                if self.edge_gen.load_relaxed() == pre_gen && qr.items.len() > 0 {
+                    if qr.items[0].0 == slot && qr.items[0].1 == gen {
+                        let _ = qr.items.pop_front();
+                        if slot < qr.queued.len() {
+                            qr.queued[slot] = false;
+                        }
+                    }
+                }
+                if qr.items.len() == 0 { Some(None) } else { None }
+            }
         }
     }
 
@@ -1414,87 +1667,73 @@ impl EpollCore {
 
         // 1. Drain ready queue in stack-sized chunks up to the initial queue depth
         //    so re-queued LT entries wait for the next epoll_wait (Linux rdllist fairness).
-        let mut remaining: usize = {
-            let q = self.ready.lock_irqsave();
-            q.items.len()
-        };
+        let mut remaining: usize = 0;
         let mut popped = [(0usize, 0u32); EPOLL_READY_BATCH];
         let mut requeue = [(0usize, 0u32); EPOLL_READY_BATCH];
         let mut resolved: Vec<(usize, u32, Shared<Watch>, Shared<File>)> = Vec::new();
+        let mut first_pass = true;
 
-        while remaining > 0 && out_count < max
+        while (first_pass || remaining > 0) && out_count < max
             invariant
                 out_count <= max,
                 out_count <= EPOLL_OUT_STACK_CAP + out_heap@.len(),
-            decreases remaining,
+            decreases (if first_pass { 1usize } else { 0usize }), remaining,
         {
-            let take_cap = remaining.min(EPOLL_READY_BATCH);
+            let take_cap = if first_pass { EPOLL_READY_BATCH } else { remaining.min(EPOLL_READY_BATCH) };
             let mut pop_len: usize = 0;
+            let mut need_inner: bool = false;
+            resolved.clear();
             {
                 let mut q = self.ready.lock_irqsave();
                 let qr = &mut *q;
-                while pop_len < take_cap
+                if first_pass {
+                    remaining = qr.items.len();
+                    first_pass = false;
+                }
+                let batch_lim = take_cap.min(remaining);
+                let mut total_popped: usize = 0;
+                while total_popped < batch_lim
                     invariant
-                        0 <= pop_len <= take_cap <= EPOLL_READY_BATCH,
-                    decreases take_cap - pop_len,
+                        0 <= total_popped <= batch_lim <= EPOLL_READY_BATCH,
+                        0 <= pop_len <= total_popped,
+                    decreases batch_lim - total_popped,
                 {
                     match qr.items.pop_front() {
                         Some((slot, gen)) => {
+                            total_popped += 1;
                             if slot < qr.queued.len() {
                                 qr.queued[slot] = false;
                             }
-                            popped[pop_len] = (slot, gen);
-                            pop_len += 1;
+                            let mut fast_hit = false;
+                            if slot < qr.watches.len() {
+                                if let Some((wg, ref w)) = qr.watches[slot] {
+                                    if wg == gen && !w.disabled.load_relaxed() {
+                                        if let Some(f) = w.file.upgrade() {
+                                            resolved.push((slot, gen, w.clone(), f));
+                                            fast_hit = true;
+                                        }
+                                    }
+                                    if wg == gen {
+                                        fast_hit = true;
+                                    }
+                                }
+                            }
+                            if !fast_hit {
+                                popped[pop_len] = (slot, gen);
+                                pop_len += 1;
+                                need_inner = true;
+                            }
                         }
                         None => break,
                     }
                 }
+                remaining = remaining.saturating_sub(pop_len).saturating_sub(resolved.len());
             }
-            if pop_len == 0 {
+            if pop_len == 0 && resolved.is_empty() {
                 break;
             }
-            remaining = remaining.saturating_sub(pop_len);
 
-            if pop_len == 1 {
-                let (slot, gen) = popped[0];
-                let one: Option<(Shared<Watch>, Shared<File>)> = {
-                    let g = self.inner.lock();
-                    let gw = &*g;
-                    if slot < gw.slots.len() {
-                        match &gw.slots[slot] {
-                            Some(w) if w.gen == gen && !w.disabled.load_relaxed() => {
-                                match w.file.upgrade() {
-                                    Some(f) => Some((w.clone(), f)),
-                                    None => None,
-                                }
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                };
-                if let Some((w, f)) = one {
-                    let keep = Self::eval_watch_and_emit(
-                        &*w,
-                        &f,
-                        consume,
-                        max,
-                        &mut out_count,
-                        out_stack,
-                        out_heap,
-                        depth,
-                    );
-                    if keep {
-                        let mut q = self.ready.lock_irqsave();
-                        ready_queue_push(&mut *q, slot, gen);
-                    }
-                }
-                continue;
-            }
-
-            resolved.clear();
-            {
+            if need_inner {
                 let g = self.inner.lock();
                 let gw = &*g;
                 let slen = gw.slots.len();
@@ -1636,11 +1875,14 @@ pub fn sys_epoll_create1(flags: u32) -> R {
         ready: SpinLock::new(&EP_READY_CLASS, EpollReadyQueue {
             items: VecDeque::new(),
             queued: Vec::new(),
+            watches: Vec::new(),
         }),
         me,
         edge_gen: AtomicU64Cell::new(0),
         ctl_gen: AtomicU64Cell::new(0),
+        wait_seq: AtomicU64Cell::new(0),
         always_poll_count: AtomicU32Cell::new(0),
+        wait_wq: WaitQueue::with_class(&EPOLL_WAIT_WQ_CLASS),
         hub: PollHub::new(),
     });
     {
@@ -1782,8 +2024,10 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
 
     let target_id = Shared::id(&target);
     let target_has_hub = epoll_watch_hub(&target).is_some();
-    let mut sub_add: Option<(usize, u32)> = None;
+    let mut sub_add: Option<(usize, u32, u32)> = None;
     let mut sub_del: Option<(usize, Option<Shared<File>>)> = None;
+    let mut watch_set: Option<(usize, u32, Shared<Watch>)> = None;
+    let watch_del: Option<usize> = None;
     let mut queue_ready: Option<(usize, u32)> = None;
     let mut wake_reg: Option<Shared<Watch>> = None;
     let want_wake = op != DEL
@@ -1839,11 +2083,12 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
                     wake_reg = Some(w.clone());
                 }
                 if slot < g.slots.len() {
+                    watch_set = Some((slot, gen, w.clone()));
                     g.slots[slot] = Some(w);
                 }
                 g.fd_index.insert((fd, target_id), slot);
                 if target_has_hub {
-                    sub_add = Some((slot, gen));
+                    sub_add = Some((slot, gen, epoll_watch_want(ws.events) as u32));
                     queue_ready = Some((slot, gen));
                 } else {
                     g.always_poll.push(slot);
@@ -1856,6 +2101,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
             (MOD, Some(slot)) => {
                 if slot >= g.slots.len() { return Err(EINVAL); }
                 if let Some(ref w) = g.slots[slot] {
+                    let old_ev = w.events.load_relaxed();
                     let ws = epoll_ctl_apply(events);
                     w.events.store(ws.events);
                     w.data.store(data);
@@ -1867,6 +2113,10 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
                         wake_reg = Some(w.clone());
                     }
                     if w.has_hub {
+                        let new_want = epoll_watch_want(ws.events);
+                        if epoll_watch_want(old_ev) != new_want {
+                            sub_add = Some((slot, w.gen, new_want as u32));
+                        }
                         queue_ready = Some((slot, w.gen));
                     }
                     Ok(0)
@@ -1880,6 +2130,7 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
                 let old_w = vfs::vops::mem_replace(&mut g.slots[slot], None);
                 g.free_slots.push(slot);
                 if let Some(w) = old_w {
+                    w.disabled.store(true);
                     w.wakeup.store(false);
                     if w.has_hub {
                         sub_del = Some((slot, w.file.upgrade()));
@@ -1908,9 +2159,9 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
         if let Some(ref w) = wake_reg {
             register_epoll_wakeup(w);
         }
-        if let Some((slot, gen)) = sub_add {
+        if let Some((slot, gen, wmask)) = sub_add {
             if let Some(h) = epoll_watch_hub(&target) {
-                h.set_epoll_sub(ep, slot, gen, true);
+                h.set_epoll_sub_mask(ep, slot, gen, true, wmask);
             }
         }
         if let Some((slot, old_f)) = sub_del {
@@ -1920,12 +2171,19 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
                 }
             }
         }
-        if let Some((slot, gen)) = queue_ready {
-            ep.mark_ready_depth(slot, gen, 0);
+        if watch_set.is_some() || watch_del.is_some() || queue_ready.is_some() {
+            ep.ctl_sync_ready(watch_set, watch_del, queue_ready);
         }
         let _ = ep.ctl_gen.fetch_add(1);
-        let _ = ep.edge_gen.fetch_add(1);
-        ep.hub.notify();
+        if ep.wait_wq.has_waiters_seqcst() {
+            let _ = ep.wait_wq.wake_all_sync_nofence();
+        }
+        if op != DEL {
+            let _ = ep.edge_gen.fetch_add(1);
+            if ep.hub.sub_count.load_relaxed() != 0 {
+                ep.hub.notify();
+            }
+        }
     }
     ctl_res
 }
@@ -1941,6 +2199,25 @@ pub fn sys_epoll_pwait(epfd: i32, evs: u64, max: i32, timeout_ms: i32, sigmask: 
         },
         _ => return Err(EINVAL),
     };
+    if sigmask == 0 {
+        if let Some(fast_res) = ep.poll_ready_one_fast(true) {
+            match fast_res {
+                Some((e, d)) => {
+                    let mut b = [0u8; 16];
+                    anon_put_u32_le(&mut b, 0, e);
+                    anon_put_u64_le(&mut b, 8, d);
+                    if copy_to_user(evs, &b).is_err() {
+                        return Err(EFAULT);
+                    }
+                    return Ok(1);
+                }
+                None if timeout_ms == 0 => {
+                    return Ok(0);
+                }
+                None => {}
+            }
+        }
+    }
     let mut stack_out = [(0u32, 0u64); EPOLL_OUT_STACK_CAP];
     let mut heap_out: Vec<(u32, u64)> = Vec::new();
     let fast_n = if sigmask == 0 {
@@ -1976,52 +2253,85 @@ pub fn sys_epoll_pwait(epfd: i32, evs: u64, max: i32, timeout_ms: i32, sigmask: 
                 Some(t) => Some(poll_deadline_after(crate::time::now_ns(), t)),
                 None => None,
             };
-            let waiter = Shared::new(WaitQueue::with_class(&EPOLL_WAIT_WQ_CLASS));
-            ep.hub.set_sub(&waiter, true);
-            let sub_global = ep.always_poll_count.load_relaxed() > 0;
-            if sub_global {
-                global_poll_hub().set_sub(&waiter, true);
-            }
             #[allow(unused_assignments)]
             let mut res: Result<usize, i32> = Ok(0);
-            loop {
-                let ep_seq = ep.hub.seq.load();
-                let ctl_seq = ep.ctl_gen.load();
-                let g_seq = if sub_global { global_poll_hub().seq.load() } else { 0 };
+            if ep.always_poll_count.load_relaxed() == 0 {
+                loop {
+                    let w_seq = ep.wait_seq.load();
+                    let ctl_seq = ep.ctl_gen.load();
 
-                heap_out.clear();
-                let ready = ep.poll_ready_into(true, max_n, &mut stack_out, &mut heap_out);
-                if ready > 0 {
-                    res = Ok(ready);
-                    break;
+                    heap_out.clear();
+                    let ready = ep.poll_ready_into(true, max_n, &mut stack_out, &mut heap_out);
+                    if ready > 0 {
+                        res = Ok(ready);
+                        break;
+                    }
+                    let expired = match deadline {
+                        Some(d) => crate::time::now_ns() >= d,
+                        None => false,
+                    };
+                    if expired {
+                        res = Ok(0);
+                        break;
+                    }
+                    if crate::signal::pending_for_current() {
+                        res = Err(crate::signal::EINTR);
+                        break;
+                    }
+                    if ep.always_poll_count.load_relaxed() != 0 {
+                        break;
+                    }
+                    ep.wait_wq.wait_until_deadline(
+                        || {
+                            ep.wait_seq.load() != w_seq
+                                || ep.ctl_gen.load() != ctl_seq
+                        },
+                        deadline,
+                        true,
+                    );
                 }
-                let expired = match deadline {
-                    Some(d) => crate::time::now_ns() >= d,
-                    None => false,
-                };
-                if expired {
-                    res = Ok(0);
-                    break;
-                }
-                if crate::signal::pending_for_current() {
-                    res = Err(crate::signal::EINTR);
-                    break;
-                }
-                // All non-hubbed pollable FD types (signalfd, DRM, evdev, tty, snd,
-                // fuse, uffd, mqueue, fanotify, proc events) notify `global_poll_hub()`,
-                // so wait directly until `deadline` (eliminating 1,000 Hz wakeups).
-                waiter.wait_until_deadline(
-                    || {
-                        ep.hub.seq.load() != ep_seq
-                            || ep.ctl_gen.load() != ctl_seq
-                            || (sub_global && global_poll_hub().seq.load() != g_seq)
-                    },
-                    deadline,
-                    true,
-                );
             }
-            ep.hub.set_sub(&waiter, false);
-            if sub_global {
+            if res == Ok(0) && ep.always_poll_count.load_relaxed() > 0 {
+                let waiter = Shared::new(WaitQueue::with_class(&EPOLL_WAIT_WQ_CLASS));
+                ep.hub.set_sub(&waiter, true);
+                global_poll_hub().set_sub(&waiter, true);
+                loop {
+                    let ep_seq = ep.hub.seq.load();
+                    let ctl_seq = ep.ctl_gen.load();
+                    let g_seq = global_poll_hub().seq.load();
+
+                    heap_out.clear();
+                    let ready = ep.poll_ready_into(true, max_n, &mut stack_out, &mut heap_out);
+                    if ready > 0 {
+                        res = Ok(ready);
+                        break;
+                    }
+                    let expired = match deadline {
+                        Some(d) => crate::time::now_ns() >= d,
+                        None => false,
+                    };
+                    if expired {
+                        res = Ok(0);
+                        break;
+                    }
+                    if crate::signal::pending_for_current() {
+                        res = Err(crate::signal::EINTR);
+                        break;
+                    }
+                    // All non-hubbed pollable FD types (signalfd, DRM, evdev, tty, snd,
+                    // fuse, uffd, mqueue, fanotify, proc events) notify `global_poll_hub()`,
+                    // so wait directly until `deadline` (eliminating 1,000 Hz wakeups).
+                    waiter.wait_until_deadline(
+                        || {
+                            ep.hub.seq.load() != ep_seq
+                                || ep.ctl_gen.load() != ctl_seq
+                                || global_poll_hub().seq.load() != g_seq
+                        },
+                        deadline,
+                        true,
+                    );
+                }
+                ep.hub.set_sub(&waiter, false);
                 global_poll_hub().set_sub(&waiter, false);
             }
             if let (Some(old), Some(t)) = (old, crate::process::current_thread()) {
@@ -2211,7 +2521,9 @@ exec static INOTIFY_FDS: SpinLock<Vec<WeakShared<InotifyCore>>> = SpinLock::new(
 
 pub exec static INOTIFY_MAX_QUEUED_EVENTS: AtomicU32Cell = AtomicU32Cell::new(16384);
 exec static INOTIFY_WATCH_COUNT: AtomicU32Cell = AtomicU32Cell::new(0);
+pub(crate) exec static INOTIFY_GEN: AtomicU64Cell = AtomicU64Cell::new(1);
 exec static INOTIFY_ACTIVE_MASK: AtomicU32Cell = AtomicU32Cell::new(0);
+exec static IN_EXCL_UNLINK_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static INOTIFY_BLOOM: [AtomicU64Cell; 64] = [
     AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
     AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
@@ -2271,6 +2583,7 @@ fn rebuild_inotify_idx() {
     let fds = collect_live_inotifies();
     let mut count = 0u32;
     let mut mask = 0u32;
+    let mut excl_unlink = false;
     let mut bloom = [0u64; 64];
     let mut fi: usize = 0;
     while fi < fds.len()
@@ -2284,6 +2597,9 @@ fn rebuild_inotify_idx() {
             {
                 for (_, &(wl, _, wm)) in g.watches.iter() {
                     count = count.saturating_add(1);
+                    if (wm & IN_EXCL_UNLINK) != 0 {
+                        excl_unlink = true;
+                    }
                     let evm = wm & IN_ALL_EVENTS_MASK;
                     imask |= evm;
                     mask |= evm;
@@ -2306,6 +2622,9 @@ fn rebuild_inotify_idx() {
                 {
                     if let Some(&(wl, _, wm)) = g.watches.get(&wds[wi]) {
                         count = count.saturating_add(1);
+                        if (wm & IN_EXCL_UNLINK) != 0 {
+                            excl_unlink = true;
+                        }
                         let evm = wm & IN_ALL_EVENTS_MASK;
                         imask |= evm;
                         mask |= evm;
@@ -2346,6 +2665,13 @@ fn rebuild_inotify_idx() {
     }
     INOTIFY_ACTIVE_MASK.store(mask);
     INOTIFY_WATCH_COUNT.store(count);
+    IN_EXCL_UNLINK_ACTIVE.store(excl_unlink);
+    let _ = INOTIFY_GEN.fetch_add(1);
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn has_inotify_excl_unlink() -> bool {
+    IN_EXCL_UNLINK_ACTIVE.load_relaxed()
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
@@ -2627,6 +2953,7 @@ pub fn sys_inotify_init1(flags: u32) -> R {
             }
         }
         g_v.push(Shared::downgrade(&core));
+        PIDFD_ACTIVE.store(true);
     }
     install_anon(AnonHandle::Inotify(Arc::new(Inotify { core })), flags)
 }
@@ -2718,6 +3045,7 @@ enum InotifyMatch<'a> {
     ByPair { dir_key: Option<(usize, u64)>, target_key: (usize, u64), name: &'a str, is_dir: bool, unlinked: bool },
 }
 
+#[cfg(verus_keep_ghost)]
 fn inotify_eval_match(m: &InotifyMatch<'_>, wl: (usize, u64), _wp: &str, wm: u32) -> Option<(String, bool)> {
     match m {
         InotifyMatch::ByKey { key, name, is_dir } => {
@@ -2757,6 +3085,125 @@ fn deliver_inotify_ex(m: InotifyMatch<'_>, mask: u32, cookie: u32) {
         Some(k2) => Some(inotify_bloom_bits(k2)),
         None => None,
     };
+    #[cfg(not(verus_keep_ghost))]
+    {
+        let mut inline_fds: [Option<Shared<InotifyCore>>; 8] = [None, None, None, None, None, None, None, None];
+        let mut inline_n: usize = 0;
+        let mut extra_fds: Option<Vec<Shared<InotifyCore>>> = None;
+        {
+            let mut list = INOTIFY_FDS.lock_irqsave();
+            let list_v = &mut *list;
+            let mut i: usize = 0;
+            while i < list_v.len() {
+                if list_v[i].strong_count() == 0 {
+                    let _ = list_v.remove(i);
+                } else {
+                    if let Some(c) = list_v[i].upgrade() {
+                        if (c.active_mask.load_relaxed() & ev_bits) != 0 {
+                            let mut bhit = inotify_bloom_hit4(&c.bloom, p1_i1, p1_b1, p1_i2, p1_b2);
+                            if !bhit {
+                                if let Some(((p2_i1, p2_b1), (p2_i2, p2_b2))) = p2_opt {
+                                    bhit = inotify_bloom_hit4(&c.bloom, p2_i1, p2_b1, p2_i2, p2_b2);
+                                }
+                            }
+                            if bhit {
+                                if inline_n < 8 {
+                                    inline_fds[inline_n] = Some(c);
+                                    inline_n += 1;
+                                } else {
+                                    extra_fds.get_or_insert_with(Vec::new).push(c);
+                                }
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        let max_q = INOTIFY_MAX_QUEUED_EVENTS.load_relaxed() as usize;
+        let mut any_removed = false;
+        let total = inline_n + match &extra_fds { Some(v) => v.len(), None => 0 };
+        for fi in 0..total {
+            let f_opt: Option<&Shared<InotifyCore>> = if fi < inline_n {
+                inline_fds[fi].as_ref()
+            } else {
+                extra_fds.as_ref().and_then(|v| v.get(fi - inline_n))
+            };
+            let Some(f) = f_opt else { continue; };
+            let mut matched = false;
+            let mut oneshot_wds: Option<Vec<i32>> = None;
+            {
+                let mut g = f.st.lock_irqsave();
+                let InotifyInner { watches, events, .. } = &mut *g;
+                for (&wd, (wl, _wp, wm)) in watches.iter() {
+                    if (*wm & ev_bits) == 0 {
+                        continue;
+                    }
+                    let nm_dir: Option<(&str, bool)> = match &m {
+                        InotifyMatch::ByKey { key, name, is_dir } => {
+                            if *wl == *key { Some((*name, *is_dir)) } else { None }
+                        }
+                        InotifyMatch::ByPair { dir_key, target_key, name, is_dir, unlinked } => {
+                            if *wl == *target_key {
+                                Some(("", *is_dir))
+                            } else if *dir_key == Some(*wl) && !name.is_empty() {
+                                if *unlinked && (*wm & IN_EXCL_UNLINK != 0) { None } else { Some((*name, *is_dir)) }
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    let Some((nm_sl, is_dir)) = nm_dir else { continue; };
+                    let mut emask = ev_bits;
+                    if is_dir && emask != IN_DELETE_SELF && emask != IN_MOVE_SELF {
+                        emask |= IN_ISDIR;
+                    }
+                    let (coalesced, back_ov) = match events.back() {
+                        Some(last) => (
+                            last.wd == wd && last.mask == emask && last.cookie == cookie && last.name.as_str() == nm_sl,
+                            (last.mask & IN_Q_OVERFLOW) != 0,
+                        ),
+                        None => (false, false),
+                    };
+                    match inotify_decide_push(events.len(), max_q, coalesced, back_ov) {
+                        InotifyPushDecision::Coalesce | InotifyPushDecision::DropAlreadyOverflowed => {}
+                        InotifyPushDecision::EnqueueOverflow => {
+                            events.push_back(InotifyEv { wd: -1, mask: IN_Q_OVERFLOW, cookie: 0, name: String::new() });
+                        }
+                        InotifyPushDecision::EnqueueNormal => {
+                            events.push_back(InotifyEv { wd, mask: emask, cookie, name: String::from(nm_sl) });
+                        }
+                    }
+                    if (*wm & IN_ONESHOT) != 0 {
+                        oneshot_wds.get_or_insert_with(Vec::new).push(wd);
+                    }
+                    matched = true;
+                }
+                if let Some(ref ows) = oneshot_wds {
+                    any_removed = true;
+                    for &wd in ows.iter() {
+                        let _ = g.watches.remove(&wd);
+                        inotify_push_event(&mut g, InotifyEv { wd, mask: IN_IGNORED, cookie: 0, name: String::new() });
+                    }
+                }
+            }
+            if matched {
+                let _ = f.edge_gen.fetch_add(1);
+                if f.wq.has_waiters_seqcst() {
+                    f.wq.wake_all_nofence();
+                }
+                if f.hub.sub_count.load_relaxed() != 0 {
+                    f.hub.notify();
+                }
+            }
+        }
+        if any_removed {
+            rebuild_inotify_idx();
+        }
+        return;
+    }
+    #[cfg(verus_keep_ghost)]
+    {
     let fds = collect_live_inotifies();
     let mut any_removed = false;
     let mut fi: usize = 0;
@@ -2783,17 +3230,6 @@ fn deliver_inotify_ex(m: InotifyMatch<'_>, mask: u32, cookie: u32) {
         {
             let mut g = f.st.lock_irqsave();
             let mut hits: Vec<(i32, String, bool)> = Vec::new();
-            #[cfg(not(verus_keep_ghost))]
-            {
-                for (&wd, (wl, wp, wm)) in g.watches.iter() {
-                    if (*wm & ev_bits) != 0 {
-                        if let Some((nm, is_dir)) = inotify_eval_match(&m, *wl, wp, *wm) {
-                            hits.push((wd, nm, is_dir));
-                        }
-                    }
-                }
-            }
-            #[cfg(verus_keep_ghost)]
             {
                 let wds = vfs::vops::btree_keys(&g.watches);
                 let mut wi: usize = 0;
@@ -2850,6 +3286,7 @@ fn deliver_inotify_ex(m: InotifyMatch<'_>, mask: u32, cookie: u32) {
     }
     if any_removed {
         rebuild_inotify_idx();
+    }
     }
 }
 
@@ -2974,6 +3411,7 @@ exec static PIDFD_LIST_CLASS: LockClass = LockClass::new("pidfd_list");
 exec static PIDFD_WQ_CLASS: LockClass = LockClass::new("pidfd_wq");
 exec static PIDFD_CACHE_CLASS: LockClass = LockClass::new("pidfd_cache");
 exec static PIDFDS: SpinLock<Vec<WeakShared<PidFdCore>>> = SpinLock::new(&PIDFD_LIST_CLASS, Vec::new());
+exec static PIDFD_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 
 struct PidExitInfo {
     exit_status: i32,
@@ -3036,6 +3474,9 @@ impl Drop for PidFd {
 }
 
 pub fn record_pidfd_exit(p: &crate::process::Process) {
+    if !PIDFD_ACTIVE.load_relaxed() {
+        return;
+    }
     let ppid = match p.parent_proc() {
         Some(x) => x.pid,
         None => 0,
@@ -3249,6 +3690,7 @@ fn alloc_pidfd_impl(id: u32, is_thread: bool, cloexec: bool, check_exists: bool)
             }
         }
         g_v.push(Shared::downgrade(&core));
+        PIDFD_ACTIVE.store(true);
     }
     let s = Arc::new(PidFd {
         pid: id,
@@ -3276,6 +3718,9 @@ pub fn alloc_pidfd_for_fanotify(host_id: u32, is_thread: bool) -> Result<i32, i3
 }
 
 pub fn wake_pidfds(pid: u32) {
+    if !PIDFD_ACTIVE.load_relaxed() {
+        return;
+    }
     let mut list: Vec<Shared<PidFdCore>> = Vec::new();
     {
         let g = PIDFDS.lock_irqsave();

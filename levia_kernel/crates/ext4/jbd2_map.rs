@@ -3,9 +3,11 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use crate::raw::{GOOD_OLD_INODE_SIZE, I_CTIME, I_CTIME_EXTRA, I_MTIME, I_MTIME_EXTRA};
+use crate::raw::{EXT_MAGIC, FS_APPEND_FL, FS_IMMUTABLE_FL, GOOD_OLD_INODE_SIZE, I_BLOCK, I_CTIME, I_CTIME_EXTRA, I_MTIME, I_MTIME_EXTRA, le16, le32, put_le16};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::iset::ISet;
 #[cfg(not(verus_keep_ghost))]
 use verus_erase::verus;
 
@@ -440,7 +442,7 @@ impl<K: VKey, V> VMap<K, V> {
         tot
     }
 
-    fn insert_into_buckets(&mut self, k: K, v: V) -> (is_new: bool)
+    fn insert_into_buckets_take(&mut self, k: K, v: V) -> (prev: Option<V>)
         requires
             old(self).wf(),
             old(self).buckets@.len() == VMAP_BUCKETS,
@@ -448,7 +450,8 @@ impl<K: VKey, V> VMap<K, V> {
             final(self).wf(),
             final(self).buckets@.len() == VMAP_BUCKETS,
             final(self)@ == old(self)@.insert(k, v),
-            is_new == !old(self)@.contains_key(k),
+            prev.is_none() == !old(self)@.contains_key(k),
+            prev matches Some(pv) ==> (old(self)@.contains_key(k) && pv == old(self)@[k]),
     {
         let ghost pre_map = self@;
         let ghost pre_bs = self.buckets@;
@@ -487,15 +490,15 @@ impl<K: VKey, V> VMap<K, V> {
             decreases bucket@.len() - i,
         {
             if bucket[i].0.eq_key(&k) {
-                bucket[i] = (k, v);
+                let mut tmp = (k, v);
+                core::mem::swap(&mut bucket[i], &mut tmp);
                 core::mem::swap(&mut bucket, &mut self.buckets[bi]);
                 proof {
                     lemma_buckets_len_update(pre_bs, self.buckets@, VMAP_BUCKETS as int, bi as int);
                     let ghost res_map = pre_map.insert(k, v);
-                    assert(pre_map.contains_key(k)) by {
-                        lemma_buckets_map_at(pre_bs, VMAP_BUCKETS as int, k);
-                        lemma_bucket_map_has_idx(orig_b, orig_b.len() as int, i as int);
-                    };
+                    lemma_buckets_map_at(pre_bs, VMAP_BUCKETS as int, k);
+                    lemma_bucket_map_has_idx(orig_b, orig_b.len() as int, i as int);
+                    assert(pre_map.contains_key(k) && tmp.1 == pre_map[k]);
                     assert forall|x: K| #[trigger] self@.contains_key(x) implies res_map.contains_key(x) && self@[x] == res_map[x] by {
                         x.lemma_bucket_bounds();
                         lemma_buckets_map_at(pre_bs, VMAP_BUCKETS as int, x);
@@ -533,7 +536,7 @@ impl<K: VKey, V> VMap<K, V> {
                     };
                     lemma_map_eq(self@, res_map);
                 }
-                return false;
+                return Some(tmp.1);
             }
             i += 1;
         }
@@ -586,7 +589,20 @@ impl<K: VKey, V> VMap<K, V> {
             };
             lemma_map_eq(self@, res_map);
         }
-        true
+        None
+    }
+
+    fn insert_into_buckets(&mut self, k: K, v: V) -> (is_new: bool)
+        requires
+            old(self).wf(),
+            old(self).buckets@.len() == VMAP_BUCKETS,
+        ensures
+            final(self).wf(),
+            final(self).buckets@.len() == VMAP_BUCKETS,
+            final(self)@ == old(self)@.insert(k, v),
+            is_new == !old(self)@.contains_key(k),
+    {
+        self.insert_into_buckets_take(k, v).is_none()
     }
 
     fn promote_small_to_buckets(&mut self)
@@ -672,12 +688,13 @@ impl<K: VKey, V> VMap<K, V> {
         }
     }
 
-    pub(crate) fn insert(&mut self, k: K, v: V) -> (is_new: bool)
+    pub(crate) fn insert_take(&mut self, k: K, v: V) -> (prev: Option<V>)
         requires old(self).wf(),
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.insert(k, v),
-            is_new == !old(self)@.contains_key(k),
+            prev.is_none() == !old(self)@.contains_key(k),
+            prev matches Some(pv) ==> (old(self)@.contains_key(k) && pv == old(self)@[k]),
     {
         if self.buckets.len() == 0 {
             let ghost orig_s = self.small@;
@@ -700,9 +717,8 @@ impl<K: VKey, V> VMap<K, V> {
                     proof {
                         let nb = self.small@;
                         let ghost res_map = pre_map.insert(k, v);
-                        assert(pre_map.contains_key(k)) by {
-                            lemma_bucket_map_has_idx(orig_s, orig_s.len() as int, i as int);
-                        };
+                        lemma_bucket_map_has_idx(orig_s, orig_s.len() as int, i as int);
+                        assert(pre_map.contains_key(k) && tmp.1 == pre_map[k]);
                         assert forall|x: K| #[trigger] self@.contains_key(x) implies res_map.contains_key(x) && self@[x] == res_map[x] by {
                             if x == k {
                                 lemma_bucket_map_has_idx(nb, nb.len() as int, i as int);
@@ -728,7 +744,7 @@ impl<K: VKey, V> VMap<K, V> {
                         };
                         lemma_map_eq(self@, res_map);
                     }
-                    return false;
+                    return Some(tmp.1);
                 }
                 i += 1;
             }
@@ -766,19 +782,30 @@ impl<K: VKey, V> VMap<K, V> {
                     };
                     lemma_map_eq(self@, res_map);
                 }
-                return true;
+                return None;
             }
             self.promote_small_to_buckets();
         }
-        self.insert_into_buckets(k, v)
+        self.insert_into_buckets_take(k, v)
     }
 
-    pub(crate) fn remove(&mut self, k: &K) -> (removed: bool)
+    pub(crate) fn insert(&mut self, k: K, v: V) -> (is_new: bool)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.insert(k, v),
+            is_new == !old(self)@.contains_key(k),
+    {
+        self.insert_take(k, v).is_none()
+    }
+
+    pub(crate) fn remove_take(&mut self, k: &K) -> (prev: Option<V>)
         requires old(self).wf(),
         ensures
             final(self).wf(),
             final(self)@ == old(self)@.remove(*k),
-            removed == old(self)@.contains_key(*k),
+            prev.is_some() == old(self)@.contains_key(*k),
+            prev matches Some(pv) ==> (old(self)@.contains_key(*k) && pv == old(self)@[*k]),
     {
         if self.len == 0 {
             proof {
@@ -795,7 +822,7 @@ impl<K: VKey, V> VMap<K, V> {
                 assert forall|x: K| #[trigger] r.contains_key(x) implies self@.contains_key(x) by {};
                 lemma_map_eq(self@, r);
             }
-            return false;
+            return None;
         }
         if self.buckets.len() == 0 {
             let ghost orig_s = self.small@;
@@ -813,14 +840,13 @@ impl<K: VKey, V> VMap<K, V> {
                 decreases self.small@.len() - i,
             {
                 if self.small[i].0.eq_key(k) {
-                    let _ = self.small.swap_remove(i);
+                    let removed_pair = self.small.swap_remove(i);
                     self.len = self.small.len();
                     proof {
                         let nb = self.small@;
                         let ghost res_map = pre_map.remove(*k);
-                        assert(pre_map.contains_key(*k)) by {
-                            lemma_bucket_map_has_idx(orig_s, orig_s.len() as int, i as int);
-                        };
+                        lemma_bucket_map_has_idx(orig_s, orig_s.len() as int, i as int);
+                        assert(pre_map.contains_key(*k) && removed_pair.1 == pre_map[*k]);
                         assert forall|x: K| #[trigger] self@.contains_key(x) implies res_map.contains_key(x) && self@[x] == res_map[x] by {
                             if x == *k {
                                 lemma_bucket_map_not_in(nb, nb.len() as int, x);
@@ -850,7 +876,7 @@ impl<K: VKey, V> VMap<K, V> {
                         };
                         lemma_map_eq(self@, res_map);
                     }
-                    return true;
+                    return Some(removed_pair.1);
                 }
                 i += 1;
             }
@@ -861,7 +887,7 @@ impl<K: VKey, V> VMap<K, V> {
                 };
                 lemma_map_eq(self@, res_map);
             }
-            return false;
+            return None;
         }
         let ghost pre_map = self@;
         let ghost pre_bs = self.buckets@;
@@ -900,7 +926,7 @@ impl<K: VKey, V> VMap<K, V> {
             decreases bucket@.len() - i,
         {
             if bucket[i].0.eq_key(k) {
-                let _ = bucket.swap_remove(i);
+                let removed_pair = bucket.swap_remove(i);
                 core::mem::swap(&mut bucket, &mut self.buckets[bi]);
                 if self.len < usize::MAX {
                     proof {
@@ -913,10 +939,9 @@ impl<K: VKey, V> VMap<K, V> {
                 }
                 proof {
                     let ghost res_map = pre_map.remove(*k);
-                    assert(pre_map.contains_key(*k)) by {
-                        lemma_buckets_map_at(pre_bs, VMAP_BUCKETS as int, *k);
-                        lemma_bucket_map_has_idx(orig_b, orig_b.len() as int, i as int);
-                    };
+                    lemma_buckets_map_at(pre_bs, VMAP_BUCKETS as int, *k);
+                    lemma_bucket_map_has_idx(orig_b, orig_b.len() as int, i as int);
+                    assert(pre_map.contains_key(*k) && removed_pair.1 == pre_map[*k]);
                     assert forall|x: K| #[trigger] self@.contains_key(x) implies res_map.contains_key(x) && self@[x] == res_map[x] by {
                         x.lemma_bucket_bounds();
                         lemma_buckets_map_at(pre_bs, VMAP_BUCKETS as int, x);
@@ -973,7 +998,7 @@ impl<K: VKey, V> VMap<K, V> {
                         assert(self@ =~= pre_map.remove(*k));
                     }
                 }
-                return true;
+                return Some(removed_pair.1);
             }
             i += 1;
         }
@@ -997,7 +1022,17 @@ impl<K: VKey, V> VMap<K, V> {
             };
             lemma_map_eq(self@, res_map);
         }
-        false
+        None
+    }
+
+    pub(crate) fn remove(&mut self, k: &K) -> (removed: bool)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.remove(*k),
+            removed == old(self)@.contains_key(*k),
+    {
+        self.remove_take(k).is_some()
     }
 
     pub(crate) fn keys(&self) -> (out: Vec<K>)
@@ -1539,6 +1574,11 @@ impl<K: VKey> VMap<K, crate::inode::Inode> {
             {
                 if self.small[i].0.eq_key(k) {
                     if self.small[i].1.raw.len() == inode_size && inode_size >= GOOD_OLD_INODE_SIZE {
+                        let (om_s, om_ns) = self.small[i].1.get_xtime_ns(inode_size, I_MTIME, I_MTIME_EXTRA);
+                        let (oc_s, oc_ns) = self.small[i].1.get_xtime_ns(inode_size, I_CTIME, I_CTIME_EXTRA);
+                        if om_s == sec && om_ns == nsec && oc_s == sec && oc_ns == nsec {
+                            return false;
+                        }
                         let mut tmp: (K, crate::inode::Inode) = (*k, crate::inode::Inode { ino: 0, raw: Vec::new() });
                         core::mem::swap(&mut self.small[i], &mut tmp);
                         tmp.1.set_xtime_ns(inode_size, I_MTIME, I_MTIME_EXTRA, sec, nsec);
@@ -1629,12 +1669,16 @@ impl<K: VKey> VMap<K, crate::inode::Inode> {
         {
             if bkt[i].0.eq_key(k) {
                 if bkt[i].1.raw.len() == inode_size && inode_size >= GOOD_OLD_INODE_SIZE {
-                    let mut tmp: (K, crate::inode::Inode) = (*k, crate::inode::Inode { ino: 0, raw: Vec::new() });
-                    core::mem::swap(&mut bkt[i], &mut tmp);
-                    tmp.1.set_xtime_ns(inode_size, I_MTIME, I_MTIME_EXTRA, sec, nsec);
-                    tmp.1.set_xtime_ns(inode_size, I_CTIME, I_CTIME_EXTRA, sec, nsec);
-                    core::mem::swap(&mut bkt[i], &mut tmp);
-                    updated = true;
+                    let (om_s, om_ns) = bkt[i].1.get_xtime_ns(inode_size, I_MTIME, I_MTIME_EXTRA);
+                    let (oc_s, oc_ns) = bkt[i].1.get_xtime_ns(inode_size, I_CTIME, I_CTIME_EXTRA);
+                    if !(om_s == sec && om_ns == nsec && oc_s == sec && oc_ns == nsec) {
+                        let mut tmp: (K, crate::inode::Inode) = (*k, crate::inode::Inode { ino: 0, raw: Vec::new() });
+                        core::mem::swap(&mut bkt[i], &mut tmp);
+                        tmp.1.set_xtime_ns(inode_size, I_MTIME, I_MTIME_EXTRA, sec, nsec);
+                        tmp.1.set_xtime_ns(inode_size, I_CTIME, I_CTIME_EXTRA, sec, nsec);
+                        core::mem::swap(&mut bkt[i], &mut tmp);
+                        updated = true;
+                    }
                 }
                 break;
             }
@@ -1685,6 +1729,313 @@ impl<K: VKey> VMap<K, crate::inode::Inode> {
             assert(self@.dom() =~= pre_map.dom());
         }
         updated
+    }
+
+    pub(crate) fn append_prealloc_existing(
+        &mut self,
+        k: &K,
+        inode_size: usize,
+        lblk: u32,
+        p_blk: u64,
+        off: u64,
+        new_end: u64,
+        sec: i64,
+        nsec: u32,
+    ) -> (updated: bool)
+        requires
+            old(self).wf(),
+            inode_size >= GOOD_OLD_INODE_SIZE,
+            forall|x: K| #[trigger] old(self)@.contains_key(x) ==>
+                old(self)@[x].raw@.len() == inode_size && old(self)@[x].valid(),
+        ensures
+            final(self).wf(),
+            final(self)@.dom() == old(self)@.dom(),
+            forall|x: K| #[trigger] final(self)@.contains_key(x) ==>
+                old(self)@.contains_key(x)
+                && final(self)@[x].raw@.len() == old(self)@[x].raw@.len()
+                && final(self)@[x].valid(),
+    {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.len == 0 {
+                return false;
+            }
+            let slice = if self.buckets.is_empty() {
+                self.small.as_mut_slice()
+            } else {
+                self.buckets[k.bucket()].as_mut_slice()
+            };
+            for entry in slice.iter_mut() {
+                if entry.0.eq_key(k) {
+                    let ind = &mut entry.1;
+                    if ind.raw.len() != inode_size || inode_size < GOOD_OLD_INODE_SIZE {
+                        return false;
+                    }
+                    if ind.is_dir() || (ind.flags() & FS_IMMUTABLE_FL) != 0 || ((ind.flags() & FS_APPEND_FL) != 0 && off < ind.size()) || !ind.uses_extents() || off != ind.size() {
+                        return false;
+                    }
+                    let r0 = ind.root();
+                    if le16(r0, 0usize) != EXT_MAGIC || le16(r0, 6usize) != 0u16 {
+                        return false;
+                    }
+                    let entries = le16(r0, 2usize) as usize;
+                    if entries < 1usize || entries > 4usize {
+                        return false;
+                    }
+                    let last_off = 12usize + (entries - 1usize) * 12usize;
+                    let last_start = le32(r0, last_off);
+                    let last_len = le16(r0, last_off + 4usize) as u32;
+                    if last_len < 1u32 || last_len >= 32768u32 {
+                        return false;
+                    }
+                    let last_pblk = ((le16(r0, last_off + 6usize) as u64) << 32u64) | (le32(r0, last_off + 8usize) as u64);
+                    if (last_start as u64) + (last_len as u64) != (lblk as u64) || last_pblk.saturating_add(last_len as u64) != p_blk {
+                        return false;
+                    }
+                    put_le16(ind.raw.as_mut_slice(), I_BLOCK + last_off + 4usize, (last_len + 1u32) as u16);
+                    ind.set_size(new_end);
+                    let b512 = ind.blocks512();
+                    ind.set_blocks512(b512.saturating_add(8u64));
+                    ind.set_xtime_ns(inode_size, I_MTIME, I_MTIME_EXTRA, sec, nsec);
+                    ind.set_xtime_ns(inode_size, I_CTIME, I_CTIME_EXTRA, sec, nsec);
+                    return true;
+                }
+            }
+            return false;
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+        if self.len == 0 {
+            return false;
+        }
+        let ghost pre_map = self@;
+        if self.buckets.len() == 0 {
+            let ghost orig_s = self.small@;
+            proof {
+                assert forall|p: int| 0 <= p < orig_s.len() implies
+                    orig_s[p].1.raw@.len() == inode_size && orig_s[p].1.valid() by {
+                    lemma_bucket_map_has_idx(orig_s, orig_s.len() as int, p);
+                };
+            }
+            let mut i: usize = 0;
+            while i < self.small.len()
+                invariant
+                    0 <= i <= self.small@.len(),
+                    self.small@ == orig_s,
+                    self.wf(),
+                    self.buckets@.len() == 0,
+                    self@ == pre_map,
+                    pre_map == spec_bucket_map(orig_s, orig_s.len() as int),
+                    pre_map == old(self)@,
+                    forall|p: int| 0 <= p < orig_s.len() ==>
+                        orig_s[p].1.raw@.len() == inode_size && orig_s[p].1.valid(),
+                    forall|x: K| #[trigger] pre_map.contains_key(x) ==>
+                        pre_map[x].raw@.len() == inode_size && pre_map[x].valid(),
+                decreases self.small@.len() - i,
+            {
+                if self.small[i].0.eq_key(k) {
+                    if self.small[i].1.raw.len() == inode_size && inode_size >= GOOD_OLD_INODE_SIZE {
+                        let ind = &self.small[i].1;
+                        if ind.is_dir() || (ind.flags() & FS_IMMUTABLE_FL) != 0 || ((ind.flags() & FS_APPEND_FL) != 0 && off < ind.size()) || !ind.uses_extents() || off != ind.size() {
+                            return false;
+                        }
+                        let r0 = ind.root();
+                        if le16(r0, 0usize) != EXT_MAGIC || le16(r0, 6usize) != 0u16 {
+                            return false;
+                        }
+                        let entries = le16(r0, 2usize) as usize;
+                        if entries < 1usize || entries > 4usize {
+                            return false;
+                        }
+                        let last_off = 12usize + (entries - 1usize) * 12usize;
+                        let last_start = le32(r0, last_off);
+                        let last_len = le16(r0, last_off + 4usize) as u32;
+                        if last_len < 1u32 || last_len >= 32768u32 {
+                            return false;
+                        }
+                        let last_pblk = ((le16(r0, last_off + 6usize) as u64) << 32u64) | (le32(r0, last_off + 8usize) as u64);
+                        if (last_start as u64) + (last_len as u64) != (lblk as u64) || last_pblk.saturating_add(last_len as u64) != p_blk {
+                            return false;
+                        }
+                        let mut tmp: (K, crate::inode::Inode) = (*k, crate::inode::Inode { ino: 0, raw: Vec::new() });
+                        core::mem::swap(&mut self.small[i], &mut tmp);
+                        put_le16(tmp.1.raw.as_mut_slice(), I_BLOCK + last_off + 4usize, (last_len + 1u32) as u16);
+                        tmp.1.set_size(new_end);
+                        let b512 = tmp.1.blocks512();
+                        tmp.1.set_blocks512(b512.saturating_add(8u64));
+                        tmp.1.set_xtime_ns(inode_size, I_MTIME, I_MTIME_EXTRA, sec, nsec);
+                        tmp.1.set_xtime_ns(inode_size, I_CTIME, I_CTIME_EXTRA, sec, nsec);
+                        core::mem::swap(&mut self.small[i], &mut tmp);
+                        proof {
+                            let nb = self.small@;
+                            assert(nb.len() == orig_s.len());
+                            assert forall|p: int| 0 <= p < nb.len() implies
+                                (#[trigger] nb[p]).0 == orig_s[p].0
+                                && nb[p].1.raw@.len() == orig_s[p].1.raw@.len()
+                                && nb[p].1.valid() by {
+                                if p != i as int {
+                                    assert(nb[p] == orig_s[p]);
+                                }
+                            };
+                            assert(spec_bucket_unique(nb));
+                            assert forall|x: K| #[trigger] self@.contains_key(x) implies
+                                pre_map.contains_key(x)
+                                && self@[x].raw@.len() == pre_map[x].raw@.len()
+                                && self@[x].valid() by {
+                                lemma_bucket_map_eq(nb, nb.len() as int, x);
+                                let p = choose|p: int| 0 <= p < nb.len() && nb[p].0 == x;
+                                lemma_bucket_map_has_idx(nb, nb.len() as int, p);
+                                lemma_bucket_map_has_idx(orig_s, orig_s.len() as int, p);
+                            };
+                            assert forall|x: K| #[trigger] pre_map.contains_key(x) implies self@.contains_key(x) by {
+                                lemma_bucket_map_eq(orig_s, orig_s.len() as int, x);
+                                let p = choose|p: int| 0 <= p < orig_s.len() && orig_s[p].0 == x;
+                                lemma_bucket_map_has_idx(nb, nb.len() as int, p);
+                            };
+                            assert(self@.dom() =~= pre_map.dom());
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                i += 1;
+            }
+            return false;
+        }
+        let b = k.bucket();
+        let ghost orig_bs = self.buckets@;
+        let ghost orig_b = orig_bs[b as int]@;
+        let ghost pre_len = self.len;
+        proof {
+            assert forall|p: int| 0 <= p < orig_b.len() implies
+                orig_b[p].1.raw@.len() == inode_size && orig_b[p].1.valid() by {
+                lemma_bucket_map_has_idx(orig_b, orig_b.len() as int, p);
+                lemma_buckets_map_at(orig_bs, VMAP_BUCKETS as int, orig_b[p].0);
+            };
+        }
+        let mut bkt: Vec<(K, crate::inode::Inode)> = Vec::new();
+        core::mem::swap(&mut self.buckets[b], &mut bkt);
+        let mut updated = false;
+        let mut i: usize = 0;
+        while i < bkt.len()
+            invariant
+                0 <= i <= bkt@.len(),
+                !updated ==> bkt@ == orig_b,
+                b < VMAP_BUCKETS,
+                b == k.spec_bucket(),
+                orig_bs.len() == VMAP_BUCKETS,
+                pre_map == spec_buckets_map(orig_bs, VMAP_BUCKETS as int),
+                pre_map == old(self)@,
+                self.buckets@.len() == VMAP_BUCKETS,
+                self.small@.len() == 0,
+                self.len == pre_len,
+                (pre_len < usize::MAX && (pre_len as nat) == spec_buckets_len(orig_bs, VMAP_BUCKETS as int))
+                || (pre_len == usize::MAX && spec_buckets_len(orig_bs, VMAP_BUCKETS as int) >= usize::MAX as nat),
+                spec_bucket_unique(bkt@),
+                spec_bucket_in_slot(bkt@, b as int),
+                bkt@.len() == orig_b.len(),
+                forall|bj: int| 0 <= bj < VMAP_BUCKETS ==>
+                    spec_bucket_unique((#[trigger] orig_bs[bj])@)
+                    && spec_bucket_in_slot(orig_bs[bj]@, bj),
+                forall|bj: int| 0 <= bj < VMAP_BUCKETS && bj != b as int ==>
+                    self.buckets@[bj]@ == orig_bs[bj]@
+                    && spec_bucket_unique((#[trigger] self.buckets@[bj])@)
+                    && spec_bucket_in_slot(self.buckets@[bj]@, bj),
+                forall|x: K| #[trigger] pre_map.contains_key(x) ==>
+                    pre_map[x].raw@.len() == inode_size && pre_map[x].valid(),
+                forall|p: int| 0 <= p < bkt@.len() ==>
+                    (#[trigger] bkt@[p]).0 == orig_b[p].0
+                    && bkt@[p].1.raw@.len() == orig_b[p].1.raw@.len()
+                    && bkt@[p].1.valid(),
+            decreases bkt@.len() - i,
+        {
+            if bkt[i].0.eq_key(k) {
+                if bkt[i].1.raw.len() == inode_size && inode_size >= GOOD_OLD_INODE_SIZE {
+                    let ind = &bkt[i].1;
+                    if !ind.is_dir()
+                        && (ind.flags() & FS_IMMUTABLE_FL) == 0
+                        && ((ind.flags() & FS_APPEND_FL) == 0 || off >= ind.size())
+                        && ind.uses_extents()
+                        && off == ind.size()
+                    {
+                        let r0 = ind.root();
+                        if le16(r0, 0usize) == EXT_MAGIC && le16(r0, 6usize) == 0u16 {
+                            let entries = le16(r0, 2usize) as usize;
+                            if entries >= 1usize && entries <= 4usize {
+                                let last_off = 12usize + (entries - 1usize) * 12usize;
+                                let last_start = le32(r0, last_off);
+                                let last_len = le16(r0, last_off + 4usize) as u32;
+                                let last_pblk = ((le16(r0, last_off + 6usize) as u64) << 32u64) | (le32(r0, last_off + 8usize) as u64);
+                                if last_len >= 1u32
+                                    && last_len < 32768u32
+                                    && (last_start as u64) + (last_len as u64) == (lblk as u64)
+                                    && last_pblk.saturating_add(last_len as u64) == p_blk
+                                {
+                                    let mut tmp: (K, crate::inode::Inode) = (*k, crate::inode::Inode { ino: 0, raw: Vec::new() });
+                                    core::mem::swap(&mut bkt[i], &mut tmp);
+                                    put_le16(tmp.1.raw.as_mut_slice(), I_BLOCK + last_off + 4usize, (last_len + 1u32) as u16);
+                                    tmp.1.set_size(new_end);
+                                    let b512 = tmp.1.blocks512();
+                                    tmp.1.set_blocks512(b512.saturating_add(8u64));
+                                    tmp.1.set_xtime_ns(inode_size, I_MTIME, I_MTIME_EXTRA, sec, nsec);
+                                    tmp.1.set_xtime_ns(inode_size, I_CTIME, I_CTIME_EXTRA, sec, nsec);
+                                    core::mem::swap(&mut bkt[i], &mut tmp);
+                                    updated = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            i += 1;
+        }
+        core::mem::swap(&mut self.buckets[b], &mut bkt);
+        proof {
+            let new_bs = self.buckets@;
+            assert(new_bs.len() == VMAP_BUCKETS);
+            assert forall|bi: int| 0 <= bi < VMAP_BUCKETS implies
+                spec_bucket_unique((#[trigger] new_bs[bi])@) && spec_bucket_in_slot(new_bs[bi]@, bi)
+                && new_bs[bi]@.len() == orig_bs[bi]@.len() by {};
+            lemma_buckets_len_update(orig_bs, new_bs, VMAP_BUCKETS as int, b as int);
+            assert forall|x: K| #[trigger] self@.contains_key(x) implies
+                pre_map.contains_key(x)
+                && self@[x].raw@.len() == pre_map[x].raw@.len()
+                && self@[x].valid() by {
+                x.lemma_bucket_bounds();
+                let xb = x.spec_bucket();
+                lemma_buckets_map_at(new_bs, VMAP_BUCKETS as int, x);
+                lemma_buckets_map_at(orig_bs, VMAP_BUCKETS as int, x);
+                let nb = new_bs[xb]@;
+                let ob = orig_bs[xb]@;
+                if xb == b as int {
+                    lemma_bucket_map_eq(nb, nb.len() as int, x);
+                    let p = choose|p: int| 0 <= p < nb.len() && nb[p].0 == x;
+                    lemma_bucket_map_has_idx(nb, nb.len() as int, p);
+                    lemma_bucket_map_has_idx(ob, ob.len() as int, p);
+                } else {
+                    assert(nb == ob);
+                }
+            };
+            assert forall|x: K| #[trigger] pre_map.contains_key(x) implies self@.contains_key(x) by {
+                x.lemma_bucket_bounds();
+                let xb = x.spec_bucket();
+                lemma_buckets_map_at(new_bs, VMAP_BUCKETS as int, x);
+                lemma_buckets_map_at(orig_bs, VMAP_BUCKETS as int, x);
+                let nb = new_bs[xb]@;
+                let ob = orig_bs[xb]@;
+                if xb == b as int {
+                    lemma_bucket_map_eq(ob, ob.len() as int, x);
+                    let p = choose|p: int| 0 <= p < ob.len() && ob[p].0 == x;
+                    lemma_bucket_map_has_idx(nb, nb.len() as int, p);
+                } else {
+                    assert(nb == ob);
+                }
+            };
+            assert(self@.dom() =~= pre_map.dom());
+        }
+        updated
+        }
     }
 }
 
@@ -1906,14 +2257,15 @@ impl<K: VKey> VMap<K, (Option<Arc<Vec<u8>>>, bool)> {
         false
     }
 
-    pub(crate) fn second_chance_step(&mut self, k: &K) -> (res: u8)
+    pub(crate) fn second_chance_step_take(&mut self, k: &K) -> (res: (u8, Option<Arc<Vec<u8>>>))
         requires old(self).wf(),
         ensures
             final(self).wf(),
             forall|x: K| #[trigger] final(self)@.contains_key(x) ==> old(self)@.contains_key(x) && final(self)@[x].0 == old(self)@[x].0,
+            res.1 matches Some(a) ==> exists|x: K| old(self)@.contains_key(x) && old(self)@[x].0 == Some(a),
     {
         if self.len == 0 {
-            return 0u8;
+            return (0u8, None);
         }
         if self.buckets.len() == 0 {
             let ghost orig_s = self.small@;
@@ -1945,11 +2297,13 @@ impl<K: VKey> VMap<K, (Option<Arc<Vec<u8>>>, bool)> {
                                 lemma_bucket_map_has_idx(orig_s, orig_s.len() as int, p);
                             };
                         }
-                        return 1u8;
+                        return (1u8, None);
                     } else {
-                        let _ = self.small.swap_remove(i);
+                        let removed_pair = self.small.swap_remove(i);
                         self.len = self.small.len();
                         proof {
+                            lemma_bucket_map_has_idx(orig_s, orig_s.len() as int, i as int);
+                            assert(pre_map.contains_key(removed_pair.0) && pre_map[removed_pair.0] == removed_pair.1);
                             let nb = self.small@;
                             assert forall|x: K| #[trigger] self@.contains_key(x) implies pre_map.contains_key(x) && self@[x].0 == pre_map[x].0 by {
                                 lemma_bucket_map_eq(nb, nb.len() as int, x);
@@ -1962,12 +2316,12 @@ impl<K: VKey> VMap<K, (Option<Arc<Vec<u8>>>, bool)> {
                                 lemma_bucket_map_has_idx(nb, nb.len() as int, p);
                             };
                         }
-                        return 2u8;
+                        return (2u8, removed_pair.1.0);
                     }
                 }
                 i += 1;
             }
-            return 0u8;
+            return (0u8, None);
         }
         let ghost pre_map = self@;
         let ghost pre_bs = self.buckets@;
@@ -2029,9 +2383,9 @@ impl<K: VKey> VMap<K, (Option<Arc<Vec<u8>>>, bool)> {
                             }
                         };
                     }
-                    return 1u8;
+                    return (1u8, None);
                 } else {
-                    let _ = bucket.swap_remove(i);
+                    let removed_pair = bucket.swap_remove(i);
                     core::mem::swap(&mut bucket, &mut self.buckets[bi]);
                     if self.len < usize::MAX {
                         proof {
@@ -2043,6 +2397,9 @@ impl<K: VKey> VMap<K, (Option<Arc<Vec<u8>>>, bool)> {
                         self.len = self.recompute_buckets_len();
                     }
                     proof {
+                        lemma_buckets_map_at(pre_bs, VMAP_BUCKETS as int, *k);
+                        lemma_bucket_map_has_idx(orig_b, orig_b.len() as int, i as int);
+                        assert(pre_map.contains_key(*k) && pre_map[*k] == removed_pair.1);
                         assert forall|x: K| #[trigger] self@.contains_key(x) implies pre_map.contains_key(x) && self@[x].0 == pre_map[x].0 by {
                             x.lemma_bucket_bounds();
                             lemma_buckets_map_at(pre_bs, VMAP_BUCKETS as int, x);
@@ -2065,7 +2422,7 @@ impl<K: VKey> VMap<K, (Option<Arc<Vec<u8>>>, bool)> {
                     if self.len == 0 {
                         self.buckets.clear();
                     }
-                    return 2u8;
+                    return (2u8, removed_pair.1.0);
                 }
             }
             i += 1;
@@ -2079,7 +2436,7 @@ impl<K: VKey> VMap<K, (Option<Arc<Vec<u8>>>, bool)> {
                 lemma_buckets_map_at(self.buckets@, VMAP_BUCKETS as int, x);
             };
         }
-        0u8
+        (0u8, None)
     }
 }
 
@@ -2145,6 +2502,881 @@ impl<K: VKey> VSet<K> {
             forall|k: K| #[trigger] self@.contains(k) ==> exists|i: int| 0 <= i < out@.len() && out@[i] == k,
     {
         self.m.keys()
+    }
+}
+
+pub(crate) open spec fn spec_ranges_contains(rs: Seq<(u64, u64)>, k: u64) -> bool {
+    exists|i: int| 0 <= i < rs.len() && (#[trigger] rs[i]).0 <= k && k < rs[i].1
+}
+
+/// Range-accelerated block set for JBD2 transaction allocation tracking.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct VBlockSet {
+    pub(crate) ranges: Vec<(u64, u64)>,
+    pub(crate) m: VMap<u64, ()>,
+}
+
+impl VBlockSet {
+    pub(crate) closed spec fn wf(&self) -> bool {
+        self.m.wf()
+            && forall|i: int| 0 <= i < self.ranges@.len() ==> (#[trigger] self.ranges@[i]).0 < self.ranges@[i].1
+    }
+
+    pub(crate) closed spec fn view(&self) -> ISet<u64> {
+        ISet::new(|k: u64| self.m@.contains_key(k) || spec_ranges_contains(self.ranges@, k))
+    }
+
+    pub(crate) fn new() -> (r: Self)
+        ensures r.wf(), r@ == ISet::<u64>::empty(),
+    {
+        let r = VBlockSet { ranges: Vec::new(), m: VMap::new() };
+        proof {
+            assert(r@ =~= ISet::<u64>::empty());
+        }
+        r
+    }
+
+    pub(crate) fn is_empty(&self) -> (e: bool)
+        requires self.wf(),
+        ensures e ==> self@ == ISet::<u64>::empty(),
+    {
+        if self.m.is_empty() && self.ranges.len() == 0 {
+            proof {
+                assert(self@ =~= ISet::<u64>::empty());
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn contains(&self, k: &u64) -> (found: bool)
+        requires self.wf(),
+        ensures found == self@.contains(*k),
+    {
+        if self.m.contains_key(k) {
+            return true;
+        }
+        let n = self.ranges.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                0 <= i <= n,
+                n == self.ranges@.len(),
+                forall|j: int| 0 <= j < i ==> !((#[trigger] self.ranges@[j]).0 <= *k && *k < self.ranges@[j].1),
+            decreases n - i,
+        {
+            let r = self.ranges[i];
+            if r.0 <= *k && *k < r.1 {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn insert(&mut self, k: u64)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.insert(k),
+    {
+        let _ = self.m.insert(k, ());
+        proof {
+            assert(self@ =~= old(self)@.insert(k));
+        }
+    }
+
+    pub(crate) fn insert_range(&mut self, lo: u64, count: u64)
+        requires
+            old(self).wf(),
+            lo <= u64::MAX - count,
+        ensures
+            final(self).wf(),
+            forall|x: int| 0 <= x < (count as int) ==> #[trigger] final(self)@.contains((lo + x) as u64),
+            forall|k: u64| #[trigger] old(self)@.contains(k) ==> final(self)@.contains(k),
+    {
+        if count == 0u64 {
+            return;
+        }
+        let hi = lo + count;
+        let rlen = self.ranges.len();
+        if rlen > 0usize && self.ranges[rlen - 1usize].1 == lo {
+            let prev_lo = self.ranges[rlen - 1usize].0;
+            let _ = self.ranges.pop();
+            self.ranges.push((prev_lo, hi));
+            proof {
+                let ridx = (rlen - 1usize) as int;
+                assert(self.ranges@[ridx] == (prev_lo, hi));
+                assert(prev_lo < lo && lo < hi);
+                assert forall|x: int| 0 <= x < (count as int) implies #[trigger] self@.contains((lo + x) as u64) by {
+                    let k = (lo + x) as u64;
+                    assert(self.ranges@[ridx].0 <= k && k < self.ranges@[ridx].1);
+                    assert(spec_ranges_contains(self.ranges@, k));
+                };
+                assert forall|k: u64| #[trigger] old(self)@.contains(k) implies self@.contains(k) by {
+                    if spec_ranges_contains(old(self).ranges@, k) {
+                        let j = choose|j: int| 0 <= j < old(self).ranges@.len()
+                            && (#[trigger] old(self).ranges@[j]).0 <= k && k < old(self).ranges@[j].1;
+                        if j == ridx {
+                            assert(self.ranges@[ridx].0 <= k && k < self.ranges@[ridx].1);
+                        } else {
+                            assert(self.ranges@[j] == old(self).ranges@[j]);
+                        }
+                        assert(spec_ranges_contains(self.ranges@, k));
+                    }
+                };
+            }
+            return;
+        }
+        if count == 1u64 {
+            let _ = self.m.insert(lo, ());
+            proof {
+                assert(self@.contains(lo));
+                assert forall|x: int| 0 <= x < (count as int) implies #[trigger] self@.contains((lo + x) as u64) by {
+                    assert((lo + x) as u64 == lo);
+                };
+                assert forall|k: u64| #[trigger] old(self)@.contains(k) implies self@.contains(k) by {};
+            }
+            return;
+        }
+        self.ranges.push((lo, hi));
+        proof {
+            let ridx = (self.ranges@.len() - 1) as int;
+            assert(self.ranges@[ridx] == (lo, hi));
+            assert forall|x: int| 0 <= x < (count as int) implies #[trigger] self@.contains((lo + x) as u64) by {
+                let k = (lo + x) as u64;
+                assert(self.ranges@[ridx].0 <= k && k < self.ranges@[ridx].1);
+                assert(spec_ranges_contains(self.ranges@, k));
+            };
+            assert forall|k: u64| #[trigger] old(self)@.contains(k) implies self@.contains(k) by {
+                if spec_ranges_contains(old(self).ranges@, k) {
+                    let j = choose|j: int| 0 <= j < old(self).ranges@.len()
+                        && (#[trigger] old(self).ranges@[j]).0 <= k && k < old(self).ranges@[j].1;
+                    assert(self.ranges@[j] == old(self).ranges@[j]);
+                }
+            };
+        }
+    }
+
+    pub(crate) fn remove(&mut self, k: &u64) -> (removed: bool)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.remove(*k),
+            removed == old(self)@.contains(*k),
+    {
+        let rem_m = self.m.remove(k);
+        let n = self.ranges.len();
+        let mut any_range = false;
+        let mut ci: usize = 0;
+        while ci < n && !any_range
+            invariant
+                0 <= ci <= n,
+                n == self.ranges@.len(),
+                self.ranges@ == old(self).ranges@,
+                !any_range ==> forall|j: int| 0 <= j < ci ==> !((#[trigger] self.ranges@[j]).0 <= *k && *k < self.ranges@[j].1),
+                any_range ==> spec_ranges_contains(self.ranges@, *k),
+            decreases n - ci + (if any_range { 0usize } else { 1usize }),
+        {
+            let r = self.ranges[ci];
+            if r.0 <= *k && *k < r.1 {
+                any_range = true;
+            } else {
+                ci += 1;
+            }
+        }
+        if !any_range {
+            proof {
+                assert forall|j: int| 0 <= j < old(self).ranges@.len()
+                    implies !((#[trigger] old(self).ranges@[j]).0 <= *k && *k < old(self).ranges@[j].1) by {
+                    assert(old(self).ranges@[j] == self.ranges@[j]);
+                };
+                assert(!spec_ranges_contains(old(self).ranges@, *k));
+                assert(self@ =~= old(self)@.remove(*k));
+            }
+            return rem_m;
+        }
+        if n == 1usize {
+            let (lo, hi) = self.ranges[0usize];
+            proof {
+                let j = choose|j: int| 0 <= j < self.ranges@.len()
+                    && (#[trigger] self.ranges@[j]).0 <= *k && *k < self.ranges@[j].1;
+                assert(j == 0);
+                assert(lo <= *k && *k < hi);
+            }
+            if lo == *k && *k + 1u64 == hi {
+                let _ = self.ranges.pop();
+                proof {
+                    assert forall|x: u64| self@.contains(x) <==> old(self)@.remove(*k).contains(x) by {
+                        if spec_ranges_contains(old(self).ranges@, x) {
+                            let j = choose|j: int| 0 <= j < old(self).ranges@.len()
+                                && (#[trigger] old(self).ranges@[j]).0 <= x && x < old(self).ranges@[j].1;
+                            assert(j == 0);
+                            assert(x == *k);
+                        }
+                    };
+                    assert(self@ =~= old(self)@.remove(*k));
+                }
+                return true;
+            } else if lo == *k {
+                let _ = self.ranges.pop();
+                self.ranges.push((*k + 1u64, hi));
+                proof {
+                    assert forall|x: u64| self@.contains(x) <==> old(self)@.remove(*k).contains(x) by {
+                        if spec_ranges_contains(self.ranges@, x) {
+                            let j = choose|j: int| 0 <= j < self.ranges@.len()
+                                && (#[trigger] self.ranges@[j]).0 <= x && x < self.ranges@[j].1;
+                            assert(j == 0);
+                            assert(old(self).ranges@[0].0 <= x && x < old(self).ranges@[0].1);
+                        }
+                        if x != *k && spec_ranges_contains(old(self).ranges@, x) {
+                            let j = choose|j: int| 0 <= j < old(self).ranges@.len()
+                                && (#[trigger] old(self).ranges@[j]).0 <= x && x < old(self).ranges@[j].1;
+                            assert(j == 0);
+                            assert(self.ranges@[0].0 <= x && x < self.ranges@[0].1);
+                        }
+                    };
+                    assert(self@ =~= old(self)@.remove(*k));
+                }
+                return true;
+            } else if *k + 1u64 == hi {
+                let _ = self.ranges.pop();
+                self.ranges.push((lo, *k));
+                proof {
+                    assert forall|x: u64| self@.contains(x) <==> old(self)@.remove(*k).contains(x) by {
+                        if spec_ranges_contains(self.ranges@, x) {
+                            let j = choose|j: int| 0 <= j < self.ranges@.len()
+                                && (#[trigger] self.ranges@[j]).0 <= x && x < self.ranges@[j].1;
+                            assert(j == 0);
+                            assert(old(self).ranges@[0].0 <= x && x < old(self).ranges@[0].1);
+                        }
+                        if x != *k && spec_ranges_contains(old(self).ranges@, x) {
+                            let j = choose|j: int| 0 <= j < old(self).ranges@.len()
+                                && (#[trigger] old(self).ranges@[j]).0 <= x && x < old(self).ranges@[j].1;
+                            assert(j == 0);
+                            assert(self.ranges@[0].0 <= x && x < self.ranges@[0].1);
+                        }
+                    };
+                    assert(self@ =~= old(self)@.remove(*k));
+                }
+                return true;
+            }
+        }
+        let mut new_ranges: Vec<(u64, u64)> = Vec::with_capacity(if n < usize::MAX { n + 1 } else { n });
+        let mut ri: usize = 0;
+        while ri < n
+            invariant
+                0 <= ri <= n,
+                n == self.ranges@.len(),
+                forall|j: int| 0 <= j < n ==> (#[trigger] self.ranges@[j]).0 < self.ranges@[j].1,
+                forall|j: int| 0 <= j < new_ranges@.len() ==> (#[trigger] new_ranges@[j]).0 < new_ranges@[j].1,
+                forall|x: u64| spec_ranges_contains(new_ranges@, x) <==> (
+                    x != *k
+                    && exists|j: int| 0 <= j < ri && (#[trigger] self.ranges@[j]).0 <= x && x < self.ranges@[j].1
+                ),
+            decreases n - ri,
+        {
+            let (lo, hi) = self.ranges[ri];
+            let ghost prev_nr = new_ranges@;
+            if *k < lo || *k >= hi {
+                new_ranges.push((lo, hi));
+            } else {
+                if lo < *k {
+                    new_ranges.push((lo, *k));
+                }
+                if *k + 1u64 < hi {
+                    new_ranges.push((*k + 1u64, hi));
+                }
+            }
+            proof {
+                assert forall|x: u64| spec_ranges_contains(new_ranges@, x) <==> (
+                    x != *k
+                    && exists|j: int| 0 <= j < (ri as int) + 1 && (#[trigger] self.ranges@[j]).0 <= x && x < self.ranges@[j].1
+                ) by {
+                    if spec_ranges_contains(new_ranges@, x) {
+                        let idx = choose|idx: int| 0 <= idx < new_ranges@.len()
+                            && (#[trigger] new_ranges@[idx]).0 <= x && x < new_ranges@[idx].1;
+                        if idx < prev_nr.len() {
+                            assert(prev_nr[idx] == new_ranges@[idx]);
+                            assert(spec_ranges_contains(prev_nr, x));
+                            let j = choose|j: int| 0 <= j < (ri as int)
+                                && (#[trigger] self.ranges@[j]).0 <= x && x < self.ranges@[j].1;
+                            assert(0 <= j && j < (ri as int) + 1);
+                        } else {
+                            assert(x != *k && lo <= x && x < hi);
+                            assert(0 <= (ri as int) < (ri as int) + 1 && (#[trigger] self.ranges@[ri as int]).0 <= x && x < self.ranges@[ri as int].1);
+                        }
+                    }
+                    if x != *k {
+                        if exists|j: int| 0 <= j < (ri as int) + 1 && (#[trigger] self.ranges@[j]).0 <= x && x < self.ranges@[j].1 {
+                            let j = choose|j: int| 0 <= j < (ri as int) + 1
+                                && (#[trigger] self.ranges@[j]).0 <= x && x < self.ranges@[j].1;
+                            if j < ri as int {
+                                assert(spec_ranges_contains(prev_nr, x));
+                                let p = choose|p: int| 0 <= p < prev_nr.len()
+                                    && (#[trigger] prev_nr[p]).0 <= x && x < prev_nr[p].1;
+                                assert(new_ranges@[p] == prev_nr[p]);
+                            } else {
+                                assert(lo <= x && x < hi);
+                                if *k < lo || *k >= hi {
+                                    assert(new_ranges@[prev_nr.len() as int] == (lo, hi));
+                                } else if x < *k {
+                                    assert(new_ranges@[prev_nr.len() as int] == (lo, *k));
+                                } else {
+                                    let ghost idx: int = if lo < *k { (prev_nr.len() as int) + 1 } else { prev_nr.len() as int };
+                                    let ghost k1: u64 = (*k + 1u64) as u64;
+                                    assert(new_ranges@[idx] == (k1, hi));
+                                }
+                            }
+                        }
+                    }
+                };
+            }
+            ri += 1;
+        }
+        self.ranges = new_ranges;
+        proof {
+            assert forall|x: u64| self@.contains(x) <==> old(self)@.remove(*k).contains(x) by {
+                if x != *k {
+                    if spec_ranges_contains(self.ranges@, x) {
+                        let j = choose|j: int| 0 <= j < n && (#[trigger] old(self).ranges@[j]).0 <= x && x < old(self).ranges@[j].1;
+                        assert(old(self).ranges@[j].0 <= x && x < old(self).ranges@[j].1);
+                    }
+                    if spec_ranges_contains(old(self).ranges@, x) {
+                        let j = choose|j: int| 0 <= j < n && (#[trigger] old(self).ranges@[j]).0 <= x && x < old(self).ranges@[j].1;
+                        assert(spec_ranges_contains(self.ranges@, x));
+                    }
+                }
+            };
+            assert(self@ =~= old(self)@.remove(*k));
+        }
+        true
+    }
+
+    pub(crate) fn merge_from(&mut self, other: VBlockSet)
+        requires
+            old(self).wf(),
+            other.wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.union(other@),
+    {
+        if self.m.is_empty() && self.ranges.len() == 0 {
+            self.ranges = other.ranges;
+            self.m = other.m;
+            proof {
+                assert(self@ =~= old(self)@.union(other@));
+            }
+            return;
+        }
+        let n = other.ranges.len();
+        let mut ri: usize = 0;
+        while ri < n
+            invariant
+                0 <= ri <= n,
+                n == other.ranges@.len(),
+                self.m@ == old(self).m@,
+                forall|j: int| 0 <= j < self.ranges@.len() ==> (#[trigger] self.ranges@[j]).0 < self.ranges@[j].1,
+                forall|j: int| 0 <= j < n ==> (#[trigger] other.ranges@[j]).0 < other.ranges@[j].1,
+                forall|x: u64| spec_ranges_contains(self.ranges@, x) <==> (
+                    spec_ranges_contains(old(self).ranges@, x)
+                    || exists|j: int| 0 <= j < ri && (#[trigger] other.ranges@[j]).0 <= x && x < other.ranges@[j].1
+                ),
+            decreases n - ri,
+        {
+            let (lo, hi) = other.ranges[ri];
+            let ghost prev_rs = self.ranges@;
+            let rlen = self.ranges.len();
+            if rlen > 0usize && self.ranges[rlen - 1usize].1 == lo {
+                let prev_lo = self.ranges[rlen - 1usize].0;
+                let _ = self.ranges.pop();
+                self.ranges.push((prev_lo, hi));
+                proof {
+                    let last_idx = (rlen - 1usize) as int;
+                    assert(prev_rs[last_idx].0 < prev_rs[last_idx].1);
+                    assert(lo < hi);
+                    assert forall|x: u64| spec_ranges_contains(self.ranges@, x) <==> (
+                        spec_ranges_contains(prev_rs, x) || (lo <= x && x < hi)
+                    ) by {
+                        if spec_ranges_contains(self.ranges@, x) {
+                            let idx = choose|idx: int| 0 <= idx < self.ranges@.len()
+                                && (#[trigger] self.ranges@[idx]).0 <= x && x < self.ranges@[idx].1;
+                            if idx < last_idx {
+                                assert(prev_rs[idx] == self.ranges@[idx]);
+                                assert(spec_ranges_contains(prev_rs, x));
+                            } else {
+                                assert(prev_lo <= x && x < hi);
+                                if x < lo {
+                                    assert(prev_rs[last_idx].0 <= x && x < prev_rs[last_idx].1);
+                                    assert(spec_ranges_contains(prev_rs, x));
+                                } else {
+                                    assert(lo <= x && x < hi);
+                                }
+                            }
+                        }
+                        if spec_ranges_contains(prev_rs, x) {
+                            let j = choose|j: int| 0 <= j < prev_rs.len()
+                                && (#[trigger] prev_rs[j]).0 <= x && x < prev_rs[j].1;
+                            if j < last_idx {
+                                assert(self.ranges@[j] == prev_rs[j]);
+                            } else {
+                                assert(self.ranges@[last_idx].0 <= x && x < self.ranges@[last_idx].1);
+                            }
+                            assert(spec_ranges_contains(self.ranges@, x));
+                        } else if lo <= x && x < hi {
+                            assert(self.ranges@[last_idx].0 <= x && x < self.ranges@[last_idx].1);
+                            assert(spec_ranges_contains(self.ranges@, x));
+                        }
+                    };
+                }
+            } else {
+                self.ranges.push((lo, hi));
+                proof {
+                    assert forall|x: u64| spec_ranges_contains(self.ranges@, x) <==> (
+                        spec_ranges_contains(prev_rs, x) || (lo <= x && x < hi)
+                    ) by {
+                        if spec_ranges_contains(self.ranges@, x) {
+                            let idx = choose|idx: int| 0 <= idx < self.ranges@.len()
+                                && (#[trigger] self.ranges@[idx]).0 <= x && x < self.ranges@[idx].1;
+                            if idx < prev_rs.len() {
+                                assert(prev_rs[idx] == self.ranges@[idx]);
+                                assert(spec_ranges_contains(prev_rs, x));
+                            }
+                        }
+                        if spec_ranges_contains(prev_rs, x) {
+                            let j = choose|j: int| 0 <= j < prev_rs.len()
+                                && (#[trigger] prev_rs[j]).0 <= x && x < prev_rs[j].1;
+                            assert(self.ranges@[j] == prev_rs[j]);
+                            assert(spec_ranges_contains(self.ranges@, x));
+                        } else if lo <= x && x < hi {
+                            assert(self.ranges@[prev_rs.len() as int] == (lo, hi));
+                            assert(spec_ranges_contains(self.ranges@, x));
+                        }
+                    };
+                }
+            }
+            proof {
+                assert forall|x: u64| spec_ranges_contains(self.ranges@, x) <==> (
+                    spec_ranges_contains(old(self).ranges@, x)
+                    || exists|j: int| 0 <= j < (ri as int) + 1 && (#[trigger] other.ranges@[j]).0 <= x && x < other.ranges@[j].1
+                ) by {
+                    if spec_ranges_contains(self.ranges@, x) {
+                        if !spec_ranges_contains(prev_rs, x) {
+                            assert(lo <= x && x < hi);
+                            assert(other.ranges@[ri as int] == (lo, hi));
+                            assert(0 <= (ri as int) && (ri as int) < (ri as int) + 1);
+                        } else if exists|j: int| 0 <= j < (ri as int) && (#[trigger] other.ranges@[j]).0 <= x && x < other.ranges@[j].1 {
+                            let j = choose|j: int| 0 <= j < (ri as int) && (#[trigger] other.ranges@[j]).0 <= x && x < other.ranges@[j].1;
+                            assert(0 <= j && j < (ri as int) + 1);
+                        }
+                    }
+                    if !spec_ranges_contains(old(self).ranges@, x) {
+                        if exists|j: int| 0 <= j < (ri as int) + 1 && (#[trigger] other.ranges@[j]).0 <= x && x < other.ranges@[j].1 {
+                            let j = choose|j: int| 0 <= j < (ri as int) + 1 && (#[trigger] other.ranges@[j]).0 <= x && x < other.ranges@[j].1;
+                            if j < (ri as int) {
+                                assert(spec_ranges_contains(prev_rs, x));
+                            } else {
+                                assert(lo <= x && x < hi);
+                            }
+                        }
+                    }
+                };
+            }
+            ri += 1;
+        }
+        let ghost merged_ranges = self.ranges@;
+        let keys = other.m.keys();
+        let kn = keys.len();
+        let mut ki: usize = 0;
+        while ki < kn
+            invariant
+                0 <= ki <= kn,
+                kn == keys@.len(),
+                self.m.wf(),
+                self.ranges@ == merged_ranges,
+                forall|j: int| 0 <= j < self.ranges@.len() ==> (#[trigger] self.ranges@[j]).0 < self.ranges@[j].1,
+                forall|x: u64| #[trigger] spec_ranges_contains(merged_ranges, x) <==> (
+                    spec_ranges_contains(old(self).ranges@, x)
+                    || spec_ranges_contains(other.ranges@, x)
+                ),
+                forall|j: int| 0 <= j < ki ==> #[trigger] self.m@.contains_key(keys@[j]),
+                forall|k: u64| old(self).m@.contains_key(k) ==> #[trigger] self.m@.contains_key(k),
+                forall|k: u64| #[trigger] self.m@.contains_key(k) ==> (
+                    old(self).m@.contains_key(k) || exists|j: int| 0 <= j < ki && keys@[j] == k
+                ),
+            decreases kn - ki,
+        {
+            let _ = self.m.insert(keys[ki], ());
+            ki += 1;
+        }
+        proof {
+            assert forall|k: u64| self@.contains(k) <==> old(self)@.union(other@).contains(k) by {
+                if self.m@.contains_key(k) {
+                    if !old(self).m@.contains_key(k) {
+                        let j = choose|j: int| 0 <= j < kn && keys@[j] == k;
+                        assert(other.m@.contains_key(keys@[j]));
+                    }
+                }
+                if other.m@.contains_key(k) {
+                    let j = choose|j: int| 0 <= j < kn && keys@[j] == k;
+                    assert(self.m@.contains_key(keys@[j]));
+                }
+            };
+            assert(self@ =~= old(self)@.union(other@));
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct DirtyChunk {
+    slots: [Option<Arc<Vec<u8>>>; 64],
+    used: u8,
+}
+
+pub(crate) struct DirtyDataMap {
+    #[cfg(not(verus_keep_ghost))]
+    fast: alloc::vec::Vec<Option<(u64, alloc::boxed::Box<DirtyChunk>)>>,
+    #[cfg(not(verus_keep_ghost))]
+    overflow: alloc::collections::BTreeMap<u64, alloc::boxed::Box<DirtyChunk>>,
+    #[cfg(not(verus_keep_ghost))]
+    count: usize,
+    #[cfg(verus_keep_ghost)]
+    inner: VMap<u64, Arc<Vec<u8>>>,
+}
+
+impl DirtyDataMap {
+    pub(crate) closed spec fn wf(&self) -> bool {
+        self.inner.wf()
+    }
+
+    pub(crate) closed spec fn view(&self) -> Map<u64, Arc<Vec<u8>>> {
+        self.inner@
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn new() -> (r: Self)
+        ensures r.wf(), r@ == Map::<u64, Arc<Vec<u8>>>::empty(),
+    {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            DirtyDataMap {
+                fast: alloc::vec::Vec::new(),
+                overflow: alloc::collections::BTreeMap::new(),
+                count: 0,
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        { DirtyDataMap { inner: VMap::new() } }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn len(&self) -> (n: usize) {
+        #[cfg(not(verus_keep_ghost))]
+        { self.count }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.len() }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn is_empty(&self) -> (e: bool)
+        requires self.wf(),
+        ensures e ==> self@ == Map::<u64, Arc<Vec<u8>>>::empty(),
+    {
+        #[cfg(not(verus_keep_ghost))]
+        { self.count == 0 }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.is_empty() }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn clear(&mut self)
+        requires old(self).wf(),
+        ensures final(self).wf(), final(self)@ == Map::<u64, Arc<Vec<u8>>>::empty(),
+    {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count != 0 {
+                for slot in self.fast.iter_mut() {
+                    *slot = None;
+                }
+                if !self.overflow.is_empty() {
+                    self.overflow.clear();
+                }
+                self.count = 0;
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.clear(); }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn contains_key(&self, k: &u64) -> (r: bool)
+        requires self.wf(),
+        ensures r == self@.contains_key(*k),
+    {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count == 0 { return false; }
+            let ck = *k >> 6u64;
+            let sl = (*k & 63u64) as usize;
+            let idx = (ck as usize) & 255usize;
+            if let Some((sck, c)) = &self.fast[idx] {
+                if *sck == ck {
+                    return c.slots[sl].is_some();
+                }
+            }
+            if self.overflow.is_empty() {
+                return false;
+            }
+            match self.overflow.get(&ck) {
+                Some(c) => c.slots[sl].is_some(),
+                None => false,
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.contains_key(k) }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn get(&self, k: &u64) -> (res: Option<&Arc<Vec<u8>>>)
+        requires self.wf(),
+        ensures
+            res matches Some(v) ==> (self@.contains_key(*k) && *v == self@[*k]),
+            res is None ==> !self@.contains_key(*k),
+    {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count == 0 { return None; }
+            let ck = *k >> 6u64;
+            let sl = (*k & 63u64) as usize;
+            let idx = (ck as usize) & 255usize;
+            if let Some((sck, c)) = &self.fast[idx] {
+                if *sck == ck {
+                    return c.slots[sl].as_ref();
+                }
+            }
+            if self.overflow.is_empty() {
+                return None;
+            }
+            match self.overflow.get(&ck) {
+                Some(c) => c.slots[sl].as_ref(),
+                None => None,
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.get(k) }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn insert_take(&mut self, k: u64, v: Arc<Vec<u8>>) -> (prev: Option<Arc<Vec<u8>>>)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.insert(k, v),
+            prev.is_none() == !old(self)@.contains_key(k),
+            prev matches Some(pv) ==> (old(self)@.contains_key(k) && pv == old(self)@[k]),
+    {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.fast.is_empty() {
+                self.fast.resize_with(256, || None);
+            }
+            let ck = k >> 6u64;
+            let sl = (k & 63u64) as usize;
+            let idx = (ck as usize) & 255usize;
+            match &mut self.fast[idx] {
+                slot @ None => {
+                    let mut ch = alloc::boxed::Box::new(DirtyChunk { slots: core::array::from_fn(|_| None), used: 1 });
+                    ch.slots[sl] = Some(v);
+                    *slot = Some((ck, ch));
+                    self.count += 1;
+                    return None;
+                }
+                Some((sck, ch)) if *sck == ck => {
+                    let prev = ch.slots[sl].replace(v);
+                    if prev.is_none() {
+                        ch.used += 1;
+                        self.count += 1;
+                    }
+                    return prev;
+                }
+                _ => {}
+            }
+            let ch = self.overflow.entry(ck).or_insert_with(|| {
+                alloc::boxed::Box::new(DirtyChunk { slots: core::array::from_fn(|_| None), used: 0 })
+            });
+            let prev = ch.slots[sl].replace(v);
+            if prev.is_none() {
+                ch.used += 1;
+                self.count += 1;
+            }
+            prev
+        }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.insert_take(k, v) }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn insert(&mut self, k: u64, v: Arc<Vec<u8>>) -> (is_new: bool)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.insert(k, v),
+            is_new == !old(self)@.contains_key(k),
+    {
+        #[cfg(not(verus_keep_ghost))]
+        { self.insert_take(k, v).is_none() }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.insert(k, v) }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn remove(&mut self, k: &u64) -> (existed: bool)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == old(self)@.remove(*k),
+            existed == old(self)@.contains_key(*k),
+    {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count == 0 { return false; }
+            let ck = *k >> 6u64;
+            let sl = (*k & 63u64) as usize;
+            let idx = (ck as usize) & 255usize;
+            if let Some((sck, ch)) = &mut self.fast[idx] {
+                if *sck == ck {
+                    let prev = ch.slots[sl].take();
+                    if prev.is_some() {
+                        ch.used -= 1;
+                        self.count -= 1;
+                        if ch.used == 0 {
+                            self.fast[idx] = None;
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            if self.overflow.is_empty() {
+                return false;
+            }
+            let mut rem_empty = false;
+            let existed = if let Some(ch) = self.overflow.get_mut(&ck) {
+                let prev = ch.slots[sl].take();
+                if prev.is_some() {
+                    ch.used -= 1;
+                    self.count -= 1;
+                    if ch.used == 0 {
+                        rem_empty = true;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if rem_empty {
+                self.overflow.remove(&ck);
+            }
+            existed
+        }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.remove(k) }
+    }
+
+    pub(crate) fn take_entries(&mut self) -> (out: Vec<(u64, Arc<Vec<u8>>)>)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@ == Map::<u64, Arc<Vec<u8>>>::empty(),
+            forall|i: int| 0 <= i < out@.len() ==>
+                old(self)@.contains_key((#[trigger] out@[i]).0) && out@[i].1 == old(self)@[out@[i].0],
+    {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count == 0 {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(self.count);
+            self.count = 0;
+            for slot in self.fast.iter_mut() {
+                if let Some((ck, mut ch)) = slot.take() {
+                    let base = ck << 6u64;
+                    for sl in 0..64usize {
+                        if let Some(v) = ch.slots[sl].take() {
+                            out.push((base | (sl as u64), v));
+                        }
+                    }
+                }
+            }
+            if !self.overflow.is_empty() {
+                let chunks = core::mem::take(&mut self.overflow);
+                for (ck, mut ch) in chunks {
+                    let base = ck << 6u64;
+                    for sl in 0..64usize {
+                        if let Some(v) = ch.slots[sl].take() {
+                            out.push((base | (sl as u64), v));
+                        }
+                    }
+                }
+            }
+            out
+        }
+        #[cfg(verus_keep_ghost)]
+        { self.inner.take_entries() }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub(crate) fn patch_arc_slice(&mut self, k: &u64, off: usize, src: &[u8]) -> (ok: bool)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self)@.dom() == old(self)@.dom(),
+            forall|x: u64| #[trigger] final(self)@.contains_key(x) ==> (*final(self)@[x])@.len() == (*old(self)@[x])@.len(),
+    {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.count == 0 { return false; }
+            let ck = *k >> 6u64;
+            let sl = (*k & 63u64) as usize;
+            let idx = (ck as usize) & 255usize;
+            if let Some((sck, ch)) = &mut self.fast[idx] {
+                if *sck == ck {
+                    if let Some(ref mut a) = ch.slots[sl] {
+                        if let Some(vec) = Arc::get_mut(a) {
+                            if off.saturating_add(src.len()) <= vec.len() {
+                                vec[off..off + src.len()].copy_from_slice(src);
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+            if self.overflow.is_empty() {
+                return false;
+            }
+            if let Some(ch) = self.overflow.get_mut(&ck) {
+                if let Some(ref mut a) = ch.slots[sl] {
+                    if let Some(vec) = Arc::get_mut(a) {
+                        if off.saturating_add(src.len()) <= vec.len() {
+                            vec[off..off + src.len()].copy_from_slice(src);
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+            let _ = (k, off, src);
+            false
+        }
     }
 }
 

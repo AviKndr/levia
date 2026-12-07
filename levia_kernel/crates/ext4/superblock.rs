@@ -844,6 +844,20 @@ pub fn gd_store_bitmap_csum(
     gd_set_u32(gdt, g, groups, desc_size, lo, hi, c);
 }
 
+pub(crate) fn sb_free_blocks(sb: &[u8]) -> (n: u64)
+    requires
+        sb@.len() >= 1024,
+{
+    (le32(sb, SB_FREE_BLOCKS_LO) as u64) | ((le32(sb, SB_FREE_BLOCKS_HI) as u64) << 32u64)
+}
+
+pub(crate) fn sb_free_inodes(sb: &[u8]) -> (n: u64)
+    requires
+        sb@.len() >= 1024,
+{
+    le32(sb, SB_FREE_INODES) as u64
+}
+
 pub fn sb_add_free_blocks_raw(sb: &mut [u8], delta: i64)
     requires
         old(sb)@.len() >= 1024,

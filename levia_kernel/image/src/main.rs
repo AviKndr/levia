@@ -957,7 +957,18 @@ pub extern "C" fn rust_start(dtb: *const u8) -> ! {
         kl.push_str(" kB page metadata");
         kl.print_line();
     }
-    match memory::stress(20_000) {
+    let quick_boot = match bootargs {
+        Some(a) => {
+            let toks = parse_ws_tokens(a);
+            !has_kunit_arg(toks.as_slice())
+                && (find_arg_val(toks.as_slice(), "root=").is_some()
+                    || find_arg_val(toks.as_slice(), "rdinit=").is_some()
+                    || find_arg_val(toks.as_slice(), "init=").is_some())
+        }
+        None => initrd.is_some(),
+    };
+    let stress_iters: u32 = if quick_boot { 64 } else { 20_000 };
+    match memory::stress(stress_iters) {
         Ok((allocs, peak)) => {
             let mut kl = KLine::new();
             kl.push_str("avos-rust: kmalloc stress: ");

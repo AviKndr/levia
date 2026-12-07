@@ -71,6 +71,33 @@ fn scan_bitmap_window(
                     forall|j: int| 0 <= j < run ==> !#[trigger] spec_bitmap_bit(bm@, i + j),
                 decreases max_here - run,
             {
+                let cur_bit = i + run;
+                if (cur_bit & 7usize) == 0usize && max_here - run >= 8usize {
+                    let byte_idx = cur_bit >> 3usize;
+                    proof {
+                        assert((cur_bit & 7usize) == 0usize ==> (cur_bit % 8usize == 0usize && (cur_bit >> 3usize) == cur_bit / 8usize)) by (bit_vector);
+                    }
+                    if bm[byte_idx] == 0u8 {
+                        proof {
+                            assert forall|b: int| 0 <= b < 8 implies !#[trigger] spec_bitmap_bit(bm@, cur_bit + b) by {
+                                let s = (b % 8) as u8;
+                                assert((cur_bit + b) / 8 == (cur_bit / 8) && (cur_bit + b) % 8 == b) by (nonlinear_arith)
+                                    requires (cur_bit as int) % 8 == 0, 0 <= b < 8;
+                                assert(((0u8 >> s) & 1u8) == 0u8) by (bit_vector)
+                                    requires s < 8u8;
+                            };
+                            assert forall|j: int| 0 <= j < run + 8 implies !#[trigger] spec_bitmap_bit(bm@, i + j) by {
+                                if j >= run as int {
+                                    let b = j - (run as int);
+                                    assert(0 <= b < 8);
+                                    assert(cur_bit + b == i + j);
+                                }
+                            };
+                        }
+                        run += 8usize;
+                        continue;
+                    }
+                }
                 run += 1;
             }
             if run >= want {
@@ -86,7 +113,13 @@ fn scan_bitmap_window(
                 i = win_end;
             }
         } else {
-            i += 1;
+            let byte_idx = i >> 3usize;
+            if (i & 7usize) == 0usize && byte_idx < bm.len() && bm[byte_idx] == 0xffu8 {
+                let rem = win_end - i;
+                i += if rem >= 8usize { 8usize } else { rem };
+            } else {
+                i += 1usize;
+            }
         }
     }
     if best_len > 0 {
@@ -148,6 +181,15 @@ pub fn bitmap_set_range(bm: &mut [u8], bit: usize, count: usize)
         decreases count - k,
     {
         let idx = bit + k;
+        if (idx & 7usize) == 0usize && count - k >= 8usize {
+            let byte_idx = idx >> 3usize;
+            proof {
+                assert((idx >> 3usize) == idx / 8usize) by (bit_vector);
+            }
+            bm[byte_idx] = 0xffu8;
+            k += 8usize;
+            continue;
+        }
         let byte_idx = idx / 8usize;
         let mask = 1u8 << ((idx % 8usize) as u8);
         bm[byte_idx] = bm[byte_idx] | mask;

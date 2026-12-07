@@ -1881,7 +1881,7 @@ pub fn tcp_listener_hash(src: u128, dst: u128, sport: u16, dport: u16, pool_len:
 }
 
 pub fn tcp_syn_queue_admit(max_backlog: usize, backlog_len: usize, syn_backlog_cnt: usize) -> (res: (bool, bool)) {
-    let syn_cap = if max_backlog < 8 { 8 } else if max_backlog > 4096 { 4096 } else { max_backlog };
+    let syn_cap = if max_backlog < 32 { 32 } else if max_backlog > 4096 { 4096 } else { max_backlog };
     let aq = backlog_len > max_backlog;
     let sq = syn_backlog_cnt >= syn_cap;
     (aq, sq)
@@ -2209,6 +2209,227 @@ impl TcpCore {
             empty <==> (self.spec_sndbuf_len() == 0),
     {
         self.sndbuf.is_empty()
+    }
+
+    pub fn can_fast_loopback_send(&self, n: usize) -> (ok: bool)
+        requires
+            self.inv(),
+        ensures
+            ok ==> self.spec_sndbuf_len() == 0,
+    {
+        self.st == St::Established
+            && !self.shut_wr
+            && !self.fin_sent
+            && !self.more
+            && self.sndbuf.is_empty()
+            && self.sent == 0
+            && n > 0
+    }
+
+    pub fn push_recv_direct_slice(&mut self, data: &[u8], cap: usize) -> (adv_opt: Option<u32>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_st() == old(self).spec_st(),
+    {
+        let st_ok = self.st == St::Established || self.st == St::FinWait1 || self.st == St::FinWait2;
+        if !st_ok || self.shut_rd || self.peer_fin {
+            return None;
+        }
+        let rcv_len = self.rcvbuf.len();
+        let max_cap = usize::MAX - 2 * QPAGE;
+        let eff_cap = if cap < max_cap { cap } else { max_cap };
+        if eff_cap <= rcv_len || data.len() > eff_cap - rcv_len {
+            return None;
+        }
+        self.rcvbuf.push(data);
+        self.rcv_nxt = seq_add_usize(self.rcv_nxt, data.len());
+        let (_w16, adv) = compute_advertised_wnd(cap, self.rcvbuf.len(), false, self.use_wscale, self.rcv_wscale);
+        self.adv_wnd = adv;
+        Some(adv)
+    }
+
+    pub fn push_recv_direct_pages(&mut self, pgs: &mut Vec<Vec<u8>>, total_bytes: usize, cap: usize) -> (adv_opt: Option<u32>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_st() == old(self).spec_st(),
+    {
+        let st_ok = self.st == St::Established || self.st == St::FinWait1 || self.st == St::FinWait2;
+        if !st_ok || self.shut_rd || self.peer_fin || total_bytes == 0 || pgs.is_empty() {
+            return None;
+        }
+        let n_pgs = pgs.len();
+        let mut sum: usize = 0;
+        let mut ci: usize = 0;
+        while ci < n_pgs
+            invariant
+                self.inv(),
+                self.spec_st() == old(self).spec_st(),
+                0 <= ci <= n_pgs == pgs@.len(),
+                sum <= total_bytes,
+            decreases n_pgs - ci,
+        {
+            let plen = pgs[ci].len();
+            if plen == 0 || plen > QPAGE || plen > total_bytes - sum {
+                return None;
+            }
+            sum += plen;
+            ci += 1;
+        }
+        if sum != total_bytes {
+            return None;
+        }
+        let rcv_len = self.rcvbuf.len();
+        let max_cap = usize::MAX - 2 * QPAGE;
+        let eff_cap = if cap < max_cap { cap } else { max_cap };
+        if eff_cap <= rcv_len || total_bytes > eff_cap - rcv_len {
+            return None;
+        }
+        let mut pushed_bytes: usize = 0;
+        let mut pi: usize = 0;
+        while pi < n_pgs
+            invariant
+                self.inv(),
+                self.spec_st() == old(self).spec_st(),
+                0 <= pi <= n_pgs == pgs@.len(),
+                max_cap == usize::MAX - 2 * QPAGE,
+                pushed_bytes <= total_bytes,
+            decreases n_pgs - pi,
+        {
+            let cur_len = self.rcvbuf.len();
+            let plen = pgs[pi].len();
+            if plen == 0 || plen > QPAGE || cur_len > max_cap - plen || plen > total_bytes - pushed_bytes {
+                break;
+            }
+            let pg = vfs::vops::mem_replace(&mut pgs[pi], Vec::new());
+            self.rcvbuf.push_page_vec(pg);
+            pushed_bytes += plen;
+            pi += 1;
+        }
+        self.rcv_nxt = seq_add_usize(self.rcv_nxt, pushed_bytes);
+        let (_w16, adv) = compute_advertised_wnd(cap, self.rcvbuf.len(), false, self.use_wscale, self.rcv_wscale);
+        self.adv_wnd = adv;
+        Some(adv)
+    }
+
+    pub fn sync_fast_wnd(&mut self, wnd: u32)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_st() == old(self).spec_st(),
+    {
+        if wnd > 0 {
+            self.snd_wnd = wnd;
+        }
+    }
+
+    pub fn begin_fast_loopback_send(&mut self, n: usize) -> (prev: (u32, Option<u64>))
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_st() == old(self).spec_st(),
+    {
+        let old_una = self.snd_una;
+        let old_first = self.first_unacked_ns;
+        self.snd_una = seq_add_usize(self.snd_una, n);
+        self.first_unacked_ns = None;
+        (old_una, old_first)
+    }
+
+    pub fn rollback_fast_loopback_send(&mut self, n: usize, old_una: u32, old_first: Option<u64>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_st() == old(self).spec_st(),
+    {
+        if self.snd_una == seq_add_usize(old_una, n) && self.sent == 0 {
+            self.snd_una = old_una;
+            self.first_unacked_ns = old_first;
+        }
+    }
+
+    pub fn advance_rcv_direct_len(&mut self, n: usize, queued_bytes: usize, cap: usize) -> (adv_opt: Option<u32>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_st() == old(self).spec_st(),
+    {
+        let st_ok = self.st == St::Established || self.st == St::FinWait1 || self.st == St::FinWait2;
+        if !st_ok || self.shut_rd || self.peer_fin || !self.rcvbuf.is_empty() || n == 0 {
+            return None;
+        }
+        let max_cap = usize::MAX - 2 * QPAGE;
+        let eff_cap = if cap < max_cap { cap } else { max_cap };
+        if queued_bytes > eff_cap || n > eff_cap - queued_bytes {
+            return None;
+        }
+        let new_len = queued_bytes + n;
+        self.rcv_nxt = seq_add_usize(self.rcv_nxt, n);
+        let (_w16, adv) = compute_advertised_wnd(cap, new_len, false, self.use_wscale, self.rcv_wscale);
+        self.adv_wnd = adv;
+        Some(adv)
+    }
+
+    pub fn reopen_rcv_direct(&mut self, remaining_fc_bytes: usize, cap: usize) -> (reopen: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_st() == old(self).spec_st(),
+    {
+        let mss_u32 = if self.mss > 0x7fff_ffff { 0x7fff_ffffu32 } else { self.mss as u32 };
+        let two_mss = mss_u32.saturating_mul(2);
+        let cap_u32 = if cap > u32::MAX as usize { u32::MAX } else { cap as u32 };
+        let half_cap = cap_u32 / 2;
+        let thresh = if two_mss < half_cap { two_mss } else { half_cap };
+        let cur_occ = self.rcvbuf.len().saturating_add(remaining_fc_bytes);
+        let cur_wnd = cap_u32.saturating_sub(if cur_occ > cap_u32 as usize { cap_u32 } else { cur_occ as u32 });
+        self.adv_wnd < two_mss
+            && cur_wnd >= thresh
+            && matches!(self.st, St::Established | St::FinWait1 | St::FinWait2)
+    }
+
+    pub fn push_rcvbuf_raw(&mut self, data: &[u8])
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_st() == old(self).spec_st(),
+    {
+        let max_cap = usize::MAX - 2 * QPAGE;
+        let cur = self.rcvbuf.len();
+        if cur < max_cap {
+            let avail = max_cap - cur;
+            let take = if data.len() < avail { data.len() } else { avail };
+            if take > 0 {
+                self.rcvbuf.push(&data[..take]);
+            }
+        }
+    }
+
+    pub fn release_closed_bufs(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).spec_st() == old(self).spec_st(),
+    {
+        self.rcvbuf.clear_and_release();
+        self.sndbuf.release_spare();
+        if self.sndbuf.is_empty() {
+            self.sent = 0;
+            self.lost_out = 0;
+            self.retrans_out = 0;
+            self.rtx_cursor = 0;
+            self.sndbuf.clear_and_release();
+        }
     }
 
     pub fn rcvbuf_len(&self) -> (n: usize)
@@ -3287,6 +3508,7 @@ impl TcpCore {
         match self.st {
             St::TimeWait => {
                 self.deadline = Some(now.saturating_add(TIME_WAIT));
+                self.release_closed_bufs();
             }
             St::FinWait2 => {
                 let secs: u64 = if l2_opt > 0 {
@@ -3520,6 +3742,7 @@ impl TcpCore {
             self.st = on_peer_fin_state(self.st);
             if self.st == St::TimeWait {
                 self.deadline = Some(now.saturating_add(TIME_WAIT));
+                self.release_closed_bufs();
             }
             true
         } else {

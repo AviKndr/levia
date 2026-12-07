@@ -52,6 +52,37 @@ __uaccess_start:
     // short (<64B) copies and string scans use LDTR/STTR after __uaccess_ldtr_start.
 .Lcfu_pan:
     pan_off
+    cmp     x2, #128
+    b.lo    .Lcfu_check64
+    prfm    pldl1keep, [x1]
+    prfm    pldl1keep, [x1, #128]
+    prfm    pldl1keep, [x1, #256]
+.Lcfu_128:
+    prfm    pldl1keep, [x1, #384]
+    ldp     x3, x4, [x1]
+    ldp     x5, x6, [x1, #16]
+    ldp     x7, x8, [x1, #32]
+    ldp     x10, x11, [x1, #48]
+    stp     x3, x4, [x0]
+    stp     x5, x6, [x0, #16]
+    stp     x7, x8, [x0, #32]
+    stp     x10, x11, [x0, #48]
+    ldp     x3, x4, [x1, #64]
+    ldp     x5, x6, [x1, #80]
+    ldp     x7, x8, [x1, #96]
+    ldp     x10, x11, [x1, #112]
+    stp     x3, x4, [x0, #64]
+    stp     x5, x6, [x0, #80]
+    stp     x7, x8, [x0, #96]
+    stp     x10, x11, [x0, #112]
+    add     x1, x1, #128
+    add     x0, x0, #128
+    sub     x2, x2, #128
+    cmp     x2, #128
+    b.hs    .Lcfu_128
+.Lcfu_check64:
+    cmp     x2, #64
+    b.lo    .Lcfu_16
 .Lcfu_64:
     ldp     x3, x4, [x1]
     ldp     x5, x6, [x1, #16]
@@ -95,6 +126,37 @@ __uaccess_start:
 
 .Lctu_pan:
     pan_off
+    cmp     x2, #128
+    b.lo    .Lctu_check64
+    prfm    pldl1keep, [x1]
+    prfm    pldl1keep, [x1, #128]
+    prfm    pldl1keep, [x1, #256]
+.Lctu_128:
+    prfm    pldl1keep, [x1, #384]
+    ldp     x3, x4, [x1]
+    ldp     x5, x6, [x1, #16]
+    ldp     x7, x8, [x1, #32]
+    ldp     x10, x11, [x1, #48]
+    stp     x3, x4, [x0]
+    stp     x5, x6, [x0, #16]
+    stp     x7, x8, [x0, #32]
+    stp     x10, x11, [x0, #48]
+    ldp     x3, x4, [x1, #64]
+    ldp     x5, x6, [x1, #80]
+    ldp     x7, x8, [x1, #96]
+    ldp     x10, x11, [x1, #112]
+    stp     x3, x4, [x0, #64]
+    stp     x5, x6, [x0, #80]
+    stp     x7, x8, [x0, #96]
+    stp     x10, x11, [x0, #112]
+    add     x1, x1, #128
+    add     x0, x0, #128
+    sub     x2, x2, #128
+    cmp     x2, #128
+    b.hs    .Lctu_128
+.Lctu_check64:
+    cmp     x2, #64
+    b.lo    .Lctu_16
 .Lctu_64:
     ldp     x3, x4, [x1]
     ldp     x5, x6, [x1, #16]
@@ -165,6 +227,36 @@ __copy_user_sg:
     add     x12, x12, x2
     cmp     x2, #8
     b.lo    .Lsg_b1
+    cmp     x2, #64
+    b.lo    .Lsg_16
+    cmp     x2, #128
+    b.lo    .Lsg_64
+    prfm    pldl1keep, [x1]
+    prfm    pldl1keep, [x1, #128]
+    prfm    pldl1keep, [x1, #256]
+.Lsg_128:
+    prfm    pldl1keep, [x1, #384]
+    ldp     x3, x4, [x1]
+    ldp     x5, x6, [x1, #16]
+    ldp     x7, x8, [x1, #32]
+    ldp     x10, x11, [x1, #48]
+    stp     x3, x4, [x0]
+    stp     x5, x6, [x0, #16]
+    stp     x7, x8, [x0, #32]
+    stp     x10, x11, [x0, #48]
+    ldp     x3, x4, [x1, #64]
+    ldp     x5, x6, [x1, #80]
+    ldp     x7, x8, [x1, #96]
+    ldp     x10, x11, [x1, #112]
+    stp     x3, x4, [x0, #64]
+    stp     x5, x6, [x0, #80]
+    stp     x7, x8, [x0, #96]
+    stp     x10, x11, [x0, #112]
+    add     x1, x1, #128
+    add     x0, x0, #128
+    sub     x2, x2, #128
+    cmp     x2, #128
+    b.hs    .Lsg_128
     cmp     x2, #64
     b.lo    .Lsg_16
 .Lsg_64:
@@ -264,8 +356,8 @@ __uaccess_ldtr_start:
 __copy_from_user:
     bti     c
     cbz     x2, .Lcfu_ret0
-    cmp     x2, #64
-    b.hs    .Lcfu_pan
+    cmp     x2, #128
+    b.hi    .Lcfu_pan
 .Lcfu_ldtr8:
     cmp     x2, #8
     b.lo    .Lcfu_ldtr_tail
@@ -299,8 +391,8 @@ __copy_from_user:
 __copy_to_user:
     bti     c
     cbz     x2, .Lctu_ret0
-    cmp     x2, #64
-    b.hs    .Lctu_pan
+    cmp     x2, #128
+    b.hi    .Lctu_pan
 .Lctu_sttr8:
     cmp     x2, #8
     b.lo    .Lctu_sttr_tail
@@ -821,6 +913,7 @@ enum UaccessOp {
     CopyFromUser,
     CopyToUser,
     CopyFromUserArcPages,
+    CopyFromUserNewPage4k,
     CopyFromUserVecs,
     CopyToUserArcSlices,
     CopyToUserVecSlices,
@@ -849,6 +942,7 @@ fn uaccess_op(
         op == UaccessOp::CopyFromUser ==> spec_access_ok(a, old(dst)@.len() as usize),
         op == UaccessOp::CopyToUser ==> spec_access_ok(a, src@.len() as usize),
         op == UaccessOp::CopyFromUserArcPages ==> spec_access_ok(a, b),
+        op == UaccessOp::CopyFromUserNewPage4k ==> (spec_access_ok(a, 4096usize) && old(arc_pages_mut)@.len() >= 1usize),
         op == UaccessOp::CopyFromUserVecs ==> spec_access_ok(a, b),
         op == UaccessOp::CopyToUserArcSlices ==> spec_access_ok(a, b),
         op == UaccessOp::CopyToUserVecSlices ==> spec_access_ok(a, b),
@@ -859,6 +953,7 @@ fn uaccess_op(
         op == UaccessOp::CopyFromUser ==> final(dst)@.len() == old(dst)@.len(),
         op == UaccessOp::StrncpyFromUser ==> final(dst)@.len() == old(dst)@.len(),
         op == UaccessOp::CopyFromUserArcPages ==> final(arc_pages_mut)@.len() == old(arc_pages_mut)@.len(),
+        op == UaccessOp::CopyFromUserNewPage4k ==> final(arc_pages_mut)@.len() == old(arc_pages_mut)@.len(),
         op == UaccessOp::CopyFromUserVecs ==> final(vecs_mut)@.len() == old(vecs_mut)@.len(),
 {
     // SAFETY: linker/asm symbols defined in this module's `global_asm!`; callers
@@ -886,6 +981,21 @@ fn uaccess_op(
                 __copy_to_user(a as *mut u8, src.as_ptr(), src.len()) as u64,
                 0,
             ),
+            UaccessOp::CopyFromUserNewPage4k => {
+                if arc_pages_mut.is_empty() {
+                    (1, 0)
+                } else {
+                    let mut v = alloc::vec::Vec::<u8>::with_capacity(4096);
+                    let left = __copy_from_user(v.as_mut_ptr(), a as *const u8, 4096);
+                    if left == 0 {
+                        v.set_len(4096);
+                        arc_pages_mut[0] = Some(alloc::sync::Arc::new(v));
+                        (0, 0)
+                    } else {
+                        (1, 0)
+                    }
+                }
+            }
             UaccessOp::CopyFromUserArcPages => {
                 let mut ents = [SgEnt { ptr: 0, len: 0 }; 16];
                 let mut rem = b;
@@ -897,24 +1007,37 @@ fn uaccess_op(
                     let sub = &mut arc_pages_mut[i..end];
                     let mut n_e: usize = 0;
                     let mut chunk_bytes: usize = 0;
-                    for slot in sub.iter_mut() {
+                    let mut new_vecs: [Option<alloc::vec::Vec<u8>>; 16] = [
+                        None, None, None, None, None, None, None, None,
+                        None, None, None, None, None, None, None, None,
+                    ];
+                    let mut new_slots: [usize; 16] = [usize::MAX; 16];
+                    let mut n_new: usize = 0;
+                    for (si, slot) in sub.iter_mut().enumerate() {
                         if rem == 0 {
                             break;
                         }
-                        let Some(ref mut arc) = slot else {
-                            err = 1;
-                            break;
-                        };
-                        let Some(v) = alloc::sync::Arc::get_mut(arc) else {
-                            err = 1;
-                            break;
-                        };
                         let step = rem.min(4096);
-                        if v.len() < step {
+                        if let Some(ref mut arc) = slot {
+                            let Some(v) = alloc::sync::Arc::get_mut(arc) else {
+                                err = 1;
+                                break;
+                            };
+                            if v.len() < step {
+                                err = 1;
+                                break;
+                            }
+                            ents[n_e] = SgEnt { ptr: v.as_mut_ptr() as usize, len: step };
+                        } else if step == 4096 {
+                            let mut v = alloc::vec::Vec::<u8>::with_capacity(4096);
+                            ents[n_e] = SgEnt { ptr: v.as_mut_ptr() as usize, len: 4096 };
+                            new_vecs[n_new] = Some(v);
+                            new_slots[n_new] = si;
+                            n_new += 1;
+                        } else {
                             err = 1;
                             break;
                         }
-                        ents[n_e] = SgEnt { ptr: v.as_mut_ptr() as usize, len: step };
                         n_e += 1;
                         chunk_bytes += step;
                         rem -= step;
@@ -926,6 +1049,12 @@ fn uaccess_op(
                         if __copy_user_sg(ucur, ents.as_ptr(), n_e, 0) != 0 {
                             err = 1;
                             break;
+                        }
+                        for ni in 0..n_new {
+                            if let Some(mut v) = new_vecs[ni].take() {
+                                v.set_len(4096);
+                                sub[new_slots[ni]] = Some(alloc::sync::Arc::new(v));
+                            }
                         }
                         ucur = ucur.wrapping_add(chunk_bytes as u64);
                     }
@@ -2744,6 +2873,37 @@ pub fn copy_from_user_arc_pages(
         &[],
     );
     if err == 0 { Ok(()) } else { Err(()) }
+}
+
+/// Allocate a fresh 4 KiB page and populate it directly from user space without zeroing first.
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn copy_from_user_new_page_4k(src: u64) -> (res: Result<alloc::sync::Arc<alloc::vec::Vec<u8>>, ()>)
+    ensures
+        !spec_access_ok(src, 4096usize) ==> res.is_err(),
+{
+    if !user_range_ok(src, 4096usize) {
+        return Err(());
+    }
+    let mut empty: [u8; 0] = [];
+    let mut empty_v: [alloc::vec::Vec<u8>; 0] = [];
+    let mut slot: [Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>; 1] = [None];
+    let (err, _) = uaccess_op(
+        UaccessOp::CopyFromUserNewPage4k,
+        src,
+        4096usize,
+        &mut empty,
+        &[],
+        &mut slot,
+        &mut empty_v,
+        &[],
+        &[],
+    );
+    if err == 0 {
+        if let Some(p) = slot[0].take() {
+            return Ok(p);
+        }
+    }
+    Err(())
 }
 
 /// Batched `copy_from_user()` into a slice of `Vec<u8>` buffers

@@ -167,6 +167,7 @@ struct CgNode {
     ev_oom: u64,
     ev_oom_kill: u64,
     pids_max_val: Option<u64>,
+    subtree_pids: u64,
     pids_peak: u64,
     ev_pids_max: u64,
     cpu_weight_val: u32,
@@ -771,6 +772,7 @@ fn default_cg_node(
         ev_oom: 0,
         ev_oom_kill: 0,
         pids_max_val: None,
+        subtree_pids: 0,
         pids_peak: 0,
         ev_pids_max: 0,
         cpu_weight_val: 100,
@@ -834,6 +836,29 @@ impl Hierarchy {
                 out.cpu_ns = out.cpu_ns.saturating_add(n.cpu_usage_ns);
                 out.energy_uj = out.energy_uj.saturating_add(n.cpu_energy_uj);
                 out.wakeup_count = out.wakeup_count.saturating_add(n.wakeup_count);
+                if self.hier_id == 0 && cur == 0 {
+                    let mut c: usize = 0;
+                    while c < crate::percpu::MAX_CPUS
+                        invariant 0 <= c <= crate::percpu::MAX_CPUS,
+                        decreases crate::percpu::MAX_CPUS - c,
+                    {
+                        let s = ROOT_CG_STATS.on(c);
+                        out.cpu_ns = out.cpu_ns.saturating_add(s.cpu_ns.load_relaxed());
+                        out.energy_uj = out.energy_uj.saturating_add(s.energy_uj.load_relaxed());
+                        c += 1;
+                    }
+                }
+                if self.hier_id == 0 && (cur as usize) < CG_FAST_N {
+                    let fs = &CG_FAST_STATS[cur as usize];
+                    if cur > 0 {
+                        let f_add = fs.anon_add.load_relaxed();
+                        let f_sub = fs.anon_sub.load_relaxed();
+                        out.bytes = out.bytes.saturating_add(f_add.saturating_sub(f_sub));
+                    }
+                    out.wakeup_count = out.wakeup_count.saturating_add(fs.wakeups.load_relaxed());
+                    out.cpu_ns = out.cpu_ns.saturating_add(fs.cpu_ns.load_relaxed());
+                    out.energy_uj = out.energy_uj.saturating_add(fs.energy_uj.load_relaxed());
+                }
                 out.descendants = out.descendants.saturating_add(n.children.len());
                 let mut cit = n.children.iter();
                 while let Some((_, &ch)) = cit.next()
@@ -951,6 +976,42 @@ impl Hierarchy {
             step += 1;
         }
     }
+
+    fn add_subtree_pids(&mut self, start_cg: u64, delta: i64, notify: &mut Vec<u64>, record_notify: bool) {
+        let mut cur = start_cg;
+        let mut step: usize = 0;
+        while step < CG_MAX_DEPTH
+            invariant 0 <= step <= CG_MAX_DEPTH,
+            decreases CG_MAX_DEPTH - step,
+        {
+            let Some(n) = self.nodes.get_mut(&cur) else { break };
+            let next_p = n.parent;
+            let prev = n.subtree_pids;
+            let next = if delta > 0 {
+                let nv = prev.saturating_add(delta as u64);
+                if nv > n.pids_peak {
+                    n.pids_peak = nv;
+                }
+                nv
+            } else if delta < 0 {
+                let sub_amt = if delta == i64::MIN { u64::MAX } else { (-delta) as u64 };
+                prev.saturating_sub(sub_amt)
+            } else {
+                prev
+            };
+            n.subtree_pids = next;
+            if record_notify && ((delta > 0 && prev == 0 && next > 0) || (delta < 0 && prev > 0 && next == 0)) {
+                if !vec_contains_u64(notify, cur) {
+                    notify.push(cur);
+                }
+            }
+            if cur == 0 || next_p == cur {
+                break;
+            }
+            cur = next_p;
+            step += 1;
+        }
+    }
 }
 
 struct State {
@@ -967,35 +1028,357 @@ exec static CG_STATE: SpinLock<Option<State>> = SpinLock::new(&CG_CLASS, None);
 exec static FREEZE_WQ_CLASS: LockClass = LockClass::new("cgroup_freeze_wq");
 exec static FREEZE_WQ: crate::sched::WaitQueue = crate::sched::WaitQueue::with_class(&FREEZE_WQ_CLASS);
 exec static MEM_LIMIT_COUNT: AtomicU32Cell = AtomicU32Cell::new(0);
+exec static PIDS_LIMIT_COUNT: AtomicU32Cell = AtomicU32Cell::new(0);
+exec static V1_PIDS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 pub exec static FROZEN_COUNT: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static CG_FS_ID: AtomicUsizeCell = AtomicUsizeCell::new(0);
 exec static CPUSET_CUSTOM: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static IO_MULTI_CG: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static V1_IO_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+pub(crate) exec static UCLAMP_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static MEM_SLOW_PATH: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static TMPFS_CHARGED_ANY: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static V1_MEM_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static PROC_ANON_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static V1_HIERS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static V1_CPU_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static CPU_QUOTA_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static CG_CPU_QUOTA_BITS: [AtomicU64Cell; 4] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+];
+exec static CG_CPU_QUOTA_OVERFLOW: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static CG_MEM_LIMIT_BITS: [AtomicU64Cell; 4] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+];
+exec static CG_MEM_LIMIT_OVERFLOW: AtomicBoolCell = AtomicBoolCell::new(false);
+
+fn rebuild_cpu_quota_bits(v2: &Hierarchy) {
+    let mut tmp = [0u64; 4];
+    let mut overflow = false;
+    let mut any_quota = false;
+    let nids = vfs::vops::btree_keys(&v2.nodes);
+    let mut ni: usize = 0;
+    while ni < nids.len()
+        invariant
+            0 <= ni <= nids@.len(),
+            tmp@.len() == 4,
+        decreases nids@.len() - ni,
+    {
+        let nid = nids[ni];
+        let mut has_q = false;
+        let mut cur = nid;
+        let mut step: usize = 0;
+        while step < CG_MAX_DEPTH
+            invariant 0 <= step <= CG_MAX_DEPTH,
+            decreases CG_MAX_DEPTH - step,
+        {
+            let Some(n) = v2.nodes.get(&cur) else { break };
+            if n.cpu_max_quota_us.is_some() {
+                has_q = true;
+                break;
+            }
+            if cur == 0 || n.parent == cur {
+                break;
+            }
+            cur = n.parent;
+            step += 1;
+        }
+        if has_q {
+            any_quota = true;
+            if (nid as usize) < 256usize {
+                let nu = nid as usize;
+                let wi = nu >> 6usize;
+                let bi = (nu & 63usize) as u64;
+                proof {
+                    assert((nu >> 6usize) < 4usize && (nu & 63usize) < 64usize) by (bit_vector)
+                        requires nu < 256usize;
+                }
+                tmp[wi] = tmp[wi] | (1u64 << bi);
+            } else {
+                overflow = true;
+            }
+        }
+        ni += 1;
+    }
+    let mut k: usize = 0;
+    while k < 4usize
+        invariant 0 <= k <= 4usize,
+        decreases 4usize - k,
+    {
+        CG_CPU_QUOTA_BITS[k].store(tmp[k]);
+        k += 1;
+    }
+    CG_CPU_QUOTA_OVERFLOW.store(overflow);
+    CPU_QUOTA_ACTIVE.store(any_quota);
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn cg_has_cpu_quota(cg: u64) -> bool {
+    if !CPU_QUOTA_ACTIVE.load_relaxed() {
+        return false;
+    }
+    if CG_CPU_QUOTA_OVERFLOW.load_relaxed() || (cg as usize) >= 256usize {
+        return true;
+    }
+    let cu = cg as usize;
+    let wi = cu >> 6usize;
+    let bi = (cu & 63usize) as u64;
+    proof {
+        assert((cu >> 6usize) < 4usize && (cu & 63usize) < 64usize) by (bit_vector)
+            requires cu < 256usize;
+    }
+    (CG_CPU_QUOTA_BITS[wi].load_relaxed() & (1u64 << bi)) != 0
+}
+
+fn rebuild_mem_limit_bits(v2: &Hierarchy) {
+    let mut tmp = [0u64; 4];
+    let mut overflow = false;
+    let nids = vfs::vops::btree_keys(&v2.nodes);
+    let mut ni: usize = 0;
+    while ni < nids.len()
+        invariant
+            0 <= ni <= nids@.len(),
+            tmp@.len() == 4,
+        decreases nids@.len() - ni,
+    {
+        let nid = nids[ni];
+        let mut has_m = false;
+        let mut cur = nid;
+        let mut step: usize = 0;
+        while step < CG_MAX_DEPTH
+            invariant 0 <= step <= CG_MAX_DEPTH,
+            decreases CG_MAX_DEPTH - step,
+        {
+            let Some(n) = v2.nodes.get(&cur) else { break };
+            if n.memory_max_bytes.is_some()
+                || n.memory_high_bytes.is_some()
+            {
+                has_m = true;
+                break;
+            }
+            if cur == 0 || n.parent == cur {
+                break;
+            }
+            cur = n.parent;
+            step += 1;
+        }
+        if has_m {
+            if (nid as usize) < 256usize {
+                let nu = nid as usize;
+                let wi = nu >> 6usize;
+                let bi = (nu & 63usize) as u64;
+                proof {
+                    assert((nu >> 6usize) < 4usize && (nu & 63usize) < 64usize) by (bit_vector)
+                        requires nu < 256usize;
+                }
+                tmp[wi] = tmp[wi] | (1u64 << bi);
+            } else {
+                overflow = true;
+            }
+        }
+        ni += 1;
+    }
+    let mut k: usize = 0;
+    while k < 4usize
+        invariant 0 <= k <= 4usize,
+        decreases 4usize - k,
+    {
+        CG_MEM_LIMIT_BITS[k].store(tmp[k]);
+        k += 1;
+    }
+    CG_MEM_LIMIT_OVERFLOW.store(overflow);
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn cg_has_mem_limit(cg: u64) -> bool {
+    if MEM_LIMIT_COUNT.load_relaxed() == 0 && !MEM_SLOW_PATH.load_relaxed() {
+        return false;
+    }
+    if CG_MEM_LIMIT_OVERFLOW.load_relaxed() || (cg as usize) >= 256usize {
+        return true;
+    }
+    let cu = cg as usize;
+    let wi = cu >> 6usize;
+    let bi = (cu & 63usize) as u64;
+    proof {
+        assert((cu >> 6usize) < 4usize && (cu & 63usize) < 64usize) by (bit_vector)
+            requires cu < 256usize;
+    }
+    (CG_MEM_LIMIT_BITS[wi].load_relaxed() & (1u64 << bi)) != 0
+}
+
+fn flush_fast_anon_into_v2(v2: &mut Hierarchy) {
+    let mut i: usize = 1;
+    while i < CG_FAST_N
+        invariant 1 <= i <= CG_FAST_N,
+        decreases CG_FAST_N - i,
+    {
+        let add = CG_FAST_STATS[i].anon_add.swap(0);
+        let sub = CG_FAST_STATS[i].anon_sub.swap(0);
+        if add != sub {
+            let key = i as u64;
+            if let Some(n) = v2.nodes.get_mut(&key) {
+                if add >= sub {
+                    n.charged_bytes = n.charged_bytes.saturating_add(add - sub);
+                    if n.charged_bytes > n.memory_peak_bytes {
+                        n.memory_peak_bytes = n.charged_bytes;
+                    }
+                } else {
+                    n.charged_bytes = n.charged_bytes.saturating_sub(sub - add);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+const CG_FAST_N: usize = 256;
+struct CgFastStats {
+    wakeups: AtomicU64Cell,
+    anon_add: AtomicU64Cell,
+    anon_sub: AtomicU64Cell,
+    io_rbytes: AtomicU64Cell,
+    io_wbytes: AtomicU64Cell,
+    io_rios: AtomicU64Cell,
+    io_wios: AtomicU64Cell,
+    cpu_ns: AtomicU64Cell,
+    energy_uj: AtomicU64Cell,
+}
+
+exec static CG_FAST_STATS: [CgFastStats; 256] = [
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+    CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) }, CgFastStats { wakeups: AtomicU64Cell::new(0), anon_add: AtomicU64Cell::new(0), anon_sub: AtomicU64Cell::new(0), io_rbytes: AtomicU64Cell::new(0), io_wbytes: AtomicU64Cell::new(0), io_rios: AtomicU64Cell::new(0), io_wios: AtomicU64Cell::new(0), cpu_ns: AtomicU64Cell::new(0), energy_uj: AtomicU64Cell::new(0) },
+];
+
+exec static PID_TO_CG_CACHE: [AtomicU64Cell; 256] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+];
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn pid_cg_slot(pid: u32) -> (idx: usize)
+    ensures idx < 256usize,
+{
+    #[verifier::truncate]
+    let idx = (pid as usize) & 255usize;
+    proof {
+        assert((((pid as usize) & 255usize) < 256usize)) by (bit_vector);
+    }
+    idx
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+fn pid_cg_cache_set(pid: u32, cg: u64) {
+    let idx = pid_cg_slot(pid);
+    let val = if cg <= 0x7fff_fffe {
+        ((pid as u64) << 32) | (cg + 1)
+    } else {
+        0
+    };
+    PID_TO_CG_CACHE[idx].store_relaxed(val);
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+fn pid_cg_cache_get(pid: u32) -> Option<u64> {
+    let v = PID_TO_CG_CACHE[pid_cg_slot(pid)].load_relaxed();
+    let low = v & 0xffff_ffff;
+    if v != 0 && (v >> 32) == (pid as u64) && low > 0 {
+        Some(low - 1)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+fn pid_cg_cache_clear(pid: u32) {
+    let idx = pid_cg_slot(pid);
+    let cur = PID_TO_CG_CACHE[idx].load_relaxed();
+    if (cur >> 32) == (pid as u64) {
+        PID_TO_CG_CACHE[idx].store_relaxed(0);
+    }
+}
 
 pub fn tmpfs_charged_any() -> bool {
     TMPFS_CHARGED_ANY.load_relaxed()
 }
 
-exec static CGROUP_BPF_TYPE_BUCKETS: [AtomicU64Cell; 64] = [
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+exec static CGROUP_BPF_TYPE_BUCKETS: [AtomicU64Cell; 512] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
 ];
 
 pub fn enc_dir_pub(id: u64) -> u64 {
@@ -1008,9 +1391,9 @@ pub fn v2_raw_has_bpf_type(raw: u64, attach_type: u32) -> bool {
         return true;
     }
     #[verifier::truncate]
-    let idx = (raw as usize) & 63usize;
+    let idx = (raw as usize) & 511usize;
     proof {
-        assert((((raw as usize) & 63usize) < 64usize)) by (bit_vector);
+        assert((((raw as usize) & 511usize) < 512usize)) by (bit_vector);
     }
     (CGROUP_BPF_TYPE_BUCKETS[idx].load_relaxed() & (1u64 << (attach_type as u64))) != 0
 }
@@ -1036,7 +1419,7 @@ pub fn rebuild_bpf_type_buckets(attached: &[(u64, u32)]) {
         }
         ai += 1;
     }
-    let mut tmp = [0u64; 64];
+    let mut tmp = [0u64; 512];
     {
         let mut cg_g = CG_STATE.lock_irqsave();
         ensure_state(&mut *cg_g);
@@ -1070,9 +1453,9 @@ pub fn rebuild_bpf_type_buckets(attached: &[(u64, u32)]) {
                 }
                 if eff != 0 {
                     #[verifier::truncate]
-                    let bidx = (nid as usize) & 63usize;
+                    let bidx = (nid as usize) & 511usize;
                     proof {
-                        assert((((nid as usize) & 63usize) < 64usize)) by (bit_vector);
+                        assert((((nid as usize) & 511usize) < 512usize)) by (bit_vector);
                     }
                     tmp[bidx] = tmp[bidx] | eff;
                 }
@@ -1081,8 +1464,8 @@ pub fn rebuild_bpf_type_buckets(attached: &[(u64, u32)]) {
         }
     }
     let mut bi: usize = 0;
-    while bi < 64
-        decreases 64usize - bi,
+    while bi < 512
+        decreases 512usize - bi,
     {
         CGROUP_BPF_TYPE_BUCKETS[bi].store(tmp[bi]);
         bi += 1;
@@ -1096,6 +1479,8 @@ struct CpuRootCgStats {
     io_wios: AtomicU64Cell,
     anon_add: AtomicU64Cell,
     anon_sub: AtomicU64Cell,
+    cpu_ns: AtomicU64Cell,
+    energy_uj: AtomicU64Cell,
 }
 
 const fn new_cpu_root_cg_stats() -> CpuRootCgStats {
@@ -1106,6 +1491,8 @@ const fn new_cpu_root_cg_stats() -> CpuRootCgStats {
         io_wios: AtomicU64Cell::new(0),
         anon_add: AtomicU64Cell::new(0),
         anon_sub: AtomicU64Cell::new(0),
+        cpu_ns: AtomicU64Cell::new(0),
+        energy_uj: AtomicU64Cell::new(0),
     }
 }
 
@@ -1118,16 +1505,22 @@ exec static ROOT_CG_STATS: crate::percpu::PerCpu<CpuRootCgStats> = crate::percpu
 exec static ROOT_ANON_PEAK: AtomicU64Cell = AtomicU64Cell::new(0);
 
 fn root_anon_total() -> u64 {
+    let om = crate::smp::online_mask_relaxed();
+    let mut m = if om != 0 { om } else { 1u64 };
     let mut add_tot: u64 = 0;
     let mut sub_tot: u64 = 0;
     let mut c: usize = 0;
-    while c < crate::percpu::MAX_CPUS
-        invariant 0 <= c <= crate::percpu::MAX_CPUS,
+    while m != 0 && c < crate::percpu::MAX_CPUS
+        invariant
+            0 <= c <= crate::percpu::MAX_CPUS,
         decreases crate::percpu::MAX_CPUS - c,
     {
-        let s = ROOT_CG_STATS.on(c);
-        add_tot = add_tot.saturating_add(s.anon_add.load_relaxed());
-        sub_tot = sub_tot.saturating_add(s.anon_sub.load_relaxed());
+        if (m & 1u64) != 0 {
+            let s = ROOT_CG_STATS.on(c);
+            add_tot = add_tot.saturating_add(s.anon_add.load_relaxed());
+            sub_tot = sub_tot.saturating_add(s.anon_sub.load_relaxed());
+        }
+        m >>= 1u64;
         c += 1;
     }
     add_tot.saturating_sub(sub_tot)
@@ -1153,23 +1546,22 @@ fn root_io_totals() -> (u64, u64, u64, u64) {
     (rb, wb, ri, wi)
 }
 
-const MEMCG_STOCK_BATCH: u64 = 32 * 4096;
+const MEMCG_STOCK_BATCH: u64 = 256 * 4096;
 
-struct MemcgStock {
-    pid: u32,
-    gen: u64,
-    nr_bytes: u64,
+#[repr(align(128))]
+struct MemcgFastStock {
+    packed: AtomicU64Cell,
 }
 
-exec static MEMCG_STOCK_CLASS: LockClass = LockClass::new("memcg_stock");
-const fn new_memcg_stock(c: &'static LockClass) -> SpinLock<MemcgStock> {
-    SpinLock::new(c, MemcgStock { pid: 0, gen: 0, nr_bytes: 0 })
+const fn pack_memcg_tag(pid: u32, gen: u64) -> u64 {
+    (((pid as u64) & 0x3f_ffffu64) << 42u64) | ((gen & 0x3f_ffffu64) << 20u64)
 }
-exec static MEMCG_STOCK: crate::percpu::PerCpu<SpinLock<MemcgStock>> = crate::percpu::PerCpu::new(
-    new_memcg_stock(&MEMCG_STOCK_CLASS), new_memcg_stock(&MEMCG_STOCK_CLASS),
-    new_memcg_stock(&MEMCG_STOCK_CLASS), new_memcg_stock(&MEMCG_STOCK_CLASS),
-    new_memcg_stock(&MEMCG_STOCK_CLASS), new_memcg_stock(&MEMCG_STOCK_CLASS),
-    new_memcg_stock(&MEMCG_STOCK_CLASS), new_memcg_stock(&MEMCG_STOCK_CLASS),
+
+exec static MEMCG_STOCK: crate::percpu::PerCpu<MemcgFastStock> = crate::percpu::PerCpu::new(
+    MemcgFastStock { packed: AtomicU64Cell::new(0) }, MemcgFastStock { packed: AtomicU64Cell::new(0) },
+    MemcgFastStock { packed: AtomicU64Cell::new(0) }, MemcgFastStock { packed: AtomicU64Cell::new(0) },
+    MemcgFastStock { packed: AtomicU64Cell::new(0) }, MemcgFastStock { packed: AtomicU64Cell::new(0) },
+    MemcgFastStock { packed: AtomicU64Cell::new(0) }, MemcgFastStock { packed: AtomicU64Cell::new(0) },
 );
 exec static MEMCG_STOCK_GEN: AtomicU64Cell = AtomicU64Cell::new(1);
 exec static MEMCG_STOCK_NONEMPTY: AtomicU32Cell = AtomicU32Cell::new(0);
@@ -1184,9 +1576,23 @@ fn uncharge_in_state_v2(st: &mut State, pid: u32, bytes: u64) {
     };
     let cur_proc = match st.proc_anon.get(&pid) {
         Some(&v) => v,
-        None => return,
+        None => {
+            if cg > 0 && (cg as usize) < CG_FAST_N {
+                let _ = CG_FAST_STATS[cg as usize].anon_sub.fetch_add(bytes);
+            } else {
+                let _ = ROOT_CG_STATS.this().anon_sub.fetch_add(bytes);
+            }
+            return;
+        }
     };
-    let sub = if cur_proc >= bytes { bytes } else { cur_proc };
+    let (sub, fast_sub) = if cur_proc >= bytes { (bytes, 0u64) } else { (cur_proc, bytes - cur_proc) };
+    if fast_sub > 0 {
+        if cg > 0 && (cg as usize) < CG_FAST_N {
+            let _ = CG_FAST_STATS[cg as usize].anon_sub.fetch_add(fast_sub);
+        } else {
+            let _ = ROOT_CG_STATS.this().anon_sub.fetch_add(fast_sub);
+        }
+    }
     if sub == 0 {
         return;
     }
@@ -1196,6 +1602,7 @@ fn uncharge_in_state_v2(st: &mut State, pid: u32, bytes: u64) {
     };
     let (_s, new_proc, new_cg) = uncharge_anon_step(cur_proc, cur_cg, sub);
     st.proc_anon.insert(pid, new_proc);
+    PROC_ANON_ACTIVE.store(true);
     if let Some(n) = st.v2.nodes.get_mut(&cg) {
         n.charged_bytes = new_cg;
     }
@@ -1205,6 +1612,9 @@ fn drain_all_memcg_stocks() {
     if MEMCG_STOCK_NONEMPTY.load_relaxed() == 0 {
         return;
     }
+    if MEMCG_STOCK_NONEMPTY.swap(0) == 0 {
+        return;
+    }
     let mut drained = [(0u32, 0u64); crate::percpu::MAX_CPUS];
     let mut any = false;
     let mut c: usize = 0;
@@ -1212,13 +1622,17 @@ fn drain_all_memcg_stocks() {
         invariant 0 <= c <= crate::percpu::MAX_CPUS,
         decreases crate::percpu::MAX_CPUS - c,
     {
-        let mut sg = MEMCG_STOCK.on(c).lock_irqsave();
-        if sg.nr_bytes > 0 {
-            drained[c] = (sg.pid, sg.nr_bytes);
-            sg.pid = 0;
-            sg.nr_bytes = 0;
-            let _ = MEMCG_STOCK_NONEMPTY.fetch_sub(1);
-            any = true;
+        let s = MEMCG_STOCK.on(c);
+        if s.packed.load_relaxed() != 0 {
+            let v = s.packed.swap(0);
+            let pages = v & 0xf_ffffu64;
+            if pages > 0 {
+                let spid_u = (v >> 42u64) & 0x3f_ffffu64;
+                #[verifier::truncate]
+                let spid = spid_u as u32;
+                drained[c] = (spid, pages << 12u64);
+                any = true;
+            }
         }
         c += 1;
     }
@@ -1326,6 +1740,9 @@ fn notify_events(cgs: &[u64]) {
 }
 
 pub fn try_fork_admit(parent_pid: u32, target_cg: Option<u64>) -> core::result::Result<(), i32> {
+    if target_cg.is_none() && PIDS_LIMIT_COUNT.load_relaxed() == 0 && !V1_PIDS_ACTIVE.load_relaxed() {
+        return Ok(());
+    }
     let mut notify_cgs: Vec<u64> = Vec::new();
     let res = {
         let mut cg_g = CG_STATE.lock_irqsave();
@@ -1391,7 +1808,7 @@ pub fn try_fork_admit(parent_pid: u32, target_cg: Option<u64>) -> core::result::
                     decreases CG_MAX_DEPTH - step,
                 {
                     let Some(n) = h.nodes.get(&cur_cg) else { break };
-                    let pcnt = h.tree_stats(cur_cg).pids as u64;
+                    let pcnt = n.subtree_pids;
                     chain.push(cur_cg);
                     cur_vec.push(pcnt);
                     max_vec.push(n.pids_max_val);
@@ -1441,33 +1858,30 @@ pub fn try_fork_admit(parent_pid: u32, target_cg: Option<u64>) -> core::result::
 }
 
 pub fn on_fork(parent_pid: u32, child_pid: u32) {
+    let mut notify_cgs: Vec<u64> = Vec::new();
     let (child_frozen, dst_cg) = {
         let mut cg_g = CG_STATE.lock_irqsave();
         ensure_state(&mut *cg_g);
         let Some(ref mut st) = *cg_g else { return };
-        let mut ancs = Vec::new();
         let cg = match st.v2.pid_to_cg.get(&parent_pid) {
             Some(&c) => c,
             None => 0,
         };
         let dst = if st.v2.nodes.contains_key(&cg) { cg } else { 0 };
-        st.v2.pid_to_cg.insert(child_pid, dst);
-        st.v2.collect_ancestors(dst, &mut ancs);
-        let mut ai: usize = 0;
-        while ai < ancs.len()
-            decreases ancs.len() - ai,
-        {
-            let a = ancs[ai];
-            let cur = st.v2.tree_stats(a).pids as u64;
-            if let Some(n) = st.v2.nodes.get_mut(&a) {
-                if cur > n.pids_peak {
-                    n.pids_peak = cur;
+        match st.v2.pid_to_cg.insert(child_pid, dst) {
+            Some(old_cg) => {
+                if old_cg != dst {
+                    st.v2.add_subtree_pids(old_cg, -1, &mut notify_cgs, true);
+                    st.v2.add_subtree_pids(dst, 1, &mut notify_cgs, true);
                 }
             }
-            ai += 1;
+            None => {
+                st.v2.add_subtree_pids(dst, 1, &mut notify_cgs, true);
+            }
         }
         let hids = vfs::vops::btree_keys(&st.v1_hiers);
         let mut hi: usize = 0;
+        let mut dummy_v1: Vec<u64> = Vec::new();
         while hi < hids.len()
             decreases hids.len() - hi,
         {
@@ -1477,7 +1891,17 @@ pub fn on_fork(parent_pid: u32, child_pid: u32) {
                     None => 0,
                 };
                 let vdst = if h.nodes.contains_key(&vcg) { vcg } else { 0 };
-                h.pid_to_cg.insert(child_pid, vdst);
+                match h.pid_to_cg.insert(child_pid, vdst) {
+                    Some(vold) => {
+                        if vold != vdst {
+                            h.add_subtree_pids(vold, -1, &mut dummy_v1, false);
+                            h.add_subtree_pids(vdst, 1, &mut dummy_v1, false);
+                        }
+                    }
+                    None => {
+                        h.add_subtree_pids(vdst, 1, &mut dummy_v1, false);
+                    }
+                }
             }
             hi += 1;
         }
@@ -1494,9 +1918,21 @@ pub fn on_fork(parent_pid: u32, child_pid: u32) {
             }
         }
     }
+    pid_cg_cache_set(child_pid, dst_cg);
+    if !notify_cgs.is_empty() {
+        notify_events(notify_cgs.as_slice());
+    }
 }
 
 pub fn on_exit(pid: u32) {
+    if !IO_MULTI_CG.load_relaxed()
+        && !PROC_ANON_ACTIVE.load_relaxed()
+        && !V1_HIERS_ACTIVE.load_relaxed()
+        && MEMCG_STOCK_NONEMPTY.load_relaxed() == 0
+    {
+        return;
+    }
+    pid_cg_cache_clear(pid);
     drain_all_memcg_stocks();
     let mut cgs: Vec<u64> = Vec::new();
     {
@@ -1512,7 +1948,7 @@ pub fn on_exit(pid: u32) {
                 let (_, _, new_cg) = uncharge_anon_step(anon, n.charged_bytes, anon);
                 n.charged_bytes = new_cg;
             }
-            st.v2.collect_ancestors(cg, &mut cgs);
+            st.v2.add_subtree_pids(cg, -1, &mut cgs, true);
         } else if anon > 0 {
             if let Some(n) = st.v2.nodes.get_mut(&0) {
                 let (_, _, new_cg) = uncharge_anon_step(anon, n.charged_bytes, anon);
@@ -1522,6 +1958,7 @@ pub fn on_exit(pid: u32) {
         if !st.v1_hiers.is_empty() {
             let hids = vfs::vops::btree_keys(&st.v1_hiers);
             let mut hi: usize = 0;
+            let mut dummy_v1: Vec<u64> = Vec::new();
             while hi < hids.len()
                 decreases hids.len() - hi,
             {
@@ -1531,19 +1968,23 @@ pub fn on_exit(pid: u32) {
                             let (_, _, new_cg) = uncharge_anon_step(anon, n.charged_bytes, anon);
                             n.charged_bytes = new_cg;
                         }
+                        h.add_subtree_pids(vcg, -1, &mut dummy_v1, false);
                     }
                 }
                 hi += 1;
             }
         }
     }
-    notify_events(cgs.as_slice());
+    if !cgs.is_empty() {
+        notify_events(cgs.as_slice());
+    }
 }
 
 pub fn move_pid(pid: u32, cg: u64) {
     let _ = MEMCG_STOCK_GEN.fetch_add(1);
     drain_all_memcg_stocks();
-    let mut cgs: Vec<u64> = Vec::new();
+    let mut peak_ancs: Vec<u64> = Vec::new();
+    let mut notify_cgs: Vec<u64> = Vec::new();
     let mut freeze_upd: Option<(u32, bool)> = None;
     {
         let mut cg_g = CG_STATE.lock_irqsave();
@@ -1557,25 +1998,33 @@ pub fn move_pid(pid: u32, cg: u64) {
             if let Some(old) = st.v2.pid_to_cg.insert(pid, cg) {
                 if old != cg {
                     hier_move_pid_charge(&mut st.v2, old, cg, anon);
-                    st.v2.collect_ancestors(old, &mut cgs);
+                    st.v2.collect_ancestors(old, &mut peak_ancs);
+                    st.v2.add_subtree_pids(old, -1, &mut notify_cgs, true);
+                    st.v2.add_subtree_pids(cg, 1, &mut notify_cgs, true);
                 }
-            } else if anon > 0 {
-                hier_move_pid_charge(&mut st.v2, 0, cg, anon);
+            } else {
+                if anon > 0 {
+                    hier_move_pid_charge(&mut st.v2, 0, cg, anon);
+                }
+                st.v2.add_subtree_pids(cg, 1, &mut notify_cgs, true);
             }
-            st.v2.collect_ancestors(cg, &mut cgs);
-            hier_refresh_peaks(&mut st.v2, &cgs);
+            st.v2.collect_ancestors(cg, &mut peak_ancs);
+            hier_refresh_peaks(&mut st.v2, &peak_ancs);
             freeze_upd = Some((pid, state_is_pid_frozen(st, pid)));
         }
     }
     if let Some(p) = crate::process::find_process(pid) {
         p.cg_v2_raw.store_relaxed(cg);
     }
+    pid_cg_cache_set(pid, cg);
     if let Some((fpid, frz)) = freeze_upd {
         let mut upd: Vec<(u32, bool)> = Vec::new();
         upd.push((fpid, frz));
         apply_freeze_updates(upd.as_slice());
     }
-    notify_events(cgs.as_slice());
+    if !notify_cgs.is_empty() {
+        notify_events(notify_cgs.as_slice());
+    }
 }
 
 fn charge_in_state(st: &mut State, pid: u32, bytes: u64, check: bool) -> core::result::Result<(), u64> {
@@ -1599,38 +2048,87 @@ fn charge_in_state(st: &mut State, pid: u32, bytes: u64, check: bool) -> core::r
     match charge_anon_step(cur_proc, cur_cg, bytes) {
         Ok((new_proc, new_cg)) => {
             st.proc_anon.insert(pid, new_proc);
+            PROC_ANON_ACTIVE.store(true);
             if let Some(n) = st.v2.nodes.get_mut(&cg) {
                 n.charged_bytes = new_cg;
                 if new_cg > n.memory_peak_bytes {
                     n.memory_peak_bytes = new_cg;
                 }
             }
-            let mut ancs = Vec::new();
-            st.v2.collect_ancestors(cg, &mut ancs);
-            let mut ai: usize = 0;
-            while ai < ancs.len()
-                decreases ancs.len() - ai,
+            let mut stack_ancs = [0u64; 32];
+            let mut depth: usize = 0;
+            let mut cur_a = cg;
+            let mut walked_all = true;
+            while depth < 32
+                invariant 0 <= depth <= 32,
+                decreases 32 - depth,
             {
-                let a = ancs[ai];
-                let cur_tot = st.v2.tree_stats(a).bytes;
-                if let Some(n) = st.v2.nodes.get_mut(&a) {
-                    if cur_tot > n.memory_peak_bytes {
-                        n.memory_peak_bytes = cur_tot;
-                    }
-                    let ev = check_memory_thresholds(
-                        cur_tot,
-                        n.memory_low_bytes,
-                        n.memory_high_bytes,
-                        n.memory_max_bytes,
-                    );
-                    if (ev & MEM_EV_HIGH) != 0 {
-                        n.ev_high = n.ev_high.saturating_add(1);
-                    }
-                    if (ev & MEM_EV_LOW) != 0 {
-                        n.ev_low = n.ev_low.saturating_add(1);
-                    }
+                let Some(n) = st.v2.nodes.get(&cur_a) else { break };
+                stack_ancs[depth] = cur_a;
+                depth += 1;
+                if cur_a == 0 {
+                    break;
                 }
-                ai += 1;
+                cur_a = n.parent;
+                if depth == 32 && st.v2.nodes.contains_key(&cur_a) {
+                    walked_all = false;
+                }
+            }
+            if walked_all {
+                let mut ai: usize = 0;
+                while ai < depth
+                    invariant 0 <= ai <= depth <= 32,
+                    decreases depth - ai,
+                {
+                    let a = stack_ancs[ai];
+                    let cur_tot = st.v2.tree_stats(a).bytes;
+                    if let Some(n) = st.v2.nodes.get_mut(&a) {
+                        if cur_tot > n.memory_peak_bytes {
+                            n.memory_peak_bytes = cur_tot;
+                        }
+                        let ev = check_memory_thresholds(
+                            cur_tot,
+                            n.memory_low_bytes,
+                            n.memory_high_bytes,
+                            n.memory_max_bytes,
+                        );
+                        if (ev & MEM_EV_HIGH) != 0 {
+                            n.ev_high = n.ev_high.saturating_add(1);
+                        }
+                        if (ev & MEM_EV_LOW) != 0 {
+                            n.ev_low = n.ev_low.saturating_add(1);
+                        }
+                    }
+                    ai += 1;
+                }
+            } else {
+                let mut ancs = Vec::new();
+                st.v2.collect_ancestors(cg, &mut ancs);
+                let mut ai: usize = 0;
+                while ai < ancs.len()
+                    decreases ancs.len() - ai,
+                {
+                    let a = ancs[ai];
+                    let cur_tot = st.v2.tree_stats(a).bytes;
+                    if let Some(n) = st.v2.nodes.get_mut(&a) {
+                        if cur_tot > n.memory_peak_bytes {
+                            n.memory_peak_bytes = cur_tot;
+                        }
+                        let ev = check_memory_thresholds(
+                            cur_tot,
+                            n.memory_low_bytes,
+                            n.memory_high_bytes,
+                            n.memory_max_bytes,
+                        );
+                        if (ev & MEM_EV_HIGH) != 0 {
+                            n.ev_high = n.ev_high.saturating_add(1);
+                        }
+                        if (ev & MEM_EV_LOW) != 0 {
+                            n.ev_low = n.ev_low.saturating_add(1);
+                        }
+                    }
+                    ai += 1;
+                }
             }
             if !st.v1_hiers.is_empty() {
                 let hids = vfs::vops::btree_keys(&st.v1_hiers);
@@ -1662,11 +2160,12 @@ fn charge_in_state(st: &mut State, pid: u32, bytes: u64, check: bool) -> core::r
 }
 
 pub fn charge_anon(pid: u32, bytes: u64) -> core::result::Result<(), i32> {
+    let v1_active = V1_MEM_ACTIVE.load_relaxed();
     let check = MEM_LIMIT_COUNT.load_relaxed() > 0;
-    if !check && !IO_MULTI_CG.load_relaxed() && !MEM_SLOW_PATH.load_relaxed() {
-        let prev = ROOT_CG_STATS.this().anon_add.fetch_add(bytes);
+    if !v1_active && !IO_MULTI_CG.load_relaxed() && !check && !MEM_SLOW_PATH.load_relaxed() {
+        let prev = ROOT_CG_STATS.this().anon_add.fetch_add_relaxed(bytes);
         let cur_cpu = prev.saturating_add(bytes);
-        if ((prev ^ cur_cpu) & !0x1_ffffu64) != 0 {
+        if ((prev ^ cur_cpu) & !0xf_ffffu64) != 0 {
             let tot = root_anon_total();
             let pk = ROOT_ANON_PEAK.load_relaxed();
             if tot > pk {
@@ -1675,25 +2174,78 @@ pub fn charge_anon(pid: u32, bytes: u64) -> core::result::Result<(), i32> {
         }
         return Ok(());
     }
-    let use_stock = !V1_MEM_ACTIVE.load_relaxed() && bytes > 0;
     let cur_gen = MEMCG_STOCK_GEN.load_relaxed();
-    let mut old_stock: (u32, u64) = (0, 0);
-    if use_stock {
-        let mut sg_guard = MEMCG_STOCK.this().lock_irqsave();
-        let sg = &mut *sg_guard;
-        if sg.nr_bytes >= bytes && sg.pid == pid && sg.gen == cur_gen {
-            sg.nr_bytes = sg.nr_bytes - bytes;
-            if sg.nr_bytes == 0 {
-                sg.pid = 0;
-                let _ = MEMCG_STOCK_NONEMPTY.fetch_sub(1);
+    let can_stock_4k = !v1_active
+        && bytes > 0
+        && (bytes & 4095u64) == 0
+        && pid > 0
+        && pid < 0x40_0000u32;
+    let want_pages = bytes >> 12u64;
+    let want_tag = pack_memcg_tag(pid, cur_gen);
+    if check && can_stock_4k && want_pages <= 512u64 {
+        let s = MEMCG_STOCK.this();
+        let cur = s.packed.load_relaxed();
+        if (cur & !0xf_ffffu64) == want_tag && (cur & 0xf_ffffu64) >= want_pages {
+            let next = if (cur & 0xf_ffffu64) == want_pages { 0u64 } else { cur.saturating_sub(want_pages) };
+            if s.packed.compare_exchange(cur, next).is_ok() {
+                return Ok(());
             }
-            return Ok(());
         }
-        if sg.nr_bytes > 0 {
-            old_stock = (sg.pid, sg.nr_bytes);
-            sg.pid = 0;
-            sg.nr_bytes = 0;
-            let _ = MEMCG_STOCK_NONEMPTY.fetch_sub(1);
+    }
+    if !v1_active {
+        let cg = if !IO_MULTI_CG.load_relaxed() {
+            0
+        } else if crate::sched::STARTED.load_relaxed() && crate::sched::current_pid_fast() == pid {
+            crate::sched::current_cg_v2_raw()
+        } else {
+            match pid_cg_cache_get(pid) {
+                Some(c) => c,
+                None => {
+                    let mut cg_g = CG_STATE.lock_irqsave();
+                    ensure_state(&mut *cg_g);
+                    match *cg_g {
+                        Some(ref st) => {
+                            let c = match st.v2.pid_to_cg.get(&pid) {
+                                Some(&x) => x,
+                                None => 0,
+                            };
+                            pid_cg_cache_set(pid, c);
+                            c
+                        }
+                        None => 0,
+                    }
+                }
+            }
+        };
+        if !cg_has_mem_limit(cg) {
+            if cg == 0 {
+                let prev = ROOT_CG_STATS.this().anon_add.fetch_add(bytes);
+                let cur_cpu = prev.saturating_add(bytes);
+                if ((prev ^ cur_cpu) & !0x1_ffffu64) != 0 {
+                    let tot = root_anon_total();
+                    let pk = ROOT_ANON_PEAK.load_relaxed();
+                    if tot > pk {
+                        let _ = ROOT_ANON_PEAK.compare_exchange(pk, tot);
+                    }
+                }
+                return Ok(());
+            }
+            if (cg as usize) < CG_FAST_N {
+                let _ = CG_FAST_STATS[cg as usize].anon_add.fetch_add(bytes);
+                return Ok(());
+            }
+            MEM_SLOW_PATH.store(true);
+        }
+    }
+    let use_stock = can_stock_4k;
+    if use_stock {
+        let s = MEMCG_STOCK.this();
+        let cur = s.packed.load_relaxed();
+        if want_pages <= 512u64 && (cur & !0xf_ffffu64) == want_tag && (cur & 0xf_ffffu64) >= want_pages {
+            let next = if (cur & 0xf_ffffu64) == want_pages { 0u64 } else { cur.saturating_sub(want_pages) };
+            if s.packed.compare_exchange(cur, next).is_ok() {
+                return Ok(());
+            }
         }
     }
     let want = if use_stock && bytes < MEMCG_STOCK_BATCH { MEMCG_STOCK_BATCH } else { bytes };
@@ -1701,22 +2253,32 @@ pub fn charge_anon(pid: u32, bytes: u64) -> core::result::Result<(), i32> {
         let mut cg_g = CG_STATE.lock_irqsave();
         ensure_state(&mut *cg_g);
         let Some(ref mut st) = *cg_g else { return Ok(()) };
-        if old_stock.1 > 0 {
-            uncharge_in_state_v2(st, old_stock.0, old_stock.1);
+        if use_stock {
+            let prev = MEMCG_STOCK.this().packed.swap(0);
+            let prev_pages = prev & 0xf_ffffu64;
+            if prev_pages > 0 {
+                let prev_pid_u = (prev >> 42u64) & 0x3f_ffffu64;
+                #[verifier::truncate]
+                let prev_pid = prev_pid_u as u32;
+                uncharge_in_state_v2(st, prev_pid, prev_pages << 12u64);
+            }
         }
         charge_in_state(st, pid, want, check)
     };
     let oom = match first_res {
         Ok(()) => {
             if want > bytes {
-                let excess = want - bytes;
-                let stored = if !V1_MEM_ACTIVE.load_relaxed() && MEMCG_STOCK_GEN.load_relaxed() == cur_gen {
-                    let mut sg = MEMCG_STOCK.this().lock_irqsave();
-                    if sg.nr_bytes == 0 {
-                        sg.pid = pid;
-                        sg.gen = cur_gen;
-                        sg.nr_bytes = excess;
-                        let _ = MEMCG_STOCK_NONEMPTY.fetch_add(1);
+                let excess_pages = (want - bytes) >> 12u64;
+                let stored = if !V1_MEM_ACTIVE.load_relaxed()
+                    && excess_pages > 0
+                    && excess_pages <= 512u64
+                    && MEMCG_STOCK_GEN.load_relaxed() == cur_gen
+                {
+                    let s = MEMCG_STOCK.this();
+                    if s.packed.compare_exchange(0, want_tag | excess_pages).is_ok() {
+                        if MEMCG_STOCK_NONEMPTY.load_relaxed() == 0 {
+                            MEMCG_STOCK_NONEMPTY.store(1);
+                        }
                         true
                     } else {
                         false
@@ -1728,7 +2290,7 @@ pub fn charge_anon(pid: u32, bytes: u64) -> core::result::Result<(), i32> {
                     let mut cg_g = CG_STATE.lock_irqsave();
                     ensure_state(&mut *cg_g);
                     if let Some(ref mut st) = *cg_g {
-                        uncharge_in_state_v2(st, pid, excess);
+                        uncharge_in_state_v2(st, pid, want - bytes);
                     }
                 }
             }
@@ -1764,18 +2326,85 @@ pub fn uncharge_anon(pid: u32, bytes: u64) {
     if bytes == 0 {
         return;
     }
-    if MEM_LIMIT_COUNT.load_relaxed() == 0 && !IO_MULTI_CG.load_relaxed() && !MEM_SLOW_PATH.load_relaxed() {
-        let _ = ROOT_CG_STATS.this().anon_sub.fetch_add(bytes);
-        return;
+    let can_stock_4k = !V1_MEM_ACTIVE.load_relaxed()
+        && (bytes & 4095u64) == 0
+        && bytes <= MEMCG_STOCK_BATCH
+        && pid > 0
+        && pid < 0x40_0000u32;
+    let cur_gen = MEMCG_STOCK_GEN.load_relaxed();
+    let want_tag = pack_memcg_tag(pid, cur_gen);
+    let add_pages = bytes >> 12u64;
+    if can_stock_4k && MEM_LIMIT_COUNT.load_relaxed() > 0 {
+        let s = MEMCG_STOCK.this();
+        let cur = s.packed.load_relaxed();
+        let cur_pages = cur & 0xf_ffffu64;
+        if (cur & !0xf_ffffu64) == want_tag && cur_pages.saturating_add(add_pages) <= 512u64 {
+            if s.packed.compare_exchange(cur, cur.saturating_add(add_pages)).is_ok() {
+                if MEMCG_STOCK_NONEMPTY.load_relaxed() == 0 {
+                    MEMCG_STOCK_NONEMPTY.store(1);
+                }
+                return;
+            }
+        }
     }
-    if !V1_MEM_ACTIVE.load_relaxed() && bytes <= MEMCG_STOCK_BATCH {
-        let cur_gen = MEMCG_STOCK_GEN.load_relaxed();
-        let mut sg = MEMCG_STOCK.this().lock_irqsave();
-        if sg.nr_bytes > 0 && sg.pid == pid && sg.gen == cur_gen
-            && sg.nr_bytes.saturating_add(bytes) <= MEMCG_STOCK_BATCH.saturating_mul(2)
-        {
-            sg.nr_bytes = sg.nr_bytes.saturating_add(bytes);
+    if !V1_MEM_ACTIVE.load_relaxed() {
+        if !IO_MULTI_CG.load_relaxed() && MEM_LIMIT_COUNT.load_relaxed() == 0 && !MEM_SLOW_PATH.load_relaxed() {
+            let _ = ROOT_CG_STATS.this().anon_sub.fetch_add_relaxed(bytes);
             return;
+        }
+        let cg = if !IO_MULTI_CG.load_relaxed() {
+            0
+        } else if crate::sched::STARTED.load_relaxed() && crate::sched::current_pid_fast() == pid {
+            crate::sched::current_cg_v2_raw()
+        } else {
+            match pid_cg_cache_get(pid) {
+                Some(c) => c,
+                None => {
+                    let mut cg_g = CG_STATE.lock_irqsave();
+                    ensure_state(&mut *cg_g);
+                    match *cg_g {
+                        Some(ref st) => {
+                            let c = match st.v2.pid_to_cg.get(&pid) {
+                                Some(&x) => x,
+                                None => 0,
+                            };
+                            pid_cg_cache_set(pid, c);
+                            c
+                        }
+                        None => 0,
+                    }
+                }
+            }
+        };
+        if !cg_has_mem_limit(cg) {
+            if cg == 0 {
+                let _ = ROOT_CG_STATS.this().anon_sub.fetch_add_relaxed(bytes);
+                return;
+            }
+            if (cg as usize) < CG_FAST_N {
+                let _ = CG_FAST_STATS[cg as usize].anon_sub.fetch_add(bytes);
+                return;
+            }
+        }
+    }
+    if can_stock_4k {
+        let s = MEMCG_STOCK.this();
+        let cur = s.packed.load_relaxed();
+        let cur_pages = cur & 0xf_ffffu64;
+        if cur == 0 {
+            if s.packed.compare_exchange(0, want_tag | add_pages).is_ok() {
+                if MEMCG_STOCK_NONEMPTY.load_relaxed() == 0 {
+                    MEMCG_STOCK_NONEMPTY.store(1);
+                }
+                return;
+            }
+        } else if (cur & !0xf_ffffu64) == want_tag && cur_pages.saturating_add(add_pages) <= 512u64 {
+            if s.packed.compare_exchange(cur, cur.saturating_add(add_pages)).is_ok() {
+                if MEMCG_STOCK_NONEMPTY.load_relaxed() == 0 {
+                    MEMCG_STOCK_NONEMPTY.store(1);
+                }
+                return;
+            }
         }
     }
     let mut cg_g = CG_STATE.lock_irqsave();
@@ -1788,13 +2417,21 @@ pub fn uncharge_anon(pid: u32, bytes: u64) {
     let cur_proc = match st.proc_anon.get(&pid) {
         Some(&v) => v,
         None => {
-            let _ = ROOT_CG_STATS.this().anon_sub.fetch_add(bytes);
+            if cg > 0 && (cg as usize) < CG_FAST_N {
+                let _ = CG_FAST_STATS[cg as usize].anon_sub.fetch_add(bytes);
+            } else {
+                let _ = ROOT_CG_STATS.this().anon_sub.fetch_add(bytes);
+            }
             return;
         }
     };
     let (slow_sub, fast_sub) = if cur_proc >= bytes { (bytes, 0u64) } else { (cur_proc, bytes - cur_proc) };
     if fast_sub > 0 {
-        let _ = ROOT_CG_STATS.this().anon_sub.fetch_add(fast_sub);
+        if cg > 0 && (cg as usize) < CG_FAST_N {
+            let _ = CG_FAST_STATS[cg as usize].anon_sub.fetch_add(fast_sub);
+        } else {
+            let _ = ROOT_CG_STATS.this().anon_sub.fetch_add(fast_sub);
+        }
     }
     if slow_sub == 0 {
         return;
@@ -1805,6 +2442,7 @@ pub fn uncharge_anon(pid: u32, bytes: u64) {
     };
     let (_sub, new_proc, new_cg) = uncharge_anon_step(cur_proc, cur_cg, slow_sub);
     st.proc_anon.insert(pid, new_proc);
+    PROC_ANON_ACTIVE.store(true);
     if let Some(n) = st.v2.nodes.get_mut(&cg) {
         n.charged_bytes = new_cg;
     }
@@ -1835,17 +2473,25 @@ pub fn charge_tmpfs(fs_id: usize, ino: u64, new_size: u64) -> core::result::Resu
     if !check && !IO_MULTI_CG.load_relaxed() && !MEM_SLOW_PATH.load_relaxed() {
         return Ok(());
     }
-    let pid = match crate::process::current_process() {
-        Some(p) => p.pid,
-        None => 0,
+    let (pid, fast_cg) = if crate::sched::STARTED.load_relaxed() {
+        (crate::sched::current_pid_fast(), Some(crate::sched::current_cg_v2_raw()))
+    } else {
+        let p = match crate::process::current_process() {
+            Some(p) => p.pid,
+            None => 0,
+        };
+        (p, None)
     };
     let mut oom = {
         let mut cg_g = CG_STATE.lock_irqsave();
         ensure_state(&mut *cg_g);
         let Some(ref mut st) = *cg_g else { return Ok(()) };
-        let cg = match st.v2.pid_to_cg.get(&pid) {
-            Some(&c) => c,
-            None => 0,
+        let cg = match fast_cg {
+            Some(c) => c,
+            None => match st.v2.pid_to_cg.get(&pid) {
+                Some(&c) => c,
+                None => 0,
+            },
         };
         let key = (fs_id, ino);
         let old = match st.tmpfs_files.get(&key) {
@@ -1976,6 +2622,30 @@ pub fn account_cpu_ns(pid: u32, delta_ns: u64) -> bool {
     if delta_ns == 0 {
         return false;
     }
+    let uj = crate::obs::opp_power_mw(crate::percpu::this_cpu()).saturating_mul(delta_ns) / 1_000_000;
+    if !V1_CPU_ACTIVE.load_relaxed() {
+        let fast_cg = if !IO_MULTI_CG.load_relaxed() {
+            Some(0u64)
+        } else {
+            pid_cg_cache_get(pid)
+        };
+        if let Some(cg) = fast_cg {
+            if !cg_has_cpu_quota(cg) {
+                if cg == 0 {
+                    let s = ROOT_CG_STATS.this();
+                    let _ = s.cpu_ns.fetch_add_relaxed(delta_ns);
+                    let _ = s.energy_uj.fetch_add_relaxed(uj);
+                    return false;
+                }
+                if (cg as usize) < CG_FAST_N {
+                    let fs = &CG_FAST_STATS[cg as usize];
+                    let _ = fs.cpu_ns.fetch_add(delta_ns);
+                    let _ = fs.energy_uj.fetch_add(uj);
+                    return false;
+                }
+            }
+        }
+    }
     let mut cg_g = CG_STATE.lock_irqsave();
     ensure_state(&mut *cg_g);
     let Some(ref mut st) = *cg_g else { return false };
@@ -1983,7 +2653,21 @@ pub fn account_cpu_ns(pid: u32, delta_ns: u64) -> bool {
         Some(&c) => c,
         None => 0,
     };
-    let uj = crate::obs::opp_power_mw(crate::percpu::this_cpu()).saturating_mul(delta_ns) / 1_000_000;
+    pid_cg_cache_set(pid, cg);
+    if !V1_CPU_ACTIVE.load_relaxed() && !cg_has_cpu_quota(cg) {
+        if cg == 0 {
+            let s = ROOT_CG_STATS.this();
+            let _ = s.cpu_ns.fetch_add(delta_ns);
+            let _ = s.energy_uj.fetch_add(uj);
+            return false;
+        }
+        if (cg as usize) < CG_FAST_N {
+            let fs = &CG_FAST_STATS[cg as usize];
+            let _ = fs.cpu_ns.fetch_add(delta_ns);
+            let _ = fs.energy_uj.fetch_add(uj);
+            return false;
+        }
+    }
     if let Some(n) = st.v2.nodes.get_mut(&cg) {
         n.cpu_usage_ns = n.cpu_usage_ns.saturating_add(delta_ns);
         n.cpu_energy_uj = n.cpu_energy_uj.saturating_add(uj);
@@ -2050,6 +2734,16 @@ pub fn account_wakeup_pid(pid: u32) {
     if pid == 0 {
         return;
     }
+    if !IO_MULTI_CG.load_relaxed() {
+        let _ = CG_FAST_STATS[0].wakeups.fetch_add(1);
+        return;
+    }
+    if let Some(cg) = pid_cg_cache_get(pid) {
+        if (cg as usize) < CG_FAST_N {
+            let _ = CG_FAST_STATS[cg as usize].wakeups.fetch_add(1);
+            return;
+        }
+    }
     let Some(mut cg_g) = CG_STATE.try_lock_irqsave() else { return };
     ensure_state(&mut *cg_g);
     let Some(ref mut st) = *cg_g else { return };
@@ -2057,31 +2751,67 @@ pub fn account_wakeup_pid(pid: u32) {
         Some(&c) => c,
         None => 0,
     };
-    if let Some(n) = st.v2.nodes.get_mut(&cg) {
+    pid_cg_cache_set(pid, cg);
+    if (cg as usize) < CG_FAST_N {
+        let _ = CG_FAST_STATS[cg as usize].wakeups.fetch_add(1);
+    } else if let Some(n) = st.v2.nodes.get_mut(&cg) {
         n.wakeup_count = n.wakeup_count.saturating_add(1);
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+pub fn account_io_char_current(is_write: bool, bytes: u64) {
+    if crate::sched::STARTED.load_relaxed() {
+        crate::sched::current_account_io_fast(is_write, bytes);
+    }
+    if V1_IO_ACTIVE.load_relaxed() {
+        account_io_current(is_write, bytes);
     }
 }
 
 pub fn account_io_current(is_write: bool, bytes: u64) {
     if crate::sched::STARTED.load_relaxed() {
-        if let Some(p) = crate::sched::current_process_fast() {
+        crate::sched::current_account_io_fast(is_write, bytes);
+    }
+    if !V1_IO_ACTIVE.load_relaxed() {
+        let cg = if !IO_MULTI_CG.load_relaxed() {
+            0
+        } else if crate::sched::STARTED.load_relaxed() {
+            crate::sched::current_cg_v2_raw()
+        } else {
+            0
+        };
+        if cg == 0 {
+            let s = ROOT_CG_STATS.this();
             if is_write {
-                p.wchar.fetch_add(bytes);
-                p.syscw.fetch_add(1);
+                s.io_wbytes.store_relaxed(s.io_wbytes.load_relaxed().wrapping_add(bytes));
+                s.io_wios.store_relaxed(s.io_wios.load_relaxed().wrapping_add(1));
             } else {
-                p.rchar.fetch_add(bytes);
-                p.syscr.fetch_add(1);
+                s.io_rbytes.store_relaxed(s.io_rbytes.load_relaxed().wrapping_add(bytes));
+                s.io_rios.store_relaxed(s.io_rios.load_relaxed().wrapping_add(1));
             }
+            return;
+        }
+        if (cg as usize) < CG_FAST_N {
+            let fs = &CG_FAST_STATS[cg as usize];
+            if is_write {
+                fs.io_wbytes.fetch_add_relaxed(bytes);
+                fs.io_wios.fetch_add_relaxed(1);
+            } else {
+                fs.io_rbytes.fetch_add_relaxed(bytes);
+                fs.io_rios.fetch_add_relaxed(1);
+            }
+            return;
         }
     }
     if !IO_MULTI_CG.load_relaxed() {
         let s = ROOT_CG_STATS.this();
         if is_write {
-            s.io_wbytes.fetch_add(bytes);
-            s.io_wios.fetch_add(1);
+            s.io_wbytes.fetch_add_relaxed(bytes);
+            s.io_wios.fetch_add_relaxed(1);
         } else {
-            s.io_rbytes.fetch_add(bytes);
-            s.io_rios.fetch_add(1);
+            s.io_rbytes.fetch_add_relaxed(bytes);
+            s.io_rios.fetch_add_relaxed(1);
         }
         return;
     }
@@ -2091,6 +2821,32 @@ pub fn account_io_current(is_write: bool, bytes: u64) {
 }
 
 pub fn account_io(pid: u32, is_write: bool, bytes: u64) -> core::result::Result<(), i32> {
+    if !V1_IO_ACTIVE.load_relaxed() {
+        if let Some(cg) = pid_cg_cache_get(pid) {
+            if cg == 0 {
+                let s = ROOT_CG_STATS.this();
+                if is_write {
+                    s.io_wbytes.fetch_add(bytes);
+                    s.io_wios.fetch_add(1);
+                } else {
+                    s.io_rbytes.fetch_add(bytes);
+                    s.io_rios.fetch_add(1);
+                }
+                return Ok(());
+            }
+            if (cg as usize) < CG_FAST_N {
+                let fs = &CG_FAST_STATS[cg as usize];
+                if is_write {
+                    fs.io_wbytes.fetch_add(bytes);
+                    fs.io_wios.fetch_add(1);
+                } else {
+                    fs.io_rbytes.fetch_add(bytes);
+                    fs.io_rios.fetch_add(1);
+                }
+                return Ok(());
+            }
+        }
+    }
     if !IO_MULTI_CG.load_relaxed() {
         let s = ROOT_CG_STATS.this();
         if is_write {
@@ -2109,6 +2865,31 @@ pub fn account_io(pid: u32, is_write: bool, bytes: u64) -> core::result::Result<
         Some(&c) => c,
         None => 0,
     };
+    pid_cg_cache_set(pid, cg);
+    if !V1_IO_ACTIVE.load_relaxed() {
+        if cg == 0 {
+            let s = ROOT_CG_STATS.this();
+            if is_write {
+                s.io_wbytes.fetch_add(bytes);
+                s.io_wios.fetch_add(1);
+            } else {
+                s.io_rbytes.fetch_add(bytes);
+                s.io_rios.fetch_add(1);
+            }
+            return Ok(());
+        }
+        if (cg as usize) < CG_FAST_N {
+            let fs = &CG_FAST_STATS[cg as usize];
+            if is_write {
+                fs.io_wbytes.fetch_add(bytes);
+                fs.io_wios.fetch_add(1);
+            } else {
+                fs.io_rbytes.fetch_add(bytes);
+                fs.io_rios.fetch_add(1);
+            }
+            return Ok(());
+        }
+    }
     if let Some(n) = st.v2.nodes.get_mut(&cg) {
         if is_write {
             n.io_write_bytes = n.io_write_bytes.saturating_add(bytes);
@@ -2158,18 +2939,13 @@ pub fn psi_kind_of_ino(ino: u64) -> Option<(u64, crate::psi::PsiResource)> {
 }
 
 pub fn current_v2_id() -> u64 {
+    if crate::sched::STARTED.load_relaxed() {
+        return crate::sched::current_cg_v2_raw();
+    }
     let Some(p) = crate::process::current_process() else {
         return 0;
     };
-    let pid = p.pid;
-    let cg_g = CG_STATE.lock_irqsave();
-    let Some(ref st) = *cg_g else {
-        return 0;
-    };
-    match st.v2.pid_to_cg.get(&pid) {
-        Some(&c) => c,
-        None => 0,
-    }
+    p.cg_v2_raw.load_relaxed()
 }
 
 pub fn v2_ancestor_ids(cg_id: u64) -> Vec<u64> {
@@ -2213,6 +2989,9 @@ pub fn v2_ancestor_ids(cg_id: u64) -> Vec<u64> {
 }
 
 pub fn v2_uclamp_bounds(cg_id: u64) -> (u32, u32) {
+    if !UCLAMP_ACTIVE.load_relaxed() {
+        return (0, crate::sched::UCLAMP_MAX_VAL);
+    }
     let cg_g = CG_STATE.lock_irqsave();
     let Some(ref st) = *cg_g else {
         return (0, crate::sched::UCLAMP_MAX_VAL);
@@ -2433,6 +3212,11 @@ pub fn park_if_frozen() {
     let _ = p.cg_parked_threads.fetch_sub(1);
 }
 
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn has_custom_cpuset() -> bool {
+    CPUSET_CUSTOM.load_relaxed()
+}
+
 pub fn effective_cpu_mask(pid: u32, proc_mask: u64) -> u64 {
     if !CPUSET_CUSTOM.load() {
         return cpuset_affinity_intersect(proc_mask, crate::smp::online_mask().max(1));
@@ -2512,6 +3296,15 @@ fn eff_cpuset_mask(h: &Hierarchy, cg: u64, is_cpus: bool) -> u64 {
 }
 
 pub fn cgroup_id_of_pid(pid: u32) -> u64 {
+    if !IO_MULTI_CG.load_relaxed() {
+        return enc_dir(0);
+    }
+    if crate::sched::STARTED.load_relaxed() && crate::sched::current_pid_fast() == pid {
+        return enc_dir_pub(crate::sched::current_cg_v2_raw());
+    }
+    if let Some(cg) = pid_cg_cache_get(pid) {
+        return enc_dir_pub(cg);
+    }
     let mut cg_g = CG_STATE.lock_irqsave();
     ensure_state(&mut *cg_g);
     let Some(ref st) = *cg_g else { return enc_dir(0) };
@@ -2519,6 +3312,7 @@ pub fn cgroup_id_of_pid(pid: u32) -> u64 {
         Some(&c) => c,
         None => 0,
     };
+    pid_cg_cache_set(pid, cg);
     if cg <= CG_MAX_ID { enc_dir(cg) } else { enc_dir(0) }
 }
 
@@ -2876,6 +3670,7 @@ pub fn fs_v1(target: Option<&str>, opts: &str) -> Result<Arc<CgroupFs>> {
                 pid_to_cg: BTreeMap::new(),
                 release_agent: rel_agent,
             });
+            V1_HIERS_ACTIVE.store(true);
             if let Some(t) = target {
                 st.v1_mounts.insert(String::from(t), label);
             }
@@ -2884,10 +3679,17 @@ pub fn fs_v1(target: Option<&str>, opts: &str) -> Result<Arc<CgroupFs>> {
             }
             if (mask & (CTRL_BLKIO | CTRL_IO)) != 0 {
                 IO_MULTI_CG.store(true);
+                V1_IO_ACTIVE.store(true);
+            }
+            if (mask & (CTRL_CPU | CTRL_CPUACCT)) != 0 {
+                V1_CPU_ACTIVE.store(true);
             }
             if (mask & CTRL_MEMORY) != 0 {
                 V1_MEM_ACTIVE.store(true);
                 let _ = MEMCG_STOCK_GEN.fetch_add(1);
+            }
+            if (mask & CTRL_PIDS) != 0 {
+                V1_PIDS_ACTIVE.store(true);
             }
             hid
         }
@@ -3244,6 +4046,14 @@ fn read_control(st: &State, fs: &CgroupFs, cg: u64, kind: u8) -> Result<Vec<u8>>
                     n.io_read_ios.saturating_add(tri),
                     n.io_write_ios.saturating_add(twi),
                 )
+            } else if h.hier_id == 0 && (cg as usize) < CG_FAST_N {
+                let fs = &CG_FAST_STATS[cg as usize];
+                (
+                    n.io_read_bytes.saturating_add(fs.io_rbytes.load_relaxed()),
+                    n.io_write_bytes.saturating_add(fs.io_wbytes.load_relaxed()),
+                    n.io_read_ios.saturating_add(fs.io_rios.load_relaxed()),
+                    n.io_write_ios.saturating_add(fs.io_wios.load_relaxed()),
+                )
             } else {
                 (n.io_read_bytes, n.io_write_bytes, n.io_read_ios, n.io_write_ios)
             };
@@ -3265,6 +4075,12 @@ fn read_control(st: &State, fs: &CgroupFs, cg: u64, kind: u8) -> Result<Vec<u8>>
                 (
                     n.io_read_bytes.saturating_add(trb),
                     n.io_write_bytes.saturating_add(twb),
+                )
+            } else if h.hier_id == 0 && (cg as usize) < CG_FAST_N {
+                let fs = &CG_FAST_STATS[cg as usize];
+                (
+                    n.io_read_bytes.saturating_add(fs.io_rbytes.load_relaxed()),
+                    n.io_write_bytes.saturating_add(fs.io_wbytes.load_relaxed()),
                 )
             } else {
                 (n.io_read_bytes, n.io_write_bytes)
@@ -3575,17 +4391,18 @@ impl FileSystem for CgroupFs {
                         st.v1_hiers.get_mut(&hid).ok_or(ENOENT)?
                     };
                     if let Some(old) = h.pid_to_cg.insert(pid, cg) {
-                        if old != cg && anon > 0 {
-                            hier_move_pid_charge(h, old, cg, anon);
+                        if old != cg {
+                            if anon > 0 {
+                                hier_move_pid_charge(h, old, cg, anon);
+                            }
+                            h.add_subtree_pids(old, -1, &mut notify_cgs, hid == 0);
+                            h.add_subtree_pids(cg, 1, &mut notify_cgs, hid == 0);
                         }
-                        if hid == 0 && old != cg {
-                            h.collect_ancestors(old, &mut notify_cgs);
+                    } else {
+                        if anon > 0 {
+                            hier_move_pid_charge(h, 0, cg, anon);
                         }
-                    } else if anon > 0 {
-                        hier_move_pid_charge(h, 0, cg, anon);
-                    }
-                    if hid == 0 {
-                        h.collect_ancestors(cg, &mut notify_cgs);
+                        h.add_subtree_pids(cg, 1, &mut notify_cgs, hid == 0);
                     }
                     let mut ancs = Vec::new();
                     h.collect_ancestors(cg, &mut ancs);
@@ -3694,34 +4511,51 @@ impl FileSystem for CgroupFs {
                     } else {
                         parse_cgroup_max_limit(buf)?
                     };
-                    let h = if hid == 0 {
-                        &mut st.v2
-                    } else {
-                        st.v1_hiers.get_mut(&hid).ok_or(ENOENT)?
+                    let delta = {
+                        let h = if hid == 0 {
+                            &mut st.v2
+                        } else {
+                            st.v1_hiers.get_mut(&hid).ok_or(ENOENT)?
+                        };
+                        let n = h.nodes.get_mut(&cg).ok_or(ENOENT)?;
+                        let was_some = n.memory_max_bytes.is_some();
+                        n.memory_max_bytes = max_bytes;
+                        if hid == 0 {
+                            mem_limit_count_delta(was_some, max_bytes.is_some())
+                        } else {
+                            0
+                        }
                     };
-                    let n = h.nodes.get_mut(&cg).ok_or(ENOENT)?;
-                    let was_some = n.memory_max_bytes.is_some();
-                    n.memory_max_bytes = max_bytes;
                     if hid == 0 {
-                        let delta = mem_limit_count_delta(was_some, max_bytes.is_some());
+                        if max_bytes.is_some() {
+                            flush_fast_anon_into_v2(&mut st.v2);
+                        }
                         if delta > 0 {
                             MEM_LIMIT_COUNT.fetch_add(1);
                         } else if delta < 0 {
                             MEM_LIMIT_COUNT.fetch_sub(1);
                         }
+                        rebuild_mem_limit_bits(&st.v2);
                     }
                 }
                 12 => {
                     let lim = parse_cgroup_max_limit(buf)?;
+                    if hid == 0 {
+                        flush_fast_anon_into_v2(&mut st.v2);
+                    }
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.memory_high_bytes = lim;
-                    MEM_SLOW_PATH.store(true);
+                    if hid == 0 {
+                        if lim.is_some() {
+                            MEM_SLOW_PATH.store(true);
+                        }
+                        rebuild_mem_limit_bits(&st.v2);
+                    }
                 }
                 13 => {
                     let lim = parse_cgroup_max_limit(buf)?;
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.memory_low_bytes = lim;
-                    MEM_SLOW_PATH.store(true);
                 }
                 14 => {
                     let line = bytes_to_clean_line(s)?;
@@ -3736,7 +4570,17 @@ impl FileSystem for CgroupFs {
                 16 => {
                     let lim = parse_cgroup_max_limit(buf)?;
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
-                    h.nodes.get_mut(&cg).ok_or(ENOENT)?.pids_max_val = lim;
+                    let n = h.nodes.get_mut(&cg).ok_or(ENOENT)?;
+                    let was_some = n.pids_max_val.is_some();
+                    n.pids_max_val = lim;
+                    if hid == 0 {
+                        let d = mem_limit_count_delta(was_some, lim.is_some());
+                        if d > 0 {
+                            PIDS_LIMIT_COUNT.fetch_add(1);
+                        } else if d < 0 {
+                            PIDS_LIMIT_COUNT.fetch_sub(1);
+                        }
+                    }
                 }
                 18 => {
                     let w = parse_cpu_weight(buf)?;
@@ -3745,10 +4589,18 @@ impl FileSystem for CgroupFs {
                 }
                 19 => {
                     let (q, p) = parse_cpu_max(buf)?;
-                    let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
-                    let n = h.nodes.get_mut(&cg).ok_or(ENOENT)?;
-                    n.cpu_max_quota_us = q;
-                    n.cpu_max_period_us = p;
+                    {
+                        let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
+                        let n = h.nodes.get_mut(&cg).ok_or(ENOENT)?;
+                        n.cpu_max_quota_us = q;
+                        n.cpu_max_period_us = p;
+                    }
+                    if hid == 0 {
+                        rebuild_cpu_quota_bits(&st.v2);
+                    } else if q.is_some() {
+                        CPU_QUOTA_ACTIVE.store(true);
+                        CG_CPU_QUOTA_OVERFLOW.store(true);
+                    }
                 }
                 22 => {
                     let fl = parse_bool_flag(buf)?;
@@ -3785,6 +4637,9 @@ impl FileSystem for CgroupFs {
                     };
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.cpu_max_quota_us = q;
+                    if q.is_some() {
+                        CPU_QUOTA_ACTIVE.store(true);
+                    }
                 }
                 41 => {
                     let p = vfs::vops::parse_u64_dec(s).ok_or(EINVAL)?;
@@ -3824,7 +4679,9 @@ impl FileSystem for CgroupFs {
                     let ncpus = crate::smp::online_mask().max(1);
                     let max_cpu = highest_cpu_bit(ncpus);
                     let m = parse_cpuset_list(buf, max_cpu)?;
-                    CPUSET_CUSTOM.store(true);
+                    if hid != 0 || cg != 0 || m != ncpus {
+                        CPUSET_CUSTOM.store(true);
+                    }
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.cpuset_cpus_mask = m;
                 }
@@ -3918,6 +4775,9 @@ impl FileSystem for CgroupFs {
                 }
                 82 => {
                     let v = crate::sched::parse_cgroup_uclamp(buf)?;
+                    if v > 0 {
+                        UCLAMP_ACTIVE.store(true);
+                    }
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.uclamp_min = v;
                     if hid == 0 {
@@ -3942,6 +4802,9 @@ impl FileSystem for CgroupFs {
                 }
                 83 => {
                     let v = crate::sched::parse_cgroup_uclamp(buf)?;
+                    if v < crate::sched::UCLAMP_MAX_VAL {
+                        UCLAMP_ACTIVE.store(true);
+                    }
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.uclamp_max = v;
                     if hid == 0 {
@@ -4141,11 +5004,17 @@ impl FileSystem for CgroupFs {
         h.nodes.get_mut(&cg).ok_or(ENOENT)?.children.insert(String::from(name), id);
         if !self.is_v1 && p_bpf_types != 0 {
             #[verifier::truncate]
-            let bidx = (id as usize) & 63usize;
+            let bidx = (id as usize) & 511usize;
             proof {
-                assert((((id as usize) & 63usize) < 64usize)) by (bit_vector);
+                assert((((id as usize) & 511usize) < 512usize)) by (bit_vector);
             }
             let _ = CGROUP_BPF_TYPE_BUCKETS[bidx].fetch_or(p_bpf_types);
+        }
+        if !self.is_v1 && CPU_QUOTA_ACTIVE.load_relaxed() {
+            rebuild_cpu_quota_bits(h);
+        }
+        if !self.is_v1 && (MEM_LIMIT_COUNT.load_relaxed() > 0 || MEM_SLOW_PATH.load_relaxed()) {
+            rebuild_mem_limit_bits(h);
         }
         IO_MULTI_CG.store(true);
         if self.is_v1 && (self.subsys_mask & CTRL_CPUSET) != 0 {
@@ -4207,6 +5076,12 @@ impl FileSystem for CgroupFs {
             if let Some(rn) = removed {
                 if rn.memory_max_bytes.is_some() {
                     MEM_LIMIT_COUNT.fetch_sub(1);
+                }
+                if rn.pids_max_val.is_some() {
+                    PIDS_LIMIT_COUNT.fetch_sub(1);
+                }
+                if MEM_LIMIT_COUNT.load_relaxed() > 0 || MEM_SLOW_PATH.load_relaxed() {
+                    rebuild_mem_limit_bits(&st.v2);
                 }
             }
         }

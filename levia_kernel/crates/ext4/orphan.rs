@@ -83,6 +83,7 @@ impl<D: Disk> Ext4<D> {
             }
             set32(self.sb.as_mut_slice(), SB_LAST_ORPHAN, ino);
             self.sb_dirty = true;
+            self.sb_other_dirty = true;
             return Ok(());
         }
         let mut seen: jbd2::VSet<u32> = jbd2::VSet::new();
@@ -124,6 +125,7 @@ impl<D: Disk> Ext4<D> {
                 if prev == 0u32 {
                     set32(self.sb.as_mut_slice(), SB_LAST_ORPHAN, next);
                     self.sb_dirty = true;
+            self.sb_other_dirty = true;
                 } else {
                     let mut pind = match self.read_inode(prev) {
                         Ok(i) => i,
@@ -266,11 +268,13 @@ impl<D: Disk> Ext4<D> {
             Ok(Some(next)) => {
                 set32(self.sb.as_mut_slice(), SB_LAST_ORPHAN, next);
                 self.sb_dirty = true;
+            self.sb_other_dirty = true;
                 Ok(Some(next))
             }
             Ok(None) => {
                 set32(self.sb.as_mut_slice(), SB_LAST_ORPHAN, 0u32);
                 self.sb_dirty = true;
+            self.sb_other_dirty = true;
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -367,6 +371,7 @@ impl<D: Disk> Ext4<D> {
         let cur_ro = le32(self.sb.as_slice(), SB_FEATURE_RO_COMPAT) & !RO_COMPAT_ORPHAN_PRESENT;
         set32(self.sb.as_mut_slice(), SB_FEATURE_RO_COMPAT, cur_ro);
         self.sb_dirty = true;
+        self.sb_other_dirty = true;
         Ok(())
     }
 
@@ -414,6 +419,7 @@ impl<D: Disk> Ext4<D> {
                     };
                     set32(self.sb.as_mut_slice(), SB_LAST_ORPHAN, 0u32);
                     self.sb_dirty = true;
+            self.sb_other_dirty = true;
                     match self.txn_finish(started, Ok(())) {
                         Ok(()) => {}
                         Err(e) => return Err(e),

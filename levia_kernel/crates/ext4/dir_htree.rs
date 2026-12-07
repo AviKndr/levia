@@ -22,14 +22,19 @@ verus! {
 impl<D: Disk> Ext4<D> {
     // ---- directory entries & Htree --------------------------------------------
 
-    pub(crate) fn htree_descend(
+    pub(crate) fn htree_descend_with_root(
         &mut self,
         dir: &Inode,
         hash: u32,
+        p0: u64,
+        root_blk: Vec<u8>,
+        info: crate::htree::DxRootInfo,
+        verify_root: bool,
     ) -> (res: Result<(Vec<(u32, u64, Vec<u8>, usize, usize)>, u32, u64, Vec<u8>, u8, bool, [u32; 4], u8)>)
         requires
             old(self).wf(),
             dir.valid(),
+            root_blk@.len() == old(self).bs,
         ensures
             final(self).wf(),
             final(self).bs == old(self).bs,
@@ -70,20 +75,7 @@ impl<D: Disk> Ext4<D> {
     {
         let bs = self.bs;
         let seed = dir.seed(self.csum_seed);
-        let p0 = match self.map(dir, 0u32) {
-            Ok(Some((p, _))) => p,
-            Ok(None) => return Err(Error::Corrupt("dx_root missing")),
-            Err(e) => return Err(e),
-        };
-        let root_blk = match self.read_block(p0) {
-            Ok(v) => v,
-            Err(e) => return Err(e),
-        };
-        let info = match parse_dx_root_info(root_blk.as_slice(), bs) {
-            Some(i) => i,
-            None => return Err(Error::Corrupt("invalid dx_root")),
-        };
-        if self.csum && !dx_csum_verify(seed, bs, true, root_blk.as_slice(), true) {
+        if verify_root && self.csum && !dx_csum_verify(seed, bs, true, root_blk.as_slice(), true) {
             return Err(Error::Corrupt("dx_root checksum"));
         }
         if info.indirect_levels > 2u8 {
@@ -172,6 +164,69 @@ impl<D: Disk> Ext4<D> {
             lvl += 1;
         }
         Ok((frames, cur_lblk, cur_pblk, cur_blk, info.hash_version, hash_unsigned, hash_seed, info.indirect_levels))
+    }
+
+    pub(crate) fn htree_descend(
+        &mut self,
+        dir: &Inode,
+        hash: u32,
+    ) -> (res: Result<(Vec<(u32, u64, Vec<u8>, usize, usize)>, u32, u64, Vec<u8>, u8, bool, [u32; 4], u8)>)
+        requires
+            old(self).wf(),
+            dir.valid(),
+        ensures
+            final(self).wf(),
+            final(self).bs == old(self).bs,
+            final(self).groups == old(self).groups,
+            final(self).bpg == old(self).bpg,
+            final(self).ipg == old(self).ipg,
+            final(self).inode_size == old(self).inode_size,
+            final(self).desc_size == old(self).desc_size,
+            final(self).first_data_block == old(self).first_data_block,
+            final(self).blocks_count == old(self).blocks_count,
+            final(self).inodes_count == old(self).inodes_count,
+            final(self).csum == old(self).csum,
+            final(self).csum_seed == old(self).csum_seed,
+            final(self).huge_file == old(self).huge_file,
+            final(self).gdt_block == old(self).gdt_block,
+            final(self).sb@ == old(self).sb@,
+            final(self).gdt@ == old(self).gdt@,
+            res matches Ok((frames, _, _, leaf_blk, _, _, _, ind_lvl)) ==> ({
+                let bs = final(self).bs;
+                frames@.len() >= 1
+                    && frames@.len() == (ind_lvl as int) + 1
+                    && ind_lvl <= 2u8
+                    && leaf_blk@.len() == bs
+                    && forall|i: int| 0 <= i < frames@.len() ==> ({
+                        let f = #[trigger] frames@[i];
+                        let blk = f.2@;
+                        let off = f.3;
+                        let at = f.4;
+                        let lim = spec_le16(blk, off as int) as usize;
+                        let cnt = spec_le16(blk, (off + 2) as int) as usize;
+                        blk.len() == bs
+                            && (off == 32usize || off == 8usize)
+                            && 1 <= cnt && cnt <= lim
+                            && off + lim * 8 <= bs
+                            && at < cnt
+                    })
+            }),
+    {
+        let bs = self.bs;
+        let p0 = match self.map(dir, 0u32) {
+            Ok(Some((p, _))) => p,
+            Ok(None) => return Err(Error::Corrupt("dx_root missing")),
+            Err(e) => return Err(e),
+        };
+        let root_blk = match self.read_block(p0) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        let info = match parse_dx_root_info(root_blk.as_slice(), bs) {
+            Some(i) => i,
+            None => return Err(Error::Corrupt("invalid dx_root")),
+        };
+        self.htree_descend_with_root(dir, hash, p0, root_blk, info, true)
     }
 
     pub(crate) fn htree_advance_cont(
@@ -439,7 +494,7 @@ impl<D: Disk> Ext4<D> {
             Some(x) => x,
             None => return Err(Error::Unsupported("dir hash version")),
         };
-        let (mut frames, _, _, mut leaf_blk, _, _, _, _) = match self.htree_descend(dir, h) {
+        let (mut frames, _, _, mut leaf_blk, _, _, _, _) = match self.htree_descend_with_root(dir, h, p0, root_blk, info, false) {
             Ok(x) => x,
             Err(e) => return Err(e),
         };
@@ -518,19 +573,7 @@ impl<D: Disk> Ext4<D> {
             final(dir).raw@.len() == old(dir).raw@.len(),
     {
         let bs = self.bs;
-        let p0 = match self.map(dir, 0u32) {
-            Ok(Some((p, _))) => p,
-            Ok(None) => return Err(Error::Corrupt("dx_root missing")),
-            Err(e) => return Err(e),
-        };
-        let root_blk = match self.read_block(p0) {
-            Ok(v) => v,
-            Err(e) => return Err(e),
-        };
-        let info = match parse_dx_root_info(root_blk.as_slice(), bs) {
-            Some(i) => i,
-            None => return Err(Error::Corrupt("invalid dx_root")),
-        };
+        let has_csum = self.csum;
         let hash_unsigned = (le32(self.sb.as_slice(), SB_FLAGS) & EXT2_FLAGS_UNSIGNED_HASH) != 0u32;
         let hash_seed = [
             le32(self.sb.as_slice(), SB_HASH_SEED),
@@ -538,12 +581,63 @@ impl<D: Disk> Ext4<D> {
             le32(self.sb.as_slice(), SB_HASH_SEED + 8),
             le32(self.sb.as_slice(), SB_HASH_SEED + 12),
         ];
-        let (h, _) = match dirhash(info.hash_version, hash_unsigned, &hash_seed, nbytes) {
-            Some(x) => x,
-            None => return Err(Error::Unsupported("dir hash version")),
+        let defer_csum = has_csum && self.opts.defer_commit && self.journal.is_some() && self.active_txn.is_some();
+        let p0 = match self.map(dir, 0u32) {
+            Ok(Some((p, _))) => p,
+            Ok(None) => return Err(Error::Corrupt("dx_root missing")),
+            Err(e) => return Err(e),
+        };
+        let (h, info, fast_child_lblk) = {
+            let root_sl = match self.read_block_ref(p0) {
+                Ok(s) => s,
+                Err(e) => return Err(e),
+            };
+            let info = match parse_dx_root_info(root_sl, bs) {
+                Some(i) => i,
+                None => return Err(Error::Corrupt("invalid dx_root")),
+            };
+            if has_csum && !dx_csum_verify(seed, bs, true, root_sl, true) {
+                return Err(Error::Corrupt("dx_root checksum"));
+            }
+            let (h, _) = match dirhash(info.hash_version, hash_unsigned, &hash_seed, nbytes) {
+                Some(x) => x,
+                None => return Err(Error::Unsupported("dir hash version")),
+            };
+            let child_lblk_opt = if info.indirect_levels == 0u8 {
+                let (limit, count) = dx_count_limit(root_sl, 32usize);
+                if count == 0usize || count > limit || 32usize + limit * 8usize > bs {
+                    return Err(Error::Corrupt("invalid dx_root count/limit"));
+                }
+                let (_, _, child_lblk) = dx_bsearch(root_sl, 32usize, count, h);
+                Some(child_lblk)
+            } else {
+                None
+            };
+            (h, info, child_lblk_opt)
+        };
+        if let Some(child_lblk) = fast_child_lblk {
+            let leaf_pblk = match self.map(dir, child_lblk) {
+                Ok(Some((p, _))) => p,
+                Ok(None) => return Err(Error::Corrupt("htree child missing")),
+                Err(e) => return Err(e),
+            };
+            let mut leaf_blk = match self.read_block(leaf_pblk) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            if crate::dirblock_try_insert_ex(leaf_blk.as_mut_slice(), bs, seed, self.csum, !defer_csum, nbytes, ino, ftype) {
+                return self.write_dir_block_csum(leaf_pblk, leaf_blk, defer_csum, seed);
+            }
+            if self.blk_pool.len() < 16usize {
+                self.blk_pool.push(leaf_blk);
+            }
+        }
+        let root_blk = match self.read_block(p0) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
         };
         let (frames, _, leaf_pblk, mut leaf_blk, hash_ver, hash_unsigned, hash_seed, indirect_levels) =
-            match self.htree_descend(dir, h) {
+            match self.htree_descend_with_root(dir, h, p0, root_blk, info, false) {
                 Ok(x) => x,
                 Err(e) => return Err(e),
             };

@@ -15,6 +15,8 @@ use crate::crc32c::{lemma_crc32c_append, spec_crc32c, spec_zeros};
 use crate::crc32c::{crc32c, crc32c_u32_be, crc32c_zeros};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::iset::ISet;
 #[cfg(not(verus_keep_ghost))]
 use verus_erase::verus;
 
@@ -1148,7 +1150,7 @@ pub(crate) struct CommittedTxn {
 pub(crate) struct PendingTxn {
     pub(crate) meta_blocks: VMap<u64, Arc<Vec<u8>>>,
     pub(crate) revokes: VSet<u64>,
-    pub(crate) alloced_blocks: VSet<u64>,
+    pub(crate) alloced_blocks: VBlockSet,
     pub(crate) freed_blocks: VSet<u64>,
     pub(crate) discard_ranges: Vec<(u64, u64)>,
     pub(crate) ordered_data_dirty: bool,
@@ -1164,7 +1166,7 @@ impl PendingTxn {
             r.freed_blocks.wf(),
             r.meta_blocks@ == Map::<u64, Arc<Vec<u8>>>::empty(),
             r.revokes@ == Set::<u64>::empty(),
-            r.alloced_blocks@ == Set::<u64>::empty(),
+            r.alloced_blocks@ == ISet::<u64>::empty(),
             r.freed_blocks@ == Set::<u64>::empty(),
             !r.ordered_data_dirty,
             r.started_sec == 0,
@@ -1173,7 +1175,7 @@ impl PendingTxn {
         PendingTxn {
             meta_blocks: VMap::new(),
             revokes: VSet::new(),
-            alloced_blocks: VSet::new(),
+            alloced_blocks: VBlockSet::new(),
             freed_blocks: VSet::new(),
             discard_ranges: Vec::new(),
             ordered_data_dirty: false,
@@ -1185,7 +1187,7 @@ impl PendingTxn {
 pub(crate) struct ActiveTxn {
     pub(crate) meta_blocks: VMap<u64, Vec<u8>>,
     pub(crate) revokes: VSet<u64>,
-    pub(crate) alloced_blocks: VSet<u64>,
+    pub(crate) alloced_blocks: VBlockSet,
     pub(crate) freed_blocks: VSet<u64>,
     pub(crate) discard_ranges: Vec<(u64, u64)>,
     pub(crate) ordered_data_dirty: bool,

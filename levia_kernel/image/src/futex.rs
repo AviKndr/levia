@@ -46,10 +46,12 @@ exec static FUTEX_REQUEUE_CLASS: LockClass = LockClass::new("futex_requeue");
 exec static NEXT_FUTEX_CORR: AtomicU64Cell = AtomicU64Cell::new(1);
 
 fn wake_task_causal(task: &Arc<Task>) {
-    let corr = NEXT_FUTEX_CORR.fetch_add(1);
-    task.trace_corr_id.store_relaxed(corr);
+    if crate::trace::fast_ev_active(51) {
+        let corr = NEXT_FUTEX_CORR.fetch_add(1);
+        task.trace_corr_id.store_relaxed(corr);
+        crate::trace::on_ipc_causal(true, "futex", corr, task.id as u32, 0);
+    }
     crate::obs::record_wakeup_reason(crate::obs::WAKE_FUTEX, 0);
-    crate::trace::on_ipc_causal(true, "futex", corr, task.id as u32, 0);
     sched::wake_up(task);
 }
 exec static FUTEX_PI_CLASS: LockClass = LockClass::new("futex_pi");
@@ -73,6 +75,54 @@ const fn new_futex_bucket(c: &'static LockClass) -> FutexBucket {
 }
 
 exec static BUCKETS: [FutexBucket; FUTEX_HASH_BUCKETS] = [
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
     new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
     new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
     new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
@@ -115,6 +165,58 @@ fn key(uaddr: u64, private: bool) -> (usize, u64, u64) {
         }
     }
     (Shared::id(&mm) as usize, 0, uaddr)
+}
+
+/// Combined address validation + key resolution so shared (`!private`) futexes
+/// lock `current_mm()` + `mm.lock()` at most once instead of twice.
+fn check_and_key(uaddr: u64, private: bool) -> Result<(usize, u64, u64), i32> {
+    if !is_uaddr_aligned(uaddr) {
+        return Err(EINVAL);
+    }
+    if private {
+        if !crate::uaccess::access_ok(uaddr, 4) {
+            return Err(EFAULT);
+        }
+        let mid = sched::current_mm_id_fast();
+        if mid != 0 {
+            return Ok((mid as usize, 0, uaddr));
+        }
+        let Some(mm) = crate::process::current_mm() else { return Ok((0, 0, uaddr)) };
+        return Ok((Shared::id(&mm) as usize, 0, uaddr));
+    }
+    let _: u32 = crate::uaccess::read_val(uaddr).map_err(|_| EFAULT)?;
+    let Some(mm) = crate::process::current_mm() else { return Ok((0, 0, uaddr)) };
+    let (k, file_check) = {
+        let g = mm.lock();
+        match g.find(uaddr) {
+            Some(v) => {
+                let fchk = match &v.file {
+                    Some((f, off)) => Some((f.clone(), off.saturating_add(uaddr.saturating_sub(v.start)))),
+                    None => None,
+                };
+                let fk = if v.shared {
+                    match &v.file {
+                        Some((f, off)) => (f.fs.sb_id(), f.ino, off.saturating_add(uaddr.saturating_sub(v.start))),
+                        None => (Shared::id(&mm) as usize, 0, uaddr),
+                    }
+                } else {
+                    (Shared::id(&mm) as usize, 0, uaddr)
+                };
+                (fk, fchk)
+            }
+            None => return Err(EFAULT),
+        }
+    };
+    if let Some((f, foff)) = file_check {
+        let sz = match f.fs.getattr(f.ino) {
+            Ok(a) => a.size,
+            Err(_) => 0,
+        };
+        if foff.saturating_add(4) > sz {
+            return Err(EFAULT);
+        }
+    }
+    Ok(k)
 }
 
 fn check_uaddr_ex(uaddr: u64, private: bool) -> Result<(), i32> {
@@ -210,13 +312,16 @@ fn remove_waiter_across_buckets(
 }
 
 #[verifier::exec_allows_no_decreases_clause]
-fn sleep_until_woken_or_stop(woken: &Shared<AtomicBoolCell>, deadline: Option<u64>) {
+fn sleep_until_woken_or_stop(woken: &Shared<AtomicBoolCell>, deadline: Option<u64>, now_hint: u64) {
+    let mut cached_now = now_hint;
     loop
     {
         if woken.load() {
-            let corr = sched::current().trace_corr_id.swap(0);
-            if corr != 0 {
-                crate::trace::on_ipc_causal(false, "futex", corr, 0, 0);
+            if sched::current().trace_corr_id.load_relaxed() != 0 {
+                let corr = sched::current().trace_corr_id.swap(0);
+                if corr != 0 {
+                    crate::trace::on_ipc_causal(false, "futex", corr, 0, 0);
+                }
             }
             break;
         }
@@ -227,7 +332,13 @@ fn sleep_until_woken_or_stop(woken: &Shared<AtomicBoolCell>, deadline: Option<u6
             break;
         }
         if let Some(d) = deadline {
-            let now = crate::time::now_ns();
+            let now = if cached_now != 0 {
+                let cn = cached_now;
+                cached_now = 0;
+                cn
+            } else {
+                crate::time::now_ns()
+            };
             if now >= d {
                 break;
             }
@@ -240,9 +351,10 @@ fn sleep_until_woken_or_stop(woken: &Shared<AtomicBoolCell>, deadline: Option<u6
                 crate::sysreg::irq_restore(f);
                 continue;
             }
-            crate::time::start_timer(d - now, crate::time::Action::Wake(me));
+            let (tcpu, tseq) = crate::time::start_timer_id(d - now, crate::time::Action::Wake(me));
             crate::sysreg::irq_restore(f);
             sched::schedule();
+            let _ = crate::time::cancel_timer(tcpu, tseq);
         } else {
             let me = sched::current_arc();
             let f = crate::sysreg::irq_save();
@@ -260,16 +372,20 @@ fn sleep_until_woken_or_stop(woken: &Shared<AtomicBoolCell>, deadline: Option<u6
     }
 }
 
+fn wake_one_waiter(wt: &Waiter) {
+    if let Some(ref wi) = wt.woken_idx {
+        let _ = wi.compare_exchange(-1, wt.idx);
+    }
+    wt.woken.store(true);
+    wake_task_causal(&wt.task);
+}
+
 fn wake_waiter_list(out: Vec<Waiter>) {
     let mut i: usize = 0;
     while i < out.len()
         decreases out.len() - i,
     {
-        if let Some(ref wi) = out[i].woken_idx {
-            let _ = wi.compare_exchange(-1, out[i].idx);
-        }
-        out[i].woken.store(true);
-        wake_task_causal(&out[i].task);
+        wake_one_waiter(&out[i]);
         i += 1;
     }
 }
@@ -462,11 +578,37 @@ fn cleanup_waitv_registered(
 #[verifier::exec_allows_no_decreases_clause]
 pub fn wait(uaddr: u64, val: u32, timeout_ns: Option<u64>, private: bool, bitset: u32) -> Result<(), i32> {
     validate_wait_args(uaddr, bitset)?;
-    check_uaddr_ex(uaddr, private)?;
-    let k = key(uaddr, private);
+    let k = if private {
+        if !is_uaddr_aligned(uaddr) {
+            return Err(EINVAL);
+        }
+        let pre: u32 = crate::uaccess::read_val(uaddr).map_err(|_| EFAULT)?;
+        if pre != val {
+            return Err(EAGAIN);
+        }
+        key(uaddr, true)
+    } else {
+        let fk = check_and_key(uaddr, false)?;
+        let pre: u32 = crate::uaccess::read_val(uaddr).map_err(|_| EFAULT)?;
+        if pre != val {
+            return Err(EAGAIN);
+        }
+        fk
+    };
     let b = hash_bucket(k.0, k.1, k.2);
-    let woken = Shared::new(AtomicBoolCell::new(false));
-    let cur_bucket = Shared::new(AtomicUsizeCell::new(b));
+    let me_task = sched::current_arc();
+    let woken = if Shared::strong_count(&me_task.futex_woken) == 1 {
+        me_task.futex_woken.store_relaxed(false);
+        me_task.futex_woken.clone()
+    } else {
+        Shared::new(AtomicBoolCell::new(false))
+    };
+    let cur_bucket = if Shared::strong_count(&me_task.futex_bucket) == 1 {
+        me_task.futex_bucket.store_relaxed(b);
+        me_task.futex_bucket.clone()
+    } else {
+        Shared::new(AtomicUsizeCell::new(b))
+    };
     loop
         invariant
             b < FUTEX_HASH_BUCKETS,
@@ -491,7 +633,7 @@ pub fn wait(uaddr: u64, val: u32, timeout_ns: Option<u64>, private: bool, bitset
             key: k,
             cur_bucket: cur_bucket.clone(),
             bitset,
-            task: sched::current_arc(),
+            task: me_task.clone(),
             woken: woken.clone(),
             idx: 0,
             woken_idx: None,
@@ -502,11 +644,17 @@ pub fn wait(uaddr: u64, val: u32, timeout_ns: Option<u64>, private: bool, bitset
         });
         break;
     }
-    let deadline = match timeout_ns {
-        Some(t) => Some(crate::time::now_ns().saturating_add(t)),
-        None => None,
+    let (deadline, now_hint) = match timeout_ns {
+        Some(t) => {
+            let now0 = crate::time::now_ns();
+            (Some(now0.saturating_add(t)), now0)
+        }
+        None => (None, 0u64),
     };
-    sleep_until_woken_or_stop(&woken, deadline);
+    sleep_until_woken_or_stop(&woken, deadline, now_hint);
+    if woken.load() {
+        return Ok(());
+    }
     if !remove_waiter_across_buckets(&cur_bucket, &woken) {
         return Ok(());
     }
@@ -520,14 +668,43 @@ pub fn wait(uaddr: u64, val: u32, timeout_ns: Option<u64>, private: bool, bitset
 /// FUTEX_WAKE / FUTEX_WAKE_BITSET: wake up to `n` waiters on uaddr matching `bitset`.
 pub fn wake(uaddr: u64, n: u32, private: bool, bitset: u32) -> Result<u32, i32> {
     validate_wake_args(uaddr, n, bitset)?;
-    check_uaddr_ex(uaddr, private)?;
+    let k = check_and_key(uaddr, private)?;
     proof {
         assert(((n as i32) >= 0i32) ==> (n <= 0x7fff_ffffu32)) by (bit_vector);
     }
-    let k = key(uaddr, private);
     let b = hash_bucket(k.0, k.1, k.2);
     crate::sysreg::fence_seq_cst();
     if BUCKETS[b].waiters.load() == 0 {
+        return Ok(0);
+    }
+    if n == 1u32 {
+        let mut single: Option<Waiter> = None;
+        {
+            let mut w_g = BUCKETS[b].list.lock();
+            let w = w_g.borrow_mut();
+            if w.is_empty() {
+                return Ok(0);
+            }
+            let mut i: usize = 0;
+            while i < w.len()
+                invariant
+                    0 <= i <= w@.len(),
+                decreases w@.len() - i,
+            {
+                if w[i].key == k && bitset_matches(w[i].bitset, bitset) {
+                    single = Some(w.remove(i));
+                    break;
+                }
+                i += 1;
+            }
+            if single.is_some() {
+                let _ = BUCKETS[b].waiters.fetch_sub(1);
+            }
+        }
+        if let Some(wt) = single {
+            wake_one_waiter(&wt);
+            return Ok(1);
+        }
         return Ok(0);
     }
     let mut out = Vec::new();
@@ -612,14 +789,12 @@ pub fn requeue(
     private: bool,
 ) -> Result<u32, i32> {
     validate_requeue_args(uaddr, uaddr2, nr_wake, nr_requeue)?;
-    check_uaddr(uaddr)?;
-    check_uaddr(uaddr2)?;
+    let k1 = check_and_key(uaddr, private)?;
+    let k2 = check_and_key(uaddr2, private)?;
     proof {
         assert(((nr_wake as i32) >= 0i32) ==> (nr_wake <= 0x7fff_ffffu32)) by (bit_vector);
         assert(((nr_requeue as i32) >= 0i32) ==> (nr_requeue <= 0x7fff_ffffu32)) by (bit_vector);
     }
-    let k1 = key(uaddr, private);
-    let k2 = key(uaddr2, private);
     let b1 = hash_bucket(k1.0, k1.1, k1.2);
     let b2 = hash_bucket(k2.0, k2.1, k2.2);
     let out_res: Vec<Waiter>;
@@ -1035,7 +1210,7 @@ pub fn waitv(waiters_ptr: u64, nr_futexes: u32, flags: u32, timeout_ptr: u64, cl
         reg_i += 1;
     }
 
-    sleep_until_woken_or_stop(&woken, deadline);
+    sleep_until_woken_or_stop(&woken, deadline, 0);
 
     cleanup_waitv_registered(&registered, &woken);
     let idx = woken_idx.load();
@@ -1203,7 +1378,7 @@ pub fn lock_pi(uaddr: u64, timeout_ns: Option<u64>, private: bool, trylock: bool
             ot.set_pi_prio(top);
         }
 
-        sleep_until_woken_or_stop(&woken, deadline);
+        sleep_until_woken_or_stop(&woken, deadline, 0);
 
         if pi_owned.load() {
             return Ok(());
@@ -1448,11 +1623,14 @@ pub fn wait_requeue_pi(
         });
         break;
     }
-    let deadline = match timeout_ns {
-        Some(t) => Some(crate::time::now_ns().saturating_add(t)),
-        None => None,
+    let (deadline, now_hint) = match timeout_ns {
+        Some(t) => {
+            let now0 = crate::time::now_ns();
+            (Some(now0.saturating_add(t)), now0)
+        }
+        None => (None, 0u64),
     };
-    sleep_until_woken_or_stop(&woken, deadline);
+    sleep_until_woken_or_stop(&woken, deadline, now_hint);
 
     if pi_owned.load() {
         return Ok(());

@@ -385,6 +385,10 @@ pub exec static PGALLOC_COUNT: crate::percpu::PerCpu<AtomicU64Cell> = crate::per
     AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
     AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
 );
+exec static PCP_PAGES_LEN: crate::percpu::PerCpu<AtomicUsizeCell> = crate::percpu::PerCpu::new(
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+);
 pub exec static PGFREE_COUNT: crate::percpu::PerCpu<AtomicU64Cell> = crate::percpu::PerCpu::new(
     AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
     AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
@@ -596,6 +600,7 @@ pub fn drain_all_pcp() {
     {
         let mut pg = PCP_PAGES.on(pc).lock_irqsave_inv();
         let n = pg.borrow_mut().pop_batch(&mut page_buf[..], PCP_MAG_CAP);
+        PCP_PAGES_LEN.on(pc).store_relaxed(pg.borrow().len());
         pg.unlock();
         if n > 0 {
             let mut st = lock_alloc_inv();
@@ -705,37 +710,40 @@ pub fn total_kb() -> usize {
     TOTAL_KB.load()
 }
 
-pub fn meminfo() -> (usize, usize) {
+pub fn meminfo_split() -> (usize, usize, usize) {
     let st = lock_alloc_inv();
-    let (z_free, slab_b) = {
+    let (z_free, slab_meta_b, slab_buf_b) = {
         let s = st.borrow();
         let zf = match &s.zone {
             Some(z) => z.nr_free(),
             None => 0,
         };
-        (zf, s.km.slab_bytes() as u64)
+        let total_b = s.km.slab_bytes() as u64;
+        let meta_b = s.km.slab_meta_bytes() as u64;
+        (zf, meta_b, total_b.saturating_sub(meta_b))
     };
     st.unlock();
 
     let mut pcp_free: usize = 0;
-    let mut _pcp_slab_cached: usize = 0;
     let mut c: usize = 0;
     while c < crate::percpu::MAX_CPUS
         invariant
             0 <= c <= crate::percpu::MAX_CPUS,
         decreases crate::percpu::MAX_CPUS - c,
     {
-        let pg = PCP_PAGES.on(c).lock_irqsave_inv();
-        pcp_free = pcp_free.saturating_add(pg.borrow().len());
-        pg.unlock();
-
-        let sg = PCP_SLABS.on(c).lock_irqsave_inv();
-        _pcp_slab_cached = _pcp_slab_cached.saturating_add(sg.borrow().cached_objects());
-        sg.unlock();
-
+        pcp_free = pcp_free.saturating_add(PCP_PAGES_LEN.on(c).load_relaxed());
         c += 1;
     }
-    (pages_to_kb(z_free.saturating_add(pcp_free)), bytes_to_kb(slab_b))
+    (
+        pages_to_kb(z_free.saturating_add(pcp_free)),
+        bytes_to_kb(slab_meta_b),
+        bytes_to_kb(slab_buf_b),
+    )
+}
+
+pub fn meminfo() -> (usize, usize) {
+    let (free_kb, meta_kb, buf_kb) = meminfo_split();
+    (free_kb, meta_kb.saturating_add(buf_kb))
 }
 
 pub use alloc_pages as try_alloc_pages;
@@ -768,10 +776,13 @@ pub fn alloc_pages(order: usize) -> Option<u64> {
         let irq = crate::sysreg::irq_save();
         let mut mg = PCP_PAGES.this().lock_raw_inv();
         let pop_res = mg.borrow_mut().pop();
+        if pop_res.is_some() {
+            PCP_PAGES_LEN.this().store_relaxed(mg.borrow().len());
+        }
         mg.unlock();
         crate::sysreg::irq_restore(irq);
         if let Some(va) = pop_res {
-            let _ = PGALLOC_COUNT.this().fetch_add(1);
+            let _ = PGALLOC_COUNT.this().fetch_add_relaxed(1);
             return Some(va);
         }
         let mut batch = [0u64; PCP_MAG_BATCH];
@@ -810,6 +821,7 @@ pub fn alloc_pages(order: usize) -> Option<u64> {
                 let irq = crate::sysreg::irq_save();
                 let mut mag = PCP_PAGES.this().lock_raw_inv();
                 let pushed = mag.borrow_mut().push_batch(&batch[1..got], got - 1);
+                PCP_PAGES_LEN.this().store_relaxed(mag.borrow().len());
                 mag.unlock();
                 crate::sysreg::irq_restore(irq);
                 overflow_idx = 1 + pushed;
@@ -828,17 +840,17 @@ pub fn alloc_pages(order: usize) -> Option<u64> {
                 }
                 st.unlock();
             }
-            let _ = PGALLOC_COUNT.this().fetch_add(1);
+            let _ = PGALLOC_COUNT.this().fetch_add_relaxed(1);
             return Some(ret);
         }
     } else if let Some(va) = zone_alloc_order_va(order) {
-        let _ = PGALLOC_COUNT.this().fetch_add(1u64 << sh);
+        let _ = PGALLOC_COUNT.this().fetch_add_relaxed(1u64 << sh);
         return Some(va);
     }
 
     drain_all_pcp();
     if let Some(va) = zone_alloc_order_va(order) {
-        let _ = PGALLOC_COUNT.this().fetch_add(1u64 << sh);
+        let _ = PGALLOC_COUNT.this().fetch_add_relaxed(1u64 << sh);
         return Some(va);
     }
 
@@ -860,7 +872,7 @@ pub fn alloc_pages(order: usize) -> Option<u64> {
         drain_all_pcp();
         if let Some(va) = zone_alloc_order_va(order) {
             RECLAIM_ACTIVE.this().store(false);
-            let _ = PGALLOC_COUNT.this().fetch_add(need as u64);
+            let _ = PGALLOC_COUNT.this().fetch_add_relaxed(need as u64);
             return Some(va);
         }
         RECLAIM_ACTIVE.this().store(false);
@@ -870,11 +882,12 @@ pub fn alloc_pages(order: usize) -> Option<u64> {
 
 pub fn free_pages(addr: u64, order: usize) {
     let sh: u64 = if order < 10 { order as u64 } else { 10u64 };
-    let _ = PGFREE_COUNT.this().fetch_add(1u64 << sh);
+    let _ = PGFREE_COUNT.this().fetch_add_relaxed(1u64 << sh);
     if order == 0 && addr >= LINEAR && (addr & 0xfff) == 0 {
         let irq = crate::sysreg::irq_save();
         let mut mag = PCP_PAGES.this().lock_raw_inv();
         if !mag.borrow().is_full() && mag.borrow_mut().push(addr) {
+            PCP_PAGES_LEN.this().store_relaxed(mag.borrow().len());
             mag.unlock();
             crate::sysreg::irq_restore(irq);
             return;
@@ -882,6 +895,7 @@ pub fn free_pages(addr: u64, order: usize) {
         let mut batch = [0u64; PCP_MAG_BATCH];
         let drained = mag.borrow_mut().pop_batch(&mut batch[..], PCP_MAG_BATCH);
         let _ = mag.borrow_mut().push(addr);
+        PCP_PAGES_LEN.this().store_relaxed(mag.borrow().len());
         mag.unlock();
         crate::sysreg::irq_restore(irq);
         if drained > 0 {
@@ -915,6 +929,84 @@ pub fn free_pages(addr: u64, order: usize) {
         }
     }
     st.unlock();
+}
+
+/// Batch-free `order == 0` pages into the per-CPU page magazine under a single IRQ/lock
+/// window, draining to `Zone` only when the magazine fills.
+pub fn free_pages_batch_order0(addrs: &[u64]) {
+    let n = addrs.len();
+    if n == 0 {
+        return;
+    }
+    let _ = PGFREE_COUNT.this().fetch_add_relaxed(n as u64);
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n == addrs@.len(),
+        decreases n - i,
+    {
+        let _start_i = i;
+        let mut batch = [0u64; PCP_MAG_BATCH];
+        let mut drained: usize = 0;
+        let mut nonlin: u64 = 0;
+        let mut has_nonlin = false;
+        {
+            let irq = crate::sysreg::irq_save();
+            let mut mag = PCP_PAGES.this().lock_raw_inv();
+            while i < n
+                invariant
+                    _start_i < n,
+                    _start_i <= i <= n == addrs@.len(),
+                    mag@.spec_wf(),
+                ensures
+                    _start_i < i <= n,
+                decreases n - i,
+            {
+                let addr = addrs[i];
+                i += 1;
+                if addr >= LINEAR && (addr & 0xfff) == 0 {
+                    if !mag.borrow().is_full() && mag.borrow_mut().push(addr) {
+                        continue;
+                    }
+                    drained = mag.borrow_mut().pop_batch(&mut batch[..], PCP_MAG_BATCH);
+                    let _ = mag.borrow_mut().push(addr);
+                    break;
+                } else {
+                    nonlin = addr;
+                    has_nonlin = true;
+                    break;
+                }
+            }
+            PCP_PAGES_LEN.this().store_relaxed(mag.borrow().len());
+            mag.unlock();
+            crate::sysreg::irq_restore(irq);
+        }
+        if drained > PCP_MAG_BATCH {
+            drained = PCP_MAG_BATCH;
+        }
+        if drained > 0 || has_nonlin {
+            let mut st = lock_alloc_inv();
+            {
+                let s = st.borrow_mut();
+                match &mut s.zone {
+                    Some(z) => {
+                        if drained > 0 {
+                            free_va_slice_locked(z, &batch[..drained]);
+                        }
+                        if has_nonlin {
+                            match z.pfn_of_va(nonlin as usize) {
+                                Some(pfn) => z.free_pages(pfn, 0),
+                                None => fatal_halt("free_pages: not a linear-map address"),
+                            }
+                        }
+                        note_zone_free(z.nr_free());
+                    }
+                    None => fatal_halt("memory::init first"),
+                }
+            }
+            st.unlock();
+        }
+    }
 }
 
 fn try_kmalloc_only(size: usize) -> Option<*mut u8> {
@@ -956,8 +1048,8 @@ pub fn global_alloc_bytes(orig_size: usize, align: usize) -> *mut u8 {
     let mut has_zone = false;
     let mut p_opt: Option<*mut u8> = None;
     let want_refill: usize = match slab_ci {
-        Some(ci) if ci >= 11 => 3usize,
-        Some(ci) if ci >= 7 => 15usize,
+        Some(ci) if ci == 11 => 63usize,
+        Some(ci) if ci >= 7 => 31usize,
         Some(_) => SLAB_MAG_BATCH - 1,
         None => 0usize,
     };
@@ -1132,17 +1224,13 @@ pub fn global_dealloc_bytes(ptr: *mut u8, orig_size: usize, align: usize) {
         _ => None,
     };
     if let Some(ci) = slab_ci {
-        let cap_c: usize = if ci >= 11 {
-            16usize
-        } else if ci >= 7 {
-            32usize
+        let cap_c: usize = if ci >= 7 {
+            64usize
         } else {
             mm::slab::SLAB_MAG_CAP
         };
-        let drain_c: usize = if ci >= 11 {
-            8usize
-        } else if ci >= 7 {
-            16usize
+        let drain_c: usize = if ci >= 7 {
+            32usize
         } else {
             SLAB_MAG_BATCH
         };
@@ -1226,6 +1314,7 @@ fn stress_rng(rng: &mut u64) -> u64 {
 /// through `alloc`, every object patterned and checked on free, then the
 /// accounting must return to where it started.
 pub fn stress(rounds: u32) -> Result<(usize, usize), &'static str> {
+    drain_all_pcp();
     let (free0, _) = meminfo();
     let mut rng: u64 = 0x9e37_79b9_7f4a_7c15u64;
     let mut allocs: usize = 0;

@@ -7,7 +7,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::AtomicUsizeCell;
+use sync::hooks::{AtomicU64Cell, AtomicUsizeCell};
 use sync::lockdep::LockClass;
 use sync::rwsem::RwSem;
 
@@ -17,6 +17,34 @@ use vstd::prelude::*;
 use verus_erase::verus;
 
 verus! {
+
+pub exec static RAMFS_MUT_GEN: AtomicU64Cell = AtomicU64Cell::new(0);
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn ramfs_mut_gen() -> u64 {
+    RAMFS_MUT_GEN.load()
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn bump_ramfs_mut_gen() {
+    let _ = RAMFS_MUT_GEN.fetch_add(2);
+}
+
+struct RamFsMutGuard;
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn ramfs_begin_mut() -> RamFsMutGuard {
+    let _ = RAMFS_MUT_GEN.fetch_add(1);
+    RamFsMutGuard
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Drop for RamFsMutGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let _ = RAMFS_MUT_GEN.fetch_add(1);
+    }
+}
 
 pub const PAGE: usize = 4096;
 
@@ -849,6 +877,41 @@ impl Pages {
     {
         let limit = checked_write_end(off, data.len())?;
         let dlen = data.len();
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if dlen == 0 {
+                return Ok(0);
+            }
+            let pg = off >> 12;
+            let o = off & 4095;
+            if pg < RAMFS_FAST_PAGES && pg < self.pages.fast.len() {
+                if o + dlen <= PAGE {
+                    if let Some(ref mut p) = self.pages.fast[pg] {
+                        if let Some(buf) = Arc::get_mut(p) {
+                            if o + dlen <= buf.len() {
+                                buf[o..o + dlen].copy_from_slice(data);
+                                self.len = write_new_file_len(self.len, off, dlen);
+                                return Ok(dlen);
+                            }
+                        }
+                    }
+                } else if o + dlen <= 2 * PAGE && pg + 1 < RAMFS_FAST_PAGES && pg + 1 < self.pages.fast.len() {
+                    let (left, right) = self.pages.fast.split_at_mut(pg + 1);
+                    if let (Some(p0), Some(p1)) = (left[pg].as_mut(), right[0].as_mut()) {
+                        if let (Some(b0), Some(b1)) = (Arc::get_mut(p0), Arc::get_mut(p1)) {
+                            let k0 = PAGE - o;
+                            let k1 = dlen - k0;
+                            if b0.len() >= PAGE && b1.len() >= k1 {
+                                b0[o..PAGE].copy_from_slice(&data[..k0]);
+                                b1[..k1].copy_from_slice(&data[k0..]);
+                                self.len = write_new_file_len(self.len, off, dlen);
+                                return Ok(dlen);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut done: usize = 0;
         while done < dlen
             invariant
@@ -960,7 +1023,7 @@ impl Pages {
 }
 
 enum Body {
-    Dir(BTreeMap<String, Ino>),
+    Dir(BTreeMap<String, (Ino, u8)>),
     File(Pages),
     Link(String),
     Node,
@@ -1146,6 +1209,7 @@ impl RamFs {
 
     fn add(&self, dir: Ino, name: &str, mode: u32, rdev: u32, body: Body) -> Result<Ino> {
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let now = self.clock.now_secs();
         let ino = st.next;
@@ -1161,7 +1225,7 @@ impl RamFs {
             if vops::btree_str_contains_key(ents, name) {
                 return Err(EEXIST);
             }
-            ents.insert(String::from(name), ino);
+            ents.insert(String::from(name), (ino, dtype_of(mode)));
             d.attr.mtime = now;
             d.attr.ctime = now;
             d.mtime_ns = 0;
@@ -1193,8 +1257,9 @@ impl RamFs {
 fn walk_same_fs_state(st: &State, start: Ino, path: &str, pos0: usize, submounts: &[Ino], mount_prefix: Option<&str>, follow_final: bool) -> WalkFastRes {
     let bytes = path.as_bytes();
     let blen = bytes.len();
-    let mut pos = pos0;
-    if pos >= blen {
+    let is_dot = blen == 1 && bytes[0] == b'.';
+    let mut pos = if is_dot { blen } else { pos0 };
+    if pos >= blen && !is_dot {
         return WalkFastRes::Fallback;
     }
     let mut cur = start;
@@ -1255,15 +1320,12 @@ fn walk_same_fs_state(st: &State, start: Ino, path: &str, pos0: usize, submounts
                 _ => return WalkFastRes::Err(ENOTDIR),
             };
             match vops::btree_str_get(ents, comp) {
-                Some(&ino) => ino,
+                Some(&(ino, _)) => ino,
                 None => return WalkFastRes::Err(ENOENT),
             }
         };
         if submounts_contains(submounts, next_ino) {
-            if pos < blen {
-                return WalkFastRes::MountCross { ino: next_ino, rest_off: pos };
-            }
-            return WalkFastRes::Fallback;
+            return WalkFastRes::MountCross { ino: next_ino, rest_off: pos };
         }
         let mut resolved = next_ino;
         let mut res_parent = cur;
@@ -1393,11 +1455,11 @@ fn walk_same_fs_state(st: &State, start: Ino, path: &str, pos0: usize, submounts
                     _ => return WalkFastRes::Err(ENOTDIR),
                 };
                 let step_ino = match vops::btree_str_get(pents, tcomp) {
-                    Some(&ino) => ino,
+                    Some(&(ino, _)) => ino,
                     None => return WalkFastRes::Err(ENOENT),
                 };
                 if submounts_contains(submounts, step_ino) {
-                    if tpos >= tlen && pos < blen {
+                    if tpos >= tlen {
                         return WalkFastRes::MountCross { ino: step_ino, rest_off: pos };
                     }
                     return WalkFastRes::Fallback;
@@ -1481,7 +1543,7 @@ impl FileSystem for RamFs {
             Ok(d.parent)
         } else {
             match vops::btree_str_get(ents, name) {
-                Some(&ino) => Ok(ino),
+                Some(&(ino, _)) => Ok(ino),
                 None => Err(ENOENT),
             }
         }
@@ -1552,6 +1614,25 @@ impl FileSystem for RamFs {
         }
     }
 
+    fn read_page_arc_fast(&self, ino: Ino, pg: usize) -> Result<Option<(Option<Arc<Vec<u8>>>, usize, u64)>> {
+        let st = self.st.read();
+        let n = match st.nodes.get(&ino) {
+            Some(n) => n,
+            None => return Err(ENOENT),
+        };
+        match &n.body {
+            Body::File(d) => {
+                let page_opt = match d.pages.get(&pg) {
+                    Some(p) => Some(p.clone()),
+                    None => None,
+                };
+                Ok(Some((page_opt, d.len, n.attr.atime)))
+            }
+            Body::Dir(_) => Err(EISDIR),
+            _ => Err(EINVAL),
+        }
+    }
+
     fn write_pages_from_arcs(
         &self,
         ino: Ino,
@@ -1584,6 +1665,7 @@ impl FileSystem for RamFs {
             None => return Err(EFBIG),
         };
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let now = self.clock.now_secs();
         let max_p = st.max_pages;
@@ -1776,7 +1858,7 @@ impl FileSystem for RamFs {
         Ok(Some(len))
     }
 
-    fn read_pages_arc_into(&self, ino: Ino, start_pg: usize, out: &mut [Option<Arc<Vec<u8>>>]) -> Result<Option<(usize, usize, Attr)>> {
+    fn read_pages_arc_fast(&self, ino: Ino, start_pg: usize, out: &mut [Option<Arc<Vec<u8>>>]) -> Result<Option<(usize, usize, u64)>> {
         let count = out.len();
         let st = self.st.read();
         let n = match st.nodes.get(&ino) {
@@ -1785,8 +1867,7 @@ impl FileSystem for RamFs {
         };
         match &n.body {
             Body::File(d) => {
-                let mut a = n.attr;
-                a.blocks = pages_to_blocks512(d.pages.len());
+                let atime_sec = n.attr.atime;
                 #[cfg(verus_keep_ghost)]
                 {
                     let mut filled: usize = 0;
@@ -1804,7 +1885,7 @@ impl FileSystem for RamFs {
                         };
                         filled += 1;
                     }
-                    Ok(Some((filled, d.len, a)))
+                    Ok(Some((filled, d.len, atime_sec)))
                 }
                 #[cfg(not(verus_keep_ghost))]
                 {
@@ -1839,7 +1920,7 @@ impl FileSystem for RamFs {
                             cur_pg += 1;
                         }
                     }
-                    Ok(Some((filled, d.len, a)))
+                    Ok(Some((filled, d.len, atime_sec)))
                 }
             }
             Body::Dir(_) => Err(EISDIR),
@@ -1860,6 +1941,7 @@ impl FileSystem for RamFs {
             None => return Err(EFBIG),
         };
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let now = self.clock.now_secs();
         let max_p = st.max_pages;
@@ -1922,6 +2004,7 @@ impl FileSystem for RamFs {
             vi += 1;
         }
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let now = self.clock.now_secs();
         let max_p = st.max_pages;
@@ -2023,6 +2106,61 @@ impl FileSystem for RamFs {
         Ok(true)
     }
 
+    fn write_direct_from_user(&self, ino: Ino, off: u64, len: usize, ubuf: u64, copier: &'static dyn UserCopyFrom) -> Result<Option<usize>> {
+        if len == 0 {
+            return Ok(Some(0));
+        }
+        if len > PAGE || off > ((usize::MAX - PAGE) as u64) {
+            return Ok(None);
+        }
+        let off_u = off as usize;
+        let pg = off_u >> 12usize;
+        let o = off_u & 4095usize;
+        proof {
+            assert((off_u & 4095usize) <= 4095usize) by (bit_vector);
+        }
+        if o + len > PAGE {
+            return Ok(None);
+        }
+        let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
+        let st = &mut *st_guard;
+        let now = self.clock.now_secs();
+        let n = match st.nodes.get_mut(&ino) {
+            Some(n) => n,
+            None => return Err(ENOENT),
+        };
+        let d = match &mut n.body {
+            Body::File(d) => d,
+            _ => return Err(EISDIR),
+        };
+        if let Some(slot) = d.pages.get_mut(&pg) {
+            let copied = vops::arc_vec_with_mut(slot, |buf: &mut [u8]| -> bool {
+                o + len <= buf.len() && copier.copy_from_user_nofault(&mut buf[o..o + len], ubuf)
+            });
+            if copied {
+                d.len = write_new_file_len(d.len, off_u, len);
+                n.attr.size = d.len as u64;
+                n.attr.mtime = now;
+                n.attr.ctime = now;
+                n.mtime_ns = 0;
+                n.ctime_ns = 0;
+                return Ok(Some(len));
+            }
+        }
+        Ok(None)
+    }
+
+    fn dir_is_eof(&self, dir: Ino, idx: usize) -> bool {
+        let st = self.st.read();
+        if let Some(d) = st.nodes.get(&dir) {
+            if let Body::Dir(ents) = &d.body {
+                return d.attr.nlink > 0 && idx >= ents.len().saturating_add(2);
+            }
+        }
+        false
+    }
+
     fn getdents64_into(&self, dir: Ino, start_idx: usize, dst: &mut [u8]) -> Result<Option<(usize, usize, Attr)>> {
         let st = self.st.read();
         let d = match st.nodes.get(&dir) {
@@ -2077,7 +2215,7 @@ impl FileSystem for RamFs {
         let skip = cur - 2;
         #[cfg(not(verus_keep_ghost))]
         {
-            for (name, ino_ref) in ents.iter().skip(skip) {
+            for (name, &(ino, dtype)) in ents.iter().skip(skip) {
                 let nb = name.as_str().as_bytes();
                 let nblen = nb.len();
                 if nblen > 4096 {
@@ -2088,18 +2226,13 @@ impl FileSystem for RamFs {
                     if pos == 0 { return Err(EINVAL); }
                     break;
                 }
-                let ino = *ino_ref;
-                let dtype = match st.nodes.get(&ino) {
-                    Some(n) => dtype_of(n.attr.mode),
-                    None => 0u8,
-                };
                 let next_off_v = cur.saturating_add(1) as u64;
                 let reclen_u16 = reclen as u16;
-                vops::slice_copy(&mut dst[pos..pos + 8], &vops::u64_to_le(ino));
-                vops::slice_copy(&mut dst[pos + 8..pos + 16], &vops::u64_to_le(next_off_v));
-                vops::slice_copy(&mut dst[pos + 16..pos + 18], &vops::u16_to_le(reclen_u16));
+                dst[pos..pos + 8].copy_from_slice(&ino.to_le_bytes());
+                dst[pos + 8..pos + 16].copy_from_slice(&next_off_v.to_le_bytes());
+                dst[pos + 16..pos + 18].copy_from_slice(&reclen_u16.to_le_bytes());
                 dst[pos + 18] = dtype;
-                vops::slice_copy(&mut dst[pos + 19..pos + 19 + nblen], nb);
+                dst[pos + 19..pos + 19 + nblen].copy_from_slice(nb);
                 dst[pos + 19 + nblen..pos + reclen].fill(0);
                 pos += reclen;
                 cur = cur.saturating_add(1);
@@ -2131,11 +2264,7 @@ impl FileSystem for RamFs {
                     if pos == 0 { return Err(EINVAL); }
                     break;
                 }
-                let ino = list[idx].1;
-                let dtype = match st.nodes.get(&ino) {
-                    Some(n) => dtype_of(n.attr.mode),
-                    None => 0u8,
-                };
+                let (ino, dtype) = list[idx].1;
                 let next_off_v = cur.saturating_add(1) as u64;
                 #[verifier::truncate]
                 let reclen_u16 = reclen as u16;
@@ -2163,6 +2292,7 @@ impl FileSystem for RamFs {
 
     fn write(&self, ino: Ino, off: u64, buf: &[u8]) -> Result<usize> {
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let now = self.clock.now_secs();
         let max_p = st.max_pages;
@@ -2210,12 +2340,8 @@ impl FileSystem for RamFs {
             invariant 0 <= i <= list@.len(),
             decreases list@.len() - i,
         {
-            let ino = list[i].1;
-            let m = match st.nodes.get(&ino) {
-                Some(n) => n.attr.mode,
-                None => 0u32,
-            };
-            v.push(DirEntry { ino, name: list[i].0.clone(), dtype: dtype_of(m) });
+            let (ino, dtype) = list[i].1;
+            v.push(DirEntry { ino, name: list[i].0.clone(), dtype });
             i += 1;
         }
         Ok(v)
@@ -2229,6 +2355,7 @@ impl FileSystem for RamFs {
 
     fn create_tmpfile(&self, dir: Ino, mode: u32) -> Result<Ino> {
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let now = self.clock.now_secs();
         {
@@ -2264,9 +2391,33 @@ impl FileSystem for RamFs {
     }
 
     fn unlink(&self, dir: Ino, name: &str) -> Result<()> {
+        self.unlink_ino(dir, name).map(|_| ())
+    }
+
+    fn unlink_ino(&self, dir: Ino, name: &str) -> Result<Option<Ino>> {
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let now = self.clock.now_secs();
+        let child_ino = {
+            let d = match st.nodes.get(&dir) {
+                Some(d) => d,
+                None => return Err(ENOENT),
+            };
+            let ents = match &d.body {
+                Body::Dir(ents) => ents,
+                _ => return Err(ENOTDIR),
+            };
+            match vops::btree_str_get(ents, name) {
+                Some(&(i, _)) => i,
+                None => return Err(ENOENT),
+            }
+        };
+        if let Some(n) = st.nodes.get(&child_ino) {
+            if matches!(n.body, Body::Dir(_)) {
+                return Err(EISDIR);
+            }
+        }
         let ino = {
             let d = match st.nodes.get_mut(&dir) {
                 Some(d) => d,
@@ -2276,7 +2427,7 @@ impl FileSystem for RamFs {
                 Body::Dir(ents) => ents,
                 _ => return Err(ENOTDIR),
             };
-            let ino = match vops::btree_str_remove(ents, name) {
+            let (ino, _) = match vops::btree_str_remove(ents, name) {
                 Some(i) => i,
                 None => return Err(ENOENT),
             };
@@ -2289,11 +2440,12 @@ impl FileSystem for RamFs {
             n.attr.ctime = now;
         }
         maybe_free(st, ino);
-        Ok(())
+        Ok(Some(ino))
     }
 
     fn rmdir(&self, dir: Ino, name: &str) -> Result<()> {
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let ino = {
             let d = match st.nodes.get(&dir) {
@@ -2305,7 +2457,7 @@ impl FileSystem for RamFs {
                 _ => return Err(ENOTDIR),
             };
             match vops::btree_str_get(ents, name) {
-                Some(&i) => i,
+                Some(&(i, _)) => i,
                 None => return Err(ENOENT),
             }
         };
@@ -2341,7 +2493,8 @@ impl FileSystem for RamFs {
             return Ok(());
         }
         let ino = self.lookup(odir, oname)?;
-        let moving_dir = is_dir(self.getattr(ino)?.mode);
+        let moving_mode = self.getattr(ino)?.mode;
+        let moving_dir = is_dir(moving_mode);
         if moving_dir {
             // a directory may not move into itself
             let mut p = ndir;
@@ -2374,6 +2527,7 @@ impl FileSystem for RamFs {
             }
         }
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let old_nlink = match st.nodes.get(&odir) {
             Some(d) => d.attr.nlink,
@@ -2392,7 +2546,7 @@ impl FileSystem for RamFs {
         }
         if let Some(d) = st.nodes.get_mut(&ndir) {
             if let Body::Dir(e) = &mut d.body {
-                e.insert(String::from(nname), ino);
+                e.insert(String::from(nname), (ino, dtype_of(moving_mode)));
             }
             if odir != ndir {
                 d.attr.nlink = upd_new;
@@ -2409,6 +2563,7 @@ impl FileSystem for RamFs {
             return Ok(());
         }
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let now = self.clock.now_secs();
         let ino1 = {
@@ -2421,7 +2576,7 @@ impl FileSystem for RamFs {
                 _ => return Err(ENOTDIR),
             };
             match vops::btree_str_get(e, oname) {
-                Some(&i) => i,
+                Some(&(i, _)) => i,
                 None => return Err(ENOENT),
             }
         };
@@ -2435,18 +2590,20 @@ impl FileSystem for RamFs {
                 _ => return Err(ENOTDIR),
             };
             match vops::btree_str_get(e, nname) {
-                Some(&i) => i,
+                Some(&(i, _)) => i,
                 None => return Err(ENOENT),
             }
         };
-        let dir1 = is_dir(match st.nodes.get(&ino1) {
+        let m1 = match st.nodes.get(&ino1) {
             Some(n) => n.attr.mode,
             None => return Err(ENOENT),
-        });
-        let dir2 = is_dir(match st.nodes.get(&ino2) {
+        };
+        let dir1 = is_dir(m1);
+        let m2 = match st.nodes.get(&ino2) {
             Some(n) => n.attr.mode,
             None => return Err(ENOENT),
-        });
+        };
+        let dir2 = is_dir(m2);
         let old_nlink = match st.nodes.get(&odir) {
             Some(d) => d.attr.nlink,
             None => 0u32,
@@ -2458,7 +2615,7 @@ impl FileSystem for RamFs {
         let (upd_old, upd_new) = rename_exchange_nlink_update(odir == ndir, dir1, dir2, old_nlink, new_nlink);
         if let Some(d) = st.nodes.get_mut(&odir) {
             if let Body::Dir(e) = &mut d.body {
-                e.insert(String::from(oname), ino2);
+                e.insert(String::from(oname), (ino2, dtype_of(m2)));
             }
             d.attr.nlink = upd_old;
             d.attr.mtime = now;
@@ -2466,7 +2623,7 @@ impl FileSystem for RamFs {
         }
         if let Some(d) = st.nodes.get_mut(&ndir) {
             if let Body::Dir(e) = &mut d.body {
-                e.insert(String::from(nname), ino1);
+                e.insert(String::from(nname), (ino1, dtype_of(m1)));
             }
             if odir != ndir {
                 d.attr.nlink = upd_new;
@@ -2503,6 +2660,7 @@ impl FileSystem for RamFs {
 
     fn link(&self, ino: Ino, dir: Ino, name: &str) -> Result<()> {
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let (target_mode, target_nlink) = match st.nodes.get(&ino) {
             Some(n) => (n.attr.mode, n.attr.nlink),
@@ -2521,7 +2679,7 @@ impl FileSystem for RamFs {
             if vops::btree_str_contains_key(ents, name) {
                 return Err(EEXIST);
             }
-            ents.insert(String::from(name), ino);
+            ents.insert(String::from(name), (ino, dtype_of(target_mode)));
         }
         let target = match st.nodes.get_mut(&ino) {
             Some(n) => n,
@@ -2533,6 +2691,7 @@ impl FileSystem for RamFs {
 
     fn setattr(&self, ino: Ino, a: &SetAttr) -> Result<()> {
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let now = self.clock.now_secs();
         let mut used = st.used_pages;
@@ -2574,6 +2733,7 @@ impl FileSystem for RamFs {
         let (first_pg, end_pg, end) = fallocate_range(off, len)?;
         if mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) {
             let mut st_guard = self.st.write();
+            let _mut_guard = ramfs_begin_mut();
             let st = &mut *st_guard;
             let now = self.clock.now_secs();
             let freed = {
@@ -2598,6 +2758,7 @@ impl FileSystem for RamFs {
         }
 
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let now = self.clock.now_secs();
         let missing = {
@@ -2814,6 +2975,7 @@ impl FileSystem for RamFs {
 
     fn open_ref(&self, ino: Ino) {
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         if let Some(n) = st.nodes.get_mut(&ino) {
             n.open_refs = n.open_refs.saturating_add(1);
@@ -2823,6 +2985,7 @@ impl FileSystem for RamFs {
 
     fn release(&self, ino: Ino) {
         let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let mut maybe_evict = false;
         if let Some(n) = st.nodes.get_mut(&ino) {
@@ -2925,6 +3088,7 @@ impl FileSystem for RamFs {
             }
             FsOp::SetXattr { name, val, flags } => {
                 let mut st_guard = self.st.write();
+                let _mut_guard = ramfs_begin_mut();
                 let st = &mut *st_guard;
                 let now = self.clock.now_secs();
                 let n = match st.nodes.get_mut(&ino) {
@@ -2961,6 +3125,7 @@ impl FileSystem for RamFs {
                     return Err(ERANGE);
                 }
                 let mut st_guard = self.st.write();
+                let _mut_guard = ramfs_begin_mut();
                 let st = &mut *st_guard;
                 let now = self.clock.now_secs();
                 let n = match st.nodes.get_mut(&ino) {
@@ -2984,6 +3149,7 @@ impl FileSystem for RamFs {
             }
             FsOp::SetIflags(flags) => {
                 let mut st_guard = self.st.write();
+                let _mut_guard = ramfs_begin_mut();
                 let st = &mut *st_guard;
                 let now = self.clock.now_secs();
                 let n = match st.nodes.get_mut(&ino) {
@@ -3020,6 +3186,7 @@ impl FileSystem for RamFs {
                 validate_nsec(se.mtime_ns)?;
                 self.setattr(ino, &se.base)?;
                 let mut st_guard = self.st.write();
+                let _mut_guard = ramfs_begin_mut();
                 let st = &mut *st_guard;
                 let n = match st.nodes.get_mut(&ino) {
                     Some(n) => n,

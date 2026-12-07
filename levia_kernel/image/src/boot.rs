@@ -133,13 +133,23 @@ pub proof fn lemma_sctlr_bits_disjoint()
 
 } // verus!
 
-/// Kernel boot-time `FEAT_PAuth` `APIAKey` (shared by all CPUs in EL1 so tasks
-/// migrating between cores authenticate signed kernel return addresses cleanly).
+/// Kernel boot-time `FEAT_PAuth` state & `APIAKey`, isolated on its own 128-byte
+/// cache line so read-mostly EL0 entry/exit never false-shares with write-hot globals.
+#[repr(C, align(128))]
+pub struct KernelPacState {
+    pub active: u64,
+    pub key: [u64; 2],
+}
+
 #[no_mangle]
-pub static mut KERNEL_PAC_KEY: [u64; 2] = [0; 2];
-/// Non-zero once `boot_high` enabled hardware `FEAT_PAuth` (`SCTLR_EL1.EnIA/IB/DA/DB`).
-#[no_mangle]
-pub static mut KERNEL_PAC_ACTIVE: u64 = 0;
+pub static mut KERNEL_PAC_STATE: KernelPacState = KernelPacState { active: 0, key: [0; 2] };
+
+const _: () = {
+    assert!(core::mem::size_of::<KernelPacState>() == 128);
+    assert!(core::mem::align_of::<KernelPacState>() == 128);
+    assert!(core::mem::offset_of!(KernelPacState, active) == 0);
+    assert!(core::mem::offset_of!(KernelPacState, key) == 8);
+};
 /// Runtime physical load address of `_head` captured by `primary_entry` before enabling MMU.
 #[no_mangle]
 pub static mut BOOT_LOAD_PA: u64 = 0;
@@ -243,7 +253,7 @@ primary_entry:
     orr     x1, x1, #3              // EL1 may use the physical counter and timer
     msr     cnthctl_el2, x1
     msr     cntvoff_el2, xzr
-    mov     x1, #0x3c5              // EL1h, DAIF masked
+    mov     x1, #0x13c5             // EL1h, DAIF masked, SSBS=1 (RES0 if unsupported)
     msr     spsr_el2, x1
     adr     x1, 1f
     msr     elr_el2, x1
@@ -366,8 +376,22 @@ primary_entry:
     orr     x3, x3, #(1 << 14)      // DZE (EL0 DC ZVA)
     orr     x3, x3, #(1 << 15)      // UCT (EL0 CTR_EL0)
     orr     x3, x3, #(1 << 26)      // UCI (EL0 DC CVAU/CIVAC/CVAC, IC IVAU)
+    movz    x5, #0x1000, lsl #32    // SCTLR_EL1.DSSBS (bit 44; RES0 if no FEAT_SSBS)
+    orr     x3, x3, x5
     msr     sctlr_el1, x3
     isb
+    mrs     x4, id_aa64pfr1_el1
+    ubfx    x4, x4, #4, #4
+    cmp     x4, #2
+    b.hs    .Lboot_do_ssbs_msr
+    mrs     x4, midr_el1
+    ubfx    x4, x4, #24, #8
+    cmp     x4, #0x61               // Apple Silicon (HVF masks ID_AA64PFR1_EL1.SSBS to 0)
+    b.ne    .Lboot_no_ssbs_msr
+.Lboot_do_ssbs_msr:
+    .inst   0xd503413f              // msr SSBS, #1
+    isb
+.Lboot_no_ssbs_msr:
     ldr     x9, =boot_high          // an absolute, high address
     br      x9
 
@@ -409,11 +433,9 @@ boot_high:
     mul     x5, x5, x8
     orr     x4, x4, #1
     orr     x5, x5, #1
-    adrp    x1, KERNEL_PAC_KEY
-    add     x1, x1, :lo12:KERNEL_PAC_KEY
-    stp     x4, x5, [x1]
-    adrp    x1, KERNEL_PAC_ACTIVE
-    add     x1, x1, :lo12:KERNEL_PAC_ACTIVE
+    adrp    x1, KERNEL_PAC_STATE
+    add     x1, x1, :lo12:KERNEL_PAC_STATE
+    stp     x4, x5, [x1, #8]
     mov     x2, #1
     str     x2, [x1]
     // Program all 5 EL1 PAC key pairs before activating SCTLR_EL1.En*.

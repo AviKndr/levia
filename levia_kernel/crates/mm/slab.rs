@@ -894,6 +894,24 @@ impl Kmalloc {
         total
     }
 
+    /// Kernel metadata slab bytes (`caches[0..11]`, 8B..2048B), excluding 4K/8K block/page buffers.
+    pub fn slab_meta_bytes(&self) -> usize {
+        let mut total: usize = 0;
+        let mut i: usize = 0;
+        while i < 11usize
+            invariant
+                0 <= i <= 11usize,
+                11usize <= CLASSES.len(),
+            decreases 11usize - i,
+        {
+            let pages = self.caches[i].slab_pages;
+            let bytes = pages.saturating_mul(PAGE_SIZE);
+            total = total.saturating_add(bytes);
+            i += 1;
+        }
+        total
+    }
+
     pub fn objects_in_use(&self) -> usize {
         let mut total: usize = 0;
         let mut i: usize = 0;
@@ -935,11 +953,11 @@ pub fn class_index(size: usize) -> (res: Option<usize>)
     Kmalloc::class_for(size)
 }
 
-pub const PCP_MAG_CAP: usize = 32;
-pub const PCP_MAG_BATCH: usize = 16;
+pub const PCP_MAG_CAP: usize = 128;
+pub const PCP_MAG_BATCH: usize = 64;
 pub const SLAB_NUM_CLASSES: usize = 13;
-pub const SLAB_MAG_CAP: usize = 64;
-pub const SLAB_MAG_BATCH: usize = 32;
+pub const SLAB_MAG_CAP: usize = 128;
+pub const SLAB_MAG_BATCH: usize = 64;
 
 /// Verified per-CPU order-0 page magazine (LIFO stack of physical addresses).
 ///

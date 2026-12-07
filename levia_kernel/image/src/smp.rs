@@ -561,6 +561,11 @@ pub fn online_mask() -> u64 {
     ONLINE.load()
 }
 
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn online_mask_relaxed() -> u64 {
+    ONLINE.load_relaxed()
+}
+
 pub fn is_online(cpu: usize) -> bool {
     is_cpu_online_mask(online_mask(), cpu)
 }
@@ -878,6 +883,18 @@ secondary_entry:
 secondary_high:
     bti     j
     .inst   0xd500419f              // MSR PAN, #1 (ARMv8.4+ mandatory FEAT_PAN)
+    mrs     x1, id_aa64pfr1_el1
+    ubfx    x1, x1, #4, #4
+    cmp     x1, #2
+    b.hs    .Lsec_do_ssbs
+    mrs     x1, midr_el1
+    ubfx    x1, x1, #24, #8
+    cmp     x1, #0x61               // Apple Silicon (HVF masks ID_AA64PFR1_EL1.SSBS to 0)
+    b.ne    .Lsec_no_ssbs
+.Lsec_do_ssbs:
+    .inst   0xd503413f              // msr SSBS, #1
+    isb
+.Lsec_no_ssbs:
     adrp    x20, SECONDARY_BOOT     // now a high address
     add     x20, x20, :lo12:SECONDARY_BOOT
     ldr     x1, [x20, #40]

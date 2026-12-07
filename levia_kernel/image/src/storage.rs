@@ -293,7 +293,7 @@ pub fn init_ns() -> Arc<Vfs> {
 
 #[cfg_attr(not(verus_keep_ghost), inline)]
 pub fn ns() -> Arc<Vfs> {
-    if crate::nsproxy::NON_INIT_MNT_NS.load_relaxed() == 0 {
+    if crate::sched::current_is_init_mnt_ns() {
         return init_ns();
     }
     if let Some(p) = crate::process::current_process() {
@@ -462,7 +462,7 @@ pub fn populate_devtmpfs(fs: &vfs::FsHandle) {
     }
 }
 
-pub fn clock() -> u64 { crate::time::realtime_ns() / 1_000_000_000 }
+pub fn clock() -> u64 { crate::time::realtime_sec_fast() }
 
 pub struct Report {
     pub initramfs: Option<vfs::cpio::Unpacked>,
@@ -604,9 +604,9 @@ impl FileSystem for WrapperFs {
         if self.is_hugetlb { return Ok(None); }
         self.inner.write_pages_from_arcs(ino, off, pages, first_off, len)
     }
-    fn read_pages_arc_into(&self, ino: Ino, start_pg: usize, out: &mut [Option<Arc<Vec<u8>>>]) -> vfs::Result<Option<(usize, usize, Attr)>> {
+    fn read_pages_arc_fast(&self, ino: Ino, start_pg: usize, out: &mut [Option<Arc<Vec<u8>>>]) -> vfs::Result<Option<(usize, usize, u64)>> {
         if self.is_hugetlb { return Ok(None); }
-        self.inner.read_pages_arc_into(ino, start_pg, out)
+        self.inner.read_pages_arc_fast(ino, start_pg, out)
     }
     fn shrink_cache(&self, target_pages: usize) -> usize {
         if self.is_hugetlb { return 0; }
@@ -624,6 +624,9 @@ impl FileSystem for WrapperFs {
         self.inner.walk_same_fs(start, path, submounts, mount_prefix, add_open_ref, follow_final)
     }
     fn has_atime(&self) -> bool { self.inner.has_atime() }
+    fn dir_is_eof(&self, dir: Ino, idx: usize) -> bool {
+        self.inner.dir_is_eof(dir, idx)
+    }
     fn getdents64_into(&self, dir: Ino, start_idx: usize, dst: &mut [u8]) -> vfs::Result<Option<(usize, usize, Attr)>> {
         self.inner.getdents64_into(dir, start_idx, dst)
     }
@@ -652,6 +655,17 @@ impl FileSystem for WrapperFs {
             }
         }
         Ok(())
+    }
+    fn unlink_ino(&self, dir: Ino, name: &str) -> vfs::Result<Option<Ino>> {
+        let res = self.inner.unlink_ino(dir, name)?;
+        if self.is_hugetlb {
+            if let Some(ino) = res {
+                if self.inner.getattr(ino).is_err() {
+                    let _ = crate::usermm::hugetlb_op(crate::usermm::HugetlbOp::TruncateInode(self.sb_id(), ino, 0, u64::MAX));
+                }
+            }
+        }
+        Ok(res)
     }
     fn rmdir(&self, dir: Ino, name: &str) -> vfs::Result<()> { self.inner.rmdir(dir, name) }
     fn rename(&self, odir: Ino, oname: &str, ndir: Ino, nname: &str) -> vfs::Result<()> {
@@ -820,8 +834,7 @@ struct KernelExt4Env;
 
 impl ext4::Ext4Env for KernelExt4Env {
     fn now_ns(&self) -> (i64, u32) {
-        let ns = crate::time::realtime_ns();
-        ((ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
+        crate::time::realtime_coarse_sec_nsec()
     }
 
     fn on_fs_panic(&self) {
@@ -857,7 +870,7 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
             None
         },
         journal_checksum: true,
-        journal_async_commit: false,
+        journal_async_commit: true,
         barrier: !mo.nobarrier,
         commit_secs: commit_s,
         read_only: ro,
@@ -883,8 +896,8 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
                 if !ro && fs.is_read_only() {
                     return Err(vfs::errno::EROFS);
                 }
-                let q = (crate::memory::total_kb() / 4) / 32;
-                fs.set_cache_max_blocks(if q < 16_384usize { q } else { 16_384usize });
+                let q = (crate::memory::total_kb() / 4) / 12;
+                fs.set_cache_max_blocks(if q < 65_536usize { q } else { 65_536usize });
                 fs.set_env(env);
                 vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new(fs)))
             } else {
@@ -920,8 +933,8 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
                 if !ro && fs.is_read_only() {
                     return Err(vfs::errno::EROFS);
                 }
-                let q = (crate::memory::total_kb() / 4) / 32;
-                fs.set_cache_max_blocks(if q < 16_384usize { q } else { 16_384usize });
+                let q = (crate::memory::total_kb() / 4) / 12;
+                fs.set_cache_max_blocks(if q < 65_536usize { q } else { 65_536usize });
                 fs.set_env(env);
                 vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new(fs)))
             };
@@ -945,8 +958,8 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
             if !ro && fs.is_read_only() {
                 return Err(vfs::errno::EROFS);
             }
-            let q = (crate::memory::total_kb() / 4) / 32;
-            fs.set_cache_max_blocks(if q < 16_384usize { q } else { 16_384usize });
+            let q = (crate::memory::total_kb() / 4) / 12;
+            fs.set_cache_max_blocks(if q < 65_536usize { q } else { 65_536usize });
             fs.set_env(env);
             Ok(vfs::FsHandle::new(Arc::new(WrapperFs {
                 inner: vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new_nested(fs))),
@@ -967,8 +980,8 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
                 Ok(fs) => fs,
                 Err(_) => return Err(vfs::errno::EINVAL),
             };
-            let q = (crate::memory::total_kb() / 4) / 32;
-            fs.set_cache_max_blocks(if q < 16_384usize { q } else { 16_384usize });
+            let q = (crate::memory::total_kb() / 4) / 12;
+            fs.set_cache_max_blocks(if q < 65_536usize { q } else { 65_536usize });
             fs.set_env(env);
             Ok(vfs::FsHandle::new(Arc::new(WrapperFs {
                 inner: vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new_nested(fs))),
@@ -1281,7 +1294,7 @@ pub fn init(mount_disk_at_boot: bool, root_dev: Option<&str>, root_ro: bool) -> 
         }
         log_prefix_u64("rtc-pl031: setting system clock to ", s, " (seconds since the epoch)");
         let _ = crate::time::realtime_base();
-        crate::vdso::update();
+        crate::vdso::update(0);
     } else {
         crate::time::set_realtime_ns(0);
     }
@@ -2311,11 +2324,11 @@ fn fmt_proc_meminfo() -> String {
     let hp = read_hugetlb_pool(false);
     let active_kb = (st.anon_pages_kb / 2).saturating_add(st.cached_kb / 2);
     let inactive_kb = (st.anon_pages_kb.saturating_sub(st.anon_pages_kb / 2)).saturating_add(st.cached_kb.saturating_sub(st.cached_kb / 2));
-    let mut s = vfs::vops::string_with_capacity(1024);
+    let mut s = vfs::vops::string_with_capacity(1536);
     push_meminfo_kb(&mut s, "MemTotal:       ", st.total_kb);
     push_meminfo_kb(&mut s, "MemFree:        ", st.free_kb);
     push_meminfo_kb(&mut s, "MemAvailable:   ", st.available_kb);
-    s.push_str("Buffers:               0 kB\n");
+    push_meminfo_kb(&mut s, "Buffers:        ", st.buffers_kb);
     push_meminfo_kb(&mut s, "Cached:         ", st.cached_kb);
     s.push_str("SwapCached:            0 kB\n");
     push_meminfo_kb(&mut s, "Active:         ", active_kb);
@@ -2748,17 +2761,17 @@ fn fmt_proc_vmstat() -> String {
     s.push_str("\nnr_anon_transparent_hugepages ");
     vfs::vops::push_dec_u64(&mut s, st.anon_hugepages_kb / 2048);
     s.push_str("\npgalloc_normal ");
-    vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_PGALLOC.load_relaxed());
+    vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgalloc.load_relaxed());
     s.push_str("\npgfree ");
-    vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_PGFREE.load_relaxed());
+    vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgfree.load_relaxed());
     s.push_str("\npgfault ");
-    vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_PGFAULT.load_relaxed());
+    vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgfault.load_relaxed());
     s.push_str("\npgmajfault ");
-    vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_PGMAJFAULT.load_relaxed());
+    vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgmajfault.load_relaxed());
     s.push_str("\npgscan_direct ");
-    vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_PGSCAN.load_relaxed());
+    vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgscan.load_relaxed());
     s.push_str("\npgsteal_direct ");
-    vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_PGSTEAL.load_relaxed());
+    vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgsteal.load_relaxed());
     s.push('\n');
     s
 }
@@ -3446,8 +3459,8 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
     );
     proc_.rw(
         "sys/kernel/stack_tracer_enabled",
-        || fmt_u64_nl(crate::trace::STACK_TRACER_ENABLED.load() as u64),
-        move |b: &[u8]| write_u32_sysctl(&crate::trace::STACK_TRACER_ENABLED, 1, b),
+        || fmt_u64_nl(crate::trace::TRACE_HOT.stack_tracer.load() as u64),
+        move |b: &[u8]| write_u32_sysctl(&crate::trace::TRACE_HOT.stack_tracer, 1, b),
     );
     proc_.rw(
         "sys/kernel/kptr_restrict",

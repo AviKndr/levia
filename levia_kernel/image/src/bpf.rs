@@ -33,9 +33,9 @@ use verus_erase::verus;
 pub use image_sec::bpf::{
     branch_target, compute_prog_tag, eval_alu32_word, eval_alu64_word, eval_jmp_cond_word,
     in_mem_region, insn_mem_bytes, jit_calc_order, lpm_prefix_matches, validate_btf_bytes,
-    validate_map_create, BpfInsn, BpfMapMeta, BPF_ALU, BPF_ALU64, BPF_ANY, BPF_ATOMIC,
-    BPF_ATOMIC_CMPXCHG, BPF_ATOMIC_FETCH, BPF_ATOMIC_XCHG, BPF_BTF_GET_FD_BY_ID, BPF_BTF_LOAD,
-    BPF_CALL, BPF_CGROUP_DEVICE, BPF_CGROUP_INET4_BIND, BPF_CGROUP_INET4_CONNECT,
+    validate_map_create, BpfInsn, BpfMapMeta, BPF_ABS, BPF_ADD, BPF_ALU, BPF_ALU64, BPF_ANY,
+    BPF_ATOMIC, BPF_ATOMIC_CMPXCHG, BPF_ATOMIC_FETCH, BPF_ATOMIC_XCHG, BPF_BTF_GET_FD_BY_ID,
+    BPF_BTF_LOAD, BPF_CALL, BPF_CGROUP_DEVICE, BPF_CGROUP_INET4_BIND, BPF_CGROUP_INET4_CONNECT,
     BPF_CGROUP_INET6_BIND, BPF_CGROUP_INET6_CONNECT, BPF_CGROUP_INET_EGRESS,
     BPF_CGROUP_INET_INGRESS, BPF_CGROUP_INET_SOCK_CREATE, BPF_CGROUP_SOCK_OPS,
     BPF_CGROUP_UDP4_RECVMSG, BPF_CGROUP_UDP4_SENDMSG, BPF_CGROUP_UDP6_RECVMSG,
@@ -53,20 +53,21 @@ pub use image_sec::bpf::{
     BPF_FUNC_RINGBUF_RESERVE, BPF_FUNC_RINGBUF_SUBMIT, BPF_FUNC_SEND_SIGNAL,
     BPF_FUNC_SEND_SIGNAL_THREAD, BPF_FUNC_SKB_LOAD_BYTES, BPF_FUNC_SKB_LOAD_BYTES_RELATIVE,
     BPF_FUNC_SKB_STORE_BYTES, BPF_FUNC_SK_REDIRECT_HASH, BPF_FUNC_SK_REDIRECT_MAP,
-    BPF_FUNC_TAIL_CALL, BPF_FUNC_TRACE_PRINTK, BPF_IND, BPF_JA, BPF_JMP, BPF_JMP32, BPF_LD,
-    BPF_LDX, BPF_LINK_CREATE, BPF_LINK_UPDATE, BPF_MAP_CREATE, BPF_MAP_DELETE_ELEM,
-    BPF_MAP_GET_FD_BY_ID, BPF_MAP_GET_NEXT_ID, BPF_MAP_GET_NEXT_KEY, BPF_MAP_LOOKUP_ELEM,
-    BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_LPM_TRIE, BPF_MAP_TYPE_LRU_HASH,
-    BPF_MAP_TYPE_LRU_PERCPU_HASH, BPF_MAP_TYPE_PERCPU_ARRAY, BPF_MAP_TYPE_PERCPU_HASH,
-    BPF_MAP_TYPE_PERF_EVENT_ARRAY, BPF_MAP_TYPE_PROG_ARRAY, BPF_MAP_TYPE_RINGBUF,
-    BPF_MAP_TYPE_SOCKHASH, BPF_MAP_TYPE_SOCKMAP, BPF_MAP_UPDATE_ELEM, BPF_MEMSX, BPF_MOV,
-    BPF_NOEXIST, BPF_OBJ_GET, BPF_OBJ_GET_INFO_BY_FD, BPF_OBJ_PIN, BPF_PERF_EVENT,
-    BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_PROG_GET_FD_BY_ID, BPF_PROG_GET_NEXT_ID, BPF_PROG_LOAD,
-    BPF_PROG_QUERY, BPF_PROG_TEST_RUN, BPF_PROG_TYPE_CGROUP_SKB, BPF_PROG_TYPE_KPROBE,
-    BPF_PROG_TYPE_SK_SKB, BPF_PROG_TYPE_SOCKET_FILTER, BPF_PROG_TYPE_TRACEPOINT, BPF_PSEUDO_CALL,
-    BPF_PSEUDO_MAP_FD, BPF_PSEUDO_MAP_VALUE, BPF_SK_MSG_VERDICT, BPF_SK_SKB_STREAM_PARSER,
-    BPF_SK_SKB_STREAM_VERDICT, BPF_ST, BPF_STX, MAX_BPF_ARRAY_BYTES, MAX_BPF_ENTRIES,
-    MAX_BPF_INSNS, MAX_BPF_KEY_SIZE, MAX_BPF_STACK, MAX_BPF_VALUE_SIZE,
+    BPF_FUNC_TAIL_CALL, BPF_FUNC_TRACE_PRINTK, BPF_IND, BPF_JA, BPF_JEQ, BPF_JMP, BPF_JMP32,
+    BPF_JNE, BPF_LD, BPF_LDX, BPF_LINK_CREATE, BPF_LINK_UPDATE, BPF_MAP_CREATE,
+    BPF_MAP_DELETE_ELEM, BPF_MAP_GET_FD_BY_ID, BPF_MAP_GET_NEXT_ID, BPF_MAP_GET_NEXT_KEY,
+    BPF_MAP_LOOKUP_ELEM, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_LPM_TRIE,
+    BPF_MAP_TYPE_LRU_HASH, BPF_MAP_TYPE_LRU_PERCPU_HASH, BPF_MAP_TYPE_PERCPU_ARRAY,
+    BPF_MAP_TYPE_PERCPU_HASH, BPF_MAP_TYPE_PERF_EVENT_ARRAY, BPF_MAP_TYPE_PROG_ARRAY,
+    BPF_MAP_TYPE_RINGBUF, BPF_MAP_TYPE_SOCKHASH, BPF_MAP_TYPE_SOCKMAP, BPF_MAP_UPDATE_ELEM,
+    BPF_MEM, BPF_MEMSX, BPF_MOV, BPF_NOEXIST, BPF_OBJ_GET, BPF_OBJ_GET_INFO_BY_FD, BPF_OBJ_PIN,
+    BPF_PERF_EVENT, BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_PROG_GET_FD_BY_ID, BPF_PROG_GET_NEXT_ID,
+    BPF_PROG_LOAD, BPF_PROG_QUERY, BPF_PROG_TEST_RUN, BPF_PROG_TYPE_CGROUP_SKB,
+    BPF_PROG_TYPE_KPROBE, BPF_PROG_TYPE_SK_SKB, BPF_PROG_TYPE_SOCKET_FILTER,
+    BPF_PROG_TYPE_TRACEPOINT, BPF_PSEUDO_CALL, BPF_PSEUDO_MAP_FD, BPF_PSEUDO_MAP_VALUE,
+    BPF_SK_MSG_VERDICT, BPF_SK_SKB_STREAM_PARSER, BPF_SK_SKB_STREAM_VERDICT, BPF_ST, BPF_STX,
+    BPF_SUB, MAX_BPF_ARRAY_BYTES, MAX_BPF_ENTRIES, MAX_BPF_INSNS, MAX_BPF_KEY_SIZE,
+    MAX_BPF_STACK, MAX_BPF_VALUE_SIZE,
 };
 #[cfg(verus_keep_ghost)]
 pub use image_sec::bpf::{lemma_max_bpf_stack_aligned, MAX_BPF_REGS};
@@ -1125,6 +1126,20 @@ exec static BPF_LINKS: SpinLock<Vec<(u32, WeakShared<BpfLink>)>> = SpinLock::new
 exec static CGROUP_ATTACH: SpinLock<Vec<(u64, u32, Vec<(u32, u32)>)>> =
     SpinLock::new(&ATTACH_CLASS, Vec::new());
 pub exec static CGROUP_BPF_MASK: AtomicU64Cell = AtomicU64Cell::new(0);
+exec static CGROUP_BPF_GEN: AtomicU64Cell = AtomicU64Cell::new(1);
+exec static CG_BPF_CACHE_CLASS: LockClass = LockClass::new("bpf_cg_cache");
+/// Cached resolved cgroup program list: `(cgroup_id, attach_type, gen, all_fast_array, all_fast_acct, Arc<Vec<Arc<BpfProg>>>)`.
+exec static CGROUP_BPF_CACHE: crate::percpu::PerCpu<SpinLock<Vec<(u64, u32, u64, bool, bool, Arc<Vec<Arc<BpfProg>>>)>>> =
+    crate::percpu::PerCpu::new(
+        SpinLock::new(&CG_BPF_CACHE_CLASS, Vec::new()),
+        SpinLock::new(&CG_BPF_CACHE_CLASS, Vec::new()),
+        SpinLock::new(&CG_BPF_CACHE_CLASS, Vec::new()),
+        SpinLock::new(&CG_BPF_CACHE_CLASS, Vec::new()),
+        SpinLock::new(&CG_BPF_CACHE_CLASS, Vec::new()),
+        SpinLock::new(&CG_BPF_CACHE_CLASS, Vec::new()),
+        SpinLock::new(&CG_BPF_CACHE_CLASS, Vec::new()),
+        SpinLock::new(&CG_BPF_CACHE_CLASS, Vec::new()),
+    );
 /// Attached kprobe/uprobe/tracepoint/perf programs: `(attach_kind, target_id, Vec<prog_id>)`.
 exec static TRACE_ATTACH: SpinLock<Vec<(u32, u64, Vec<u32>)>> =
     SpinLock::new(&ATTACH_CLASS, Vec::new());
@@ -1329,6 +1344,8 @@ pub struct BpfMap {
     pub map_flags: u32,
     pub name: [u8; 16],
     pub(crate) btf_id: AtomicU32Cell,
+    pub(crate) entry_count: AtomicU32Cell,
+    pub(crate) fast_array_u64: Option<Vec<AtomicU64Cell>>,
     pub(crate) rb_hub: Option<PollHub>,
     pub(crate) sock_progs: SpinLock<[Option<u32>; 3]>,
     pub(crate) storage: SpinLock<MapStorage>,
@@ -1342,6 +1359,87 @@ impl BpfMap {
         let stride = percpu_stride(self.value_size);
         let vsz = self.value_size as usize;
         let max_e = self.max_entries as usize;
+
+        if kind == 0 {
+            if let Some(ref cells) = self.fast_array_u64 {
+                if (self.map_type == BPF_MAP_TYPE_ARRAY || self.map_type == BPF_MAP_TYPE_PERCPU_ARRAY)
+                    && vsz >= 8 && (vsz % 8) == 0
+                {
+                    let words = vsz / 8;
+                    let idx = g32(key, 0) as usize;
+                    if idx >= max_e {
+                        return Err(ENOENT);
+                    }
+                    if self.map_type == BPF_MAP_TYPE_ARRAY {
+                        let base = idx.saturating_mul(words);
+                        if base <= cells.len() && words <= cells.len() - base {
+                            let mut out = vec_zeroed(vsz);
+                            let mut wi: usize = 0;
+                            while wi < words
+                                invariant
+                                    0 <= wi <= words,
+                                    base + words <= cells@.len(),
+                                    base + words <= usize::MAX,
+                                    out@.len() == vsz,
+                                decreases words - wi,
+                            {
+                                p64(&mut out, wi.saturating_mul(8), cells[base + wi].load_relaxed());
+                                wi += 1;
+                            }
+                            return Ok(out);
+                        }
+                    } else if let Some(c) = cpu_opt {
+                        let ci = if c < ncpus { c } else { 0 };
+                        let base = idx.saturating_mul(ncpus).saturating_add(ci).saturating_mul(words);
+                        if base <= cells.len() && words <= cells.len() - base {
+                            let mut out = vec_zeroed(vsz);
+                            let mut wi: usize = 0;
+                            while wi < words
+                                invariant
+                                    0 <= wi <= words,
+                                    base + words <= cells@.len(),
+                                    base + words <= usize::MAX,
+                                    out@.len() == vsz,
+                                decreases words - wi,
+                            {
+                                p64(&mut out, wi.saturating_mul(8), cells[base + wi].load_relaxed());
+                                wi += 1;
+                            }
+                            return Ok(out);
+                        }
+                    } else if let Some(total) = mul_checked_usize(stride, ncpus) {
+                        let mut out = vec_zeroed(total);
+                        let mut c: usize = 0;
+                        let mut row_off: usize = 0;
+                        while c < ncpus
+                            invariant
+                                0 <= c <= ncpus,
+                                out@.len() == total,
+                            decreases ncpus - c,
+                        {
+                            let base = idx.saturating_mul(ncpus).saturating_add(c).saturating_mul(words);
+                            if base <= cells.len() && words <= cells.len() - base {
+                                let mut wi: usize = 0;
+                                while wi < words
+                                    invariant
+                                        0 <= wi <= words,
+                                        base + words <= cells@.len(),
+                                        base + words <= usize::MAX,
+                                        out@.len() == total,
+                                    decreases words - wi,
+                                {
+                                    p64(&mut out, row_off.saturating_add(wi.saturating_mul(8)), cells[base + wi].load_relaxed());
+                                    wi += 1;
+                                }
+                            }
+                            c += 1;
+                            row_off = row_off.saturating_add(stride);
+                        }
+                        return Ok(out);
+                    }
+                }
+            }
+        }
 
         if kind == 1 {
             if flags > BPF_EXIST {
@@ -1496,6 +1594,9 @@ impl BpfMap {
                     None => {
                         if m.len() >= max_e { return Err(E2BIG); }
                         m.push((vec_from_slice(key), vec_from_slice(&val[..vsz])));
+                        #[verifier::truncate]
+                        let ec = m.len() as u32;
+                        self.entry_count.store(ec);
                     }
                 }
                 Ok(Vec::new())
@@ -1516,6 +1617,9 @@ impl BpfMap {
                             kv_lru_evict(map);
                         }
                         map.push((vec_from_slice(key), (*seq, vec_from_slice(&val[..vsz]))));
+                        #[verifier::truncate]
+                        let ec = map.len() as u32;
+                        self.entry_count.store(ec);
                     }
                 }
                 Ok(Vec::new())
@@ -1534,6 +1638,9 @@ impl BpfMap {
                             let mut per = make_zero_percpu(ncpus, vsz);
                             write_percpu_cpu(&mut per, c, val, vsz);
                             m.push((vec_from_slice(key), per));
+                            #[verifier::truncate]
+                            let ec = m.len() as u32;
+                            self.entry_count.store(ec);
                         }
                     }
                 } else {
@@ -1541,7 +1648,12 @@ impl BpfMap {
                     let per = split_percpu_val(val, stride, vsz, ncpus);
                     match ex {
                         Some(i) => m[i].1 = per,
-                        None => m.push((vec_from_slice(key), per)),
+                        None => {
+                            m.push((vec_from_slice(key), per));
+                            #[verifier::truncate]
+                            let ec = m.len() as u32;
+                            self.entry_count.store(ec);
+                        }
                     }
                 }
                 Ok(Vec::new())
@@ -1577,6 +1689,9 @@ impl BpfMap {
                         None => map.push((vec_from_slice(key), (*seq, per))),
                     }
                 }
+                #[verifier::truncate]
+                let ec = map.len() as u32;
+                self.entry_count.store(ec);
                 Ok(Vec::new())
             }
             (1, MapStorage::Array(a)) => {
@@ -1589,6 +1704,22 @@ impl BpfMap {
                 };
                 if src.len() < vsz || a[idx].len() < vsz { return Err(EINVAL); }
                 slice_copy(&mut a[idx], 0, src, 0, vsz);
+                if let Some(ref cells) = self.fast_array_u64 {
+                    if vsz >= 8 && (vsz % 8) == 0 {
+                        let words = vsz / 8;
+                        let base = idx.saturating_mul(words);
+                        if base <= cells.len() && words <= cells.len() - base {
+                            let mut wi: usize = 0;
+                            while wi < words
+                                invariant 0 <= wi <= words, base + words <= cells@.len(), base + words <= usize::MAX,
+                                decreases words - wi,
+                            {
+                                cells[base + wi].store(g64(src, wi.saturating_mul(8)));
+                                wi += 1;
+                            }
+                        }
+                    }
+                }
                 Ok(Vec::new())
             }
             (1, MapStorage::PerCpuArray(a)) => {
@@ -1598,8 +1729,50 @@ impl BpfMap {
                 if let Some(c) = cpu_opt {
                     if val.len() < vsz { return Err(EINVAL); }
                     write_percpu_cpu(&mut a[idx], c, val, vsz);
+                    if let Some(ref cells) = self.fast_array_u64 {
+                        if vsz >= 8 && (vsz % 8) == 0 {
+                            let words = vsz / 8;
+                            let ci = if c < ncpus { c } else { 0 };
+                            let base = idx.saturating_mul(ncpus).saturating_add(ci).saturating_mul(words);
+                            if base <= cells.len() && words <= cells.len() - base {
+                                let mut wi: usize = 0;
+                                while wi < words
+                                    invariant 0 <= wi <= words, base + words <= cells@.len(), base + words <= usize::MAX,
+                                    decreases words - wi,
+                                {
+                                    cells[base + wi].store(g64(val, wi.saturating_mul(8)));
+                                    wi += 1;
+                                }
+                            }
+                        }
+                    }
                 } else {
                     write_percpu_all(&mut a[idx], val, stride, vsz, ncpus);
+                    if let Some(ref cells) = self.fast_array_u64 {
+                        if vsz >= 8 && (vsz % 8) == 0 {
+                            let words = vsz / 8;
+                            let mut c: usize = 0;
+                            let mut row_off: usize = 0;
+                            while c < ncpus
+                                invariant 0 <= c <= ncpus,
+                                decreases ncpus - c,
+                            {
+                                let base = idx.saturating_mul(ncpus).saturating_add(c).saturating_mul(words);
+                                if base <= cells.len() && words <= cells.len() - base {
+                                    let mut wi: usize = 0;
+                                    while wi < words
+                                        invariant 0 <= wi <= words, base + words <= cells@.len(), base + words <= usize::MAX,
+                                        decreases words - wi,
+                                    {
+                                        cells[base + wi].store(g64(val, row_off.saturating_add(wi.saturating_mul(8))));
+                                        wi += 1;
+                                    }
+                                }
+                                c += 1;
+                                row_off = row_off.saturating_add(stride);
+                            }
+                        }
+                    }
                 }
                 Ok(Vec::new())
             }
@@ -1630,6 +1803,9 @@ impl BpfMap {
                         if flags == BPF_EXIST { return Err(ENOENT); }
                         if entries.len() >= max_e { return Err(E2BIG); }
                         entries.push((plen, vec_from_slice(key), vec_from_slice(&val[..vsz])));
+                        #[verifier::truncate]
+                        let ec = entries.len() as u32;
+                        self.entry_count.store(ec);
                     }
                 }
                 Ok(Vec::new())
@@ -1656,6 +1832,9 @@ impl BpfMap {
                     None => {
                         if m.len() >= max_e { return Err(E2BIG); }
                         m.push((vec_from_slice(key), SockSlot { cookie, _meta: 0 }));
+                        #[verifier::truncate]
+                        let ec = m.len() as u32;
+                        self.entry_count.store(ec);
                     }
                 }
                 Ok(Vec::new())
@@ -1664,21 +1843,33 @@ impl BpfMap {
             (2, MapStorage::Hash(m)) => {
                 let Some(i) = kv_find(m.as_slice(), key) else { return Err(ENOENT); };
                 m.remove(i);
+                #[verifier::truncate]
+                let ec = m.len() as u32;
+                self.entry_count.store(ec);
                 Ok(Vec::new())
             }
             (2, MapStorage::LruHash { map, .. }) => {
                 let Some(i) = kv_find(map.as_slice(), key) else { return Err(ENOENT); };
                 map.remove(i);
+                #[verifier::truncate]
+                let ec = map.len() as u32;
+                self.entry_count.store(ec);
                 Ok(Vec::new())
             }
             (2, MapStorage::PerCpuHash(m)) => {
                 let Some(i) = kv_find(m.as_slice(), key) else { return Err(ENOENT); };
                 m.remove(i);
+                #[verifier::truncate]
+                let ec = m.len() as u32;
+                self.entry_count.store(ec);
                 Ok(Vec::new())
             }
             (2, MapStorage::LruPerCpuHash { map, .. }) => {
                 let Some(i) = kv_find(map.as_slice(), key) else { return Err(ENOENT); };
                 map.remove(i);
+                #[verifier::truncate]
+                let ec = map.len() as u32;
+                self.entry_count.store(ec);
                 Ok(Vec::new())
             }
             (2, MapStorage::LpmTrie(entries)) => {
@@ -1692,6 +1883,9 @@ impl BpfMap {
                 {
                     if entries[i].0 == plen && bytes_eq(entries[i].1.as_slice(), key) {
                         entries.remove(i);
+                        #[verifier::truncate]
+                        let ec = entries.len() as u32;
+                        self.entry_count.store(ec);
                         return Ok(Vec::new());
                     }
                     i += 1;
@@ -1709,6 +1903,9 @@ impl BpfMap {
             (2, MapStorage::SockHash(m)) => {
                 let Some(i) = kv_find(m.as_slice(), key) else { return Err(ENOENT); };
                 m.remove(i);
+                #[verifier::truncate]
+                let ec = m.len() as u32;
+                self.entry_count.store(ec);
                 Ok(Vec::new())
             }
             _ => Err(EINVAL),
@@ -1734,6 +1931,488 @@ pub fn mmap_ringbuf(map: &BpfMap, off: u64, len: u64) -> Result<(&'static str, A
 
 // ---- eBPF Program Registry, Verifier Driver, Interpreter & JIT Runtime -----------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FastAcctOp {
+    pub map_idx: usize,
+    pub key: usize,
+    pub word_off: usize,
+    pub add_skb_len: bool,
+    pub const_imm: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct FastCgroupAcct {
+    pub ops: Vec<FastAcctOp>,
+    pub require_empty_maps: Vec<usize>,
+    pub ret_val: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcctAbs {
+    Unknown,
+    Ctx,
+    SkbLen,
+    Const(u64),
+    StackPtr(i16),
+    MapFd(usize),
+    MapVal { map_idx: usize, key: usize },
+    AlwaysNull,
+}
+
+fn compile_fast_cgroup_acct(
+    prog_type: u32,
+    insns: &[BpfInsn],
+    maps: &[(usize, Arc<BpfMap>)],
+    fast_array_only: bool,
+) -> Option<FastCgroupAcct> {
+    if prog_type != BPF_PROG_TYPE_CGROUP_SKB || !fast_array_only || insns.is_empty() || insns.len() > MAX_BPF_INSNS {
+        return None;
+    }
+    let mut regs = [AcctAbs::Unknown; 11];
+    regs[1] = AcctAbs::Ctx;
+    regs[10] = AcctAbs::StackPtr(0);
+    let mut stk_off = [0i16; 8];
+    let mut stk_sz = [0u8; 8];
+    let mut stk_val = [AcctAbs::Unknown; 8];
+    let mut ops: Vec<FastAcctOp> = Vec::new();
+    let mut require_empty_maps: Vec<usize> = Vec::new();
+
+    let mut pc: usize = 0;
+    let mut budget: usize = MAX_BPF_INSNS;
+    while pc < insns.len() && budget > 0
+        invariant
+            0 <= budget <= MAX_BPF_INSNS,
+            insns@.len() <= MAX_BPF_INSNS,
+        decreases budget,
+    {
+        budget -= 1;
+        let ins = insns[pc];
+        if !ins.regs_valid() {
+            return None;
+        }
+        if ins.code == 0x18 {
+            if pc + 1 >= insns.len() {
+                return None;
+            }
+            if ins.src() == 0 {
+                #[verifier::truncate]
+                let lo32 = ins.imm as u32;
+                let lo = lo32 as u64;
+                #[verifier::truncate]
+                let hi32 = insns[pc + 1].imm as u32;
+                let hi = hi32 as u64;
+                regs[ins.dst()] = AcctAbs::Const(lo | (hi << 32));
+            } else if ins.src() == BPF_PSEUDO_MAP_FD {
+                let mut found_fi: Option<usize> = None;
+                let mut fi: usize = 0;
+                while fi < maps.len()
+                    invariant
+                        0 <= fi <= maps@.len(),
+                        found_fi.is_some() ==> found_fi.unwrap() < maps@.len(),
+                    decreases maps@.len() - fi,
+                {
+                    if maps[fi].0 == pc {
+                        found_fi = Some(fi);
+                        break;
+                    }
+                    fi += 1;
+                }
+                let fidx = found_fi?;
+                regs[ins.dst()] = AcctAbs::MapFd(fidx);
+            } else {
+                return None;
+            }
+            pc += 2;
+            continue;
+        }
+        match ins.class() {
+            BPF_ALU64 | BPF_ALU => {
+                let is64 = ins.class() == BPF_ALU64;
+                let op = ins.op();
+                if op == BPF_MOV {
+                    if ins.off != 0 {
+                        return None;
+                    }
+                    let src_v = if ins.is_src_reg() {
+                        regs[ins.src()]
+                    } else if is64 {
+                        AcctAbs::Const((ins.imm as i64) as u64)
+                    } else {
+                        #[verifier::truncate]
+                        let imm32 = ins.imm as u32;
+                        AcctAbs::Const(imm32 as u64)
+                    };
+                    regs[ins.dst()] = if is64 {
+                        src_v
+                    } else {
+                        match src_v {
+                            AcctAbs::Const(c) => {
+                                #[verifier::truncate]
+                                let c32 = c as u32;
+                                AcctAbs::Const(c32 as u64)
+                            }
+                            AcctAbs::SkbLen => AcctAbs::SkbLen,
+                            _ => AcctAbs::Unknown,
+                        }
+                    };
+                } else if is64 && (op == BPF_ADD || op == BPF_SUB) && matches!(regs[ins.dst()], AcctAbs::StackPtr(_)) {
+                    let cur_off = match regs[ins.dst()] {
+                        AcctAbs::StackPtr(o) => o,
+                        _ => 0,
+                    };
+                    let delta_opt: Option<i64> = if ins.is_src_reg() {
+                        match regs[ins.src()] {
+                            AcctAbs::Const(c) => Some(c as i64),
+                            _ => None,
+                        }
+                    } else {
+                        Some(ins.imm as i64)
+                    };
+                    regs[ins.dst()] = match delta_opt {
+                        Some(d) => {
+                            let noff = if op == BPF_ADD { (cur_off as i64).checked_add(d) } else { (cur_off as i64).checked_sub(d) };
+                            match noff {
+                                Some(v) if v >= (i16::MIN as i64) && v <= (i16::MAX as i64) => AcctAbs::StackPtr(v as i16),
+                                _ => AcctAbs::Unknown,
+                            }
+                        }
+                        None => AcctAbs::Unknown,
+                    };
+                } else {
+                    let a_opt = match regs[ins.dst()] {
+                        AcctAbs::Const(c) => Some(c),
+                        _ => None,
+                    };
+                    let b_opt = if ins.is_src_reg() {
+                        match regs[ins.src()] {
+                            AcctAbs::Const(c) => Some(c),
+                            _ => None,
+                        }
+                    } else {
+                        Some((ins.imm as i64) as u64)
+                    };
+                    regs[ins.dst()] = match (a_opt, b_opt) {
+                        (Some(a), Some(b)) => {
+                            if is64 {
+                                match eval_alu64_word(op, a, b) {
+                                    Ok(v) => AcctAbs::Const(v),
+                                    Err(_) => return None,
+                                }
+                            } else {
+                                #[verifier::truncate]
+                                let a32 = a as u32;
+                                #[verifier::truncate]
+                                let b32 = b as u32;
+                                match eval_alu32_word(op, a32, b32) {
+                                    Ok(v) => AcctAbs::Const(v as u64),
+                                    Err(_) => return None,
+                                }
+                            }
+                        }
+                        _ => AcctAbs::Unknown,
+                    };
+                }
+                pc += 1;
+            }
+            BPF_LDX => {
+                if ins.mode() != BPF_MEM {
+                    return None;
+                }
+                let Ok(sz) = insn_mem_bytes(ins.size()) else { return None; };
+                match regs[ins.src()] {
+                    AcctAbs::Ctx => {
+                        if ins.off == 0 && sz == 4 {
+                            regs[ins.dst()] = AcctAbs::SkbLen;
+                        } else if ins.off >= 0 && sz > 0 && (ins.off as i64) + sz <= 24 {
+                            regs[ins.dst()] = AcctAbs::Unknown;
+                        } else {
+                            return None;
+                        }
+                    }
+                    AcctAbs::StackPtr(so) => {
+                        let Some(eff) = so.checked_add(ins.off) else { return None; };
+                        let mut loaded = AcctAbs::Unknown;
+                        let mut si: usize = 0;
+                        while si < 8
+                            invariant 0 <= si <= 8,
+                            decreases 8 - si,
+                        {
+                            if (stk_sz[si] as i64) == sz && stk_off[si] == eff {
+                                loaded = stk_val[si];
+                                break;
+                            }
+                            si += 1;
+                        }
+                        regs[ins.dst()] = loaded;
+                    }
+                    _ => return None,
+                }
+                pc += 1;
+            }
+            BPF_ST | BPF_STX => {
+                let Ok(sz_u) = insn_mem_bytes(ins.size()) else { return None; };
+                if ins.mode() == BPF_ATOMIC {
+                    if ins.class() != BPF_STX || sz_u != 8 || ins.imm != 0 {
+                        return None;
+                    }
+                    let AcctAbs::MapVal { map_idx, key } = regs[ins.dst()] else {
+                        return None;
+                    };
+                    if map_idx >= maps.len() || ins.off < 0 || (ins.off as usize & 7usize) != 0 {
+                        return None;
+                    }
+                    let boff = ins.off as usize;
+                    let m = &maps[map_idx].1;
+                    let vsz = m.value_size as usize;
+                    if boff > vsz || vsz - boff < 8usize || m.fast_array_u64.is_none() {
+                        return None;
+                    }
+                    let word_off = boff >> 3usize;
+                    match regs[ins.src()] {
+                        AcctAbs::SkbLen => ops.push(FastAcctOp {
+                            map_idx,
+                            key,
+                            word_off,
+                            add_skb_len: true,
+                            const_imm: 0,
+                        }),
+                        AcctAbs::Const(c) => ops.push(FastAcctOp {
+                            map_idx,
+                            key,
+                            word_off,
+                            add_skb_len: false,
+                            const_imm: c,
+                        }),
+                        _ => return None,
+                    }
+                } else if ins.mode() == BPF_MEM {
+                    let AcctAbs::StackPtr(so) = regs[ins.dst()] else {
+                        return None;
+                    };
+                    let Some(eff) = so.checked_add(ins.off) else { return None; };
+                    if sz_u != 4 && sz_u != 8 {
+                        return None;
+                    }
+                    let sz_u8: u8 = if sz_u == 4 { 4u8 } else { 8u8 };
+                    let raw_v = if ins.class() == BPF_STX {
+                        regs[ins.src()]
+                    } else {
+                        AcctAbs::Const((ins.imm as i64) as u64)
+                    };
+                    let stored_v = if sz_u == 4 {
+                        match raw_v {
+                            AcctAbs::Const(c) => {
+                                #[verifier::truncate]
+                                let c32 = c as u32;
+                                AcctAbs::Const(c32 as u64)
+                            }
+                            AcctAbs::SkbLen => AcctAbs::SkbLen,
+                            _ => AcctAbs::Unknown,
+                        }
+                    } else {
+                        raw_v
+                    };
+                    let mut placed = false;
+                    let mut empty_idx: Option<usize> = None;
+                    let mut si: usize = 0;
+                    while si < 8
+                        invariant
+                            0 <= si <= 8,
+                            empty_idx.is_some() ==> empty_idx.unwrap() < 8usize,
+                        decreases 8 - si,
+                    {
+                        if stk_sz[si] != 0 && stk_off[si] == eff {
+                            stk_sz[si] = sz_u8;
+                            stk_val[si] = stored_v;
+                            placed = true;
+                            break;
+                        }
+                        if stk_sz[si] == 0 && empty_idx.is_none() {
+                            empty_idx = Some(si);
+                        }
+                        si += 1;
+                    }
+                    if !placed {
+                        let slot = match empty_idx {
+                            Some(idx) => idx,
+                            None => 0usize,
+                        };
+                        stk_off[slot] = eff;
+                        stk_sz[slot] = sz_u8;
+                        stk_val[slot] = stored_v;
+                    }
+                } else {
+                    return None;
+                }
+                pc += 1;
+            }
+            BPF_JMP | BPF_JMP32 => {
+                let op = ins.op();
+                if op == BPF_EXIT {
+                    let AcctAbs::Const(rv) = regs[0] else {
+                        return None;
+                    };
+                    if ops.is_empty() {
+                        return None;
+                    }
+                    #[verifier::truncate]
+                    let ret_val = rv as u32;
+                    return Some(FastCgroupAcct { ops, require_empty_maps, ret_val });
+                } else if op == BPF_CALL {
+                    if ins.src() != 0 || ins.imm != BPF_FUNC_MAP_LOOKUP_ELEM {
+                        return None;
+                    }
+                    let AcctAbs::MapFd(fi) = regs[1] else {
+                        return None;
+                    };
+                    let AcctAbs::StackPtr(koff) = regs[2] else {
+                        return None;
+                    };
+                    if fi >= maps.len() {
+                        return None;
+                    }
+                    let m = &maps[fi].1;
+                    let ksz = m.key_size as usize;
+                    if let Some(ref cells) = m.fast_array_u64 {
+                        let _ = cells;
+                        if ksz == 0 || ksz > 8 {
+                            return None;
+                        }
+                        let mut found_k: Option<u64> = None;
+                        let mut si: usize = 0;
+                        while si < 8
+                            invariant 0 <= si <= 8,
+                            decreases 8 - si,
+                        {
+                            if stk_sz[si] != 0 && stk_off[si] == koff {
+                                if let AcctAbs::Const(kc) = stk_val[si] {
+                                    found_k = Some(kc);
+                                }
+                                break;
+                            }
+                            si += 1;
+                        }
+                        let kc = found_k?;
+                        let idx: usize = if ksz <= 4 {
+                            #[verifier::truncate]
+                            let k32 = kc as u32;
+                            k32 as usize
+                        } else {
+                            kc as usize
+                        };
+                        let vsz = m.value_size as usize;
+                        if idx >= (m.max_entries as usize) || vsz < 8 || (vsz & 7) != 0 {
+                            return None;
+                        }
+                        regs[0] = AcctAbs::MapVal { map_idx: fi, key: idx };
+                    } else if m.map_type == BPF_MAP_TYPE_HASH
+                        || m.map_type == BPF_MAP_TYPE_LRU_HASH
+                        || m.map_type == BPF_MAP_TYPE_PERCPU_HASH
+                        || m.map_type == BPF_MAP_TYPE_LRU_PERCPU_HASH
+                        || m.map_type == BPF_MAP_TYPE_LPM_TRIE
+                    {
+                        let mut seen = false;
+                        let mut ri: usize = 0;
+                        while ri < require_empty_maps.len()
+                            invariant 0 <= ri <= require_empty_maps@.len(),
+                            decreases require_empty_maps@.len() - ri,
+                        {
+                            if require_empty_maps[ri] == fi {
+                                seen = true;
+                                break;
+                            }
+                            ri += 1;
+                        }
+                        if !seen {
+                            require_empty_maps.push(fi);
+                        }
+                        regs[0] = AcctAbs::AlwaysNull;
+                    } else {
+                        return None;
+                    }
+                    regs[1] = AcctAbs::Unknown;
+                    regs[2] = AcctAbs::Unknown;
+                    regs[3] = AcctAbs::Unknown;
+                    regs[4] = AcctAbs::Unknown;
+                    regs[5] = AcctAbs::Unknown;
+                    pc += 1;
+                } else if op == BPF_JA {
+                    let tgt_opt = if ins.class() == BPF_JMP {
+                        branch_target(pc, ins.off, insns.len())
+                    } else {
+                        let t = (pc as i64) + 1 + (ins.imm as i64);
+                        if t >= 0 && (t as usize) < insns.len() { Some(t as usize) } else { None }
+                    };
+                    let Some(tgt) = tgt_opt else { return None; };
+                    if tgt <= pc {
+                        return None;
+                    }
+                    pc = tgt;
+                } else if op == BPF_JEQ || op == BPF_JNE {
+                    let is32 = ins.class() == BPF_JMP32;
+                    let taken_opt: Option<bool> = if ins.is_src_reg() {
+                        match (regs[ins.dst()], regs[ins.src()]) {
+                            (AcctAbs::Const(a), AcctAbs::Const(b)) => {
+                                let eq = if is32 {
+                                    #[verifier::truncate]
+                                    let a32 = a as u32;
+                                    #[verifier::truncate]
+                                    let b32 = b as u32;
+                                    a32 == b32
+                                } else {
+                                    a == b
+                                };
+                                Some(if op == BPF_JEQ { eq } else { !eq })
+                            }
+                            _ => None,
+                        }
+                    } else if ins.imm == 0 {
+                        match regs[ins.dst()] {
+                            AcctAbs::MapVal { .. } => Some(op == BPF_JNE),
+                            AcctAbs::AlwaysNull => Some(op == BPF_JEQ),
+                            AcctAbs::Const(c) => {
+                                let eq0 = if is32 {
+                                    #[verifier::truncate]
+                                    let c32 = c as u32;
+                                    c32 == 0u32
+                                } else {
+                                    c == 0u64
+                                };
+                                Some(if op == BPF_JEQ { eq0 } else { !eq0 })
+                            }
+                            _ => None,
+                        }
+                    } else if !is32 {
+                        match regs[ins.dst()] {
+                            AcctAbs::Const(c) => {
+                                let eq = c == ((ins.imm as i64) as u64);
+                                Some(if op == BPF_JEQ { eq } else { !eq })
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let Some(taken) = taken_opt else { return None; };
+                    if taken {
+                        let Some(tgt) = branch_target(pc, ins.off, insns.len()) else { return None; };
+                        if tgt <= pc {
+                            return None;
+                        }
+                        pc = tgt;
+                    } else {
+                        pc += 1;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub struct BpfProg {
     pub id: u32,
     pub prog_type: u32,
@@ -1750,6 +2429,9 @@ pub struct BpfProg {
     pub(crate) maps: Vec<(usize, Arc<BpfMap>)>,
     pub(crate) bound_maps: Vec<u32>,
     pub(crate) uses_helpers: bool,
+    pub(crate) fast_interp_ok: bool,
+    pub(crate) fast_array_only: bool,
+    pub(crate) fast_cg_acct: Option<FastCgroupAcct>,
     pub(crate) jit: Option<JitImage>,
 }
 
@@ -1938,6 +2620,42 @@ fn rt_map_by_pc(rt_id: u64, pc: usize) -> Option<u64> {
     None
 }
 
+fn rt_entry_addr_in_bounds(rt: &JitRtState, addr: u64, sz: usize) -> bool {
+    if in_mem_region(addr, sz, rt.stack_base, rt.stack_top)
+        || in_mem_region(addr, sz, rt.ctx_base, rt.ctx_end)
+        || (rt.pkt_base != 0 && in_mem_region(addr, sz, rt.pkt_base, rt.pkt_end))
+    {
+        return true;
+    }
+    let mut j: usize = 0;
+    while j < rt.map_bufs.len()
+        invariant
+            0 <= j <= rt.map_bufs@.len(),
+        decreases rt.map_bufs@.len() - j,
+    {
+        let s = rt.map_bufs[j].3;
+        let e = sat_add_u64(s, rt.map_bufs[j].2.len() as u64);
+        if in_mem_region(addr, sz, s, e) {
+            return true;
+        }
+        j += 1;
+    }
+    let mut k: usize = 0;
+    while k < rt.rb_resvs.len()
+        invariant
+            0 <= k <= rt.rb_resvs@.len(),
+        decreases rt.rb_resvs@.len() - k,
+    {
+        let s = rt.rb_resvs[k].2;
+        let e = sat_add_u64(s, rt.rb_resvs[k].1.len() as u64);
+        if in_mem_region(addr, sz, s, e) {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
 fn rt_addr_in_bounds(addr: u64, sz: usize, rt_id: u64) -> bool {
     let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
     let g = &*g_lock;
@@ -1948,42 +2666,7 @@ fn rt_addr_in_bounds(addr: u64, sz: usize, rt_id: u64) -> bool {
         decreases g@.len() - i,
     {
         if g[i].0 == rt_id {
-            let rt = &g[i].1;
-            if in_mem_region(addr, sz, rt.stack_base, rt.stack_top)
-                || in_mem_region(addr, sz, rt.ctx_base, rt.ctx_end)
-                || (rt.pkt_base != 0 && in_mem_region(addr, sz, rt.pkt_base, rt.pkt_end))
-            {
-                return true;
-            }
-            let mut j: usize = 0;
-            while j < rt.map_bufs.len()
-                invariant
-                    i < g@.len(),
-                    0 <= j <= rt.map_bufs@.len(),
-                decreases rt.map_bufs@.len() - j,
-            {
-                let s = rt.map_bufs[j].3;
-                let e = sat_add_u64(s, rt.map_bufs[j].2.len() as u64);
-                if in_mem_region(addr, sz, s, e) {
-                    return true;
-                }
-                j += 1;
-            }
-            let mut k: usize = 0;
-            while k < rt.rb_resvs.len()
-                invariant
-                    i < g@.len(),
-                    0 <= k <= rt.rb_resvs@.len(),
-                decreases rt.rb_resvs@.len() - k,
-            {
-                let s = rt.rb_resvs[k].2;
-                let e = sat_add_u64(s, rt.rb_resvs[k].1.len() as u64);
-                if in_mem_region(addr, sz, s, e) {
-                    return true;
-                }
-                k += 1;
-            }
-            return false;
+            return rt_entry_addr_in_bounds(&g[i].1, addr, sz);
         }
         i += 1;
     }
@@ -2157,43 +2840,110 @@ pub(crate) extern "C" fn jit_helper_trampoline(
     let fid = id as i32;
     match fid {
         BPF_FUNC_MAP_LOOKUP_ELEM => {
-            let Some(m) = rt_find_map(rt_id, r1) else { return 0; };
-            let Ok(key) = verified_mem_rw(r2, m.key_size as usize, rt_id, None, None) else { return 0; };
+            if (r1 >> 32) != 0x4000_0000 {
+                return 0;
+            }
+            #[verifier::truncate]
+            let target_id = r1 as u32;
+            let bucket = bpf_rt_bucket(rt_id);
+            let mut m_opt: Option<Arc<BpfMap>> = None;
+            let mut key_small = [0u8; 64];
+            let mut key_vec: Vec<u8> = Vec::new();
+            let mut key_len: usize = 0;
+            let mut hit_ptr: Option<u64> = None;
             {
-                let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+                let g_lock = BPF_RTS[bucket].lock_irqsave();
                 let g = &*g_lock;
                 let mut i: usize = 0;
                 while i < g.len()
                     invariant
                         0 <= i <= g@.len(),
+                        key_small@.len() == 64,
                     decreases g@.len() - i,
                 {
                     if g[i].0 == rt_id {
-                        let mbufs = &g[i].1.map_bufs;
-                        let mut j: usize = 0;
-                        while j < mbufs.len()
+                        let rt = &g[i].1;
+                        let mut mi: usize = 0;
+                        while mi < rt.prog_maps.len()
                             invariant
                                 i < g@.len(),
-                                0 <= j <= mbufs@.len(),
-                            decreases mbufs@.len() - j,
+                                0 <= mi <= rt.prog_maps@.len(),
+                            decreases rt.prog_maps@.len() - mi,
                         {
-                            if mbufs[j].0.id == m.id && bytes_eq(mbufs[j].1.as_slice(), key.as_slice()) {
-                                return mbufs[j].3;
+                            if rt.prog_maps[mi].1.id == target_id {
+                                m_opt = Some(Arc::clone(&rt.prog_maps[mi].1));
+                                break;
                             }
-                            j += 1;
+                            mi += 1;
+                        }
+                        if let Some(ref m) = m_opt {
+                            let sz = m.key_size as usize;
+                            key_len = sz;
+                            if rt_entry_addr_in_bounds(rt, r2, sz) {
+                                if sz <= 64 {
+                                    if sz > 0 {
+                                        let _ = arch_exec_op(ArchExecOp::BpfMemReadBytes, r2, 0, 0, &mut key_small[..sz], &[]);
+                                    }
+                                    let mbufs = &rt.map_bufs;
+                                    let mut j: usize = 0;
+                                    while j < mbufs.len()
+                                        invariant
+                                            i < g@.len(),
+                                            sz <= 64usize,
+                                            key_small@.len() == 64usize,
+                                            0 <= j <= mbufs@.len(),
+                                        decreases mbufs@.len() - j,
+                                    {
+                                        if mbufs[j].0.id == m.id && bytes_eq(mbufs[j].1.as_slice(), &key_small[..sz]) {
+                                            hit_ptr = Some(mbufs[j].3);
+                                            break;
+                                        }
+                                        j += 1;
+                                    }
+                                } else {
+                                    let mut kv = vec_zeroed(sz);
+                                    let _ = arch_exec_op(ArchExecOp::BpfMemReadBytes, r2, 0, 0, &mut kv, &[]);
+                                    let mbufs = &rt.map_bufs;
+                                    let mut j: usize = 0;
+                                    while j < mbufs.len()
+                                        invariant
+                                            i < g@.len(),
+                                            0 <= j <= mbufs@.len(),
+                                        decreases mbufs@.len() - j,
+                                    {
+                                        if mbufs[j].0.id == m.id && bytes_eq(mbufs[j].1.as_slice(), kv.as_slice()) {
+                                            hit_ptr = Some(mbufs[j].3);
+                                            break;
+                                        }
+                                        j += 1;
+                                    }
+                                    key_vec = kv;
+                                }
+                            } else {
+                                m_opt = None;
+                            }
                         }
                         break;
                     }
                     i += 1;
                 }
             }
+            if let Some(hp) = hit_ptr {
+                return hp;
+            }
+            let Some(m) = m_opt else { return 0; };
+            let key = if key_len <= 64 {
+                vec_from_slice(&key_small[..key_len])
+            } else {
+                key_vec
+            };
             let Ok(v) = m.op(0, &key, &[], 0, Some(cpu)) else { return 0; };
             if v.is_empty() {
                 return 0;
             }
             let (ptr, _) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut [], &v);
             {
-                let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+                let mut g_lock = BPF_RTS[bucket].lock_irqsave();
                 let g = &mut *g_lock;
                 let mut i: usize = 0;
                 while i < g.len()
@@ -2601,6 +3351,1438 @@ pub(crate) extern "C" fn jit_helper_trampoline(
     }
 }
 
+fn fast_read_buf(slice: &[u8], off: usize, sz: usize) -> Result<u64, i32> {
+    if off > slice.len() || slice.len() - off < sz {
+        return Err(EFAULT);
+    }
+    match sz {
+        1 => Ok(slice[off] as u64),
+        2 => Ok(u16_from_le([slice[off], slice[off + 1]]) as u64),
+        4 => Ok(u32_from_le([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]]) as u64),
+        8 => Ok(u64_from_le([
+            slice[off], slice[off + 1], slice[off + 2], slice[off + 3],
+            slice[off + 4], slice[off + 5], slice[off + 6], slice[off + 7],
+        ])),
+        _ => Err(EINVAL),
+    }
+}
+
+fn fast_write_buf(slice: &mut [u8], off: usize, sz: usize, val: u64) -> Result<(), i32>
+    ensures final(slice)@.len() == old(slice)@.len(),
+{
+    if off > slice.len() || slice.len() - off < sz {
+        return Err(EFAULT);
+    }
+    match sz {
+        1 => {
+            #[verifier::truncate]
+            let b0 = val as u8;
+            slice[off] = b0;
+            Ok(())
+        }
+        2 => {
+            #[verifier::truncate]
+            let v16 = val as u16;
+            slice[off] = (v16 & 0xffu16) as u8;
+            slice[off + 1] = ((v16 >> 8u16) & 0xffu16) as u8;
+            Ok(())
+        }
+        4 => {
+            #[verifier::truncate]
+            let v32 = val as u32;
+            p32(slice, off, v32);
+            Ok(())
+        }
+        8 => {
+            p64(slice, off, val);
+            Ok(())
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+fn eval_fast_array_interp(prog: &BpfProg, ctx: &[u8]) -> Option<Result<u64, i32>> {
+    const TAG_MASK: u64 = 0xf000_0000_0000_0000;
+    const CTX_TAG: u64 = 0x1000_0000_0000_0000;
+    const STK_TAG: u64 = 0x2000_0000_0000_0000;
+    const MAP_TAG: u64 = 0x4000_0000_0000_0000;
+    const FA_TAG: u64 = 0x5000_0000_0000_0000;
+
+    let cpu = crate::percpu::this_cpu();
+    let ncpus = max_usize(crate::smp::possible(), 1);
+    let mut stack = [0u8; 64];
+    let mut touched_fa = false;
+    let mut regs = [0u64; 11];
+    regs[1] = CTX_TAG;
+    regs[10] = STK_TAG + 64u64;
+    let mut pc: usize = 0;
+    let mut budget: usize = 100_000;
+    if prog.insns.len() > MAX_BPF_INSNS {
+        return None;
+    }
+    let mut res: Option<Result<u64, i32>> = None;
+    while pc < prog.insns.len() && budget > 0
+        invariant
+            0 <= budget <= 100_000,
+            prog.insns@.len() <= MAX_BPF_INSNS,
+            stack@.len() == 64,
+        decreases budget,
+    {
+        budget -= 1;
+        let ins = prog.insns[pc];
+        if !ins.regs_valid() {
+            res = Some(Err(EINVAL));
+            break;
+        }
+        if ins.code == 0x18 {
+            if pc + 1 >= prog.insns.len() {
+                res = Some(Err(EINVAL));
+                break;
+            }
+            if ins.src() == 0 {
+                #[verifier::truncate]
+                let lo32 = ins.imm as u32;
+                let lo = lo32 as u64;
+                #[verifier::truncate]
+                let hi32 = prog.insns[pc + 1].imm as u32;
+                let hi = hi32 as u64;
+                regs[ins.dst()] = lo | (hi << 32);
+            } else if ins.src() == BPF_PSEUDO_MAP_FD {
+                let mut found_fi: Option<usize> = None;
+                let mut fi: usize = 0;
+                while fi < prog.maps.len()
+                    invariant
+                        0 <= fi <= prog.maps@.len(),
+                        found_fi.is_some() ==> found_fi.unwrap() < prog.maps@.len(),
+                    decreases prog.maps@.len() - fi,
+                {
+                    if prog.maps[fi].0 == pc {
+                        found_fi = Some(fi);
+                        break;
+                    }
+                    fi += 1;
+                }
+                let Some(fidx) = found_fi else {
+                    res = Some(Err(EINVAL));
+                    break;
+                };
+                regs[ins.dst()] = MAP_TAG | (fidx as u64);
+            } else {
+                if !touched_fa { return None; }
+                res = Some(Err(EINVAL));
+                break;
+            }
+            pc += 2;
+            continue;
+        }
+        match ins.class() {
+            BPF_ALU64 | BPF_ALU => {
+                let is64 = ins.class() == BPF_ALU64;
+                if ins.op() == BPF_END {
+                    let v = regs[ins.dst()];
+                    regs[ins.dst()] = match (ins.is_src_reg(), ins.imm) {
+                        (false, 16) => {
+                            #[verifier::truncate]
+                            let v16 = v as u16;
+                            v16 as u64
+                        }
+                        (false, 32) => {
+                            #[verifier::truncate]
+                            let v32 = v as u32;
+                            v32 as u64
+                        }
+                        (false, 64) => v,
+                        (true, 16) => {
+                            #[verifier::truncate]
+                            let v16 = v as u16;
+                            swap_u16(v16) as u64
+                        }
+                        (true, 32) => {
+                            #[verifier::truncate]
+                            let v32 = v as u32;
+                            swap_u32(v32) as u64
+                        }
+                        (true, 64) => swap_u64(v),
+                        _ => {
+                            res = Some(Err(EINVAL));
+                            break;
+                        }
+                    };
+                } else if ins.op() == BPF_MOV && ins.off != 0 {
+                    if !touched_fa { return None; }
+                    res = Some(Err(EINVAL));
+                    break;
+                } else if is64 {
+                    let a = regs[ins.dst()];
+                    let b = if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 };
+                    match eval_alu64_word(ins.op(), a, b) {
+                        Ok(v) => regs[ins.dst()] = v,
+                        Err(e) => { res = Some(Err(e)); break; }
+                    }
+                } else {
+                    #[verifier::truncate]
+                    let a = regs[ins.dst()] as u32;
+                    #[verifier::truncate]
+                    let b = (if ins.is_src_reg() { regs[ins.src()] } else { ins.imm as u64 }) as u32;
+                    match eval_alu32_word(ins.op(), a, b) {
+                        Ok(v) => regs[ins.dst()] = v as u64,
+                        Err(e) => { res = Some(Err(e)); break; }
+                    }
+                }
+            }
+            BPF_LDX => {
+                if ins.mode() != BPF_MEM {
+                    if !touched_fa { return None; }
+                    res = Some(Err(EINVAL));
+                    break;
+                }
+                let sz = match insn_mem_bytes(ins.size()) {
+                    Ok(s) => s as usize,
+                    Err(e) => { res = Some(Err(e)); break; }
+                };
+                let addr = (regs[ins.src()] as i64).wrapping_add(ins.off as i64) as u64;
+                let tag = addr & TAG_MASK;
+                let raw_r: Result<u64, i32> = if tag == CTX_TAG && addr >= CTX_TAG && (addr - CTX_TAG) < 0x1000_0000u64 {
+                    let co = (addr - CTX_TAG) as usize;
+                    if co <= ctx.len() && ctx.len() - co >= sz {
+                        fast_read_buf(ctx, co, sz)
+                    } else if co >= ctx.len() && co <= 256usize && 256usize - co >= sz {
+                        Ok(0u64)
+                    } else {
+                        if !touched_fa { return None; }
+                        Err(EFAULT)
+                    }
+                } else if tag == STK_TAG && addr >= STK_TAG && (addr - STK_TAG) < 64u64 {
+                    fast_read_buf(&stack, (addr - STK_TAG) as usize, sz)
+                } else if tag == FA_TAG {
+                    let fi = ((addr >> 36) & 0xffffu64) as usize;
+                    let base_cell = ((addr >> 16) & 0xfffu64) as usize;
+                    let boff = (addr & 0xffffu64) as usize;
+                    if fi < prog.maps.len() {
+                        let m = &prog.maps[fi].1;
+                        let vsz = m.value_size as usize;
+                        if boff <= vsz && vsz - boff >= sz {
+                            if let Some(ref cells) = m.fast_array_u64 {
+                                let ci = base_cell.saturating_add(boff >> 3);
+                                let sub = (boff & 7usize) as u64;
+                                if ci < cells.len() && sub < 8u64 && sub.saturating_add(sz as u64) <= 8u64 {
+                                    let w = cells[ci].load_relaxed();
+                                    let sh = sub * 8u64;
+                                    Ok(if sz == 8 { w } else if sz == 4 { (w >> sh) & 0xffff_ffffu64 } else if sz == 2 { (w >> sh) & 0xffffu64 } else { (w >> sh) & 0xffu64 })
+                                } else {
+                                    if !touched_fa { return None; }
+                                    Err(EFAULT)
+                                }
+                            } else {
+                                Err(EFAULT)
+                            }
+                        } else {
+                            Err(EFAULT)
+                        }
+                    } else {
+                        Err(EFAULT)
+                    }
+                } else {
+                    if !touched_fa { return None; }
+                    Err(EFAULT)
+                };
+                match raw_r {
+                    Ok(v) => regs[ins.dst()] = v,
+                    Err(e) => { res = Some(Err(e)); break; }
+                }
+            }
+            BPF_ST | BPF_STX => {
+                let sz = match insn_mem_bytes(ins.size()) {
+                    Ok(s) => s as usize,
+                    Err(e) => { res = Some(Err(e)); break; }
+                };
+                let addr = (regs[ins.dst()] as i64).wrapping_add(ins.off as i64) as u64;
+                let tag = addr & TAG_MASK;
+                if ins.mode() == BPF_ATOMIC {
+                    if sz != 4 && sz != 8 { res = Some(Err(EINVAL)); break; }
+                    let src_val = regs[ins.src()];
+                    let base_op = ins.imm & !BPF_ATOMIC_FETCH;
+                    let is_fetch = (ins.imm & BPF_ATOMIC_FETCH) != 0 || ins.imm == BPF_ATOMIC_XCHG;
+                    if tag == FA_TAG {
+                        let fi = ((addr >> 36) & 0xffffu64) as usize;
+                        let base_cell = ((addr >> 16) & 0xfffu64) as usize;
+                        let boff = (addr & 0xffffu64) as usize;
+                        let mut done_fa = false;
+                        if fi < prog.maps.len() {
+                            let m = &prog.maps[fi].1;
+                            let vsz = m.value_size as usize;
+                            if boff <= vsz && vsz - boff >= sz {
+                                if let Some(ref cells) = m.fast_array_u64 {
+                                    let ci = base_cell.saturating_add(boff >> 3);
+                                    if ci < cells.len() && sz == 8 && (boff & 7usize) == 0usize {
+                                        touched_fa = true;
+                                        let cell = &cells[ci];
+                                        if ins.imm == BPF_ATOMIC_XCHG {
+                                            regs[ins.src()] = cell.swap(src_val);
+                                            done_fa = true;
+                                        } else if ins.imm == BPF_ATOMIC_CMPXCHG {
+                                            regs[0] = match cell.compare_exchange(regs[0], src_val) { Ok(o) => o, Err(a) => a };
+                                            done_fa = true;
+                                        } else if base_op == 0x00 {
+                                            let old = cell.fetch_add(src_val);
+                                            if is_fetch { regs[ins.src()] = old; }
+                                            done_fa = true;
+                                        } else if base_op == 0x40 {
+                                            let old = cell.fetch_or(src_val);
+                                            if is_fetch { regs[ins.src()] = old; }
+                                            done_fa = true;
+                                        } else if base_op == 0x50 {
+                                            let old = cell.fetch_and(src_val);
+                                            if is_fetch { regs[ins.src()] = old; }
+                                            done_fa = true;
+                                        } else if base_op == 0xa0 {
+                                            let old = cell.fetch_xor(src_val);
+                                            if is_fetch { regs[ins.src()] = old; }
+                                            done_fa = true;
+                                        } else {
+                                            res = Some(Err(EINVAL));
+                                            break;
+                                        }
+                                    } else if ci < cells.len() && sz == 4 && (boff & 3usize) == 0usize {
+                                        let sh = if (boff & 4usize) != 0 { 32u64 } else { 0u64 };
+                                        let fmask = 0xffff_ffffu64 << sh;
+                                        let cell = &cells[ci];
+                                        let mut tries: u32 = 0;
+                                        let mut cas_ok = false;
+                                        let mut old32_out = 0u64;
+                                        let mut bad_op = false;
+                                        while tries < 64u32
+                                            invariant 0 <= tries <= 64u32, sh == 0u64 || sh == 32u64,
+                                            decreases 64u32 - tries,
+                                        {
+                                            let full_cur = cell.load_relaxed();
+                                            let cur = (full_cur >> sh) & 0xffff_ffffu64;
+                                            let v32 = src_val & 0xffff_ffffu64;
+                                            let next32 = if ins.imm == BPF_ATOMIC_XCHG {
+                                                v32
+                                            } else if ins.imm == BPF_ATOMIC_CMPXCHG {
+                                                if cur == (regs[0] & 0xffff_ffffu64) { v32 } else { cur }
+                                            } else {
+                                                match base_op {
+                                                    0x00 => cur.wrapping_add(v32) & 0xffff_ffffu64,
+                                                    0x40 => cur | v32,
+                                                    0x50 => cur & v32,
+                                                    0xa0 => cur ^ v32,
+                                                    _ => { bad_op = true; break; }
+                                                }
+                                            };
+                                            let full_next = (full_cur & !fmask) | (next32 << sh);
+                                            if cell.compare_exchange(full_cur, full_next).is_ok() {
+                                                old32_out = cur;
+                                                cas_ok = true;
+                                                break;
+                                            }
+                                            tries += 1;
+                                        }
+                                        if bad_op { res = Some(Err(EINVAL)); break; }
+                                        if cas_ok {
+                                            touched_fa = true;
+                                            if ins.imm == BPF_ATOMIC_CMPXCHG {
+                                                regs[0] = old32_out;
+                                            } else if is_fetch {
+                                                regs[ins.src()] = old32_out;
+                                            }
+                                            done_fa = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !done_fa {
+                            if !touched_fa { return None; }
+                            res = Some(Err(EFAULT));
+                            break;
+                        }
+                    } else {
+                        if !touched_fa { return None; }
+                        res = Some(Err(EFAULT));
+                        break;
+                    }
+                } else {
+                    let val = if ins.class() == BPF_STX { regs[ins.src()] } else { (ins.imm as i64) as u64 };
+                    if tag == STK_TAG && addr >= STK_TAG && (addr - STK_TAG) < 64u64 {
+                        if let Err(e) = fast_write_buf(&mut stack, (addr - STK_TAG) as usize, sz, val) {
+                            res = Some(Err(e));
+                            break;
+                        }
+                    } else if tag == FA_TAG {
+                        let fi = ((addr >> 36) & 0xffffu64) as usize;
+                        let base_cell = ((addr >> 16) & 0xfffu64) as usize;
+                        let boff = (addr & 0xffffu64) as usize;
+                        let mut wr_ok = false;
+                        if fi < prog.maps.len() {
+                            let m = &prog.maps[fi].1;
+                            let vsz = m.value_size as usize;
+                            if boff <= vsz && vsz - boff >= sz {
+                                if let Some(ref cells) = m.fast_array_u64 {
+                                    let ci = base_cell.saturating_add(boff >> 3);
+                                    let sub = (boff & 7usize) as u64;
+                                    if ci < cells.len() && sz == 8 && sub == 0u64 {
+                                        touched_fa = true;
+                                        cells[ci].store(val);
+                                        wr_ok = true;
+                                    }
+                                }
+                            }
+                        }
+                        if !wr_ok {
+                            if !touched_fa { return None; }
+                            res = Some(Err(EFAULT));
+                            break;
+                        }
+                    } else {
+                        if !touched_fa { return None; }
+                        res = Some(Err(EFAULT));
+                        break;
+                    }
+                }
+            }
+            BPF_JMP | BPF_JMP32 => {
+                let op = ins.op();
+                if op == BPF_EXIT {
+                    res = Some(Ok(regs[0]));
+                    break;
+                } else if op == BPF_CALL {
+                    if ins.src() != 0 {
+                        if !touched_fa { return None; }
+                        res = Some(Err(EINVAL));
+                        break;
+                    }
+                    let fid = ins.imm;
+                    if fid == BPF_FUNC_MAP_LOOKUP_ELEM {
+                        if (regs[1] & TAG_MASK) != MAP_TAG {
+                            if !touched_fa { return None; }
+                            res = Some(Err(EINVAL));
+                            break;
+                        }
+                        let fi = (regs[1] & 0xffff_ffffu64) as usize;
+                        if fi >= prog.maps.len() {
+                            res = Some(Err(EINVAL));
+                            break;
+                        }
+                        let m = &prog.maps[fi].1;
+                        let ksz = m.key_size as usize;
+                        if let Some(ref cells) = m.fast_array_u64 {
+                            if ksz == 0 || ksz > 64 {
+                                if !touched_fa { return None; }
+                                res = Some(Err(EINVAL));
+                                break;
+                            }
+                            let kaddr = regs[2];
+                            let ktag = kaddr & TAG_MASK;
+                            let idx_opt: Option<usize> = if ktag == STK_TAG && kaddr >= STK_TAG && (kaddr - STK_TAG) < 64u64 {
+                                let off = (kaddr - STK_TAG) as usize;
+                                if off <= 64usize && 64usize - off >= ksz && ksz >= 4usize {
+                                    Some(u32_from_le([stack[off], stack[off + 1usize], stack[off + 2usize], stack[off + 3usize]]) as usize)
+                                } else if off < 64usize && ksz < 4usize {
+                                    let b0 = stack[off] as usize;
+                                    let b1 = if ksz > 1usize && off + 1usize < 64usize { stack[off + 1usize] as usize } else { 0usize };
+                                    Some(b0 | (b1 << 8usize))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            let Some(idx) = idx_opt else {
+                                if !touched_fa { return None; }
+                                res = Some(Err(EFAULT));
+                                break;
+                            };
+                            let vsz = m.value_size as usize;
+                            let words = vsz / 8usize;
+                            if idx >= (m.max_entries as usize) || words == 0 {
+                                regs[0] = 0;
+                            } else {
+                                let base_cell = if m.map_type == BPF_MAP_TYPE_PERCPU_ARRAY {
+                                    idx.saturating_mul(ncpus).saturating_add(cpu).saturating_mul(words)
+                                } else {
+                                    idx.saturating_mul(words)
+                                };
+                                if base_cell <= cells.len() && words <= cells.len() - base_cell && base_cell < 4096 {
+                                    regs[0] = FA_TAG | ((fi as u64) << 36) | ((base_cell as u64) << 16);
+                                } else {
+                                    regs[0] = 0;
+                                }
+                            }
+                        } else if m.entry_count.load_relaxed() == 0
+                            && (m.map_type == BPF_MAP_TYPE_HASH
+                                || m.map_type == BPF_MAP_TYPE_LRU_HASH
+                                || m.map_type == BPF_MAP_TYPE_PERCPU_HASH
+                                || m.map_type == BPF_MAP_TYPE_LRU_PERCPU_HASH
+                                || m.map_type == BPF_MAP_TYPE_LPM_TRIE)
+                        {
+                            regs[0] = 0;
+                        } else {
+                            if !touched_fa { return None; }
+                            return None;
+                        }
+                    } else if fid == BPF_FUNC_KTIME_GET_NS || fid == BPF_FUNC_KTIME_GET_BOOT_NS || fid == BPF_FUNC_KTIME_GET_COARSE_NS {
+                        regs[0] = crate::time::now_ns();
+                    } else if fid == BPF_FUNC_JIFFIES64 {
+                        regs[0] = crate::time::now_ns() / 4_000_000;
+                    } else if fid == BPF_FUNC_GET_PRANDOM_U32 {
+                        #[verifier::truncate]
+                        let r = (crate::time::now_ns() ^ ((cpu as u64) << 17)) as u32;
+                        regs[0] = r as u64;
+                    } else if fid == BPF_FUNC_GET_SMP_PROCESSOR_ID {
+                        regs[0] = cpu as u64;
+                    } else if fid == BPF_FUNC_GET_NUMA_NODE_ID {
+                        regs[0] = 0;
+                    } else if fid == BPF_FUNC_GET_CURRENT_CGROUP_ID {
+                        regs[0] = crate::cgroup::enc_dir_pub(crate::sched::current_cg_v2_raw());
+                    } else {
+                        if !touched_fa { return None; }
+                        res = Some(Err(EINVAL));
+                        break;
+                    }
+                } else if op == BPF_JA {
+                    let tgt_opt = if ins.class() == BPF_JMP {
+                        branch_target(pc, ins.off, prog.insns.len())
+                    } else {
+                        let t = (pc as i64) + 1 + (ins.imm as i64);
+                        if t >= 0 && (t as usize) < prog.insns.len() { Some(t as usize) } else { None }
+                    };
+                    let Some(tgt) = tgt_opt else {
+                        res = Some(Err(EINVAL));
+                        break;
+                    };
+                    pc = tgt;
+                    continue;
+                } else {
+                    let is32 = ins.class() == BPF_JMP32;
+                    let (a, b) = if is32 {
+                        #[verifier::truncate]
+                        let a32 = regs[ins.dst()] as u32;
+                        #[verifier::truncate]
+                        let b32 = (if ins.is_src_reg() { regs[ins.src()] } else { ins.imm as u64 }) as u32;
+                        (a32 as u64, b32 as u64)
+                    } else {
+                        (
+                            regs[ins.dst()],
+                            if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 },
+                        )
+                    };
+                    match eval_jmp_cond_word(is32, op, a, b) {
+                        Ok(true) => {
+                            let Some(tgt) = branch_target(pc, ins.off, prog.insns.len()) else {
+                                res = Some(Err(EINVAL));
+                                break;
+                            };
+                            pc = tgt;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => { res = Some(Err(e)); break; }
+                    }
+                }
+            }
+            _ => {
+                res = Some(Err(EINVAL));
+                break;
+            }
+        }
+        pc += 1;
+        if pc == prog.insns.len() {
+            res = Some(Ok(regs[0]));
+        }
+    }
+    Some(match res {
+        Some(r) => r,
+        None => Ok(regs[0]),
+    })
+}
+
+fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Result<u64, i32>> {
+    const TAG_MASK: u64 = 0xf000_0000_0000_0000;
+    const CTX_TAG: u64 = 0x1000_0000_0000_0000;
+    const STK_TAG: u64 = 0x2000_0000_0000_0000;
+    const PKT_TAG: u64 = 0x3000_0000_0000_0000;
+    const MAP_TAG: u64 = 0x4000_0000_0000_0000;
+    const FA_TAG: u64 = 0x5000_0000_0000_0000;
+    const MV_TAG: u64 = 0x6000_0000_0000_0000;
+
+    let cpu = crate::percpu::this_cpu();
+    let ncpus = max_usize(crate::smp::possible(), 1);
+    let mut stack = [0u8; 512];
+    let mut mv_bufs = [[0u8; 64]; 8];
+    let mut mv_keys = [[0u8; 64]; 8];
+    let mut mv_meta: [(usize, usize, usize, bool); 8] = [(0usize, 0usize, 0usize, false); 8];
+    let mut mv_cnt: usize = 0;
+    let mut touched_fa = false;
+    let mut regs = [0u64; 11];
+    regs[1] = CTX_TAG;
+    regs[10] = STK_TAG + 512u64;
+    let mut pc: usize = 0;
+    let mut budget: usize = 1_000_000;
+    if prog.insns.len() > MAX_BPF_INSNS {
+        return Some(Err(EINVAL));
+    }
+    let mut res: Option<Result<u64, i32>> = None;
+    while pc < prog.insns.len() && budget > 0
+        invariant
+            0 <= budget <= 1_000_000,
+            prog.insns@.len() <= MAX_BPF_INSNS,
+            stack@.len() == 512,
+            mv_bufs@.len() == 8,
+            mv_keys@.len() == 8,
+            mv_meta@.len() == 8,
+            mv_cnt <= 8usize,
+            forall|k: int| 0 <= k < 8 ==> mv_bufs@[k]@.len() == 64 && mv_keys@[k]@.len() == 64,
+        decreases budget,
+    {
+        budget -= 1;
+        let ins = prog.insns[pc];
+        if !ins.regs_valid() {
+            res = Some(Err(EINVAL));
+            break;
+        }
+        if ins.code == 0x18 {
+            if pc + 1 >= prog.insns.len() {
+                res = Some(Err(EINVAL));
+                break;
+            }
+            if ins.src() == 0 {
+                #[verifier::truncate]
+                let lo32 = ins.imm as u32;
+                let lo = lo32 as u64;
+                #[verifier::truncate]
+                let hi32 = prog.insns[pc + 1].imm as u32;
+                let hi = hi32 as u64;
+                regs[ins.dst()] = lo | (hi << 32);
+            } else if ins.src() == BPF_PSEUDO_MAP_FD {
+                let mut found_fi: Option<usize> = None;
+                let mut fi: usize = 0;
+                while fi < prog.maps.len()
+                    invariant
+                        0 <= fi <= prog.maps@.len(),
+                        found_fi.is_some() ==> found_fi.unwrap() < prog.maps@.len(),
+                    decreases prog.maps@.len() - fi,
+                {
+                    if prog.maps[fi].0 == pc {
+                        found_fi = Some(fi);
+                        break;
+                    }
+                    fi += 1;
+                }
+                let Some(fidx) = found_fi else {
+                    res = Some(Err(EINVAL));
+                    break;
+                };
+                regs[ins.dst()] = MAP_TAG | (fidx as u64);
+            } else {
+                if !touched_fa {
+                    return None;
+                }
+                res = Some(Err(EINVAL));
+                break;
+            }
+            pc += 2;
+            continue;
+        }
+        match ins.class() {
+            BPF_ALU64 | BPF_ALU => {
+                let is64 = ins.class() == BPF_ALU64;
+                if ins.op() == BPF_END {
+                    let v = regs[ins.dst()];
+                    regs[ins.dst()] = match (ins.is_src_reg(), ins.imm) {
+                        (false, 16) => {
+                            #[verifier::truncate]
+                            let v16 = v as u16;
+                            v16 as u64
+                        }
+                        (false, 32) => {
+                            #[verifier::truncate]
+                            let v32 = v as u32;
+                            v32 as u64
+                        }
+                        (false, 64) => v,
+                        (true, 16) => {
+                            #[verifier::truncate]
+                            let v16 = v as u16;
+                            swap_u16(v16) as u64
+                        }
+                        (true, 32) => {
+                            #[verifier::truncate]
+                            let v32 = v as u32;
+                            swap_u32(v32) as u64
+                        }
+                        (true, 64) => swap_u64(v),
+                        _ => {
+                            res = Some(Err(EINVAL));
+                            break;
+                        }
+                    };
+                } else if ins.op() == BPF_MOV && ins.off != 0 {
+                    let v = regs[ins.src()];
+                    regs[ins.dst()] = match ins.off {
+                        8 => {
+                            #[verifier::truncate]
+                            let s8 = v as i8;
+                            (s8 as i64) as u64
+                        }
+                        16 => {
+                            #[verifier::truncate]
+                            let s16 = v as i16;
+                            (s16 as i64) as u64
+                        }
+                        32 => {
+                            #[verifier::truncate]
+                            let s32 = v as i32;
+                            (s32 as i64) as u64
+                        }
+                        _ => {
+                            res = Some(Err(EINVAL));
+                            break;
+                        }
+                    };
+                    if !is64 {
+                        #[verifier::truncate]
+                        let d32 = regs[ins.dst()] as u32;
+                        regs[ins.dst()] = d32 as u64;
+                    }
+                } else if is64 {
+                    let a = regs[ins.dst()];
+                    let b = if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 };
+                    match eval_alu64_word(ins.op(), a, b) {
+                        Ok(v) => regs[ins.dst()] = v,
+                        Err(e) => {
+                            res = Some(Err(e));
+                            break;
+                        }
+                    }
+                } else {
+                    #[verifier::truncate]
+                    let a = regs[ins.dst()] as u32;
+                    #[verifier::truncate]
+                    let b = (if ins.is_src_reg() { regs[ins.src()] } else { ins.imm as u64 }) as u32;
+                    match eval_alu32_word(ins.op(), a, b) {
+                        Ok(v) => regs[ins.dst()] = v as u64,
+                        Err(e) => {
+                            res = Some(Err(e));
+                            break;
+                        }
+                    }
+                }
+            }
+            BPF_LDX => {
+                let sz = match insn_mem_bytes(ins.size()) {
+                    Ok(s) => s as usize,
+                    Err(e) => {
+                        res = Some(Err(e));
+                        break;
+                    }
+                };
+                let addr = (regs[ins.src()] as i64).wrapping_add(ins.off as i64) as u64;
+                let tag = addr & TAG_MASK;
+                let raw_r: Result<u64, i32> = if tag == CTX_TAG && addr >= CTX_TAG && (addr - CTX_TAG) < 0x1000_0000u64 {
+                    fast_read_buf(ctx, (addr - CTX_TAG) as usize, sz)
+                } else if tag == STK_TAG && addr >= STK_TAG && (addr - STK_TAG) < 512u64 {
+                    fast_read_buf(&stack, (addr - STK_TAG) as usize, sz)
+                } else if tag == PKT_TAG && addr >= PKT_TAG && (addr - PKT_TAG) < 0x1000_0000u64 {
+                    fast_read_buf(pkt, (addr - PKT_TAG) as usize, sz)
+                } else if tag == MV_TAG {
+                    let slot = ((addr >> 16) & 0xfu64) as usize;
+                    let boff = (addr & 0xffffu64) as usize;
+                    if slot < mv_cnt && boff <= mv_meta[slot].2 && mv_meta[slot].2 - boff >= sz {
+                        fast_read_buf(&mv_bufs[slot], boff, sz)
+                    } else {
+                        Err(EFAULT)
+                    }
+                } else if tag == FA_TAG {
+                    let fi = ((addr >> 36) & 0xffffu64) as usize;
+                    let base_cell = ((addr >> 16) & 0xfffu64) as usize;
+                    let boff = (addr & 0xffffu64) as usize;
+                    if fi < prog.maps.len() {
+                        let m = &prog.maps[fi].1;
+                        let vsz = m.value_size as usize;
+                        if boff <= vsz && vsz - boff >= sz {
+                            if let Some(ref cells) = m.fast_array_u64 {
+                                let ci = base_cell.saturating_add(boff >> 3);
+                                let sub = (boff & 7usize) as u64;
+                                if ci < cells.len() && sub < 8u64 && sub.saturating_add(sz as u64) <= 8u64 {
+                                    let w = cells[ci].load_relaxed();
+                                    let sh = sub * 8u64;
+                                    let masked = if sz == 8 {
+                                        w
+                                    } else if sz == 4 {
+                                        (w >> sh) & 0xffff_ffffu64
+                                    } else if sz == 2 {
+                                        (w >> sh) & 0xffffu64
+                                    } else {
+                                        (w >> sh) & 0xffu64
+                                    };
+                                    Ok(masked)
+                                } else if cells.len() >= 2 && ci < cells.len() - 1usize && sub >= 1u64 && sub < 8u64 && sz <= 8usize {
+                                    let lo = cells[ci].load_relaxed();
+                                    let hi = cells[ci + 1usize].load_relaxed();
+                                    let sh = sub * 8u64;
+                                    let inv_sh = (8u64 - sub) * 8u64;
+                                    let comb = (lo >> sh) | (hi << inv_sh);
+                                    let masked = if sz == 8 {
+                                        comb
+                                    } else if sz == 4 {
+                                        comb & 0xffff_ffffu64
+                                    } else if sz == 2 {
+                                        comb & 0xffffu64
+                                    } else {
+                                        comb & 0xffu64
+                                    };
+                                    Ok(masked)
+                                } else {
+                                    Err(EFAULT)
+                                }
+                            } else {
+                                Err(EFAULT)
+                            }
+                        } else {
+                            Err(EFAULT)
+                        }
+                    } else {
+                        Err(EFAULT)
+                    }
+                } else {
+                    Err(EFAULT)
+                };
+                let raw = match raw_r {
+                    Ok(v) => v,
+                    Err(e) => {
+                        res = Some(Err(e));
+                        break;
+                    }
+                };
+                regs[ins.dst()] = if ins.mode() == BPF_MEMSX {
+                    match sz {
+                        1 => {
+                            #[verifier::truncate]
+                            let s8 = raw as u8 as i8;
+                            (s8 as i64) as u64
+                        }
+                        2 => {
+                            #[verifier::truncate]
+                            let s16 = raw as u16 as i16;
+                            (s16 as i64) as u64
+                        }
+                        4 => {
+                            #[verifier::truncate]
+                            let s32 = raw as u32 as i32;
+                            (s32 as i64) as u64
+                        }
+                        _ => raw,
+                    }
+                } else {
+                    raw
+                };
+            }
+            BPF_ST | BPF_STX => {
+                let sz = match insn_mem_bytes(ins.size()) {
+                    Ok(s) => s as usize,
+                    Err(e) => {
+                        res = Some(Err(e));
+                        break;
+                    }
+                };
+                let addr = (regs[ins.dst()] as i64).wrapping_add(ins.off as i64) as u64;
+                let tag = addr & TAG_MASK;
+                if ins.mode() == BPF_ATOMIC {
+                    if sz != 4 && sz != 8 {
+                        res = Some(Err(EINVAL));
+                        break;
+                    }
+                    let src_val = regs[ins.src()];
+                    let base_op = ins.imm & !BPF_ATOMIC_FETCH;
+                    let is_fetch = (ins.imm & BPF_ATOMIC_FETCH) != 0 || ins.imm == BPF_ATOMIC_XCHG;
+                    if tag == FA_TAG {
+                        let fi = ((addr >> 36) & 0xffffu64) as usize;
+                        let base_cell = ((addr >> 16) & 0xfffu64) as usize;
+                        let boff = (addr & 0xffffu64) as usize;
+                        let mut done_fa = false;
+                        if fi < prog.maps.len() {
+                            let m = &prog.maps[fi].1;
+                            let vsz = m.value_size as usize;
+                            if boff <= vsz && vsz - boff >= sz {
+                                if let Some(ref cells) = m.fast_array_u64 {
+                                    let ci = base_cell.saturating_add(boff >> 3);
+                                    if ci < cells.len() && sz == 8 && (boff & 7usize) == 0usize {
+                                        touched_fa = true;
+                                        let cell = &cells[ci];
+                                        if ins.imm == BPF_ATOMIC_XCHG {
+                                            regs[ins.src()] = cell.swap(src_val);
+                                            done_fa = true;
+                                        } else if ins.imm == BPF_ATOMIC_CMPXCHG {
+                                            regs[0] = match cell.compare_exchange(regs[0], src_val) {
+                                                Ok(old) => old,
+                                                Err(act) => act,
+                                            };
+                                            done_fa = true;
+                                        } else if base_op == 0x00 {
+                                            let old = cell.fetch_add(src_val);
+                                            if is_fetch { regs[ins.src()] = old; }
+                                            done_fa = true;
+                                        } else if base_op == 0x40 {
+                                            let old = cell.fetch_or(src_val);
+                                            if is_fetch { regs[ins.src()] = old; }
+                                            done_fa = true;
+                                        } else if base_op == 0x50 {
+                                            let old = cell.fetch_and(src_val);
+                                            if is_fetch { regs[ins.src()] = old; }
+                                            done_fa = true;
+                                        } else if base_op == 0xa0 {
+                                            let old = cell.fetch_xor(src_val);
+                                            if is_fetch { regs[ins.src()] = old; }
+                                            done_fa = true;
+                                        } else {
+                                            res = Some(Err(EINVAL));
+                                            break;
+                                        }
+                                    } else if ci < cells.len() && sz == 4 && (boff & 3usize) == 0usize {
+                                        let sh = if (boff & 4usize) != 0 { 32u64 } else { 0u64 };
+                                        let fmask = 0xffff_ffffu64 << sh;
+                                        let cell = &cells[ci];
+                                        let mut tries: u32 = 0;
+                                        let mut cas_ok = false;
+                                        let mut old32_out = 0u64;
+                                        let mut bad_op = false;
+                                        while tries < 64u32
+                                            invariant 0 <= tries <= 64u32, sh == 0u64 || sh == 32u64,
+                                            decreases 64u32 - tries,
+                                        {
+                                            let full_cur = cell.load_relaxed();
+                                            let cur = (full_cur >> sh) & 0xffff_ffffu64;
+                                            let v32 = src_val & 0xffff_ffffu64;
+                                            let next32 = if ins.imm == BPF_ATOMIC_XCHG {
+                                                v32
+                                            } else if ins.imm == BPF_ATOMIC_CMPXCHG {
+                                                if cur == (regs[0] & 0xffff_ffffu64) { v32 } else { cur }
+                                            } else {
+                                                match base_op {
+                                                    0x00 => cur.wrapping_add(v32) & 0xffff_ffffu64,
+                                                    0x40 => cur | v32,
+                                                    0x50 => cur & v32,
+                                                    0xa0 => cur ^ v32,
+                                                    _ => {
+                                                        bad_op = true;
+                                                        break;
+                                                    }
+                                                }
+                                            };
+                                            let full_next = (full_cur & !fmask) | (next32 << sh);
+                                            if cell.compare_exchange(full_cur, full_next).is_ok() {
+                                                old32_out = cur;
+                                                cas_ok = true;
+                                                break;
+                                            }
+                                            tries += 1;
+                                        }
+                                        if bad_op {
+                                            res = Some(Err(EINVAL));
+                                            break;
+                                        }
+                                        if cas_ok {
+                                            touched_fa = true;
+                                            if ins.imm == BPF_ATOMIC_CMPXCHG {
+                                                regs[0] = old32_out;
+                                            } else if is_fetch {
+                                                regs[ins.src()] = old32_out;
+                                            }
+                                            done_fa = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !done_fa {
+                            if !touched_fa {
+                                return None;
+                            }
+                            res = Some(Err(EFAULT));
+                            break;
+                        }
+                    } else if tag == MV_TAG {
+                        let slot = ((addr >> 16) & 0xfu64) as usize;
+                        let boff = (addr & 0xffffu64) as usize;
+                        if slot >= mv_cnt || boff > mv_meta[slot].2 || mv_meta[slot].2 - boff < sz {
+                            res = Some(Err(EFAULT));
+                            break;
+                        }
+                        let cur = match fast_read_buf(&mv_bufs[slot], boff, sz) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                res = Some(Err(e));
+                                break;
+                            }
+                        };
+                        let next = if ins.imm == BPF_ATOMIC_XCHG {
+                            src_val
+                        } else if ins.imm == BPF_ATOMIC_CMPXCHG {
+                            if cur == regs[0] { src_val } else { cur }
+                        } else {
+                            match base_op {
+                                0x00 => cur.wrapping_add(src_val),
+                                0x40 => cur | src_val,
+                                0x50 => cur & src_val,
+                                0xa0 => cur ^ src_val,
+                                _ => {
+                                    res = Some(Err(EINVAL));
+                                    break;
+                                }
+                            }
+                        };
+                        if let Err(e) = fast_write_buf(&mut mv_bufs[slot], boff, sz, next) {
+                            res = Some(Err(e));
+                            break;
+                        }
+                        mv_meta[slot].3 = true;
+                        #[verifier::truncate]
+                        let cur32 = cur as u32;
+                        if ins.imm == BPF_ATOMIC_CMPXCHG {
+                            regs[0] = if sz == 4 { cur32 as u64 } else { cur };
+                        } else if is_fetch {
+                            regs[ins.src()] = if sz == 4 { cur32 as u64 } else { cur };
+                        }
+                    } else if tag == STK_TAG && addr >= STK_TAG && (addr - STK_TAG) < 512u64 {
+                        let soff = (addr - STK_TAG) as usize;
+                        let cur = match fast_read_buf(&stack, soff, sz) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                res = Some(Err(e));
+                                break;
+                            }
+                        };
+                        let next = if ins.imm == BPF_ATOMIC_XCHG {
+                            src_val
+                        } else if ins.imm == BPF_ATOMIC_CMPXCHG {
+                            if cur == regs[0] { src_val } else { cur }
+                        } else {
+                            match base_op {
+                                0x00 => cur.wrapping_add(src_val),
+                                0x40 => cur | src_val,
+                                0x50 => cur & src_val,
+                                0xa0 => cur ^ src_val,
+                                _ => {
+                                    res = Some(Err(EINVAL));
+                                    break;
+                                }
+                            }
+                        };
+                        if let Err(e) = fast_write_buf(&mut stack, soff, sz, next) {
+                            res = Some(Err(e));
+                            break;
+                        }
+                        #[verifier::truncate]
+                        let cur32 = cur as u32;
+                        if ins.imm == BPF_ATOMIC_CMPXCHG {
+                            regs[0] = if sz == 4 { cur32 as u64 } else { cur };
+                        } else if is_fetch {
+                            regs[ins.src()] = if sz == 4 { cur32 as u64 } else { cur };
+                        }
+                    } else {
+                        if !touched_fa {
+                            return None;
+                        }
+                        res = Some(Err(EFAULT));
+                        break;
+                    }
+                } else {
+                    let val = if ins.class() == BPF_STX { regs[ins.src()] } else { (ins.imm as i64) as u64 };
+                    let w_res: Result<(), i32> = if tag == CTX_TAG && addr >= CTX_TAG && (addr - CTX_TAG) < 0x1000_0000u64 {
+                        fast_write_buf(ctx, (addr - CTX_TAG) as usize, sz, val)
+                    } else if tag == STK_TAG && addr >= STK_TAG && (addr - STK_TAG) < 512u64 {
+                        fast_write_buf(&mut stack, (addr - STK_TAG) as usize, sz, val)
+                    } else if tag == MV_TAG {
+                        let slot = ((addr >> 16) & 0xfu64) as usize;
+                        let boff = (addr & 0xffffu64) as usize;
+                        if slot < mv_cnt && boff <= mv_meta[slot].2 && mv_meta[slot].2 - boff >= sz {
+                            let wr = fast_write_buf(&mut mv_bufs[slot], boff, sz, val);
+                            if wr.is_ok() {
+                                mv_meta[slot].3 = true;
+                            }
+                            wr
+                        } else {
+                            Err(EFAULT)
+                        }
+                    } else if tag == FA_TAG {
+                        let fi = ((addr >> 36) & 0xffffu64) as usize;
+                        let base_cell = ((addr >> 16) & 0xfffu64) as usize;
+                        let boff = (addr & 0xffffu64) as usize;
+                        if fi < prog.maps.len() {
+                            let m = &prog.maps[fi].1;
+                            let vsz = m.value_size as usize;
+                            if boff <= vsz && vsz - boff >= sz {
+                                if let Some(ref cells) = m.fast_array_u64 {
+                                    let ci = base_cell.saturating_add(boff >> 3);
+                                    let sub = (boff & 7usize) as u64;
+                                    if ci < cells.len() && sz == 8 && sub == 0u64 {
+                                        touched_fa = true;
+                                        cells[ci].store(val);
+                                        Ok(())
+                                    } else if ci < cells.len() && sub < 8u64 && sub.saturating_add(sz as u64) <= 8u64 {
+                                        let sh = sub * 8u64;
+                                        let cell = &cells[ci];
+                                        let lmask = if sz == 4 {
+                                            0xffff_ffffu64
+                                        } else if sz == 2 {
+                                            0xffffu64
+                                        } else if sz == 1 {
+                                            0xffu64
+                                        } else {
+                                            u64::MAX
+                                        };
+                                        let fmask = lmask << sh;
+                                        let mut tries: u32 = 0;
+                                        let mut ok_cas = false;
+                                        while tries < 64u32
+                                            invariant 0 <= tries <= 64u32, sh < 64u64,
+                                            decreases 64u32 - tries,
+                                        {
+                                            let cur = cell.load_relaxed();
+                                            let nxt = (cur & !fmask) | ((val & lmask) << sh);
+                                            if cell.compare_exchange(cur, nxt).is_ok() {
+                                                ok_cas = true;
+                                                break;
+                                            }
+                                            tries += 1;
+                                        }
+                                        if ok_cas {
+                                            touched_fa = true;
+                                            Ok(())
+                                        } else {
+                                            Err(EFAULT)
+                                        }
+                                    } else {
+                                        Err(EFAULT)
+                                    }
+                                } else {
+                                    Err(EFAULT)
+                                }
+                            } else {
+                                Err(EFAULT)
+                            }
+                        } else {
+                            Err(EFAULT)
+                        }
+                    } else {
+                        Err(EFAULT)
+                    };
+                    if let Err(e) = w_res {
+                        res = Some(Err(e));
+                        break;
+                    }
+                }
+            }
+            BPF_LD => {
+                let sz = match insn_mem_bytes(ins.size()) {
+                    Ok(s) => s as usize,
+                    Err(e) => {
+                        res = Some(Err(e));
+                        break;
+                    }
+                };
+                if pkt.is_empty() {
+                    res = Some(Err(EFAULT));
+                    break;
+                }
+                let off_u64 = if ins.mode() == BPF_IND {
+                    (regs[ins.src()] as i64).wrapping_add(ins.imm as i64) as u64
+                } else {
+                    #[verifier::truncate]
+                    let uimm = ins.imm as u32;
+                    uimm as u64
+                };
+                if off_u64 > (usize::MAX as u64) {
+                    res = Some(Err(EFAULT));
+                    break;
+                }
+                let off = off_u64 as usize;
+                if off > pkt.len() || pkt.len() - off < sz {
+                    res = Some(Err(EFAULT));
+                    break;
+                }
+                regs[0] = match sz {
+                    1 => pkt[off] as u64,
+                    2 => u16_from_be([pkt[off], pkt[off + 1]]) as u64,
+                    4 => u32_from_be([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]]) as u64,
+                    _ => {
+                        res = Some(Err(EINVAL));
+                        break;
+                    }
+                };
+            }
+            BPF_JMP | BPF_JMP32 => {
+                let op = ins.op();
+                if op == BPF_EXIT {
+                    res = Some(Ok(regs[0]));
+                    break;
+                } else if op == BPF_CALL {
+                    if ins.src() != 0 {
+                        if !touched_fa {
+                            return None;
+                        }
+                        res = Some(Err(EINVAL));
+                        break;
+                    }
+                    let fid = ins.imm;
+                    if fid == BPF_FUNC_MAP_LOOKUP_ELEM {
+                        if (regs[1] & TAG_MASK) != MAP_TAG {
+                            if !touched_fa { return None; }
+                            res = Some(Err(EINVAL));
+                            break;
+                        }
+                        let fi = (regs[1] & 0xffff_ffffu64) as usize;
+                        if fi >= prog.maps.len() {
+                            res = Some(Err(EINVAL));
+                            break;
+                        }
+                        let m = &prog.maps[fi].1;
+                        let ksz = m.key_size as usize;
+                        if ksz == 0 || ksz > 64 {
+                            if !touched_fa { return None; }
+                            res = Some(Err(EINVAL));
+                            break;
+                        }
+                        let kaddr = regs[2];
+                        let ktag = kaddr & TAG_MASK;
+                        let mut key_buf = [0u8; 64];
+                        let ksrc_ok = if ktag == STK_TAG && kaddr >= STK_TAG && (kaddr - STK_TAG) < 512u64 {
+                            let off = (kaddr - STK_TAG) as usize;
+                            if off <= 512usize && 512usize - off >= ksz {
+                                let mut ki: usize = 0;
+                                while ki < ksz
+                                    invariant 0 <= ki <= ksz, ksz <= 64usize, off + ksz <= 512usize, key_buf@.len() == 64usize, stack@.len() == 512usize,
+                                    decreases ksz - ki,
+                                {
+                                    key_buf[ki] = stack[off + ki];
+                                    ki += 1;
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else if ktag == CTX_TAG && kaddr >= CTX_TAG && (kaddr - CTX_TAG) < 0x1000_0000u64 {
+                            let off = (kaddr - CTX_TAG) as usize;
+                            if off <= ctx.len() && ctx.len() - off >= ksz {
+                                let mut ki: usize = 0;
+                                while ki < ksz
+                                    invariant 0 <= ki <= ksz, ksz <= 64usize, off + ksz <= ctx@.len(), key_buf@.len() == 64usize,
+                                    decreases ksz - ki,
+                                {
+                                    key_buf[ki] = ctx[off + ki];
+                                    ki += 1;
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !ksrc_ok {
+                            if !touched_fa { return None; }
+                            res = Some(Err(EFAULT));
+                            break;
+                        }
+                        if let Some(ref cells) = m.fast_array_u64 {
+                            let vsz = m.value_size as usize;
+                            let words = vsz / 8usize;
+                            let idx = g32(&key_buf[..ksz], 0) as usize;
+                            if idx >= (m.max_entries as usize) || words == 0 {
+                                regs[0] = 0;
+                            } else {
+                                let base_cell = if m.map_type == BPF_MAP_TYPE_PERCPU_ARRAY {
+                                    idx.saturating_mul(ncpus).saturating_add(cpu).saturating_mul(words)
+                                } else {
+                                    idx.saturating_mul(words)
+                                };
+                                if base_cell <= cells.len() && words <= cells.len() - base_cell && base_cell < 4096 {
+                                    regs[0] = FA_TAG | ((fi as u64) << 36) | ((base_cell as u64) << 16);
+                                } else {
+                                    regs[0] = 0;
+                                }
+                            }
+                        } else if m.entry_count.load_relaxed() == 0
+                            && (m.map_type == BPF_MAP_TYPE_HASH
+                                || m.map_type == BPF_MAP_TYPE_LRU_HASH
+                                || m.map_type == BPF_MAP_TYPE_PERCPU_HASH
+                                || m.map_type == BPF_MAP_TYPE_LRU_PERCPU_HASH
+                                || m.map_type == BPF_MAP_TYPE_LPM_TRIE)
+                        {
+                            regs[0] = 0;
+                        } else {
+                            let mut hit_slot: Option<usize> = None;
+                            let mut si: usize = 0;
+                            while si < mv_cnt
+                                invariant 0 <= si <= mv_cnt, mv_cnt <= 8usize,
+                                    ksz <= 64usize, key_buf@.len() == 64usize,
+                                    mv_keys@.len() == 8usize,
+                                    forall|x: int| 0 <= x < 8 ==> mv_keys@[x]@.len() == 64usize,
+                                    hit_slot.is_some() ==> hit_slot.unwrap() < mv_cnt,
+                                decreases mv_cnt - si,
+                            {
+                                if mv_meta[si].0 == fi && mv_meta[si].1 == ksz && bytes_eq(&mv_keys[si][..ksz], &key_buf[..ksz]) {
+                                    hit_slot = Some(si);
+                                    break;
+                                }
+                                si += 1;
+                            }
+                            if let Some(hs) = hit_slot {
+                                regs[0] = MV_TAG | ((hs as u64) << 16);
+                            } else if mv_cnt >= 8usize {
+                                if !touched_fa { return None; }
+                                res = Some(Err(ENOMEM));
+                                break;
+                            } else if let Ok(v) = m.op(0, &key_buf[..ksz], &[], 0, Some(cpu)) {
+                                if v.is_empty() || v.len() > 64 {
+                                    regs[0] = 0;
+                                } else {
+                                    let slot = mv_cnt;
+                                    let vlen = v.len();
+                                    let mut ki: usize = 0;
+                                    while ki < ksz
+                                        invariant 0 <= ki <= ksz, ksz <= 64usize, slot < 8usize, mv_keys@.len() == 8,
+                                            forall|x: int| 0 <= x < 8 ==> mv_keys@[x]@.len() == 64,
+                                        decreases ksz - ki,
+                                    {
+                                        mv_keys[slot][ki] = key_buf[ki];
+                                        ki += 1;
+                                    }
+                                    let mut vi: usize = 0;
+                                    while vi < vlen
+                                        invariant 0 <= vi <= vlen, vlen <= 64usize, vlen == v@.len(), slot < 8usize, mv_bufs@.len() == 8,
+                                            forall|x: int| 0 <= x < 8 ==> mv_bufs@[x]@.len() == 64,
+                                        decreases vlen - vi,
+                                    {
+                                        mv_bufs[slot][vi] = v[vi];
+                                        vi += 1;
+                                    }
+                                    mv_meta[slot] = (fi, ksz, vlen, false);
+                                    mv_cnt += 1;
+                                    regs[0] = MV_TAG | ((slot as u64) << 16);
+                                }
+                            } else {
+                                regs[0] = 0;
+                            }
+                        }
+                    } else if fid == BPF_FUNC_KTIME_GET_NS || fid == BPF_FUNC_KTIME_GET_BOOT_NS || fid == BPF_FUNC_KTIME_GET_COARSE_NS {
+                        regs[0] = crate::time::now_ns();
+                    } else if fid == BPF_FUNC_JIFFIES64 {
+                        regs[0] = crate::time::now_ns() / 4_000_000;
+                    } else if fid == BPF_FUNC_GET_PRANDOM_U32 {
+                        #[verifier::truncate]
+                        let r = (crate::time::now_ns() ^ ((cpu as u64) << 17)) as u32;
+                        regs[0] = r as u64;
+                    } else if fid == BPF_FUNC_GET_SMP_PROCESSOR_ID {
+                        regs[0] = cpu as u64;
+                    } else if fid == BPF_FUNC_GET_NUMA_NODE_ID {
+                        regs[0] = 0;
+                    } else if fid == BPF_FUNC_GET_CURRENT_PID_TGID {
+                        let pid = match crate::process::current_process() {
+                            Some(p) => p.pid as u64,
+                            None => 0,
+                        };
+                        #[verifier::truncate]
+                        let pid32 = pid as u32;
+                        let tid = match crate::process::current_thread() {
+                            Some(t) => t.tid as u64,
+                            None => pid32 as u64,
+                        };
+                        regs[0] = (pid << 32) | tid;
+                    } else if fid == BPF_FUNC_GET_CURRENT_UID_GID {
+                        let c = crate::perm::current();
+                        regs[0] = (c.uid as u64) | ((c.gid as u64) << 32);
+                    } else if fid == BPF_FUNC_GET_CURRENT_CGROUP_ID {
+                        let pid = match crate::process::current_process() {
+                            Some(p) => p.pid,
+                            None => 0,
+                        };
+                        regs[0] = crate::cgroup::cgroup_id_of_pid(pid);
+                    } else {
+                        if !touched_fa {
+                            return None;
+                        }
+                        res = Some(Err(EINVAL));
+                        break;
+                    }
+                } else if op == BPF_JA {
+                    let tgt_opt = if ins.class() == BPF_JMP {
+                        branch_target(pc, ins.off, prog.insns.len())
+                    } else {
+                        let t = (pc as i64) + 1 + (ins.imm as i64);
+                        if t >= 0 && (t as usize) < prog.insns.len() { Some(t as usize) } else { None }
+                    };
+                    let Some(tgt) = tgt_opt else {
+                        res = Some(Err(EINVAL));
+                        break;
+                    };
+                    pc = tgt;
+                    continue;
+                } else {
+                    let is32 = ins.class() == BPF_JMP32;
+                    let (a, b) = if is32 {
+                        #[verifier::truncate]
+                        let a32 = regs[ins.dst()] as u32;
+                        #[verifier::truncate]
+                        let b32 = (if ins.is_src_reg() { regs[ins.src()] } else { ins.imm as u64 }) as u32;
+                        (a32 as u64, b32 as u64)
+                    } else {
+                        (
+                            regs[ins.dst()],
+                            if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 },
+                        )
+                    };
+                    match eval_jmp_cond_word(is32, op, a, b) {
+                        Ok(true) => {
+                            let Some(tgt) = branch_target(pc, ins.off, prog.insns.len()) else {
+                                res = Some(Err(EINVAL));
+                                break;
+                            };
+                            pc = tgt;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            res = Some(Err(e));
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {
+                res = Some(Err(EINVAL));
+                break;
+            }
+        }
+        pc += 1;
+        if pc == prog.insns.len() {
+            res = Some(Ok(regs[0]));
+        }
+    }
+    let final_res = match res {
+        Some(r) => r,
+        None => Ok(regs[0]),
+    };
+    let mut fi_s: usize = 0;
+    while fi_s < mv_cnt
+        invariant 0 <= fi_s <= mv_cnt, mv_cnt <= 8usize,
+        decreases mv_cnt - fi_s,
+    {
+        if mv_meta[fi_s].3 {
+            let map_idx = mv_meta[fi_s].0;
+            let klen = mv_meta[fi_s].1;
+            let vlen = mv_meta[fi_s].2;
+            if map_idx < prog.maps.len() && klen <= 64 && vlen <= 64 {
+                let _ = prog.maps[map_idx].1.op(1, &mv_keys[fi_s][..klen], &mv_bufs[fi_s][..vlen], 0, Some(cpu));
+            }
+        }
+        fi_s += 1;
+    }
+    Some(final_res)
+}
+
 #[verifier::exec_allows_no_decreases_clause]
 fn eval_prog_with_pkt(
     prog: &BpfProg,
@@ -2630,6 +4812,26 @@ fn eval_prog_with_pkt(
             return (Ok(ret), d);
         }
     }
+    if prog.fast_interp_ok {
+        if let Some(res) = eval_fast_interp(prog, ctx, pkt) {
+            let mut d = SOCKMAP_PASS;
+            let r_i32 = match &res {
+                Ok(v) => {
+                    #[verifier::truncate]
+                    let iv = *v as i32;
+                    iv
+                }
+                Err(_) => 0,
+            };
+            d.verdict = if r_i32 == 0 { 0 } else { 1 };
+            if let Some(start) = t0 {
+                let dt = sat_sub_u64(crate::time::now_ns(), start);
+                let _ = prog.run_cnt.fetch_add(1);
+                let _ = prog.run_time_ns.fetch_add(dt);
+            }
+            return (res, d);
+        }
+    }
 
     let mut interp_stack = if prog.jit.is_some() { Vec::new() } else { vec_zeroed(4096) };
     let anchor_arr = [0u8; 8];
@@ -2649,16 +4851,21 @@ fn eval_prog_with_pkt(
         (0, 0)
     };
 
-    let mut rt_maps = Vec::with_capacity(prog.maps.len());
-    let mut mi: usize = 0;
-    while mi < prog.maps.len()
-        invariant
-            0 <= mi <= prog.maps@.len(),
-        decreases prog.maps@.len() - mi,
-    {
-        rt_maps.push((prog.maps[mi].0, Arc::clone(&prog.maps[mi].1)));
-        mi += 1;
-    }
+    let rt_maps = if prog.maps.is_empty() {
+        Vec::new()
+    } else {
+        let mut rm = Vec::with_capacity(prog.maps.len());
+        let mut mi: usize = 0;
+        while mi < prog.maps.len()
+            invariant
+                0 <= mi <= prog.maps@.len(),
+            decreases prog.maps@.len() - mi,
+        {
+            rm.push((prog.maps[mi].0, Arc::clone(&prog.maps[mi].1)));
+            mi += 1;
+        }
+        rm
+    };
 
     let rt_id = NEXT_RT_ID.fetch_add(1);
     {
@@ -3203,6 +5410,7 @@ fn recompute_cgroup_bpf_mask(cg: &Vec<(u64, u32, Vec<(u32, u32)>)>) -> Vec<(u64,
         i += 1;
     }
     CGROUP_BPF_MASK.store(mask);
+    let _ = CGROUP_BPF_GEN.fetch_add(1);
     active
 }
 
@@ -3292,58 +5500,300 @@ pub fn run_cgroup_bpf_hook(cgroup_id: u64, attach_type: u32, ctx: &mut [u8]) -> 
     if attach_type < 64 && (CGROUP_BPF_MASK.load_relaxed() & (1u64 << (attach_type as u64))) == 0 {
         return Ok(1);
     }
-    let anc = crate::cgroup::v2_ancestor_ids(cgroup_id);
-    let mut prog_ids: Vec<u32> = Vec::new();
-    {
-        let g = CGROUP_ATTACH.lock_irqsave();
-        let mut ai: usize = 0;
-        while ai < anc.len()
-            invariant 0 <= ai <= anc@.len(),
-            decreases anc@.len() - ai,
+    let cur_gen = CGROUP_BPF_GEN.load_relaxed();
+    let cached: Option<Arc<Vec<Arc<BpfProg>>>> = {
+        let g = CGROUP_BPF_CACHE.this().lock_irqsave();
+        let gv = &*g;
+        let mut found: Option<Arc<Vec<Arc<BpfProg>>>> = None;
+        let mut ci: usize = 0;
+        while ci < gv.len()
+            invariant 0 <= ci <= gv@.len(),
+            decreases gv@.len() - ci,
         {
-            let pids = cg_get_progs(&g, anc[ai], attach_type);
-            let mut pi: usize = 0;
-            while pi < pids.len()
-                invariant 0 <= pi <= pids@.len(),
-                decreases pids@.len() - pi,
-            {
-                let id = pids[pi];
-                if !vec_contains_u32(&prog_ids, id) {
-                    prog_ids.push(id);
-                }
-                pi += 1;
+            if gv[ci].2 == cur_gen && gv[ci].0 == cgroup_id && gv[ci].1 == attach_type {
+                found = Some(Arc::clone(&gv[ci].5));
+                break;
             }
-            ai += 1;
+            ci += 1;
         }
-    }
-    if prog_ids.is_empty() {
+        found
+    };
+    let progs: Arc<Vec<Arc<BpfProg>>> = match cached {
+        Some(p) => p,
+        None => {
+            let anc = crate::cgroup::v2_ancestor_ids(cgroup_id);
+            let mut prog_ids: Vec<u32> = Vec::new();
+            {
+                let g = CGROUP_ATTACH.lock_irqsave();
+                let mut ai: usize = 0;
+                while ai < anc.len()
+                    invariant 0 <= ai <= anc@.len(),
+                    decreases anc@.len() - ai,
+                {
+                    let pids = cg_get_progs(&g, anc[ai], attach_type);
+                    let mut pi: usize = 0;
+                    while pi < pids.len()
+                        invariant 0 <= pi <= pids@.len(),
+                        decreases pids@.len() - pi,
+                    {
+                        let id = pids[pi];
+                        if !vec_contains_u32(&prog_ids, id) {
+                            prog_ids.push(id);
+                        }
+                        pi += 1;
+                    }
+                    ai += 1;
+                }
+            }
+            let mut resolved: Vec<Arc<BpfProg>> = Vec::with_capacity(prog_ids.len());
+            if !prog_ids.is_empty() {
+                let gp = BPF_PROGS.lock_irqsave();
+                let mut pi: usize = 0;
+                while pi < prog_ids.len()
+                    invariant 0 <= pi <= prog_ids@.len(),
+                    decreases prog_ids@.len() - pi,
+                {
+                    if let Some(p) = reg_get_arc(&gp, prog_ids[pi]) {
+                        resolved.push(p);
+                    }
+                    pi += 1;
+                }
+            }
+            let mut all_fa = true;
+            let mut all_fast_acct = true;
+            let mut ai_fa: usize = 0;
+            while ai_fa < resolved.len()
+                invariant 0 <= ai_fa <= resolved@.len(),
+                decreases resolved@.len() - ai_fa,
+            {
+                if !resolved[ai_fa].fast_array_only {
+                    all_fa = false;
+                }
+                if resolved[ai_fa].fast_cg_acct.is_none() {
+                    all_fast_acct = false;
+                }
+                ai_fa += 1;
+            }
+            let arc_progs = Arc::new(resolved);
+            {
+                let mut g = CGROUP_BPF_CACHE.this().lock_irqsave();
+                let gv = &mut *g;
+                let mut wi: usize = 0;
+                let mut replaced = false;
+                while wi < gv.len()
+                    invariant 0 <= wi <= gv@.len(),
+                    decreases gv@.len() - wi,
+                {
+                    if gv[wi].2 != cur_gen || (gv[wi].0 == cgroup_id && gv[wi].1 == attach_type) {
+                        gv[wi] = (cgroup_id, attach_type, cur_gen, all_fa, all_fast_acct, Arc::clone(&arc_progs));
+                        replaced = true;
+                        break;
+                    }
+                    wi += 1;
+                }
+                if !replaced {
+                    if gv.len() >= 16 {
+                        let _ = gv.remove(0);
+                    }
+                    gv.push((cgroup_id, attach_type, cur_gen, all_fa, all_fast_acct, Arc::clone(&arc_progs)));
+                }
+            }
+            arc_progs
+        }
+    };
+    if progs.is_empty() {
         return Ok(1);
     }
     let mut final_allow: u32 = 1;
     let mut i: usize = 0;
-    while i < prog_ids.len()
+    while i < progs.len()
         invariant
-            0 <= i <= prog_ids@.len(),
-        decreases prog_ids@.len() - i,
+            0 <= i <= progs@.len(),
+        decreases progs@.len() - i,
     {
-        let p_opt = {
-            let gp = BPF_PROGS.lock_irqsave();
-            reg_get_arc(&gp, prog_ids[i])
-        };
-        if let Some(p) = p_opt {
-            let mut empty_pkt: [u8; 0] = [];
-            let (r, _) = eval_prog_with_pkt(&p, ctx, &mut empty_pkt, 0);
-            let raw_v = r?;
-            #[verifier::truncate]
-            let v = raw_v as u32;
-            if (v & 1) == 0 {
-                final_allow = 0;
-                break;
-            }
+        let mut empty_pkt: [u8; 0] = [];
+        let (r, _) = eval_prog_with_pkt(&progs[i], ctx, &mut empty_pkt, 0);
+        let raw_v = r?;
+        #[verifier::truncate]
+        let v = raw_v as u32;
+        if (v & 1) == 0 {
+            final_allow = 0;
+            break;
         }
         i += 1;
     }
     Ok(final_allow)
+}
+
+pub fn run_cgroup_skb_fast(cgroup_id: u64, attach_type: u32, payload_len: u32, family: u32) -> Result<u32, i32> {
+    if attach_type < 64 && (CGROUP_BPF_MASK.load_relaxed() & (1u64 << (attach_type as u64))) == 0 {
+        return Ok(1);
+    }
+    let stats_on = BPF_STATS_REFCNT.load_relaxed() > 0;
+    let cur_gen = CGROUP_BPF_GEN.load_relaxed();
+    let cpu = crate::percpu::this_cpu();
+    let ncpus = max_usize(crate::smp::possible(), 1);
+    let mut acct_done: Option<u32> = None;
+    let mut cached_fa: Option<(bool, Arc<Vec<Arc<BpfProg>>>)> = None;
+    {
+        let g = CGROUP_BPF_CACHE.this().lock_irqsave();
+        let gv = &*g;
+        let mut ci: usize = 0;
+        while ci < gv.len()
+            invariant 0 <= ci <= gv@.len(),
+            decreases gv@.len() - ci,
+        {
+            if gv[ci].2 == cur_gen && gv[ci].0 == cgroup_id && gv[ci].1 == attach_type {
+                if gv[ci].4 && !stats_on {
+                    let progs = &*gv[ci].5;
+                    if progs.is_empty() {
+                        acct_done = Some(1);
+                    } else {
+                        let mut empty_ok = true;
+                        let mut pei: usize = 0;
+                        while pei < progs.len() && empty_ok
+                            invariant 0 <= pei <= progs@.len(),
+                            decreases progs@.len() - pei,
+                        {
+                            if let Some(ref acct) = progs[pei].fast_cg_acct {
+                                let mut ri: usize = 0;
+                                while ri < acct.require_empty_maps.len()
+                                    invariant
+                                        pei < progs@.len(),
+                                        0 <= ri <= acct.require_empty_maps@.len(),
+                                    decreases acct.require_empty_maps@.len() - ri,
+                                {
+                                    let mi = acct.require_empty_maps[ri];
+                                    if mi >= progs[pei].maps.len()
+                                        || progs[pei].maps[mi].1.entry_count.load_relaxed() != 0
+                                    {
+                                        empty_ok = false;
+                                        break;
+                                    }
+                                    ri += 1;
+                                }
+                            } else {
+                                empty_ok = false;
+                            }
+                            pei += 1;
+                        }
+                        if empty_ok {
+                            let mut final_allow: u32 = 1;
+                            let mut pi: usize = 0;
+                            while pi < progs.len()
+                                invariant 0 <= pi <= progs@.len(),
+                                decreases progs@.len() - pi,
+                            {
+                                if let Some(ref acct) = progs[pi].fast_cg_acct {
+                                    let mut oi: usize = 0;
+                                    while oi < acct.ops.len()
+                                        invariant
+                                            pi < progs@.len(),
+                                            0 <= oi <= acct.ops@.len(),
+                                        decreases acct.ops@.len() - oi,
+                                    {
+                                        let op = acct.ops[oi];
+                                        if op.map_idx < progs[pi].maps.len() {
+                                            let m = &progs[pi].maps[op.map_idx].1;
+                                            if let Some(ref cells) = m.fast_array_u64 {
+                                                let words = (m.value_size as usize) >> 3usize;
+                                                let base_cell = if m.map_type == BPF_MAP_TYPE_PERCPU_ARRAY {
+                                                    op.key.saturating_mul(ncpus).saturating_add(cpu).saturating_mul(words)
+                                                } else {
+                                                    op.key.saturating_mul(words)
+                                                };
+                                                let cell_idx = base_cell.saturating_add(op.word_off);
+                                                if cell_idx < cells.len() {
+                                                    let delta = if op.add_skb_len {
+                                                        payload_len as u64
+                                                    } else {
+                                                        op.const_imm
+                                                    };
+                                                    let _ = cells[cell_idx].fetch_add_relaxed(delta);
+                                                }
+                                            }
+                                        }
+                                        oi += 1;
+                                    }
+                                    if (acct.ret_val & 1) == 0 {
+                                        final_allow = 0;
+                                        break;
+                                    }
+                                }
+                                pi += 1;
+                            }
+                            acct_done = Some(final_allow);
+                        }
+                    }
+                }
+                if acct_done.is_none() && gv[ci].3 {
+                    cached_fa = Some((true, Arc::clone(&gv[ci].5)));
+                }
+                break;
+            }
+            ci += 1;
+        }
+    }
+    if let Some(v) = acct_done {
+        return Ok(v);
+    }
+    let mut ctx24 = [0u8; 24];
+    let le_len = vfs::vops::u32_to_le(payload_len);
+    vfs::vops::slice_copy(&mut ctx24[0..4], &le_len);
+    let le_fam = vfs::vops::u32_to_le(family);
+    vfs::vops::slice_copy(&mut ctx24[16..20], &le_fam);
+
+    let mut fast_done: Option<Result<u32, i32>> = None;
+    if let Some((_, arc_progs)) = cached_fa {
+        let progs = &*arc_progs;
+        if progs.is_empty() {
+            fast_done = Some(Ok(1));
+        } else {
+            let mut final_allow: u32 = 1;
+            let mut pi: usize = 0;
+            let mut all_ran = true;
+            while pi < progs.len()
+                invariant 0 <= pi <= progs@.len(),
+                decreases progs@.len() - pi,
+            {
+                let t0 = if stats_on { Some(crate::time::now_ns()) } else { None };
+                let Some(r) = eval_fast_array_interp(&progs[pi], &ctx24) else {
+                    all_ran = false;
+                    break;
+                };
+                if let Some(start) = t0 {
+                    let dt = sat_sub_u64(crate::time::now_ns(), start);
+                    let _ = progs[pi].run_cnt.fetch_add(1);
+                    let _ = progs[pi].run_time_ns.fetch_add(dt);
+                }
+                match r {
+                    Ok(raw_v) => {
+                        #[verifier::truncate]
+                        let v = raw_v as u32;
+                        if (v & 1) == 0 {
+                            final_allow = 0;
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        fast_done = Some(Err(e));
+                        all_ran = true;
+                        break;
+                    }
+                }
+                pi += 1;
+            }
+            if all_ran && fast_done.is_none() {
+                fast_done = Some(Ok(final_allow));
+            }
+        }
+    }
+    if let Some(res) = fast_done {
+        return res;
+    }
+    let mut ctx256 = [0u8; 256];
+    vfs::vops::slice_copy(&mut ctx256[0..24], &ctx24);
+    run_cgroup_bpf_hook(cgroup_id, attach_type, &mut ctx256)
 }
 
 pub fn attach_trace_prog(attach_kind: u32, target_id: u64, prog_id: u32) -> Result<(), i32> {
@@ -3917,6 +6367,34 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                 _ => return Err(EINVAL),
             };
 
+            let fast_array_u64 = if (map_type == BPF_MAP_TYPE_ARRAY || map_type == BPF_MAP_TYPE_PERCPU_ARRAY)
+                && value_size >= 8
+                && value_size <= 64
+                && (value_size % 8) == 0
+            {
+                let words = (value_size / 8) as usize;
+                let mult = if map_type == BPF_MAP_TYPE_PERCPU_ARRAY { ncpus } else { 1usize };
+                let total_cells = (max_entries as usize).saturating_mul(mult).saturating_mul(words);
+                if total_cells > 0 && total_cells <= 4096 {
+                    let mut cells: Vec<AtomicU64Cell> = Vec::with_capacity(total_cells);
+                    let mut ci: usize = 0;
+                    while ci < total_cells
+                        invariant
+                            0 <= ci <= total_cells,
+                            cells@.len() == ci,
+                        decreases total_cells - ci,
+                    {
+                        cells.push(AtomicU64Cell::new(0));
+                        ci += 1;
+                    }
+                    Some(cells)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let id = NEXT_ID.fetch_add(1);
             let map = Arc::new(BpfMap {
                 id,
@@ -3927,6 +6405,8 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                 map_flags,
                 name,
                 btf_id: AtomicU32Cell::new(btf_id),
+                entry_count: AtomicU32Cell::new(0),
+                fast_array_u64,
                 rb_hub,
                 sock_progs: SpinLock::new(&MAP_DATA_CLASS, [None, None, None]),
                 storage: SpinLock::new(&MAP_DATA_CLASS, storage),
@@ -4221,19 +6701,112 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             let mut name = [0u8; 16];
             slice_copy(&mut name, 0, &attr, 48, 16);
             let tag = compute_prog_tag(&insns);
-            let mut uses_helpers = false;
+            let mut uses_helpers = !maps.is_empty();
             let mut hi: usize = 0;
-            while hi < insns.len()
+            while hi < insns.len() && !uses_helpers
                 invariant 0 <= hi <= insns@.len(),
                 decreases insns@.len() - hi,
             {
                 let c = insns[hi].code;
-                if c == 0x85 || c == 0x18 {
+                if c == 0x85 || (c == 0x18 && insns[hi].src() != 0) {
                     uses_helpers = true;
                     break;
                 }
                 hi += 1;
             }
+            let mut maps_ok_fast = maps.len() <= 65535;
+            let mut maps_array_only = maps_ok_fast;
+            let mut mci: usize = 0;
+            while mci < maps.len() && maps_ok_fast
+                invariant 0 <= mci <= maps@.len(),
+                decreases maps@.len() - mci,
+            {
+                let mm = &maps[mci].1;
+                let mt = mm.map_type;
+                if mm.key_size > 64 || mm.value_size > 64
+                    || mt == BPF_MAP_TYPE_RINGBUF
+                    || mt == BPF_MAP_TYPE_SOCKMAP
+                    || mt == BPF_MAP_TYPE_SOCKHASH
+                    || mt == BPF_MAP_TYPE_PROG_ARRAY
+                    || mt == BPF_MAP_TYPE_PERF_EVENT_ARRAY
+                {
+                    maps_ok_fast = false;
+                    maps_array_only = false;
+                } else if mm.fast_array_u64.is_none()
+                    && mt != BPF_MAP_TYPE_HASH
+                    && mt != BPF_MAP_TYPE_LRU_HASH
+                    && mt != BPF_MAP_TYPE_PERCPU_HASH
+                    && mt != BPF_MAP_TYPE_LRU_PERCPU_HASH
+                    && mt != BPF_MAP_TYPE_LPM_TRIE
+                {
+                    maps_array_only = false;
+                }
+                mci += 1;
+            }
+            let mut fast_interp_ok = maps_ok_fast;
+            let mut fast_array_only = maps_array_only;
+            let mut fii: usize = 0;
+            while fii < insns.len() && fast_interp_ok
+                invariant 0 <= fii <= insns@.len(),
+                decreases insns@.len() - fii,
+            {
+                let ins = insns[fii];
+                if ins.code == 0x18 {
+                    if (ins.src() != 0 && ins.src() != BPF_PSEUDO_MAP_FD) || fii + 1 >= insns.len() {
+                        fast_interp_ok = false;
+                        fast_array_only = false;
+                        break;
+                    }
+                    fii += 2;
+                    continue;
+                }
+                let cls = ins.class();
+                let ok_i = match cls {
+                    BPF_ALU | BPF_ALU64 => true,
+                    BPF_JMP | BPF_JMP32 => {
+                        if ins.op() != BPF_CALL {
+                            true
+                        } else if ins.src() != 0 {
+                            false
+                        } else {
+                            let fid = ins.imm;
+                            if fid == BPF_FUNC_GET_CURRENT_PID_TGID || fid == BPF_FUNC_GET_CURRENT_UID_GID {
+                                fast_array_only = false;
+                            }
+                            fid == BPF_FUNC_MAP_LOOKUP_ELEM
+                                || fid == BPF_FUNC_KTIME_GET_NS
+                                || fid == BPF_FUNC_KTIME_GET_BOOT_NS
+                                || fid == BPF_FUNC_KTIME_GET_COARSE_NS
+                                || fid == BPF_FUNC_JIFFIES64
+                                || fid == BPF_FUNC_GET_SMP_PROCESSOR_ID
+                                || fid == BPF_FUNC_GET_NUMA_NODE_ID
+                                || fid == BPF_FUNC_GET_CURRENT_PID_TGID
+                                || fid == BPF_FUNC_GET_CURRENT_UID_GID
+                                || fid == BPF_FUNC_GET_CURRENT_CGROUP_ID
+                                || fid == BPF_FUNC_GET_PRANDOM_U32
+                        }
+                    }
+                    BPF_LDX => {
+                        if ins.mode() == BPF_MEMSX {
+                            fast_array_only = false;
+                        }
+                        ins.mode() == BPF_MEM || ins.mode() == BPF_MEMSX
+                    }
+                    BPF_ST | BPF_STX => ins.mode() == BPF_MEM || ins.mode() == BPF_ATOMIC,
+                    BPF_LD => {
+                        fast_array_only = false;
+                        ins.mode() == BPF_ABS || ins.mode() == BPF_IND
+                    }
+                    _ => false,
+                };
+                if !ok_i {
+                    fast_interp_ok = false;
+                    fast_array_only = false;
+                    break;
+                }
+                fii += 1;
+            }
+            let fast_cg_acct = compile_fast_cgroup_acct(prog_type, &insns, &maps, fast_array_only);
             let jit = jit_compile(&insns);
             let id = NEXT_ID.fetch_add(1);
             let prog = Arc::new(BpfProg {
@@ -4252,6 +6825,9 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                 maps,
                 bound_maps,
                 uses_helpers,
+                fast_interp_ok,
+                fast_array_only,
+                fast_cg_acct,
                 jit,
             });
             {

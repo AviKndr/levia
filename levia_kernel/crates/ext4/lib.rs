@@ -136,11 +136,16 @@ pub struct Ext4<D: Disk> {
     pub(crate) gdt_block: u64,
     pub(crate) gd_dirty: bool,
     pub(crate) sb_dirty: bool,
+    pub(crate) sb_committed_free_blocks: u64,
+    pub(crate) sb_committed_free_inodes: u64,
+    pub(crate) sb_other_dirty: bool,
+    pub(crate) gdt_committed: Vec<u8>,
+    pub(crate) bm_committed: Option<(u64, Arc<Vec<u8>>)>,
     pub(crate) mounted_dirty: bool,
     pub(crate) cache: jbd2::VMap<u64, (Option<Arc<Vec<u8>>>, bool)>,
     pub(crate) cache_order: VecDeque<u64>,
     pub(crate) cache_max_blocks: usize,
-    pub(crate) dirty_data: jbd2::VMap<u64, Arc<Vec<u8>>>,
+    pub(crate) dirty_data: crate::jbd2_map::DirtyDataMap,
     pub(crate) datasync_meta_dirty: jbd2::VSet<u32>,
     pub(crate) dirty_bb_csum: jbd2::VSet<u32>,
     pub(crate) dirty_ib_csum: jbd2::VSet<u32>,
@@ -148,6 +153,7 @@ pub struct Ext4<D: Disk> {
     pub(crate) dirty_dir_csum: jbd2::VMap<u64, u32>,
     pub(crate) dirty_inodes: jbd2::VSet<u32>,
     pub(crate) inode_cache: jbd2::VMap<u32, Inode>,
+    pub(crate) dir_sort_cache: jbd2::VMap<u64, (bool, Arc<Vec<(usize, u32, usize, u8)>>)>,
     pub(crate) env: Option<Arc<dyn Ext4Env>>,
     pub(crate) next_gen: u32,
     pub(crate) opts: Ext4MountOpts,
@@ -156,6 +162,23 @@ pub struct Ext4<D: Disk> {
     pub(crate) active_txn: Option<jbd2::ActiveTxn>,
     pub(crate) sb_snap_pool: Vec<u8>,
     pub(crate) gdt_snap_pool: Vec<u8>,
+    pub(crate) blk_pool: Vec<Vec<u8>>,
+    pub(crate) last_dirty_ino: u32,
+    pub(crate) last_datasync_ino: u32,
+    pub(crate) trunc_reuse: Option<(u32, u64, u64, u64)>,
+    pub(crate) prealloc: Option<(u32, u64, u32)>,
+    pub(crate) ino_rover: usize,
+    pub(crate) blk_rover: u64,
+    #[cfg(not(verus_keep_ghost))]
+    pub(crate) read_fast_ino: u32,
+    #[cfg(not(verus_keep_ghost))]
+    pub(crate) read_fast_size: u64,
+    #[cfg(not(verus_keep_ghost))]
+    pub(crate) read_fast_atime: u64,
+    #[cfg(not(verus_keep_ghost))]
+    pub(crate) read_fast_ext_cnt: u8,
+    #[cfg(not(verus_keep_ghost))]
+    pub(crate) read_fast_exts: [(u32, u32, u64); 4],
     pub read_only: bool,
 }
 
@@ -178,6 +201,75 @@ impl<D: Disk> Ext4<D> {
 
     pub(crate) closed spec fn spec_arc_map_bs_ok(m: Map<u64, Arc<Vec<u8>>>, bs: usize) -> bool {
         forall|b: u64| m.contains_key(b) ==> (*#[trigger] m[b])@.len() == bs
+    }
+
+    pub open spec fn spec_sorted_dir_ents_ok(ents: Seq<(usize, u32, usize, u8)>, bs: usize) -> bool {
+        forall|k: int| 0 <= k < ents.len() ==> ({
+            let ent = #[trigger] ents[k];
+            ent.1 != 0u32 && ent.2 > 0usize && ent.2 <= 255usize && ent.0 + 8 + ent.2 <= bs
+        })
+    }
+
+    pub(crate) closed spec fn spec_dir_sort_cache_wf(
+        m: Map<u64, (bool, Arc<Vec<(usize, u32, usize, u8)>>)>,
+        bs: usize,
+    ) -> bool {
+        forall|b: u64| m.contains_key(b) ==>
+            Self::spec_sorted_dir_ents_ok((*#[trigger] m[b].1)@, bs)
+    }
+
+    pub(crate) proof fn lemma_dir_sort_cache_empty_wf(
+        m: Map<u64, (bool, Arc<Vec<(usize, u32, usize, u8)>>)>,
+        bs: usize,
+    )
+        requires m == Map::<u64, (bool, Arc<Vec<(usize, u32, usize, u8)>>)>::empty(),
+        ensures Self::spec_dir_sort_cache_wf(m, bs),
+    {
+    }
+
+    pub(crate) proof fn lemma_dir_sort_cache_remove_wf(
+        old_m: Map<u64, (bool, Arc<Vec<(usize, u32, usize, u8)>>)>,
+        new_m: Map<u64, (bool, Arc<Vec<(usize, u32, usize, u8)>>)>,
+        k: u64,
+        bs: usize,
+    )
+        requires
+            Self::spec_dir_sort_cache_wf(old_m, bs),
+            new_m == old_m.remove(k),
+        ensures
+            Self::spec_dir_sort_cache_wf(new_m, bs),
+    {
+    }
+
+    pub(crate) proof fn lemma_dir_sort_cache_insert_wf(
+        old_m: Map<u64, (bool, Arc<Vec<(usize, u32, usize, u8)>>)>,
+        new_m: Map<u64, (bool, Arc<Vec<(usize, u32, usize, u8)>>)>,
+        k: u64,
+        v: (bool, Arc<Vec<(usize, u32, usize, u8)>>),
+        bs: usize,
+    )
+        requires
+            Self::spec_dir_sort_cache_wf(old_m, bs),
+            new_m == old_m.insert(k, v),
+            Self::spec_sorted_dir_ents_ok((*v.1)@, bs),
+        ensures
+            Self::spec_dir_sort_cache_wf(new_m, bs),
+    {
+    }
+
+    pub(crate) proof fn lemma_dir_sort_cache_get_ok(
+        m: Map<u64, (bool, Arc<Vec<(usize, u32, usize, u8)>>)>,
+        k: u64,
+        v: (bool, Arc<Vec<(usize, u32, usize, u8)>>),
+        bs: usize,
+    )
+        requires
+            Self::spec_dir_sort_cache_wf(m, bs),
+            m.contains_key(k),
+            v == m[k],
+        ensures
+            Self::spec_sorted_dir_ents_ok((*v.1)@, bs),
+    {
     }
 
     pub(crate) closed spec fn spec_journal_wf(j: &jbd2::JournalWriter) -> bool {
@@ -269,6 +361,9 @@ impl<D: Disk> Ext4<D> {
             && self.dirty_dir_csum.wf()
             && self.dirty_inodes.wf()
             && self.inode_cache.wf()
+            && self.dir_sort_cache.wf()
+            && Self::spec_dir_sort_cache_wf(self.dir_sort_cache@, self.bs)
+            && (forall|k: int| 0 <= k < self.blk_pool@.len() ==> (#[trigger] self.blk_pool@[k])@.len() == self.bs)
             && (forall|b: u64| self.cache@.contains_key(b) ==> match (#[trigger] self.cache@[b]).0 {
                 Some(a) => (*a)@.len() == self.bs,
                 None => false,

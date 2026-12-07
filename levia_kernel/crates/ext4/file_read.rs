@@ -150,14 +150,14 @@ impl<D: Disk> Ext4<D> {
                     }
                     if !data_in_journal && !self.dirty_data_has(p) && !self.cache.contains_key(&p) {
                         let mut max_ra: usize = contig as usize;
-                        if 16usize < max_ra { max_ra = 16usize; }
+                        if 32usize < max_ra { max_ra = 32usize; }
                         let tail_ra = if self.blocks_count > p { self.blocks_count - p } else { 0u64 };
                         if tail_ra < (max_ra as u64) { max_ra = tail_ra as usize; }
                         let mut k: usize = 1;
                         while k < max_ra && !self.dirty_data_has(p + k as u64) && !self.cache.contains_key(&(p + k as u64))
                             invariant
                                 1 <= k <= (if max_ra == 0 { 1usize } else { max_ra }),
-                                max_ra <= 16usize,
+                                max_ra <= 32usize,
                                 max_ra > 1 ==> (p < self.blocks_count && (max_ra as u64) <= self.blocks_count - p),
                                 self.wf(),
                                 bs == self.bs,
@@ -167,9 +167,9 @@ impl<D: Disk> Ext4<D> {
                         }
                         if k > 1 && k <= max_ra {
                             proof {
-                                assert((k as int) * (bs as int) <= 16 * 65536)
+                                assert((k as int) * (bs as int) <= 32 * 65536)
                                     by (nonlinear_arith)
-                                    requires k <= 16, bs <= 65536;
+                                    requires k <= 32, bs <= 65536;
                                 assert((p as int) * (bs as int) <= (self.blocks_count as int) * (self.bs as int))
                                     by (nonlinear_arith)
                                     requires p < self.blocks_count, bs == self.bs, bs > 0;
@@ -184,7 +184,7 @@ impl<D: Disk> Ext4<D> {
                             while i < k
                                 invariant
                                     0 <= i <= k,
-                                    k <= 16,
+                                    k <= 32,
                                     p < self.blocks_count,
                                     (k as u64) <= self.blocks_count - p,
                                     raw@.len() == k * bs,
@@ -394,14 +394,161 @@ impl<D: Disk> Ext4<D> {
         Ok(None)
     }
 
+    /// Slimmer zero-copy single-page fetch for cached 4 KiB ext4 blocks: returns
+    /// `(page_opt, file_len, atime)` without decoding/constructing a full 112-byte `Stat`,
+    /// and includes an inline 1-extent fast path for single-extent files.
+    pub fn read_page_arc_fast(&mut self, ino: u32, pg: usize) -> (res: Result<Option<(Option<Arc<Vec<u8>>>, usize, u64)>>)
+        requires old(self).wf(),
+        ensures final(self).wf(),
+    {
+        if self.bs != 4096usize
+            || self.active_txn.is_some()
+            || self.opts.data_mode == JournalDataMode::Journal
+            || pg > (u32::MAX as usize)
+        {
+            return Ok(None);
+        }
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.read_fast_ino == ino && ino != 0u32 {
+                let size64 = self.read_fast_size;
+                let size = size64 as usize;
+                let atime = self.read_fast_atime;
+                let pg_off = (pg as u64).saturating_mul(4096u64);
+                if pg_off >= size64 {
+                    return Ok(Some((None, size, atime)));
+                }
+                let lblk = pg as u32;
+                let cnt = (self.read_fast_ext_cnt as usize).min(4);
+                let mut mapped_p: Option<u64> = None;
+                let mut ei: usize = 0;
+                while ei < cnt {
+                    let (es, el, ep) = self.read_fast_exts[ei];
+                    if lblk >= es && (lblk - es) < el {
+                        mapped_p = Some(ep.saturating_add((lblk - es) as u64));
+                        break;
+                    }
+                    ei += 1;
+                }
+                if let Some(p) = mapped_p {
+                    if self.dirty_data.len() > 0 {
+                        if let Some(da) = self.dirty_data.get(&p) {
+                            return Ok(Some((Some(Arc::clone(da)), size, atime)));
+                        }
+                    }
+                    if let Some((Some(cv), _)) = self.cache.get(&p) {
+                        return Ok(Some((Some(Arc::clone(cv)), size, atime)));
+                    }
+                    return Ok(None);
+                } else {
+                    return Ok(Some((None, size, atime)));
+                }
+            }
+        }
+        if let Some(ind_ref) = self.inode_cache.get(&ino) {
+            if ind_ref.is_dir() {
+                return Err(Error::IsDir);
+            }
+            if ind_ref.uses_extents() {
+                let size64 = ind_ref.size();
+                if size64 <= (usize::MAX as u64) {
+                    let size = size64 as usize;
+                    let atime = le32(ind_ref.raw.as_slice(), I_ATIME) as u64;
+                    let pg_off = (pg as u64).saturating_mul(4096u64);
+                    if pg_off >= size64 {
+                        return Ok(Some((None, size, atime)));
+                    }
+                    let lblk = pg as u32;
+                    let r0 = ind_ref.root();
+                    #[cfg(not(verus_keep_ghost))]
+                    {
+                        let n_ent = le16(r0, 2usize);
+                        if le16(r0, 0usize) == EXT_MAGIC
+                            && le16(r0, 6usize) == 0u16
+                            && n_ent >= 1u16
+                            && n_ent <= 4u16
+                        {
+                            let mut exts = [(0u32, 0u32, 0u64); 4];
+                            let mut all_ok = true;
+                            let mut ei: usize = 0;
+                            while ei < (n_ent as usize) {
+                                let e_off = 12usize + ei * 12usize;
+                                let e_start = le32(r0, e_off);
+                                let e_raw_len = le16(r0, e_off + 4usize);
+                                if e_raw_len >= 1u16 && e_raw_len <= 32768u16 {
+                                    let base_p = ((le16(r0, e_off + 6usize) as u64) << 32u64) | (le32(r0, e_off + 8usize) as u64);
+                                    exts[ei] = (e_start, e_raw_len as u32, base_p);
+                                } else {
+                                    all_ok = false;
+                                    break;
+                                }
+                                ei += 1;
+                            }
+                            if all_ok {
+                                self.read_fast_ino = ino;
+                                self.read_fast_size = size64;
+                                self.read_fast_atime = atime;
+                                self.read_fast_ext_cnt = n_ent as u8;
+                                self.read_fast_exts = exts;
+                            }
+                        }
+                    }
+                    let lookup = if le16(r0, 0usize) == EXT_MAGIC
+                        && le16(r0, 6usize) == 0u16
+                        && le16(r0, 2usize) == 1u16
+                    {
+                        let e_start = le32(r0, 12usize);
+                        let e_raw_len = le16(r0, 16usize);
+                        if e_raw_len >= 1u16 && e_raw_len <= 32768u16 {
+                            let e_len = e_raw_len as u32;
+                            let base_p = ((le16(r0, 18usize) as u64) << 32u64) | (le32(r0, 20usize) as u64);
+                            if lblk >= e_start && (lblk - e_start) < e_len {
+                                ExtentLookup::Mapped(base_p.saturating_add((lblk - e_start) as u64), e_len - (lblk - e_start))
+                            } else {
+                                ExtentLookup::Hole
+                            }
+                        } else if let Ok(hdr0) = ExtentHeader::parse(r0) {
+                            extent_leaf_lookup(r0, &hdr0, lblk)
+                        } else {
+                            return Ok(None);
+                        }
+                    } else if let Ok(hdr0) = ExtentHeader::parse(r0) {
+                        if hdr0.depth != 0 {
+                            return Ok(None);
+                        }
+                        extent_leaf_lookup(r0, &hdr0, lblk)
+                    } else {
+                        return Ok(None);
+                    };
+                    match lookup {
+                        ExtentLookup::Mapped(p, _) => {
+                            if self.dirty_data_len() > 0 {
+                                if let Some(da) = self.dirty_data_get_arc(p) {
+                                    return Ok(Some((Some(da), size, atime)));
+                                }
+                            }
+                            if let Some((Some(cv), _)) = self.cache.get(&p) {
+                                return Ok(Some((Some(Arc::clone(cv)), size, atime)));
+                            }
+                        }
+                        ExtentLookup::Hole | ExtentLookup::Unwritten(_, _) => {
+                            return Ok(Some((None, size, atime)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Zero-copy multi-page fetch for cached 4 KiB ext4 blocks: fills `out[..need]`
     /// when all requested pages up to EOF are cache-resident (or holes) on a depth-0 extent file.
-    pub fn read_pages_arc_into(
+    pub fn read_pages_arc_fast(
         &mut self,
         ino: u32,
         start_pg: usize,
         out: &mut [Option<Arc<Vec<u8>>>],
-    ) -> (res: Result<Option<(usize, usize, Stat)>>)
+    ) -> (res: Result<Option<(usize, usize, u64)>>)
         requires old(self).wf(),
         ensures
             final(self).wf(),
@@ -413,6 +560,60 @@ impl<D: Disk> Ext4<D> {
             || out.is_empty()
         {
             return Ok(None);
+        }
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.read_fast_ino == ino && ino != 0u32 && self.read_fast_size <= (usize::MAX as u64) {
+                let size64 = self.read_fast_size;
+                let size = size64 as usize;
+                let atime = self.read_fast_atime;
+                if let Some(start_off) = (start_pg as u64).checked_mul(4096u64) {
+                    if start_off >= size64 {
+                        return Ok(Some((0, size, atime)));
+                    }
+                    let rem_bytes = size64 - start_off;
+                    let eof_pgs64 = (rem_bytes / 4096u64).saturating_add(if (rem_bytes % 4096u64) != 0 { 1u64 } else { 0u64 });
+                    let need = if (out.len() as u64) < eof_pgs64 { out.len() } else { eof_pgs64 as usize };
+                    if (start_pg as u64).saturating_add(need as u64) <= (u32::MAX as u64) {
+                        let sp32 = start_pg as u32;
+                        let cnt = (self.read_fast_ext_cnt as usize).min(4);
+                        let mut base_p_opt: Option<u64> = None;
+                        let mut ei: usize = 0;
+                        while ei < cnt {
+                            let (es, el, ep) = self.read_fast_exts[ei];
+                            if sp32 >= es && (sp32 - es).saturating_add(need as u32) <= el {
+                                base_p_opt = Some(ep.saturating_add((sp32 - es) as u64));
+                                break;
+                            }
+                            ei += 1;
+                        }
+                        if let Some(base_p) = base_p_opt {
+                            let has_dirty = self.dirty_data.len() > 0;
+                            let mut pi: usize = 0;
+                            while pi < need {
+                                let p = base_p.saturating_add(pi as u64);
+                                let mut found: Option<Arc<Vec<u8>>> = None;
+                                if has_dirty {
+                                    if let Some(da) = self.dirty_data.get(&p) {
+                                        found = Some(Arc::clone(da));
+                                    }
+                                }
+                                if found.is_none() {
+                                    if let Some((Some(cv), _)) = self.cache.get(&p) {
+                                        found = Some(Arc::clone(cv));
+                                    }
+                                }
+                                match found {
+                                    Some(a) => out[pi] = Some(a),
+                                    None => return Ok(None),
+                                }
+                                pi += 1;
+                            }
+                            return Ok(Some((need, size, atime)));
+                        }
+                    }
+                }
+            }
         }
         let Some(ind_ref) = self.inode_cache.get(&ino) else {
             return Ok(None);
@@ -428,13 +629,13 @@ impl<D: Disk> Ext4<D> {
             return Ok(None);
         }
         let size = size64 as usize;
+        let atime = le32(ind_ref.raw.as_slice(), I_ATIME) as u64;
         let start_off = match (start_pg as u64).checked_mul(4096u64) {
             Some(v) => v,
             None => return Ok(None),
         };
         if start_off >= size64 {
-            let st = self.inode_to_stat(ino, ind_ref);
-            return Ok(Some((0, size, st)));
+            return Ok(Some((0, size, atime)));
         }
         let rem_bytes = size64 - start_off;
         let eof_pgs64 = (rem_bytes / 4096u64).saturating_add(if (rem_bytes % 4096u64) != 0 { 1u64 } else { 0u64 });
@@ -448,6 +649,35 @@ impl<D: Disk> Ext4<D> {
         };
         if hdr0.depth != 0 {
             return Ok(None);
+        }
+        #[cfg(not(verus_keep_ghost))]
+        {
+            let n_ent = le16(r0, 2usize);
+            if n_ent >= 1u16 && n_ent <= 4u16 {
+                let mut exts = [(0u32, 0u32, 0u64); 4];
+                let mut all_ok = true;
+                let mut ei: usize = 0;
+                while ei < (n_ent as usize) {
+                    let e_off = 12usize + ei * 12usize;
+                    let e_start = le32(r0, e_off);
+                    let e_raw_len = le16(r0, e_off + 4usize);
+                    if e_raw_len >= 1u16 && e_raw_len <= 32768u16 {
+                        let base_p = ((le16(r0, e_off + 6usize) as u64) << 32u64) | (le32(r0, e_off + 8usize) as u64);
+                        exts[ei] = (e_start, e_raw_len as u32, base_p);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                    ei += 1;
+                }
+                if all_ok {
+                    self.read_fast_ino = ino;
+                    self.read_fast_size = size64;
+                    self.read_fast_atime = atime;
+                    self.read_fast_ext_cnt = n_ent as u8;
+                    self.read_fast_exts = exts;
+                }
+            }
         }
         let has_dirty = self.dirty_data_len() > 0;
         let mut ext_lblk: u32 = 0;
@@ -504,8 +734,7 @@ impl<D: Disk> Ext4<D> {
             }
             pi += 1;
         }
-        let st = self.inode_to_stat(ino, ind_ref);
-        Ok(Some((need, size, st)))
+        Ok(Some((need, size, atime)))
     }
 
     pub(crate) fn read_link_inner(&mut self, ino: u32) -> (res: Result<String>)

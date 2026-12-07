@@ -179,7 +179,12 @@ pub fn current_sock_ctx() -> String {
     }
 }
 
+exec static FSCREATE_ACTIVE: sync::hooks::AtomicBoolCell = sync::hooks::AtomicBoolCell::new(false);
+
 pub fn current_fscreate() -> Option<String> {
+    if !FSCREATE_ACTIVE.load_relaxed() {
+        return None;
+    }
     let p = current_process()?;
     let fc = p.selinux.lock_irqsave().fscreate.clone();
     if fc.is_empty() { None } else { Some(fc) }
@@ -315,6 +320,9 @@ pub fn proc_attr_write(pid: u32, attr_name: &str, data: &[u8]) -> Result<usize, 
     } else if vfs::vops::str_eq(attr_name, "exec") {
         se.exec = val;
     } else if vfs::vops::str_eq(attr_name, "fscreate") {
+        if !val.is_empty() {
+            FSCREATE_ACTIVE.store(true);
+        }
         se.fscreate = val;
     } else if vfs::vops::str_eq(attr_name, "sockcreate") {
         se.sockcreate = val;

@@ -14,7 +14,7 @@ use crate::sched::WaitQueue;
 use crate::virtio::{Queue, Transport};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicU64Cell};
+use sync::hooks::{AtomicBoolCell, AtomicU16Cell, AtomicU32Cell, AtomicU64Cell};
 use sync::lockdep::LockClass;
 use sync::spin::{LockInv, SpinLock};
 
@@ -296,7 +296,6 @@ pub fn blk_ctrl_chunk_sectors(rem_sectors: u64, dev_max_sectors: u32) -> (cnt: u
 }
 
 exec static VQ_CLASS: LockClass = LockClass::new("virtio_blk_vq");
-exec static TAG_CLASS: LockClass = LockClass::new("virtio_blk_tags");
 exec static TAG_WQ_CLASS: LockClass = LockClass::new("virtio_blk_tag_wq");
 exec static SLOT_WQ_CLASS: LockClass = LockClass::new("virtio_blk_slot_wq");
 exec static DEVS_CLASS: LockClass = LockClass::new("virtio_blk_devs");
@@ -313,11 +312,6 @@ pub(crate) struct DmaSlot {
     wq: WaitQueue,
 }
 
-pub struct TagTable {
-    pub in_use: Vec<bool>,
-    pub head_to_slot: Vec<Option<usize>>,
-}
-
 pub(crate) struct BlkQueueInv;
 impl LockInv<Queue> for BlkQueueInv {
     open spec fn inv(q: &Queue) -> bool {
@@ -325,22 +319,19 @@ impl LockInv<Queue> for BlkQueueInv {
     }
 }
 
-pub(crate) struct BlkTagsInv;
-impl LockInv<TagTable> for BlkTagsInv {
-    open spec fn inv(t: &TagTable) -> bool {
-        t.in_use@.len() == NUM_TAGS && t.head_to_slot@.len() == MAX_VQ_RING
-    }
-}
-
 pub struct VirtioBlk {
     pub t: Transport,
     pub(crate) q: SpinLock<Queue, BlkQueueInv>,
-    pub(crate) tags: SpinLock<TagTable, BlkTagsInv>,
+    pub(crate) tag_bitmap: AtomicU64Cell,
+    pub(crate) head_to_slot: Vec<AtomicU16Cell>,
+    pub(crate) event_idx_ok: bool,
+    pub(crate) used_event_va: AtomicU64Cell,
+    pub(crate) irq_waiters: AtomicU32Cell,
     pub(crate) slots: Vec<DmaSlot>,
     pub(crate) free_slots: AtomicU32Cell,
     pub(crate) done_seq: AtomicU64Cell,
     pub(crate) used_idx_va: AtomicU64Cell,
-    pub(crate) last_used_hint: sync::hooks::AtomicU16Cell,
+    pub(crate) last_used_hint: AtomicU16Cell,
     pub(crate) tag_waiters: AtomicU32Cell,
     pub(crate) needs_reset: AtomicBoolCell,
     pub(crate) tag_wq: WaitQueue,
@@ -375,42 +366,6 @@ exec static DEVS: SpinLock<Vec<Arc<VirtioBlk>>> = SpinLock::new(&DEVS_CLASS, Vec
 /// Every disk, in probe order: vda, vdb, ...
 pub fn disks() -> Vec<Arc<VirtioBlk>> {
     DEVS.lock_irqsave().clone()
-}
-
-fn new_head_to_slot() -> (v: Vec<Option<usize>>)
-    ensures
-        v@.len() == MAX_VQ_RING,
-{
-    let mut v: Vec<Option<usize>> = Vec::with_capacity(MAX_VQ_RING);
-    let mut i: usize = 0;
-    while i < MAX_VQ_RING
-        invariant
-            0 <= i <= MAX_VQ_RING,
-            v@.len() == i,
-        decreases MAX_VQ_RING - i,
-    {
-        v.push(None);
-        i += 1;
-    }
-    v
-}
-
-fn new_in_use() -> (v: Vec<bool>)
-    ensures
-        v@.len() == NUM_TAGS,
-{
-    let mut v: Vec<bool> = Vec::with_capacity(NUM_TAGS);
-    let mut i: usize = 0;
-    while i < NUM_TAGS
-        invariant
-            0 <= i <= NUM_TAGS,
-            v@.len() == i,
-        decreases NUM_TAGS - i,
-    {
-        v.push(false);
-        i += 1;
-    }
-    v
 }
 
 fn write_virt_bytes_blk(va: u64, src: &[u8]) {
@@ -500,8 +455,9 @@ fn dma_order_for_blk(n: usize) -> (ord: usize)
 
 impl VirtioBlk {
     pub fn probe_transport(mut t: Transport, pci_dev: Option<&crate::pci::Dev>) -> Option<Arc<VirtioBlk>> {
-        let wanted = F_SEG_MAX | F_RO | F_BLK_SIZE | F_FLUSH | F_TOPOLOGY | F_MQ | F_DISCARD | F_WRITE_ZEROES;
+        let wanted = F_SEG_MAX | F_RO | F_BLK_SIZE | F_FLUSH | F_TOPOLOGY | F_MQ | F_DISCARD | F_WRITE_ZEROES | crate::virtio::F_EVENT_IDX;
         let feats = t.negotiate(wanted)?;
+        let event_idx_ok = (feats & crate::virtio::F_EVENT_IDX) != 0;
         let q = Queue::new(&t, 0, MAX_VQ_RING as u16)?;
         let q_size = q.queue_size();
         let cap = t.device_read32(0) as u64 | (t.device_read32(4) as u64) << 32;
@@ -575,16 +531,36 @@ impl VirtioBlk {
         }
 
         let used_idx_va = q.used_idx_addr();
+        let used_event_va = q.used_event_addr();
         let last_used_init = q.last_used();
+        if event_idx_ok && used_event_va != 0u64 {
+            crate::sysreg::mmio_write16(used_event_va, last_used_init.wrapping_sub(1u16));
+            crate::sysreg::fence_seq_cst();
+        }
+        let mut head_to_slot: Vec<AtomicU16Cell> = Vec::with_capacity(MAX_VQ_RING);
+        let mut hi: usize = 0;
+        while hi < MAX_VQ_RING
+            invariant
+                0 <= hi <= MAX_VQ_RING,
+                head_to_slot@.len() == hi,
+            decreases MAX_VQ_RING - hi,
+        {
+            head_to_slot.push(AtomicU16Cell::new(u16::MAX));
+            hi += 1;
+        }
         let dev = Arc::new(VirtioBlk {
             t,
             q: SpinLock::new_inv(&VQ_CLASS, q),
-            tags: SpinLock::new_inv(&TAG_CLASS, TagTable { in_use: new_in_use(), head_to_slot: new_head_to_slot() }),
+            tag_bitmap: AtomicU64Cell::new(0u64),
+            head_to_slot,
+            event_idx_ok,
+            used_event_va: AtomicU64Cell::new(used_event_va),
+            irq_waiters: AtomicU32Cell::new(0),
             slots,
             free_slots: AtomicU32Cell::new(NUM_TAGS as u32),
             done_seq: AtomicU64Cell::new(0),
             used_idx_va: AtomicU64Cell::new(used_idx_va),
-            last_used_hint: sync::hooks::AtomicU16Cell::new(last_used_init),
+            last_used_hint: AtomicU16Cell::new(last_used_init),
             tag_waiters: AtomicU32Cell::new(0),
             needs_reset: AtomicBoolCell::new(false),
             tag_wq: WaitQueue::with_class(&TAG_WQ_CLASS),
@@ -648,19 +624,35 @@ impl VirtioBlk {
     }
 
     fn try_recover(&self) -> bool {
-        let wanted = F_SEG_MAX | F_RO | F_BLK_SIZE | F_FLUSH | F_TOPOLOGY | F_MQ | F_DISCARD | F_WRITE_ZEROES;
+        let wanted = F_SEG_MAX | F_RO | F_BLK_SIZE | F_FLUSH | F_TOPOLOGY | F_MQ | F_DISCARD | F_WRITE_ZEROES | crate::virtio::F_EVENT_IDX;
         if self.t.recover_if_needed(wanted) {
             if let Some(nq) = Queue::new(&self.t, 0, MAX_VQ_RING as u16) {
                 let new_used_va = nq.used_idx_addr();
+                let new_used_event_va = nq.used_event_addr();
                 let new_last = nq.last_used();
                 let mut qg = self.q.lock_irqsave_inv();
                 *qg.borrow_mut() = nq;
                 self.used_idx_va.store_relaxed(new_used_va);
+                self.used_event_va.store_relaxed(new_used_event_va);
                 self.last_used_hint.store_relaxed(new_last);
+                let mut hi: usize = 0;
+                while hi < self.head_to_slot.len()
+                    invariant 0 <= hi <= self.head_to_slot@.len(),
+                    decreases self.head_to_slot@.len() - hi,
+                {
+                    self.head_to_slot[hi].store_relaxed(u16::MAX);
+                    hi += 1;
+                }
+                if self.event_idx_ok && new_used_event_va != 0u64 {
+                    let ev = if self.irq_waiters.load_relaxed() != 0 {
+                        new_last
+                    } else {
+                        new_last.wrapping_sub(1u16)
+                    };
+                    crate::sysreg::mmio_write16(new_used_event_va, ev);
+                    crate::sysreg::fence_seq_cst();
+                }
                 qg.unlock();
-                let mut tg = self.tags.lock_irqsave_inv();
-                tg.borrow_mut().head_to_slot = new_head_to_slot();
-                tg.unlock();
                 self.t.driver_ok();
                 self.needs_reset.store(false);
                 return true;
@@ -669,42 +661,61 @@ impl VirtioBlk {
         false
     }
 
+    fn release_blk_slot(&self, slot: usize) {
+        if slot >= NUM_TAGS {
+            return;
+        }
+        let bit = !(1u64 << (slot as u64));
+        let mut cur = self.tag_bitmap.load_relaxed();
+        let mut tries: u32 = 0;
+        while tries < 0x1000_0000u32
+            invariant 0u32 <= tries <= 0x1000_0000u32,
+            decreases 0x1000_0000u32 - tries,
+        {
+            match self.tag_bitmap.compare_exchange(cur, cur & bit) {
+                Ok(_) => break,
+                Err(actual) => {
+                    cur = actual;
+                    tries += 1;
+                }
+            }
+        }
+    }
+
     #[verifier::exec_allows_no_decreases_clause]
     fn alloc_blk_slot(&self) -> (res: ext4::Result<usize>)
         ensures
             res.is_ok() ==> (res.unwrap() < NUM_TAGS && res.unwrap() < self.slots@.len()),
     {
-        loop {
+        if self.slots.len() < NUM_TAGS {
+            return Err(ext4::Error::Io);
+        }
+        loop
+            invariant
+                self.slots@.len() >= NUM_TAGS,
+        {
+            let cur = self.tag_bitmap.load_relaxed();
+            let mut found: Option<usize> = None;
+            let mut idx: usize = 0;
+            while idx < NUM_TAGS
+                invariant
+                    0 <= idx <= NUM_TAGS,
+                    found.is_some() ==> found.unwrap() < NUM_TAGS,
+                decreases NUM_TAGS - idx,
             {
-                let mut tg = self.tags.lock_irqsave_inv();
-                let t = tg.borrow_mut();
-                let mut found: Option<usize> = None;
-                let mut idx: usize = 0;
-                while idx < NUM_TAGS
-                    invariant
-                        0 <= idx <= NUM_TAGS,
-                        found.is_some() ==> found.unwrap() < NUM_TAGS,
-                        t.in_use@.len() == NUM_TAGS,
-                        t.head_to_slot@.len() == MAX_VQ_RING,
-                    decreases NUM_TAGS - idx,
-                {
-                    if !t.in_use[idx] {
-                        found = Some(idx);
-                        break;
-                    }
-                    idx += 1;
+                if ((cur >> (idx as u64)) & 1u64) == 0u64 {
+                    found = Some(idx);
+                    break;
                 }
-                if let Some(fidx) = found {
-                    if fidx >= self.slots.len() {
-                        tg.unlock();
-                        return Err(ext4::Error::Io);
-                    }
-                    t.in_use[fidx] = true;
-                    tg.unlock();
+                idx += 1;
+            }
+            if let Some(fidx) = found {
+                let next = cur | (1u64 << (fidx as u64));
+                if self.tag_bitmap.compare_exchange(cur, next).is_ok() {
                     self.free_slots.fetch_sub(1);
                     return Ok(fidx);
                 }
-                tg.unlock();
+                continue;
             }
             self.tag_waiters.fetch_add(1);
             self.tag_wq.wait_until(|| self.free_slots.load() > 0);
@@ -805,7 +816,7 @@ impl VirtioBlk {
         let slot = self.alloc_blk_slot()?;
 
         let cur_inf = self.stats.in_flight.fetch_add(1).saturating_add(1);
-        let mut prev_max = self.stats.max_in_flight.load();
+        let mut prev_max = self.stats.max_in_flight.load_relaxed();
         while cur_inf > prev_max
             invariant
                 slot < NUM_TAGS,
@@ -844,9 +855,7 @@ impl VirtioBlk {
 
         if use_small_slot {
             if s.buf_va == 0u64 {
-                let mut tg = self.tags.lock_irqsave_inv();
-                tg.borrow_mut().in_use[slot] = false;
-                tg.unlock();
+                self.release_blk_slot(slot);
                 self.stats.in_flight.fetch_sub(1);
                 self.free_slots.fetch_add(1);
                 self.tag_wq.wake_all();
@@ -857,9 +866,7 @@ impl VirtioBlk {
             if let Some(src) = small_w {
                 let n = src.len();
                 if n == 0 || n > 4096 {
-                    let mut tg = self.tags.lock_irqsave_inv();
-                    tg.borrow_mut().in_use[slot] = false;
-                    tg.unlock();
+                    self.release_blk_slot(slot);
                     self.stats.in_flight.fetch_sub(1);
                     self.free_slots.fetch_add(1);
                     self.tag_wq.wake_all();
@@ -873,9 +880,7 @@ impl VirtioBlk {
             } else if let Some(ref dst) = small_r {
                 let n = dst.len();
                 if n == 0 || n > 4096 {
-                    let mut tg = self.tags.lock_irqsave_inv();
-                    tg.borrow_mut().in_use[slot] = false;
-                    tg.unlock();
+                    self.release_blk_slot(slot);
                     self.stats.in_flight.fetch_sub(1);
                     self.free_slots.fetch_add(1);
                     self.tag_wq.wake_all();
@@ -935,12 +940,9 @@ impl VirtioBlk {
                     qg.borrow_mut().submit(heap_chain.as_slice())
                 };
                 if let Some(head_id) = sub {
-                    let mut tg = self.tags.lock_irqsave_inv();
-                    let tags = tg.borrow_mut();
-                    if (head_id as usize) < tags.head_to_slot.len() {
-                        tags.head_to_slot[head_id as usize] = Some(slot);
+                    if (head_id as usize) < self.head_to_slot.len() {
+                        self.head_to_slot[head_id as usize].store_relaxed(slot as u16);
                     }
-                    tg.unlock();
                     qg.unlock();
                     break;
                 }
@@ -957,6 +959,11 @@ impl VirtioBlk {
         // the IRQ waitqueue for slow storage (>150 us).
         if !s.done.load_relaxed() {
             let used_va = self.used_idx_va.load_relaxed();
+            let poll_limit_ns: u64 = if ty == T_FLUSH || ty == T_OUT || use_small_slot {
+                350_000u64
+            } else {
+                250_000u64
+            };
             let t0 = crate::time::now_ns();
             let mut spins: usize = 0;
             while !s.done.load_relaxed() {
@@ -969,18 +976,41 @@ impl VirtioBlk {
                 #[cfg(not(verus_keep_ghost))]
                 core::hint::spin_loop();
                 spins = spins.wrapping_add(1);
-                if (spins & 31usize) == 0 && crate::time::now_ns().saturating_sub(t0) >= 150_000u64 {
+                if (spins & 63usize) == 0 && crate::time::now_ns().saturating_sub(t0) >= poll_limit_ns {
                     break;
                 }
             }
             if !s.done.load_relaxed() {
                 let io_wait_t0 = crate::time::now_ns();
                 s.waiting.store(true);
+                let armed_irq = self.event_idx_ok;
+                if armed_irq {
+                    let qg = self.q.lock_irqsave_inv();
+                    self.irq_waiters.fetch_add(1);
+                    let ueva = self.used_event_va.load_relaxed();
+                    if ueva != 0u64 {
+                        crate::sysreg::mmio_write16(ueva, qg.borrow().last_used());
+                    }
+                    qg.unlock();
+                }
                 crate::sysreg::fence_seq_cst();
+                if used_va != 0u64 && crate::sysreg::mmio_read16(used_va) != self.last_used_hint.load_relaxed() {
+                    self.drain_used();
+                }
                 if !s.done.load_relaxed() {
                     s.wq.wait_until(|| s.done.load());
                 }
                 s.waiting.store(false);
+                if armed_irq {
+                    let qg = self.q.lock_irqsave_inv();
+                    if self.irq_waiters.fetch_sub(1) == 1u32 {
+                        let ueva = self.used_event_va.load_relaxed();
+                        if ueva != 0u64 {
+                            crate::sysreg::mmio_write16(ueva, qg.borrow().last_used().wrapping_sub(1u16));
+                        }
+                    }
+                    qg.unlock();
+                }
                 let io_wait_dt = crate::time::now_ns().saturating_sub(io_wait_t0);
                 if io_wait_dt > 0 {
                     crate::psi::record_stall_ns(crate::psi::PsiResource::Io, 0, io_wait_dt, io_wait_dt);
@@ -993,11 +1023,7 @@ impl VirtioBlk {
                 read_virt_bytes_blk(small_va, dst);
             }
         }
-        {
-            let mut tg = self.tags.lock_irqsave_inv();
-            tg.borrow_mut().in_use[slot] = false;
-            tg.unlock();
-        }
+        self.release_blk_slot(slot);
         self.stats.in_flight.fetch_sub(1);
         self.free_slots.fetch_add(1);
         if self.tag_waiters.load_relaxed() != 0 {
@@ -1080,22 +1106,21 @@ impl VirtioBlk {
             let mut qg = self.q.lock_irqsave_inv();
             let n_used = qg.borrow_mut().poll_into(&mut used_buf);
             if n_used > 0 {
-                self.last_used_hint.store_relaxed(qg.borrow().last_used());
+                let new_last = qg.borrow().last_used();
+                self.last_used_hint.store_relaxed(new_last);
                 woke_any = true;
-                let mut tg = self.tags.lock_irqsave_inv();
-                let tags = tg.borrow_mut();
                 let mut ui: usize = 0;
                 while ui < n_used
                     invariant
                         0 <= ui <= n_used <= NUM_TAGS,
                         wake_cnt <= NUM_TAGS,
-                        tags.in_use@.len() == NUM_TAGS,
-                        tags.head_to_slot@.len() == MAX_VQ_RING,
                     decreases n_used - ui,
                 {
                     let head_id = used_buf[ui].0;
-                    if (head_id as usize) < tags.head_to_slot.len() {
-                        if let Some(slot) = tags.head_to_slot[head_id as usize].take() {
+                    if (head_id as usize) < self.head_to_slot.len() {
+                        let raw_slot = self.head_to_slot[head_id as usize].swap(u16::MAX);
+                        if raw_slot != u16::MAX {
+                            let slot = raw_slot as usize;
                             if slot < self.slots.len() {
                                 self.slots[slot].done.store(true);
                                 if wake_cnt < NUM_TAGS {
@@ -1107,7 +1132,12 @@ impl VirtioBlk {
                     }
                     ui += 1;
                 }
-                tg.unlock();
+                if self.event_idx_ok && self.irq_waiters.load_relaxed() != 0 {
+                    let ueva = self.used_event_va.load_relaxed();
+                    if ueva != 0u64 {
+                        crate::sysreg::mmio_write16(ueva, new_last);
+                    }
+                }
                 self.done_seq.fetch_add(1);
             }
             qg.unlock();

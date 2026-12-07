@@ -21,6 +21,12 @@ impl<D: Disk> Ext4<D> {
         requires old(self).wf(),
         ensures final(self).wf(),
     {
+        if self.prealloc.is_some() {
+            match self.discard_prealloc() {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+        }
         match self.flush_dirty_data() {
             Ok(()) => {}
             Err(e) => return Err(e),
@@ -28,22 +34,29 @@ impl<D: Disk> Ext4<D> {
         if self.journal.is_none() {
             return self.sync_inner();
         }
-        let j_dirty = match &self.journal {
-            Some(jw) =>
-                !jw.pending.meta_blocks.is_empty()
-                || !jw.pending.revokes.is_empty()
-                || jw.pending.ordered_data_dirty,
-            None => false,
+        let (j_meta_dirty, j_ord_dirty) = match &self.journal {
+            Some(jw) => (
+                !jw.pending.meta_blocks.is_empty() || !jw.pending.revokes.is_empty(),
+                jw.pending.ordered_data_dirty,
+            ),
+            None => (false, false),
         };
-        if self.sb_dirty || self.gd_dirty || j_dirty {
+        if self.sb_dirty || self.gd_dirty || !self.dirty_inodes.is_empty() || j_meta_dirty {
             match self.commit_txn() {
                 Ok(()) => {}
                 Err(e) => return Err(e),
             }
-        } else if self.opts.barrier {
-            match self.disk.flush() {
-                Ok(()) => {}
-                Err(e) => return Err(e),
+        } else {
+            if j_ord_dirty {
+                if let Some(ref mut jw) = self.journal {
+                    jw.pending.ordered_data_dirty = false;
+                }
+            }
+            if self.opts.barrier {
+                match self.disk.flush() {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
         Ok(())
@@ -93,6 +106,12 @@ impl<D: Disk> Ext4<D> {
             final(self).wf(),
             final(self).spec_same_geom(old(self)),
     {
+        if self.prealloc.is_some() {
+            match self.discard_prealloc() {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+        }
         match self.flush_dirty_data() {
             Ok(()) => {}
             Err(e) => return Err(e),
@@ -154,7 +173,10 @@ impl<D: Disk> Ext4<D> {
                 }
             }
             self.gd_dirty = false;
+            self.gdt_committed = slice_to_vec(self.gdt.as_slice());
+            self.bm_committed = None;
         }
+        self.trunc_reuse = None;
         if self.sb_dirty {
             let (now_sec, _) = self.now_ns();
             set32(self.sb.as_mut_slice(), SB_WTIME, now_sec as u32);
@@ -164,6 +186,9 @@ impl<D: Disk> Ext4<D> {
                 Err(e) => return Err(e),
             }
             self.cache_remove(sb_block_num(self.bs));
+            self.sb_committed_free_blocks = crate::superblock::sb_free_blocks(self.sb.as_slice());
+            self.sb_committed_free_inodes = crate::superblock::sb_free_inodes(self.sb.as_slice());
+            self.sb_other_dirty = false;
             self.sb_dirty = false;
         }
         self.disk.flush()
@@ -223,8 +248,12 @@ impl<D: Disk> Ext4<D> {
                 Err(e) => return Err(e),
             }
             self.mounted_dirty = false;
+            self.sb_committed_free_blocks = crate::superblock::sb_free_blocks(self.sb.as_slice());
+            self.sb_committed_free_inodes = crate::superblock::sb_free_inodes(self.sb.as_slice());
+            self.sb_other_dirty = false;
             self.sb_dirty = false;
         }
+        self.trunc_reuse = None;
         Ok(())
     }
 

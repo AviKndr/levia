@@ -101,6 +101,10 @@ fn check_ping_perm(net: &super::ns::NetNs) -> (res: Result<(), i32>)
 
 pub(super) exec static RAW4_ACTIVE: AtomicU32Cell = AtomicU32Cell::new(0);
 pub(super) exec static RAW6_ACTIVE: AtomicU32Cell = AtomicU32Cell::new(0);
+pub(super) exec static RAW4_UDP_ACTIVE: AtomicU32Cell = AtomicU32Cell::new(0);
+pub(super) exec static RAW4_TCP_ACTIVE: AtomicU32Cell = AtomicU32Cell::new(0);
+pub(super) exec static RAW6_UDP_ACTIVE: AtomicU32Cell = AtomicU32Cell::new(0);
+pub(super) exec static RAW6_TCP_ACTIVE: AtomicU32Cell = AtomicU32Cell::new(0);
 
 pub fn create(ty: u32, proto: u32) -> Result<super::SocketHandle, i32> {
     let ping = ty == SOCK_DGRAM;
@@ -129,6 +133,10 @@ pub fn create(ty: u32, proto: u32) -> Result<super::SocketHandle, i32> {
     if proto == 255 { s.ip.hdrincl.store(true); }
     TABLE.lock_irqsave().push(Shared::downgrade(&s));
     RAW4_ACTIVE.fetch_add(1);
+    if !ping {
+        if proto == 17 || proto == 255 { let _ = RAW4_UDP_ACTIVE.fetch_add(1); }
+        if proto == 6 || proto == 255 { let _ = RAW4_TCP_ACTIVE.fetch_add(1); }
+    }
     Ok(super::SocketHandle::Raw(s))
 }
 
@@ -515,6 +523,10 @@ impl Socket for Raw {
         }
         vfs::vops::drop_val(t);
         RAW4_ACTIVE.fetch_sub(1);
+        if !self.ping {
+            if self.proto == 17 || self.proto == 255 { let _ = RAW4_UDP_ACTIVE.fetch_sub(1); }
+            if self.proto == 6 || self.proto == 255 { let _ = RAW4_TCP_ACTIVE.fetch_sub(1); }
+        }
     }
 }
 
@@ -627,6 +639,10 @@ pub fn create6(ty: u32, proto: u32) -> Result<super::SocketHandle, i32> {
     }
     TABLE6.lock_irqsave().push(Shared::downgrade(&s));
     RAW6_ACTIVE.fetch_add(1);
+    if !ping {
+        if proto == 17 || proto == 255 { let _ = RAW6_UDP_ACTIVE.fetch_add(1); }
+        if proto == 6 || proto == 255 { let _ = RAW6_TCP_ACTIVE.fetch_add(1); }
+    }
     Ok(super::SocketHandle::Raw6(s))
 }
 
@@ -1168,6 +1184,10 @@ impl Socket for Raw6 {
         }
         vfs::vops::drop_val(t);
         RAW6_ACTIVE.fetch_sub(1);
+        if !self.ping {
+            if self.proto == 17 || self.proto == 255 { let _ = RAW6_UDP_ACTIVE.fetch_sub(1); }
+            if self.proto == 6 || self.proto == 255 { let _ = RAW6_TCP_ACTIVE.fetch_sub(1); }
+        }
     }
 }
 

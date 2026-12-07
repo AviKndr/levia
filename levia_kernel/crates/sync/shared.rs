@@ -162,6 +162,22 @@ impl<T> Shared<T> {
         }
     }
 
+    /// Unwrap into the inner value when this `Shared<T>` is the sole strong owner.
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub fn try_into_inner(s: Shared<T>) -> core::result::Result<T, Shared<T>> {
+        #[cfg(not(verus_keep_ghost))]
+        {
+            match Arc::try_unwrap(s.val) {
+                Ok(v) => Ok(v),
+                Err(val) => Err(Shared { val }),
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        {
+            Err(s)
+        }
+    }
+
     /// Identity equality by underlying allocation address / control-block ID.
     #[cfg_attr(not(verus_keep_ghost), inline)]
     pub fn ptr_eq(a: &Shared<T>, b: &Shared<T>) -> bool {

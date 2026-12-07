@@ -64,6 +64,7 @@ struct BinderNode {
     ptr: u64,
     cookie: u64,
     flags: u32,
+    dead_fast: AtomicBoolCell,
     inner: SpinLock<BinderNodeInner>,
 }
 
@@ -159,6 +160,9 @@ struct BinderProc {
     uid: u32,
     ctx: Shared<BinderContext>,
     dead: AtomicBoolCell,
+    frozen_fast: AtomicBoolCell,
+    poll_used: AtomicBoolCell,
+    user_va: AtomicU64Cell,
     refs: SpinLock<BinderRefTable>,
     alloc: Mutex<BinderMmap, BinderMmapInv>,
     work: SpinLock<BinderWorkQueue>,
@@ -184,6 +188,7 @@ exec static BINDER_FILES: Mutex<BTreeMap<usize, WeakShared<BinderProc>>> =
     Mutex::new(&BINDER_GLOBAL_CLASS, BTreeMap::new());
 exec static BINDER_ALL_PROCS: Mutex<Vec<WeakShared<BinderProc>>> =
     Mutex::new(&BINDER_GLOBAL_CLASS, Vec::new());
+exec static BINDER_PROCS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static BINDER_CTL_FS_MAP: Mutex<BTreeMap<usize, WeakShared<BinderFsInner>>> =
     Mutex::new(&BINDER_GLOBAL_CLASS, BTreeMap::new());
 
@@ -319,6 +324,7 @@ fn proc_lookup_or_create_node(proc: &Shared<BinderProc>, ptr: u64, cookie: u64, 
         ptr,
         cookie,
         flags,
+        dead_fast: AtomicBoolCell::new(false),
         inner: SpinLock::new(&BINDER_NODE_CLASS, BinderNodeInner {
             dead: false,
             strong_refs: 0,
@@ -377,7 +383,9 @@ fn emit_ref_cmd(node: &Shared<BinderNode>, cmd: u32) {
         });
     }
     owner.wq.wake_all();
-    global_poll_hub().notify();
+    if owner.poll_used.load_relaxed() && global_poll_hub().sub_count.load_relaxed() != 0 {
+        global_poll_hub().notify();
+    }
 }
 
 fn cleanup_proc_death(proc: &Shared<BinderProc>) {
@@ -423,6 +431,7 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
         let listeners = {
             let mut inner = n.inner.lock_irqsave();
             inner.dead = true;
+            n.dead_fast.store(true);
             vfs::vops::mem_replace(&mut inner.death_listeners, Vec::new())
         };
         let mut li: usize = 0;
@@ -438,7 +447,9 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
                         lq.todo.push_back(BinderWork::DeadBinder(cookie));
                     }
                     lp.wq.wake_all();
-                    global_poll_hub().notify();
+                    if lp.poll_used.load_relaxed() && global_poll_hub().sub_count.load_relaxed() != 0 {
+                        global_poll_hub().notify();
+                    }
                 }
             }
             li += 1;
@@ -482,7 +493,9 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
                 push_thread_todo(&mut fq, ftid, BinderWork::DeadReply);
             }
             fp.wq.wake_all();
-            global_poll_hub().notify();
+            if fp.poll_used.load_relaxed() && global_poll_hub().sub_count.load_relaxed() != 0 {
+                global_poll_hub().notify();
+            }
         }
         wi += 1;
     }
@@ -546,13 +559,23 @@ fn find_idle_looper_task(proc: &Shared<BinderProc>) -> Option<(u32, Arc<Task>, B
     Some((tid, tk, pre))
 }
 
-fn deliver_reply_work(caller: &Shared<BinderProc>, tid: u32, w: BinderWork) {
+fn deliver_reply_work_mode(caller: &Shared<BinderProc>, tid: u32, w: BinderWork, wake_mode: u8) {
     {
         let mut q = caller.work.lock_irqsave();
         push_thread_todo(&mut q, tid, w);
     }
-    caller.wq.wake_all();
-    global_poll_hub().notify();
+    if wake_mode == 2 {
+        caller.wq.wake_all_sync();
+    } else if wake_mode != 0 {
+        caller.wq.wake_all();
+    }
+    if wake_mode != 0 && caller.poll_used.load_relaxed() && global_poll_hub().sub_count.load_relaxed() != 0 {
+        global_poll_hub().notify();
+    }
+}
+
+fn deliver_reply_work(caller: &Shared<BinderProc>, tid: u32, w: BinderWork) {
+    deliver_reply_work_mode(caller, tid, w, 1);
 }
 
 fn proc_has_work_for_tid(proc: &Shared<BinderProc>, tid: u32) -> bool {
@@ -604,31 +627,36 @@ fn process_transaction(
         Option<Shared<BinderNode>>,
         Option<BinderActiveTxn>,
     ) = if is_reply {
-        let top = {
+        let (top, wake_freeze) = {
             let mut q = sender.work.lock_irqsave();
             ensure_thread_exists(&mut q, tid);
-            match q.threads.get_mut(&tid) {
+            let popped = match q.threads.get_mut(&tid) {
                 Some(th) => th.txn_stack.pop(),
                 None => None,
-            }
+            };
+            let wf = if popped.is_some() {
+                let cur_out = q.outstanding_txns;
+                if cur_out > 0 {
+                    q.outstanding_txns = cur_out - 1;
+                    cur_out == 1
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            (popped, wf)
         };
         let Some(act) = top else {
             deliver_reply_work(sender, tid, BinderWork::FailedReply);
             return Ok(());
         };
+        if wake_freeze {
+            sender.freeze_wq.wake_all();
+        }
         if let Some(saved) = act.saved_sched {
             if let Some(cur_tk) = current_task_arc() {
                 sched::apply_binder_boost(&cur_tk, saved);
-            }
-        }
-        {
-            let mut sq = sender.work.lock_irqsave();
-            let cur_out = sq.outstanding_txns;
-            if cur_out > 0 {
-                sq.outstanding_txns = cur_out - 1;
-                if cur_out == 1 {
-                    sender.freeze_wq.wake_all();
-                }
             }
         }
         let Some(tp) = lookup_proc_by_id(act.from_proc_id) else {
@@ -650,7 +678,7 @@ fn process_transaction(
             deliver_reply_work(sender, tid, BinderWork::DeadReply);
             return Ok(());
         };
-        if tp.dead.load() || node.inner.lock_irqsave().dead {
+        if tp.dead.load_relaxed() || node.dead_fast.load_relaxed() {
             deliver_reply_work(sender, tid, BinderWork::DeadReply);
             return Ok(());
         }
@@ -669,6 +697,74 @@ fn process_transaction(
         }
     }
 
+    let accepts_fds = match &target_node_opt {
+        Some(n) => (n.flags & FLAT_BINDER_FLAG_ACCEPTS_FDS) != 0,
+        None => true,
+    };
+    let wants_secctx = match &target_node_opt {
+        Some(n) => (n.flags & FLAT_BINDER_FLAG_TXN_SECURITY_CTX) != 0,
+        None => false,
+    };
+    let min_prio = match &target_node_opt {
+        Some(n) => n.flags & FLAT_BINDER_FLAG_PRIORITY_MASK,
+        None => 0,
+    };
+    let is_oneway = !is_reply && (flags & TF_ONE_WAY) != 0;
+    let clear_on_free = (flags & TF_CLEAR_BUF) != 0;
+
+    let (user_va, layout, deferred_fds, pending_ref_cmds, secctx_rel_extra): (
+        u64,
+        BinderBufLayout,
+        Vec<(usize, Shared<File>)>,
+        Vec<(Shared<BinderNode>, u32)>,
+        Option<usize>,
+    ) = if offsets_size == 0 && extra_buffers_size == 0 && !wants_secctx && data_size <= 64 {
+        let ds = data_size as usize;
+        let mut small_buf = [0u8; 64];
+        if ds > 0 {
+            copy_user_bytes(data_ptr, &mut small_buf[..ds])?;
+        }
+        if !is_reply && !is_oneway && target_proc.frozen_fast.load_relaxed() {
+            let is_frz = {
+                let mut tq = target_proc.work.lock_irqsave();
+                if tq.is_frozen || tq.cg_frozen {
+                    tq.sync_recv = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if is_frz {
+                deliver_reply_work(sender, tid, BinderWork::FrozenReply);
+                return Ok(());
+            }
+        }
+        let (frames_opt, uva, lay_res) = {
+            let mut tal = target_proc.alloc.lock_inv();
+            let fopt = tal.borrow().frames.clone();
+            if fopt.is_none() {
+                tal.unlock();
+                (None, 0u64, Err(ENOENT))
+            } else {
+                let u = tal.borrow().user_va;
+                let res = tal.borrow_mut().arena.alloc(ds, 0, 0, is_oneway, clear_on_free);
+                tal.unlock();
+                (fopt, u, res)
+            }
+        };
+        let Some(frames) = frames_opt else {
+            deliver_reply_work(sender, tid, BinderWork::DeadReply);
+            return Ok(());
+        };
+        let Ok(lay) = lay_res else {
+            deliver_reply_work(sender, tid, BinderWork::FailedReply);
+            return Ok(());
+        };
+        if ds > 0 {
+            write_frames(&frames, lay.offset, &small_buf[..ds]);
+        }
+        (uva, lay, Vec::new(), Vec::new(), None)
+    } else {
     let mut payload = vfs::vops::vec_zeroed(data_size as usize);
     if data_size > 0 {
         copy_user_bytes(data_ptr, &mut payload)?;
@@ -698,19 +794,6 @@ fn process_transaction(
             return Ok(());
         }
     }
-
-    let accepts_fds = match &target_node_opt {
-        Some(n) => (n.flags & FLAT_BINDER_FLAG_ACCEPTS_FDS) != 0,
-        None => true,
-    };
-    let wants_secctx = match &target_node_opt {
-        Some(n) => (n.flags & FLAT_BINDER_FLAG_TXN_SECURITY_CTX) != 0,
-        None => false,
-    };
-    let min_prio = match &target_node_opt {
-        Some(n) => n.flags & FLAT_BINDER_FLAG_PRIORITY_MASK,
-        None => 0,
-    };
 
     let mut deferred_fds: Vec<(usize, Shared<File>)> = Vec::new();
     let mut extra_buf: Vec<u8> = Vec::new();
@@ -934,11 +1017,8 @@ fn process_transaction(
         None
     };
 
-    let is_oneway = !is_reply && (flags & TF_ONE_WAY) != 0;
-    let clear_on_free = (flags & TF_CLEAR_BUF) != 0;
-
     // Check frozen status BEFORE allocating in target buffer.
-    if !is_reply && !is_oneway {
+    if !is_reply && !is_oneway && target_proc.frozen_fast.load_relaxed() {
         let is_frz = {
             let mut tq = target_proc.work.lock_irqsave();
             if tq.is_frozen || tq.cg_frozen {
@@ -970,7 +1050,7 @@ fn process_transaction(
     }
 
     // 1-copy allocate and write directly into target's mmap frames.
-    let (user_va, layout) = {
+    let (uva_slow, lay_slow) = {
         let (frames_opt, uva, lay_res) = {
             let mut tal = target_proc.alloc.lock_inv();
             let fopt = tal.borrow().frames.clone();
@@ -1051,6 +1131,8 @@ fn process_transaction(
         }
         (uva, lay)
     };
+        (uva_slow, lay_slow, deferred_fds, pending_ref_cmds, secctx_rel_extra)
+    };
 
     let _ = user_va;
     let debug_id = NEXT_BINDER_TXN_ID.fetch_add(1);
@@ -1058,9 +1140,21 @@ fn process_transaction(
     crate::trace::on_ipc_causal(true, "binder", debug_id as u64, target_proc.pid, data_size);
 
     let caller_sched = if !is_reply && !is_oneway {
-        match current_task_arc() {
-            Some(ct) => Some(sched::snapshot_task_sched(&ct)),
-            None => None,
+        let ct = sched::current();
+        if min_prio != 0
+            || ct.policy.load_relaxed() != 0
+            || ct.pi_prio.load_relaxed() != 0
+            || ct.nice.load_relaxed() < 0
+            || ct.uclamp_min.load_relaxed() > 0
+            || ct.uclamp_max.load_relaxed() < 1024
+            || crate::cgroup::UCLAMP_ACTIVE.load_relaxed()
+        {
+            match current_task_arc() {
+                Some(cta) => Some(sched::snapshot_task_sched(&cta)),
+                None => None,
+            }
+        } else {
+            None
         }
     } else {
         None
@@ -1079,13 +1173,9 @@ fn process_transaction(
     // Apply Verus-verified PI + uclamp boost BEFORE waking an idle target thread!
     let mut pre_boosted_tid: u32 = 0;
     let mut saved_pre_boost: Option<BinderSchedState> = None;
-    if let Some(cs) = caller_sched {
-        if let Some((btid, btask, pre)) = find_idle_looper_task(&target_proc) {
-            let target_q_frozen = {
-                let tq = target_proc.work.lock_irqsave();
-                tq.is_frozen || tq.cg_frozen
-            };
-            if !target_q_frozen {
+    if !target_proc.frozen_fast.load_relaxed() {
+        if let Some(cs) = caller_sched {
+            if let Some((btid, btask, pre)) = find_idle_looper_task(&target_proc) {
                 let boosted = compute_binder_inherited_boost(cs, pre, min_prio, true);
                 sched::apply_binder_boost(&btask, boosted);
                 pre_boosted_tid = btid;
@@ -1151,8 +1241,8 @@ fn process_transaction(
             Some(a) => a.from_tid,
             None => 0,
         };
-        deliver_reply_work(sender, tid, BinderWork::Complete);
-        deliver_reply_work(&target_proc, reply_tid, txn_work);
+        deliver_reply_work_mode(sender, tid, BinderWork::Complete, 0);
+        deliver_reply_work_mode(&target_proc, reply_tid, txn_work, 2);
     } else {
         let queued_state = {
             let mut tq = target_proc.work.lock_irqsave();
@@ -1186,23 +1276,20 @@ fn process_transaction(
             deliver_reply_work(sender, tid, BinderWork::PendingFrozen);
             return Ok(());
         }
-        deliver_reply_work(sender, tid, BinderWork::Complete);
-        target_proc.wq.wake_all();
-        global_poll_hub().notify();
+        deliver_reply_work_mode(sender, tid, BinderWork::Complete, 0);
+        if is_oneway {
+            target_proc.wq.wake_all();
+        } else {
+            target_proc.wq.wake_all_sync();
+        }
+        if target_proc.poll_used.load_relaxed() && global_poll_hub().sub_count.load_relaxed() != 0 {
+            global_poll_hub().notify();
+        }
     }
     Ok(())
 }
 
-fn process_write_buffer(proc: &Shared<BinderProc>, ubuf: u64, size: u64) -> Result<u64, i32> {
-    if size == 0 {
-        return Ok(0);
-    }
-    if size > (BINDER_MAX_MMAP_SIZE as u64) {
-        return Err(EINVAL);
-    }
-    let tid = current_tid();
-    let mut kbuf = vfs::vops::vec_zeroed(size as usize);
-    copy_user_bytes(ubuf, &mut kbuf)?;
+fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Result<u64, i32> {
     let mut consumed: usize = 0;
     while kbuf.len() - consumed >= 4
         invariant 0usize <= consumed <= kbuf@.len(),
@@ -1324,6 +1411,25 @@ fn process_write_buffer(proc: &Shared<BinderProc>, ubuf: u64, size: u64) -> Resu
     Ok(consumed as u64)
 }
 
+fn process_write_buffer(proc: &Shared<BinderProc>, ubuf: u64, size: u64) -> Result<u64, i32> {
+    if size == 0 {
+        return Ok(0);
+    }
+    if size > (BINDER_MAX_MMAP_SIZE as u64) {
+        return Err(EINVAL);
+    }
+    let tid = current_tid();
+    if size <= 128u64 {
+        let sz = size as usize;
+        let mut sbuf = [0u8; 128];
+        copy_user_bytes(ubuf, &mut sbuf[..sz])?;
+        return process_write_slice(proc, tid, &sbuf[..sz]);
+    }
+    let mut kbuf = vfs::vops::vec_zeroed(size as usize);
+    copy_user_bytes(ubuf, &mut kbuf)?;
+    process_write_slice(proc, tid, &kbuf)
+}
+
 fn push_u32_le(dst: &mut Vec<u8>, v: u32) {
     let mut b = [0u8; 4];
     w32(&mut b, 0, v);
@@ -1348,7 +1454,7 @@ fn process_read_buffer(
     }
     let tid = current_tid();
     let max_bytes = (read_size - read_consumed) as usize;
-    let mut out: Vec<u8> = Vec::new();
+    let mut out: Vec<u8> = Vec::with_capacity(if max_bytes < 128 { max_bytes } else { 128 });
     let mut put_noop = read_consumed == 0;
     if put_noop && max_bytes >= 4 {
         push_u32_le(&mut out, BR_NOOP);
@@ -1528,12 +1634,7 @@ fn process_read_buffer(
                             }
                         }
                     }
-                    let uva = {
-                        let al = proc.alloc.lock_inv();
-                        let u = al.borrow().user_va;
-                        al.unlock();
-                        u
-                    };
+                    let uva = proc.user_va.load_relaxed();
                     if (cmd == BR_TRANSACTION || cmd == BR_TRANSACTION_SEC_CTX) && (flags & TF_ONE_WAY) == 0 {
                         let mut saved_sched: Option<BinderSchedState> = None;
                         if pre_boosted_tid == tid && saved_pre_boost.is_some() {
@@ -1638,6 +1739,7 @@ impl CharDevice for BinderFile {
         Some(BINDER_DEV_ID_TAG | (self.proc.id & 0x0fff_ffff_ffff_ffffu64))
     }
     fn poll(&self) -> u16 {
+        self.proc.poll_used.store_relaxed(true);
         if proc_has_work_for_tid(&self.proc, current_tid()) { POLLIN } else { 0 }
     }
     fn read(&self, _: u64, _: &mut [u8], _: bool) -> VfsResult<usize> { Err(EINVAL) }
@@ -1682,6 +1784,7 @@ impl CharDevice for BinderFile {
                 ptr,
                 cookie,
                 flags,
+                dead_fast: AtomicBoolCell::new(false),
                 inner: SpinLock::new(&BINDER_NODE_CLASS, BinderNodeInner {
                     dead: false,
                     strong_refs: 1,
@@ -1754,10 +1857,12 @@ impl CharDevice for BinderFile {
                 tq.is_frozen = true;
                 tq.sync_recv = false;
                 tq.async_recv = false;
+                tp.frozen_fast.store_relaxed(true);
             } else {
                 {
                     let mut tq = tp.work.lock_irqsave();
                     tq.is_frozen = false;
+                    tp.frozen_fast.store_relaxed(tq.cg_frozen);
                     if !tq.cg_frozen {
                         let mut n_at = tq.async_todo.len();
                         while n_at > 0
@@ -1772,7 +1877,9 @@ impl CharDevice for BinderFile {
                     }
                 }
                 tp.wq.wake_all();
-                global_poll_hub().notify();
+                if tp.poll_used.load_relaxed() && global_poll_hub().sub_count.load_relaxed() != 0 {
+                    global_poll_hub().notify();
+                }
             }
             return Ok(0);
         }
@@ -1861,6 +1968,9 @@ impl CharDeviceNode for BinderDev {
             uid,
             ctx: self.ctx.clone(),
             dead: AtomicBoolCell::new(false),
+            frozen_fast: AtomicBoolCell::new(false),
+            poll_used: AtomicBoolCell::new(false),
+            user_va: AtomicU64Cell::new(0),
             refs: SpinLock::new(&BINDER_REFS_CLASS, BinderRefTable {
                 nodes_by_ptr: BTreeMap::new(),
                 handles_by_desc: BTreeMap::new(),
@@ -1896,6 +2006,7 @@ impl CharDeviceNode for BinderDev {
         {
             let mut all = BINDER_ALL_PROCS.lock();
             all.push(Shared::downgrade(&proc));
+            BINDER_PROCS_ACTIVE.store(true);
         }
         let nonblock = (flags & crate::process::O_NONBLOCK) != 0;
         Ok(Some(vfs::CharDeviceHandle::new(Arc::new(BinderFile { proc, nonblock }))))
@@ -1986,6 +2097,7 @@ pub fn set_mmap_va(dev: &vfs::CharDeviceHandle, start: u64) {
     }
     let key = (id & 0x0fff_ffff_ffff_ffffu64) as usize;
     if let Some(proc) = lookup_proc_by_id(key as u64) {
+        proc.user_va.store_relaxed(start);
         let mut al = proc.alloc.lock_inv();
         al.borrow_mut().user_va = start;
         al.unlock();
@@ -1993,6 +2105,9 @@ pub fn set_mmap_va(dev: &vfs::CharDeviceHandle, start: u64) {
 }
 
 pub fn on_cgroup_freeze(pid: u32, frozen: bool) {
+    if !BINDER_PROCS_ACTIVE.load_relaxed() {
+        return;
+    }
     let matched: Vec<Shared<BinderProc>> = {
         let mut all = BINDER_ALL_PROCS.lock();
         let mut prev = vfs::vops::mem_replace(&mut *all, Vec::new());
@@ -2022,6 +2137,7 @@ pub fn on_cgroup_freeze(pid: u32, frozen: bool) {
         let should_wake = {
             let mut q = p.work.lock_irqsave();
             q.cg_frozen = frozen;
+            p.frozen_fast.store_relaxed(q.is_frozen || frozen);
             if !frozen && !q.is_frozen {
                 let mut n_at = q.async_todo.len();
                 while n_at > 0
@@ -2040,13 +2156,18 @@ pub fn on_cgroup_freeze(pid: u32, frozen: bool) {
         };
         if should_wake {
             p.wq.wake_all();
-            global_poll_hub().notify();
+            if p.poll_used.load_relaxed() && global_poll_hub().sub_count.load_relaxed() != 0 {
+                global_poll_hub().notify();
+            }
         }
         i += 1;
     }
 }
 
 pub fn on_process_exit(pid: u32) {
+    if !BINDER_PROCS_ACTIVE.load_relaxed() {
+        return;
+    }
     let matched: Vec<Shared<BinderProc>> = {
         let mut all = BINDER_ALL_PROCS.lock();
         let mut prev = vfs::vops::mem_replace(&mut *all, Vec::new());

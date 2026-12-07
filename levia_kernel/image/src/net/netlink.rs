@@ -2510,6 +2510,9 @@ impl Netlink {
                         if rmetrics != iface::RouteMetrics::default() {
                             net.route_metrics.lock_irqsave().insert((true, dst, prefix, metric), rmetrics);
                             net.route_metrics_nonempty.store(true);
+                            if dst == 1u128 {
+                                net.lo_route_custom.store(true);
+                            }
                         }
                         let (hoif0, hgw0) = nhs[0];
                         let r6 = Route6 { dst, prefix, gw: hgw0, ifindex: hoif0, metric, proto: if rtm_proto != 0 { rtm_proto } else { 4 }, mtu: rtax_mtu, rtype: rtm_type, table: rtm_table };
@@ -2551,6 +2554,9 @@ impl Netlink {
                     if rmetrics != iface::RouteMetrics::default() {
                         net.route_metrics.lock_irqsave().insert((true, dst, prefix, metric), rmetrics);
                         net.route_metrics_nonempty.store(true);
+                        if oif == net.lo.index || dst == 1u128 {
+                            net.lo_route_custom.store(true);
+                        }
                     }
                     broadcast_rtnl(net.id, RTNLGRP_IPV6_ROUTE, &route6_msg_ty(Some(&net), &r6, RTM_NEWROUTE, 0, 0, 0));
                     return Ok(());
@@ -2612,6 +2618,9 @@ impl Netlink {
                 if rmetrics != iface::RouteMetrics::default() {
                     net.route_metrics.lock_irqsave().insert((false, mdst as u128, prefix, metric), rmetrics);
                     net.route_metrics_nonempty.store(true);
+                    if oif == net.lo.index || (mdst >> 24) == 127 {
+                        net.lo_route_custom.store(true);
+                    }
                 }
                 broadcast_rtnl(net.id, RTNLGRP_IPV4_ROUTE, &route_msg_ty(&net, &r, RTM_NEWROUTE, 0, 0, 0));
                 return Ok(());

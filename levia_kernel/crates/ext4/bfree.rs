@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Block freeing and bitmap/group descriptor updates.
 
+use alloc::sync::Arc;
 use crate::bitmap::bitmap_clear_range;
 use crate::raw::*;
 use crate::superblock::{
@@ -16,6 +17,7 @@ use verus_erase::verus;
 verus! {
 
 impl<D: Disk> Ext4<D> {
+    #[verifier::rlimit(40)]
     pub(crate) fn free_blocks_run(&mut self, start_b: u64, count: u32, is_metadata: bool) -> (res: Result<()>)
         requires old(self).wf(),
         ensures
@@ -30,6 +32,7 @@ impl<D: Disk> Ext4<D> {
             final(self).blocks_count == old(self).blocks_count,
             final(self).inodes_count == old(self).inodes_count,
             final(self).journal == old(self).journal,
+            final(self).spec_same_geom(old(self)),
     {
         if count == 0 {
             return Ok(());
@@ -48,6 +51,7 @@ impl<D: Disk> Ext4<D> {
             invariant
                 rem >= 0,
                 self.wf(),
+                self.spec_same_geom(old(self)),
                 self.bs == old(self).bs,
                 self.groups == old(self).groups,
                 self.bpg == old(self).bpg,
@@ -80,6 +84,19 @@ impl<D: Disk> Ext4<D> {
                 Ok(v) => v,
                 Err(e) => return Err(e),
             };
+            if self.journal.is_some() && self.bm_committed.is_none() {
+                let not_active = match &self.active_txn {
+                    Some(t) => !t.meta_blocks.contains_key(&bb),
+                    None => true,
+                };
+                let not_pending = match &self.journal {
+                    Some(j) => !j.pending.meta_blocks.contains_key(&bb),
+                    None => false,
+                };
+                if not_active && not_pending {
+                    self.bm_committed = Some((bb, Arc::new(slice_to_vec(bm.as_slice()))));
+                }
+            }
             match bitmap_clear_range(bm.as_mut_slice(), bit, take) {
                 Ok(()) => {}
                 Err(e) => return Err(e),
@@ -114,6 +131,7 @@ impl<D: Disk> Ext4<D> {
                     0 <= x <= (take as u64),
                     cur + (take as u64) <= self.blocks_count <= u64::MAX,
                     self.wf(),
+                    self.spec_same_geom(old(self)),
                     self.bs == old(self).bs,
                     self.groups == old(self).groups,
                     self.bpg == old(self).bpg,
@@ -174,6 +192,7 @@ impl<D: Disk> Ext4<D> {
             final(self).blocks_count == old(self).blocks_count,
             final(self).inodes_count == old(self).inodes_count,
             final(self).journal == old(self).journal,
+            final(self).spec_same_geom(old(self)),
     {
         self.free_blocks_run(b, 1u32, false)
     }

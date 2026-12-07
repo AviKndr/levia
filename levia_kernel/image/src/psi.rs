@@ -267,7 +267,7 @@ fn total_us_raw(res: PsiResource, cg_id: u64, full: bool) -> u64 {
 
 pub fn total_us_for(res: PsiResource, cg_id: u64, full: bool) -> u64 {
     if matches!(res, PsiResource::Cpu) {
-        let pend = crate::sched::CPU_STALL_PENDING_NS.swap(0);
+        let pend = crate::sched::take_cpu_stall_pending_ns();
         if pend > 0 {
             record_stall_ns(PsiResource::Cpu, 0, pend, 0);
         }
@@ -337,7 +337,7 @@ pub fn record_stall_ns(res: PsiResource, cg_id: u64, some_ns: u64, full_ns: u64)
 
 pub fn format_group(res: PsiResource, cg_id: u64) -> String {
     if matches!(res, PsiResource::Cpu) {
-        let pend = crate::sched::CPU_STALL_PENDING_NS.swap(0);
+        let pend = crate::sched::take_cpu_stall_pending_ns();
         if pend > 0 {
             record_stall_ns(PsiResource::Cpu, 0, pend, 0);
         }

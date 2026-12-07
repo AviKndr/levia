@@ -282,6 +282,11 @@ pub fn timekeeper() -> usize {
     lowest_online_cpu(crate::smp::online_mask())
 }
 
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn timekeeper_fast() -> usize {
+    lowest_online_cpu(crate::smp::online_mask_relaxed())
+}
+
 pub fn stack_top(cpu: usize) -> u64 {
     if !is_valid_cpu(cpu) {
         return 0;

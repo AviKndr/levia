@@ -3437,10 +3437,7 @@ pub(crate) fn is_tmpfile_excl(key: (usize, u64)) -> bool {
 pub(crate) fn rlimit_nofile() -> (r: usize)
     ensures r <= NOFILE_MAX_CAP,
 {
-    let v = match current_process() {
-        Some(p) => syscall_rlimit_nofile_cap(p.rlimits.lock_irqsave()[7][0]),
-        None => process::NOFILE,
-    };
+    let v = syscall_rlimit_nofile_cap(sched::current_rlimit_nofile_fast());
     if v <= NOFILE_MAX_CAP { v } else { NOFILE_MAX_CAP }
 }
 
@@ -3449,6 +3446,9 @@ pub(crate) fn efault<T>(_: T) -> i32 { EFAULT }
 pub fn read_cstr_pub(p: u64) -> Result<String, i32> { read_cstr(p, PATH_MAX) }
 
 pub fn files() -> Result<Shared<process::FilesTable>, i32> {
+    if let Some(f) = sched::current_files_fast() {
+        return Ok(f);
+    }
     let p = match current_process() {
         Some(x) => x,
         None => return Err(EBADF),
@@ -3478,6 +3478,16 @@ pub(crate) fn install(f: Shared<File>, cloexec: bool) -> R {
         None => return Err(EBADF),
     };
     install_with_proc(&p, f, cloexec)
+}
+
+pub(crate) fn install_fast(f: Shared<File>, cloexec: bool) -> R {
+    if let Some(t) = sched::current_files_fast() {
+        return match t.alloc(0, Fd { file: f, cloexec }) {
+            Ok(x) => Ok(x as i64),
+            Err(e) => Err(e),
+        };
+    }
+    install(f, cloexec)
 }
 
 /// The directory a *at() call's relative path starts from.
@@ -3764,18 +3774,27 @@ fn dev_fd_path(dirfd: i32) -> String {
 
 fn sys_execve(regs: &mut PtRegs, dirfd: i32, path: u64, argv: u64, envp: u64, flags: u32) -> R {
     if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 { return Err(EINVAL); }
+    if dirfd == AT_FDCWD
+        && crate::sched::current_can_walk_same_fs()
+        && !crate::landlock::is_active()
+        && !crate::selinux::is_enforcing()
+    {
+        let mut pbuf = [0u8; 256];
+        if let Some(p_str) = crate::uaccess::read_cstr_buf(path, &mut pbuf, PATH_MAX)? {
+            if !p_str.is_empty() && vfs::vops::str_starts_with(p_str, "/") {
+                if let Some(v_init) = crate::sched::init_vfs_ref() {
+                    if let Some(Err(e)) = v_init.walk_same_fs_try(None, p_str, false, flags & AT_SYMLINK_NOFOLLOW == 0) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
     let p = read_cstr(path, PATH_MAX)?;
-    let rlim_stack = match current_process() {
-        Some(pr) => pr.rlimit_stack.load(),
-        None => usermm::STACK_MAX,
-    };
-    let mut arg_budget: usize = clamp_u64(rlim_stack / 4, 128 * 1024, 2 * 1024 * 1024) as usize;
-    let a = read_str_array(argv, &mut arg_budget)?;
-    let e = read_str_array(envp, &mut arg_budget)?;
     let v = ns();
-    if p.is_empty() {
+    let (l, hint) = if p.is_empty() {
         if flags & AT_EMPTY_PATH == 0 { return Err(ENOENT); }
-        let (l, hint) = if dirfd == AT_FDCWD {
+        if dirfd == AT_FDCWD {
             (base(dirfd)?, dev_fd_path(dirfd))
         } else {
             let ff = file(dirfd)?;
@@ -3788,28 +3807,35 @@ fn sys_execve(regs: &mut PtRegs, dirfd: i32, path: u64, argv: u64, envp: u64, fl
                 None => dev_fd_path(dirfd),
             };
             (l, h)
-        };
-        crate::elf::exec_loc(regs, l, &hint, &a, &e)?;
-        return Ok(0);
-    }
-    let b = base_for(dirfd, &p)?;
-    let (l, resolved_path) = v.resolve_with_path(b, &p, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-    let hint = if let Some(rp) = resolved_path {
-        rp
-    } else if vfs::vops::str_starts_with(&p, "/") {
-        p
-    } else {
-        let bp = match v.path_of(b) {
-            Ok(s) => s,
-            Err(_) => String::new(),
-        };
-        let mut s = bp.clone();
-        if !vfs::vops::str_eq(&bp, "/") {
-            s.push('/');
         }
-        s.push_str(&p);
-        s
+    } else {
+        let b = base_for(dirfd, &p)?;
+        let (l, resolved_path) = v.resolve_with_path(b, &p, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+        let hint = if let Some(rp) = resolved_path {
+            rp
+        } else if vfs::vops::str_starts_with(&p, "/") {
+            p
+        } else {
+            let bp = match v.path_of(b) {
+                Ok(s) => s,
+                Err(_) => String::new(),
+            };
+            let mut s = bp.clone();
+            if !vfs::vops::str_eq(&bp, "/") {
+                s.push('/');
+            }
+            s.push_str(&p);
+            s
+        };
+        (l, hint)
     };
+    let rlim_stack = match current_process() {
+        Some(pr) => pr.rlimit_stack.load(),
+        None => usermm::STACK_MAX,
+    };
+    let mut arg_budget: usize = clamp_u64(rlim_stack / 4, 128 * 1024, 2 * 1024 * 1024) as usize;
+    let a = read_str_array(argv, &mut arg_budget)?;
+    let e = read_str_array(envp, &mut arg_budget)?;
     crate::elf::exec_loc(regs, l, &hint, &a, &e)?;
     Ok(0)
 }
@@ -4046,6 +4072,7 @@ fn sys_prlimit64(pid: u32, res: u32, new: u64, old: u64) -> R {
         if res == RLIMIT_STACK { p.rlimit_stack.store(n[0]); }
         if res == RLIMIT_NOFILE { p.rlimit_nofile.store(n[0]); }
         if res == 1 { p.rlimit_fsize.store(n[0]); }
+        if res == 9 { p.rlimit_as.store(n[0]); }
     }
     if old != 0 {
         require_user_range(old, 16)?;
@@ -4120,6 +4147,12 @@ fn sys_setpgid(pid: i32, pgid: i32) -> R {
 
 fn sys_kill(pid: i32, sig: u32) -> R {
     if sig > 64 { return Err(EINVAL); }
+    let sflags = sched::current_syscall_fast_flags();
+    let cur_pid = (sflags >> 32) as u32;
+    if pid > 0 && (sflags & sched::SFLAG_NON_INIT_PID) == 0 && cur_pid != 0 && (pid as u32) == cur_pid {
+        signal::send_self_user_signal(sig, cur_pid)?;
+        return Ok(0);
+    }
     let me = match current_process() {
         Some(x) => x,
         None => return Err(ESRCH),
@@ -4136,7 +4169,8 @@ fn sys_kill(pid: i32, sig: u32) -> R {
         };
         if hp == me.pid {
             if sig != 0 {
-                signal::send_process_info(&me, sig, signal::info_from_current(sig, signal::SI_USER));
+                let vpid = if pns.id == 0 { cur_pid } else { crate::nsproxy::vpid_for_current(me.pid) };
+                signal::send_process_info(&me, sig, signal::info_from_process_fast(sig, signal::SI_USER, vpid, me.cred_uid.load_relaxed()));
             }
             return Ok(0);
         }
@@ -5492,6 +5526,42 @@ fn pselect_store_mask(p: u64, v: &Vec<u64>, words: usize) -> Result<(), i32> {
 fn sys_pselect6(nfds: usize, rd: u64, wr: u64, ex: u64, tmo: u64, sig: u64) -> R {
     let words = validate_pselect6_nfds(nfds, rlimit_nofile())?;
     if nfds > usize::MAX / 2 { return Err(EINVAL); }
+    // Fast scalar path for nfds <= 64 and no sigmask swap (zero 640B array init,
+    // grouped per-stripe FD lock).
+    if words == 1 && sig == 0 {
+        let mut ri0: u64 = 0;
+        let mut wi0: u64 = 0;
+        let mut xi0: u64 = 0;
+        if rd != 0 {
+            ri0 = match read_val::<u64>(rd) { Ok(x) => x, Err(e) => return Err(efault(e)) };
+        }
+        if wr != 0 {
+            wi0 = match read_val::<u64>(wr) { Ok(x) => x, Err(e) => return Err(efault(e)) };
+        }
+        if ex != 0 {
+            xi0 = match read_val::<u64>(ex) { Ok(x) => x, Err(e) => return Err(efault(e)) };
+        }
+        let timeout = if tmo != 0 { Some(get_ts(tmo)?) } else { None };
+        if let Ok(ft) = files() {
+            if let Some(res) = ft.poll_pipes_word(ri0, wi0, xi0, nfds) {
+                let (ro0, wo0, ready_n) = res?;
+                if ready_n > 0 || timeout == Some(0) {
+                    if rd != 0 {
+                        if let Err(e) = write_val(rd, &ro0) { return Err(efault(e)); }
+                    }
+                    if wr != 0 {
+                        if let Err(e) = write_val(wr, &wo0) { return Err(efault(e)); }
+                    }
+                    if ex != 0 {
+                        let z: u64 = 0;
+                        if let Err(e) = write_val(ex, &z) { return Err(efault(e)); }
+                    }
+                    let r_i64 = if ready_n <= (i64::MAX as usize) { ready_n as i64 } else { i64::MAX };
+                    return Ok(r_i64);
+                }
+            }
+        }
+    }
     // Zero-alloc single-table-lock fast path for nfds <= 1024 and no sigmask swap.
     if words <= 16 && sig == 0 {
         let mut ri = [0u64; 16];
@@ -6682,6 +6752,7 @@ fn apply_uid_cred(op: UidCredOp) -> R {
         if uns.id == 0 {
             let (nc, drop_amb) = eval_uid_cred(&*g, secbits, &op)?;
             *g = nc;
+            p.sync_cred_mirrors(&nc);
             drop_amb
         } else {
             let prev = *g;
@@ -6714,6 +6785,7 @@ fn apply_uid_cred(op: UidCredOp) -> R {
             nc.fsgid = prev.fsgid;
             nc.userns = prev.userns;
             *g = nc;
+            p.sync_cred_mirrors(&nc);
             drop_amb
         }
     };
@@ -6733,6 +6805,7 @@ fn apply_gid_cred(op: GidCredOp<'_>) -> R {
     if uns.id == 0 {
         let nc = eval_gid_cred(&*g, &op)?;
         *g = nc;
+        p.sync_cred_mirrors(&nc);
     } else {
         let prev = *g;
         let mut ns_prev = prev;
@@ -6764,6 +6837,7 @@ fn apply_gid_cred(op: GidCredOp<'_>) -> R {
         } else { prev.fsgid };
         nc.userns = prev.userns;
         *g = nc;
+        p.sync_cred_mirrors(&nc);
     }
     Ok(0)
 }
@@ -6812,6 +6886,119 @@ pub fn dispatch(regs: &mut PtRegs) {
     crate::trace::sample_stack();
     crate::trace::on_func("do_syscall");
     let sflags = sched::current_syscall_fast_flags();
+    if nr == 172
+        && (sflags & (sched::SFLAG_PTRACED | sched::SFLAG_SECCOMP | sched::SFLAG_NON_INIT_PID)) == 0
+        && !crate::obs::syscall_hist_enabled()
+    {
+        let pid = (sflags >> 32) as u32;
+        if pid != 0 {
+            regs.user_regs.regs[0] = pid as u64;
+            regs.syscallno = -1;
+            return;
+        }
+    }
+    if (nr == 64 || nr == 63)
+        && regs.user_regs.regs[2] == 1u64
+        && (sflags & (sched::SFLAG_PTRACED | sched::SFLAG_SECCOMP)) == 0
+        && !crate::obs::syscall_hist_enabled()
+    {
+        let fd = regs.user_regs.regs[0] as i32;
+        let ubuf = regs.user_regs.regs[1];
+        if nr == 64 {
+            if let Ok(ch) = read_val::<u8>(ubuf) {
+                if let Some(Ok(1usize)) = sched::current_pipe_write_1byte(fd, ch) {
+                    crate::trace::on_func("vfs_write");
+                    crate::cgroup::account_io_char_current(true, 1);
+                    regs.user_regs.regs[0] = 1;
+                    regs.syscallno = -1;
+                    return;
+                }
+            }
+        } else if crate::uaccess::access_ok(ubuf, 1usize) {
+            let (done_opt, _) = sched::current_pipe_read_1byte(fd, ubuf);
+            if let Some(Ok(1usize)) = done_opt {
+                crate::trace::on_func("vfs_read");
+                crate::cgroup::account_io_char_current(false, 1);
+                regs.user_regs.regs[0] = 1;
+                regs.syscallno = -1;
+                return;
+            }
+        }
+    }
+    if nr == 67
+        && (sflags & (sched::SFLAG_PTRACED | sched::SFLAG_SECCOMP)) == 0
+        && !crate::obs::syscall_hist_enabled()
+    {
+        let off_raw = regs.user_regs.regs[3] as i64;
+        if off_raw >= 0 {
+            if let Ok(n) = sys_read(
+                regs.user_regs.regs[0] as i32,
+                regs.user_regs.regs[1],
+                regs.user_regs.regs[2] as usize,
+                Some(off_raw as u64),
+            ) {
+                regs.user_regs.regs[0] = n as u64;
+                regs.syscallno = -1;
+                return;
+            }
+        }
+    }
+    if nr == 68
+        && (sflags & (sched::SFLAG_PTRACED | sched::SFLAG_SECCOMP)) == 0
+        && !crate::obs::syscall_hist_enabled()
+    {
+        let off_raw = regs.user_regs.regs[3] as i64;
+        if off_raw >= 0 {
+            if let Ok(n) = sys_write(
+                regs.user_regs.regs[0] as i32,
+                regs.user_regs.regs[1],
+                regs.user_regs.regs[2] as usize,
+                Some(off_raw as u64),
+            ) {
+                regs.user_regs.regs[0] = n as u64;
+                regs.syscallno = -1;
+                return;
+            }
+        }
+    }
+    if nr == 98
+        && (sflags & (sched::SFLAG_PTRACED | sched::SFLAG_SECCOMP)) == 0
+        && !crate::obs::syscall_hist_enabled()
+    {
+        let op = regs.user_regs.regs[1] as u32;
+        let cmd = op & 0x7fu32;
+        if cmd == 1u32 || cmd == 10u32 {
+            let bitset = if cmd == 10u32 { regs.user_regs.regs[5] as u32 } else { u32::MAX };
+            if let Ok(n) = crate::futex::wake(
+                regs.user_regs.regs[0],
+                regs.user_regs.regs[2] as u32,
+                (op & 128u32) != 0,
+                bitset,
+            ) {
+                regs.user_regs.regs[0] = n as u64;
+                regs.syscallno = -1;
+                return;
+            }
+        }
+    }
+    if nr == 22
+        && regs.user_regs.regs[3] == 0u64
+        && regs.user_regs.regs[4] == 0u64
+        && (sflags & (sched::SFLAG_PTRACED | sched::SFLAG_SECCOMP)) == 0
+        && !crate::obs::syscall_hist_enabled()
+    {
+        if let Ok(n) = crate::anon::sys_epoll_pwait(
+            regs.user_regs.regs[0] as i32,
+            regs.user_regs.regs[1],
+            regs.user_regs.regs[2] as i32,
+            0i32,
+            0u64,
+        ) {
+            regs.user_regs.regs[0] = n as u64;
+            regs.syscallno = -1;
+            return;
+        }
+    }
     let nr = if (sflags & sched::SFLAG_PTRACED) != 0 {
         crate::ptrace::ptrace_syscall_enter(regs);
         let new_nr = regs.user_regs.regs[8] as usize;
@@ -6820,7 +7007,10 @@ pub fn dispatch(regs: &mut PtRegs) {
     } else {
         nr
     };
-    if (sflags & sched::SFLAG_SECCOMP) != 0 && !crate::seccomp::check_syscall(regs, nr) {
+    if (sflags & sched::SFLAG_SECCOMP) != 0
+        && !sched::current_seccomp_fast_allow(nr)
+        && !crate::seccomp::check_syscall(regs, nr)
+    {
         if (sched::current_syscall_fast_flags() & sched::SFLAG_PTRACED) != 0 {
             crate::ptrace::ptrace_syscall_exit(regs);
         }
@@ -6835,22 +7025,20 @@ pub fn dispatch(regs: &mut PtRegs) {
         }
         return;
     }
-    if let Some(th) = process::current_thread() {
-        th.cur_syscall_a0.store_relaxed(regs.user_regs.regs[0]);
-        th.cur_syscall_a1.store_relaxed(regs.user_regs.regs[1]);
-        th.cur_syscall_sp.store_relaxed(regs.user_regs.sp);
-        th.cur_syscall_pc.store_relaxed(regs.user_regs.pc);
-        th.cur_syscall_nr.store_relaxed(nr as u64);
-    }
+    sched::current_syscall_enter(
+        nr as u64,
+        regs.user_regs.regs[0],
+        regs.user_regs.regs[1],
+        regs.user_regs.sp,
+        regs.user_regs.pc,
+    );
     let sys_t0 = if crate::obs::syscall_hist_enabled() { crate::time::now_ns() } else { 0 };
     let x0 = dispatch_inner(regs, nr);
     if sys_t0 != 0 {
         let lat = crate::time::now_ns().saturating_sub(sys_t0);
         crate::obs::record_syscall_lat(nr, lat, (x0 as i64) < 0 && (x0 as i64) >= -4095);
     }
-    if let Some(th) = process::current_thread() {
-        th.cur_syscall_nr.store_relaxed(u64::MAX);
-    }
+    sched::current_syscall_exit();
     if (nr == 221 || nr == 281) && x0 == 0 {
         if let Some(p) = process::current_process() {
             let tpid = p.ptracer_pid.load();
@@ -6968,6 +7156,43 @@ fn call(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, a4: u6
 {
     let raw_res = call_table(regs, nr, a0, a1, a2, a3, a4, a5);
     sanitize_syscall_res(raw_res)
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn write_fast_stat_uapi(
+    ubuf: u64,
+    st_dev: u64,
+    a: &vfs::Attr,
+    atime_ns: u32,
+    mtime_ns: u32,
+    ctime_ns: u32,
+) -> R {
+    let st = uapi::Stat {
+        st_dev,
+        st_ino: a.ino,
+        st_mode: a.mode,
+        st_nlink: a.nlink,
+        st_uid: a.uid,
+        st_gid: a.gid,
+        st_rdev: a.rdev as u64,
+        __pad1: 0,
+        st_size: a.size as i64,
+        st_blksize: a.blksize as i32,
+        __pad2: 0,
+        st_blocks: a.blocks as i64,
+        st_atime: a.atime as i64,
+        st_atime_nsec: atime_ns as u64,
+        st_mtime: a.mtime as i64,
+        st_mtime_nsec: mtime_ns as u64,
+        st_ctime: a.ctime as i64,
+        st_ctime_nsec: ctime_ns as u64,
+        __unused4: 0,
+        __unused5: 0,
+    };
+    match write_val(ubuf, &st) {
+        Ok(_) => Ok(0),
+        Err(e) => Err(efault(e)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7138,9 +7363,9 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             };
             let t = proc_.files.lock().clone();
             let fd_file = t.close(a0 as i32)?;
-            if crate::locks::has_any_locks() {
+            if proc_.posix_lock_bloom.load_relaxed() != 0 && crate::locks::has_any_locks() {
                 if let Some(key) = crate::locks::inode_key(&fd_file) {
-                    crate::locks::release_posix_locks(proc_.pid, key);
+                    crate::locks::release_posix_locks_for_proc(&proc_, key);
                 }
             }
             vfs::vops::drop_val(fd_file);
@@ -7190,68 +7415,67 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             const AT_NO_AUTOMOUNT: u32 = 0x800;
             let fl = a3 as u32;
             if fl & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) != 0 { return Err(EINVAL); }
-            if !crate::syscall_fs::CHROOT_ACTIVE.load_relaxed()
-                && crate::nsproxy::NON_INIT_MNT_NS.load_relaxed() == 0
+            if crate::sched::current_can_walk_same_fs()
             {
                 let mut pbuf = [0u8; 256];
                 if let Some(p_str) = crate::uaccess::read_cstr_buf(a1, &mut pbuf, PATH_MAX)? {
                     if !p_str.is_empty() {
                         let dfd = a0 as i32;
-                        let start_loc_opt: Option<Option<Loc>> = if vfs::vops::str_starts_with(p_str, "/") {
-                            Some(None)
-                        } else if dfd == AT_FDCWD {
-                            match crate::sched::current_cwd_fast() {
-                                Some(cwd) => Some(Some(cwd)),
-                                None => None,
+                        let is_abs = vfs::vops::str_starts_with(p_str, "/");
+                        let follow_final = (fl & AT_SYMLINK_NOFOLLOW) == 0;
+                        let pbytes = p_str.as_bytes();
+                        let cache_eligible = is_abs && pbytes.len() <= 64usize && (fl & AT_EMPTY_PATH) == 0;
+                        if let Some(v) = crate::sched::init_vfs_ref() {
+                            let mgen = if cache_eligible { vfs::top_mount_gen() } else { 0 };
+                            let rgen = if cache_eligible { vfs::ramfs_mut_gen() } else { 1 };
+                            if cache_eligible && (rgen & 1u64) == 0u64 {
+                                if let Some((st_dev, a, at_ns, mt_ns, ct_ns)) = crate::syscall_fs::ram_stat_try_get(
+                                    v.ns_id_val(), mgen, rgen, follow_final, pbytes,
+                                ) {
+                                    crate::trace::on_func("vfs_statx");
+                                    return write_fast_stat_uapi(a2, st_dev, &a, at_ns, mt_ns, ct_ns);
+                                }
                             }
-                        } else if dfd >= 0 {
-                            match crate::sched::current_file_fast(dfd) {
-                                Some(Ok(f)) => match &f.kind {
-                                    Kind::Inode { loc, .. } => Some(Some(*loc)),
+                            let start_loc_opt: Option<Option<Loc>> = if is_abs {
+                                Some(None)
+                            } else if dfd == AT_FDCWD {
+                                match crate::sched::current_cwd_fast() {
+                                    Some(cwd) => Some(Some(cwd)),
+                                    None => None,
+                                }
+                            } else if dfd >= 0 {
+                                match crate::sched::current_file_fast(dfd) {
+                                    Some(Ok(f)) => match &f.kind {
+                                        Kind::Inode { loc, .. } => Some(Some(*loc)),
+                                        _ => None,
+                                    },
                                     _ => None,
-                                },
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(start_loc) = start_loc_opt {
-                            if let Some(v) = crate::sched::init_vfs_ref() {
-                                let follow_final = (fl & AT_SYMLINK_NOFOLLOW) == 0;
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(start_loc) = start_loc_opt {
                                 match v.walk_same_fs_try(start_loc, p_str, false, follow_final) {
                                     Some(Err(e)) => {
                                         crate::trace::on_func("vfs_statx");
                                         return Err(e);
                                     }
-                                    Some(Ok((_l, hit, _fs, _fs_id, _ro, st_dev))) => {
+                                    Some(Ok((l, hit, fs, fs_id, _ro, st_dev))) => {
                                         crate::trace::on_func("vfs_statx");
-                                        let a = hit.attr;
-                                        let st = uapi::Stat {
-                                            st_dev,
-                                            st_ino: a.ino,
-                                            st_mode: a.mode,
-                                            st_nlink: a.nlink,
-                                            st_uid: a.uid,
-                                            st_gid: a.gid,
-                                            st_rdev: a.rdev as u64,
-                                            __pad1: 0,
-                                            st_size: a.size as i64,
-                                            st_blksize: a.blksize as i32,
-                                            __pad2: 0,
-                                            st_blocks: a.blocks as i64,
-                                            st_atime: a.atime as i64,
-                                            st_atime_nsec: hit.atime_ns as u64,
-                                            st_mtime: a.mtime as i64,
-                                            st_mtime_nsec: hit.mtime_ns as u64,
-                                            st_ctime: a.ctime as i64,
-                                            st_ctime_nsec: hit.ctime_ns as u64,
-                                            __unused4: 0,
-                                            __unused5: 0,
-                                        };
-                                        return match write_val(a2, &st) {
-                                            Ok(_) => Ok(0),
-                                            Err(e) => Err(efault(e)),
-                                        };
+                                        if cache_eligible && (rgen & 1u64) == 0u64 {
+                                            let fs_nm = fs.name();
+                                            if (vfs::vops::str_eq(fs_nm, "tmpfs") || vfs::vops::str_eq(fs_nm, "ramfs"))
+                                                && !usermm::is_memfs_inode_cached(fs_id, l.ino)
+                                                && vfs::top_mount_gen() == mgen
+                                                && vfs::ramfs_mut_gen() == rgen
+                                            {
+                                                crate::syscall_fs::ram_stat_put(
+                                                    v.ns_id_val(), mgen, rgen, follow_final, pbytes,
+                                                    st_dev, hit.attr, hit.atime_ns, hit.mtime_ns, hit.ctime_ns,
+                                                );
+                                            }
+                                        }
+                                        return write_fast_stat_uapi(a2, st_dev, &hit.attr, hit.atime_ns, hit.mtime_ns, hit.ctime_ns);
                                     }
                                     None => {}
                                 }
@@ -7268,7 +7492,20 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             }
         }
         80 => {
-            let f = file(a0 as i32)?;
+            let f = match crate::sched::current_file_fast(a0 as i32) {
+                Some(r) => r?,
+                None => file(a0 as i32)?,
+            };
+            if let Kind::Inode { ns: f_ns, fs, loc } = &f.kind {
+                if let Ok(vfs::FsOpReply::Attr(ae)) = fs.fs_ctl(loc.ino, vfs::FsOp::GetAttrExt) {
+                    let st_dev = if crate::procfs::is_ns_inode(fs.name(), loc.ino) {
+                        crate::procfs::NSFS_DEV
+                    } else {
+                        f_ns.mount_dev(*loc)
+                    };
+                    return write_fast_stat_uapi(a1, st_dev, &ae.attr, ae.atime_ns, ae.mtime_ns, ae.ctime_ns);
+                }
+            }
             let (l, a) = stat_of_file(&f)?;
             let st = to_stat(&ns(), l, &a);
             match write_val(a1, &st) {
@@ -7282,10 +7519,17 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             if f.is_path() { return Err(EBADF); }
             match &f.kind {
                 Kind::Inode { ns, fs, loc } => {
-                    let a = ns.stat(*loc)?;
-                    let fmt = a.mode & vfs::S_IFMT;
-                    if fmt == vfs::S_IFIFO || fmt == vfs::S_IFSOCK { return Err(EINVAL); }
-                    usermm::page_cache_fsync(fs, loc.ino)?;
+                    let is_ext4 = vfs::vops::str_eq(fs.name(), "ext4");
+                    if !is_ext4 {
+                        let a = ns.stat(*loc)?;
+                        let fmt = a.mode & vfs::S_IFMT;
+                        if fmt == vfs::S_IFIFO || fmt == vfs::S_IFSOCK { return Err(EINVAL); }
+                    }
+                    if usermm::PAGE_CACHE_TOTAL_SPACES.load_relaxed() > 0
+                        && (!is_ext4 || usermm::is_ext4_inode_cached(fs.sb_id(), loc.ino))
+                    {
+                        usermm::page_cache_fsync(fs, loc.ino)?;
+                    }
                     fs.fs_ctl(loc.ino, vfs::FsOp::FsyncFile(nr == 83))?;
                     Ok(0)
                 }
@@ -7587,7 +7831,9 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             };
             let mut f = p.fs.lock_irqsave();
             let o = f.umask;
-            f.umask = (a0 as u32) & 0o777;
+            let nu = (a0 as u32) & 0o777;
+            f.umask = nu;
+            p.umask.store_relaxed(nu);
             Ok(o as i64)
         }
         167 => sys_prctl(a0 as u32, a1, a2, a3, a4),
@@ -7595,9 +7841,10 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         169 => sys_gettimeofday(a0, a1),
         170 => sys_settimeofday(a0, a1),
         172 => {
-            let pid = (sched::current_syscall_fast_flags() >> 32) as u32;
+            let sflags = sched::current_syscall_fast_flags();
+            let pid = (sflags >> 32) as u32;
             if pid != 0 {
-                if crate::nsproxy::NON_INIT_PID_NS.load_relaxed() == 0 {
+                if (sflags & sched::SFLAG_NON_INIT_PID) == 0 {
                     Ok(pid as i64)
                 } else {
                     Ok(crate::nsproxy::vpid_for_current(pid) as i64)
@@ -7879,8 +8126,7 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             let req_mask = a3 as u32;
             let lookup_flags = validate_statx_args(flags, req_mask)?;
             if (req_mask & 0x4800) == 0
-                && !crate::syscall_fs::CHROOT_ACTIVE.load_relaxed()
-                && crate::nsproxy::NON_INIT_MNT_NS.load_relaxed() == 0
+                && crate::sched::current_can_walk_same_fs()
             {
                 let mut pbuf = [0u8; 256];
                 if let Some(p_str) = crate::uaccess::read_cstr_buf(a1, &mut pbuf, PATH_MAX)? {
@@ -8097,7 +8343,9 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
             let cap = validate_prctl_cap(arg)?;
             let uns = p.ns.lock_irqsave().user.clone();
             require_cap(crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SETPCAP))?;
-            p.cred.lock_irqsave().cap_bnd &= !(1u64 << cap);
+            let mut g = p.cred.lock_irqsave();
+            g.cap_bnd &= !(1u64 << cap);
+            p.sync_cred_mirrors(&*g);
             Ok(0)
         }
         PR_GET_SECUREBITS => Ok(prctl_get(&p, PR_SET_SECUREBITS) as i64),
@@ -8807,7 +9055,7 @@ pub extern "C" fn exit_to_user_mode(regs: &mut PtRegs) {
         let sflags = sched::current_syscall_fast_flags();
         if !sched::CPUS.this().need_resched.load_relaxed()
             && (sflags & (sched::SFLAG_EXIT_WORK | sched::SFLAG_PTRACED | sched::SFLAG_FROZEN)) == 0
-            && crate::ptrace::SS_CPU_MASK.load_relaxed() == 0
+            && crate::ptrace::SS_CPU_MASK.val.load_relaxed() == 0
         {
             return;
         }
@@ -8829,7 +9077,7 @@ pub extern "C" fn exit_to_user_mode(regs: &mut PtRegs) {
             && (!crate::cgroup::is_current_frozen() || signal::fatal_pending_for_current())
         {
             if (sched::current_syscall_fast_flags() & sched::SFLAG_PTRACED) != 0
-                || crate::ptrace::SS_CPU_MASK.load_relaxed() != 0
+                || crate::ptrace::SS_CPU_MASK.val.load_relaxed() != 0
             {
                 crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_NOTIFY_PREPARE_ERET, 0, Some(regs));
             }

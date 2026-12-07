@@ -78,7 +78,7 @@ impl<D: Disk> Ext4<D> {
         r
     }
 
-    pub(crate) fn create_node_inner(&mut self, parent: u32, name: &str, mode: u16, rdev: u32) -> (res: Result<u32>)
+    pub(crate) fn create_node_inner(&mut self, parent: u32, name: &str, mode: u16, rdev: u32, skip_exists: bool) -> (res: Result<u32>)
         requires old(self).wf(),
         ensures
             final(self).wf(),
@@ -98,7 +98,7 @@ impl<D: Disk> Ext4<D> {
         };
         if !dir.is_dir() { return Err(Error::NotDir); }
         if (dir.flags() & FS_IMMUTABLE_FL) != 0u32 { return Err(Error::Invalid); }
-        if self.lookup_in_dir(&dir, name.as_bytes()).is_ok() { return Err(Error::Exists); }
+        if !skip_exists && self.lookup_in_dir(&dir, name.as_bytes()).is_ok() { return Err(Error::Exists); }
         let mut ind = match self.new_inode(parent, mode, false) {
             Ok(i) => i,
             Err(e) => return Err(e),
@@ -133,7 +133,23 @@ impl<D: Disk> Ext4<D> {
             Ok(s) => s,
             Err(e) => return self.check_err(Err(e)),
         };
-        let r = self.create_node_inner(parent, name, mode, rdev);
+        let r = self.create_node_inner(parent, name, mode, rdev, false);
+        self.txn_finish(started, r)
+    }
+
+    /// Create a non-directory node when caller's coherent dcache already confirmed `name` is absent.
+    pub fn create_node_unchecked_absent(&mut self, parent: u32, name: &str, mode: u16, rdev: u32) -> (res: Result<u32>)
+        requires old(self).wf(),
+        ensures final(self).wf(),
+    {
+        if (mode & S_IFMT) == S_IFDIR {
+            return self.mkdir(parent, name, mode);
+        }
+        let started = match self.txn_begin() {
+            Ok(s) => s,
+            Err(e) => return self.check_err(Err(e)),
+        };
+        let r = self.create_node_inner(parent, name, mode, rdev, true);
         self.txn_finish(started, r)
     }
 
@@ -435,6 +451,11 @@ impl<D: Disk> Ext4<D> {
         let l = ind.links().saturating_sub(1u16);
         set16(ind.raw.as_mut_slice(), I_LINKS, l);
         ind.set_xtime_ns(isz, I_CTIME, I_CTIME_EXTRA, sec, nsec);
+        if let Some((r_ino, _, _, _)) = self.trunc_reuse {
+            if r_ino == ino {
+                self.trunc_reuse = None;
+            }
+        }
         if l == 0u16 && evict_if_unlinked {
             match self.destroy_inode_direct(&mut ind) {
                 Ok(()) => {}
@@ -700,7 +721,16 @@ impl<D: Disk> Ext4<D> {
         }
         let _ = self.orphan_link(ino, false);
         self.dirty_inodes.remove(&ino);
+        if self.last_dirty_ino == ino {
+            self.last_dirty_ino = 0;
+        }
         self.inode_cache.remove(&ino);
+        #[cfg(not(verus_keep_ghost))]
+        {
+            if self.read_fast_ino == ino {
+                self.read_fast_ino = 0u32;
+            }
+        }
         let mut ind = match self.read_inode(ino) {
             Ok(i) => i,
             Err(e) => return Err(e),
@@ -729,6 +759,29 @@ impl<D: Disk> Ext4<D> {
         requires old(self).wf(),
         ensures final(self).wf(),
     {
+        if self.opts.defer_commit
+            && self.journal.is_some()
+            && self.active_txn.is_none()
+            && (self.inode_cache.len() < INODE_CACHE_MAX || self.inode_cache.contains_key(&ino))
+        {
+            if let Err(e) = self.check_writable_mut() {
+                return self.check_err(Err(e));
+            }
+            let mut ind = match self.read_inode(ino) {
+                Ok(i) => i,
+                Err(e) => return self.check_err(Err(e)),
+            };
+            if (ind.flags() & FS_IMMUTABLE_FL) != 0u32 {
+                return self.check_err(Err(Error::Invalid));
+            }
+            let m = (ind.mode() & S_IFMT) | (mode & 0o7777u16);
+            set16(ind.raw.as_mut_slice(), I_MODE, m);
+            let (sec, nsec) = self.now_ns();
+            let isz = self.inode_size;
+            ind.set_xtime_ns(isz, I_CTIME, I_CTIME_EXTRA, sec, nsec);
+            let r = self.write_inode_deferred(&mut ind);
+            return self.check_err(r);
+        }
         let started = match self.txn_begin() {
             Ok(s) => s,
             Err(e) => return self.check_err(Err(e)),
@@ -764,6 +817,35 @@ impl<D: Disk> Ext4<D> {
         requires old(self).wf(),
         ensures final(self).wf(),
     {
+        if self.opts.defer_commit
+            && self.journal.is_some()
+            && self.active_txn.is_none()
+            && (self.inode_cache.len() < INODE_CACHE_MAX || self.inode_cache.contains_key(&ino))
+        {
+            if let Err(e) = self.check_writable_mut() {
+                return self.check_err(Err(e));
+            }
+            let mut ind = match self.read_inode(ino) {
+                Ok(i) => i,
+                Err(e) => return self.check_err(Err(e)),
+            };
+            if (ind.flags() & FS_IMMUTABLE_FL) != 0u32 {
+                return self.check_err(Err(Error::Invalid));
+            }
+            proof {
+                assert((uid & 0xffffu32) <= 0xffffu32 && ((uid >> 16u32) & 0xffffu32) <= 0xffffu32) by (bit_vector);
+                assert((gid & 0xffffu32) <= 0xffffu32 && ((gid >> 16u32) & 0xffffu32) <= 0xffffu32) by (bit_vector);
+            }
+            set16(ind.raw.as_mut_slice(), I_UID, (uid & 0xffffu32) as u16);
+            set16(ind.raw.as_mut_slice(), I_UID_HI, ((uid >> 16u32) & 0xffffu32) as u16);
+            set16(ind.raw.as_mut_slice(), I_GID, (gid & 0xffffu32) as u16);
+            set16(ind.raw.as_mut_slice(), I_GID_HI, ((gid >> 16u32) & 0xffffu32) as u16);
+            let (sec, nsec) = self.now_ns();
+            let isz = self.inode_size;
+            ind.set_xtime_ns(isz, I_CTIME, I_CTIME_EXTRA, sec, nsec);
+            let r = self.write_inode_deferred(&mut ind);
+            return self.check_err(r);
+        }
         let started = match self.txn_begin() {
             Ok(s) => s,
             Err(e) => return self.check_err(Err(e)),
@@ -827,6 +909,36 @@ impl<D: Disk> Ext4<D> {
         requires old(self).wf(),
         ensures final(self).wf(),
     {
+        if self.opts.defer_commit
+            && self.journal.is_some()
+            && self.active_txn.is_none()
+            && (self.inode_cache.len() < INODE_CACHE_MAX || self.inode_cache.contains_key(&ino))
+        {
+            if let Err(e) = self.check_writable_mut() {
+                return self.check_err(Err(e));
+            }
+            let mut ind = match self.read_inode(ino) {
+                Ok(i) => i,
+                Err(e) => return self.check_err(Err(e)),
+            };
+            if (ind.flags() & FS_IMMUTABLE_FL) != 0u32 {
+                return self.check_err(Err(Error::Invalid));
+            }
+            let isz = self.inode_size;
+            if let Some((s, ns)) = atime {
+                ind.set_xtime_ns(isz, I_ATIME, I_ATIME_EXTRA, s, ns);
+            }
+            if let Some((s, ns)) = mtime {
+                ind.set_xtime_ns(isz, I_MTIME, I_MTIME_EXTRA, s, ns);
+            }
+            let (cs, cns) = match ctime {
+                Some(t) => t,
+                None => self.now_ns(),
+            };
+            ind.set_xtime_ns(isz, I_CTIME, I_CTIME_EXTRA, cs, cns);
+            let r = self.write_inode_deferred(&mut ind);
+            return self.check_err(r);
+        }
         let started = match self.txn_begin() {
             Ok(s) => s,
             Err(e) => return self.check_err(Err(e)),

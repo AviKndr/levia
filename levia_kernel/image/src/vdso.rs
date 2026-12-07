@@ -14,7 +14,7 @@ extern crate alloc;
 use crate::usermm::Frame;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::AtomicU64Cell;
+use sync::hooks::{AtomicBoolCell, AtomicU64Cell};
 use sync::lockdep::LockClass;
 use sync::shared::Shared;
 use sync::spin::SpinLock;
@@ -473,8 +473,12 @@ pub const fn split_shifted_ns(s: u128, shift: u32) -> (res: (u64, u64))
 {
     let shifted = s >> (shift as u128);
     let nsec_128 = NSEC_PER_SEC as u128;
-    let sec_128 = shifted / nsec_128;
-    let _r_ns = shifted % nsec_128;
+    let sec_128 = if shifted <= (u64::MAX as u128) {
+        ((shifted as u64) / NSEC_PER_SEC) as u128
+    } else {
+        shifted / nsec_128
+    };
+    let ghost _r_ns: u128 = shifted % nsec_128;
     let base_shifted = sec_128 * nsec_128;
     proof {
         assert((s >> (shift as u128)) <= (u128::MAX >> (shift as u128))) by (bit_vector)
@@ -558,9 +562,7 @@ exec static VDSO: SpinLock<Option<Vdso>> = SpinLock::new(&VDSO_CLASS, None);
 exec static TIME_FRAME_CLASS: LockClass = LockClass::new("vdso_time_frame");
 /// The time data page frame (None until init).
 exec static TIME_FRAME: SpinLock<Option<Shared<Frame>>> = SpinLock::new(&TIME_FRAME_CLASS, None);
-/// Writers: the timekeeper's tick and a clock being set, from any CPU.
-exec static WRITER_CLASS: LockClass = LockClass::new("vdso_write");
-exec static WRITER: SpinLock<()> = SpinLock::new(&WRITER_CLASS, ());
+exec static VDSO_STATIC_INIT: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static SYS_TZ: AtomicU64Cell = AtomicU64Cell::new(0);
 /// The counter at the last update: the coarse clocks' time.
 exec static LAST_UPDATE: AtomicU64Cell = AtomicU64Cell::new(0);
@@ -654,7 +656,7 @@ fn init_with_elf(elf: &[u8]) {
             sigtramp,
         });
     }
-    update();
+    update(0);
 }
 
 /// Copy the image into frames of its own and make the data pages; before
@@ -681,12 +683,9 @@ pub fn sys_tz() -> [i32; 2] {
 /// update_vsyscall_tz().
 pub fn set_sys_tz(z: [i32; 2]) {
     SYS_TZ.store(pack_sys_tz(z));
-    let tf_opt = {
-        let g = TIME_FRAME.lock_irqsave();
-        g.clone()
-    };
-    if let Some(tf) = tf_opt {
-        write_pair_i32_frame(&*tf, OFF_TZ, z);
+    let tf_g = TIME_FRAME.lock_irqsave();
+    if let Some(ref tf) = *tf_g {
+        write_pair_i32_frame(&**tf, OFF_TZ, z);
     }
 }
 
@@ -799,17 +798,20 @@ fn split_vdso_time(s: u128, shift: u32) -> (u64, u64) {
 /// (vdso_write_begin/end). Called by the timekeeper CPU at every tick and
 /// when the wall clock is set; serialised by being one CPU's, or with
 /// interrupts off.
-pub fn update() {
-    let tf = {
-        let g = TIME_FRAME.lock_irqsave();
-        g.clone()
-    };
-    let tf = match tf {
-        Some(f) => f,
+pub fn update(now_cnt: u64) {
+    let tf_g = TIME_FRAME.lock_irqsave();
+    let tf: &Frame = match *tf_g {
+        Some(ref f) => &**f,
         None => return,
     };
-    let _w = WRITER.lock_irqsave();
-    let (c0, mult, shift) = crate::time::vdso_base();
+    let init_static = !VDSO_STATIC_INIT.load_relaxed();
+    let (c0, mult, shift) = if now_cnt != 0 {
+        #[verifier::truncate]
+        let m = crate::time::MULT.load_relaxed() as u32;
+        (now_cnt, m, crate::clock::SHIFT)
+    } else {
+        crate::time::vdso_base()
+    };
     LAST_UPDATE.store(c0);
     let b = crate::time::boot_cnt();
     let delta = c0.saturating_sub(b) as u128;
@@ -817,10 +819,23 @@ pub fn update() {
     let sh = if shift < 128 { shift as u128 } else { 127u128 };
     let rt_base = (crate::time::realtime_base() as u128) << sh;
     let realtime = rt_base.wrapping_add(mono);
+    let vdso_mode = if init_static {
+        if crate::mmu::has_ecv() {
+            VDSO_CLOCKMODE_ARCHTIMER_ECV
+        } else {
+            VDSO_CLOCKMODE_ARCHTIMER
+        }
+    } else {
+        0
+    };
+    let (rs, rn) = split_vdso_time(realtime, shift);
+    let (ms, mn) = split_vdso_time(mono, shift);
+    let sh64 = if shift < 64 { shift as u64 } else { 63u64 };
     let mut ci: usize = 0;
     while ci < 2
         invariant
             ci <= 2,
+            sh64 < 64,
         decreases 2 - ci,
     {
         let cs = if ci == 0 { CS_HRES_COARSE } else { CS_RAW };
@@ -828,34 +843,28 @@ pub fn update() {
         let s0 = tf.load_u32_acquire(base_off + OFF_SEQ);
         tf.store_u32_release(base_off + OFF_SEQ, s0.wrapping_add(1));
         let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::DmbIshst, 0);
-        let vdso_mode = if crate::mmu::has_ecv() {
-            VDSO_CLOCKMODE_ARCHTIMER_ECV
-        } else {
-            VDSO_CLOCKMODE_ARCHTIMER
-        };
-        write_u32_frame(&*tf, base_off + OFF_MODE, vdso_mode);
-        write_u64_frame(&*tf, base_off + OFF_CYCLE_LAST, c0);
-        write_u64_frame(&*tf, base_off + OFF_MASK, u64::MAX);
-        write_u32_frame(&*tf, base_off + OFF_MULT, mult);
-        write_u32_frame(&*tf, base_off + OFF_SHIFT, shift);
-        if cs == CS_RAW {
-            let (s, n) = split_vdso_time(mono, shift);
-            write_pair_u64_frame(&*tf, basetime_field_offset(cs, CLOCK_MONOTONIC_RAW), s, n);
-        } else {
-            let (rs, rn) = split_vdso_time(realtime, shift);
-            let (ms, mn) = split_vdso_time(mono, shift);
-            let sh64 = if shift < 64 { shift as u64 } else { 63u64 };
-            write_pair_u64_frame(&*tf, basetime_field_offset(cs, CLOCK_REALTIME), rs, rn);
-            write_pair_u64_frame(&*tf, basetime_field_offset(cs, CLOCK_MONOTONIC), ms, mn);
-            write_pair_u64_frame(&*tf, basetime_field_offset(cs, CLOCK_BOOTTIME), ms, mn);
-            write_pair_u64_frame(&*tf, basetime_field_offset(cs, CLOCK_TAI), rs, rn);
-            write_pair_u64_frame(&*tf, basetime_field_offset(cs, CLOCK_REALTIME_COARSE), rs, rn >> sh64);
-            write_pair_u64_frame(&*tf, basetime_field_offset(cs, CLOCK_MONOTONIC_COARSE), ms, mn >> sh64);
+        if init_static {
+            write_u32_frame(tf, base_off + OFF_MODE, vdso_mode);
+            write_u64_frame(tf, base_off + OFF_MASK, u64::MAX);
+            write_u32_frame(tf, base_off + OFF_MULT, mult);
+            write_u32_frame(tf, base_off + OFF_SHIFT, shift);
         }
-        let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::DmbIshst, 0);
-        let s1 = tf.load_u32_acquire(base_off + OFF_SEQ);
-        tf.store_u32_release(base_off + OFF_SEQ, s1.wrapping_add(1));
+        write_u64_frame(tf, base_off + OFF_CYCLE_LAST, c0);
+        if cs == CS_RAW {
+            write_pair_u64_frame(tf, basetime_field_offset(cs, CLOCK_MONOTONIC_RAW), ms, mn);
+        } else {
+            write_pair_u64_frame(tf, basetime_field_offset(cs, CLOCK_REALTIME), rs, rn);
+            write_pair_u64_frame(tf, basetime_field_offset(cs, CLOCK_MONOTONIC), ms, mn);
+            write_pair_u64_frame(tf, basetime_field_offset(cs, CLOCK_BOOTTIME), ms, mn);
+            write_pair_u64_frame(tf, basetime_field_offset(cs, CLOCK_TAI), rs, rn);
+            write_pair_u64_frame(tf, basetime_field_offset(cs, CLOCK_REALTIME_COARSE), rs, rn >> sh64);
+            write_pair_u64_frame(tf, basetime_field_offset(cs, CLOCK_MONOTONIC_COARSE), ms, mn >> sh64);
+        }
+        tf.store_u32_release(base_off + OFF_SEQ, s0.wrapping_add(2));
         ci += 1;
+    }
+    if init_static {
+        VDSO_STATIC_INIT.store_relaxed(true);
     }
 }
 

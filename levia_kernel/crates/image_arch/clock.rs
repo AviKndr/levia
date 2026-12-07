@@ -155,35 +155,39 @@ pub exec static MULT: AtomicU64Cell = AtomicU64Cell::new(0);
 
 #[inline(always)]
 pub fn counter() -> u64 {
-    isb(); // cntvct reads may be speculated; order them
-    read_cntvct()
+    if crate::mmu::has_ecv() {
+        crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadCntvctSs, 0)
+    } else {
+        isb(); // cntvct reads may be speculated; order them
+        read_cntvct()
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline)]
 pub fn freq() -> u64 {
-    FREQ.load()
+    FREQ.load_relaxed()
 }
 
 /// Nanoseconds since the counter's zero.
 #[cfg_attr(not(verus_keep_ghost), inline)]
 pub fn cnt_to_ns(c: u64) -> u64 {
-    cnt_to_ns_with_mult(c, MULT.load())
+    cnt_to_ns_with_mult(c, MULT.load_relaxed())
 }
 
 /// The counter ticks until `ns` has passed: rounded up.
 pub fn ns_to_cnt(ns: u64) -> u64 {
-    ns_to_cnt_with_mult(ns, MULT.load())
+    ns_to_cnt_with_mult(ns, MULT.load_relaxed())
 }
 
 /// For update_vsyscall(): the counter now, MULT and SHIFT.
 #[verifier::truncate]
 pub fn vdso_base() -> (u64, u32, u32) {
-    (counter(), MULT.load() as u32, SHIFT)
+    (counter(), MULT.load_relaxed() as u32, SHIFT)
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline)]
 pub fn boot_cnt() -> u64 {
-    BOOT_CNT.load()
+    BOOT_CNT.load_relaxed()
 }
 
 /// `ktime_get()`: monotonic nanoseconds since boot.
@@ -192,7 +196,7 @@ pub fn now_ns() -> u64 {
     if freq() == 0 {
         return 0;
     }
-    cnt_to_ns(elapsed_cnt_safe(counter(), BOOT_CNT.load()))
+    cnt_to_ns(elapsed_cnt_safe(counter(), BOOT_CNT.load_relaxed()))
 }
 
 } // verus!

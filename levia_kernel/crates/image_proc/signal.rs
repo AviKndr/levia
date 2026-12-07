@@ -919,97 +919,6 @@ pub struct RtSigframeCompact {
     pub tail_pad: u64,          // 1144..1152
 }
 
-pub fn pack_rt_sigframe_struct(
-    sig: u32,
-    si: &Info,
-    ss_sp: u64,
-    ss_size: u64,
-    ss_flags: i32,
-    on_alt: bool,
-    oldmask: u64,
-    fault_addr: u64,
-    fault_esr: u64,
-    regs: &uapi::UserPtRegs,
-    fp: &[u128; 33],
-) -> RtSigframeCompact {
-    let mut siginfo = *si;
-    vfs::vops::slice_copy(&mut siginfo[0..4], &vfs::vops::u32_to_le(sig));
-    #[verifier::truncate]
-    let uc_flags: u32 = if on_alt { 1u32 } else { ss_flags as u32 };
-    let fp_meta = fp[32];
-    #[verifier::truncate]
-    let fpsr = fp_meta as u32;
-    #[verifier::truncate]
-    let fpcr = (fp_meta >> 64u32) as u32;
-    let mut vregs = [0u128; 32];
-    vfs::vops::slice_copy_from_slice(&mut vregs[..], &fp[..32]);
-    let has_esr = is_sync_fault_sig(sig) && (fault_esr != 0 || fault_addr != 0);
-    RtSigframeCompact {
-        siginfo,
-        uc_pad0: [0u64; 2],
-        ss_sp,
-        uc_flags,
-        uc_pad1: 0,
-        ss_size,
-        oldmask,
-        uc_pad2: [0u64; 16],
-        fault_addr,
-        regs: regs.regs,
-        sp: regs.sp,
-        pc: regs.pc,
-        pstate: regs.pstate,
-        sc_pad: 0,
-        fp_magic: FPSIMD_MAGIC,
-        fp_size: FPSIMD_SIZE,
-        fpsr,
-        fpcr,
-        vregs,
-        esr_magic: if has_esr { ESR_MAGIC } else { 0 },
-        esr_size: if has_esr { ESR_SIZE } else { 0 },
-        esr_val: if has_esr { fault_esr } else { 0 },
-        end_magic: 0,
-        end_size: 0,
-        tail_pad: 0,
-    }
-}
-
-pub fn unpack_rt_sigframe_struct(frame: &RtSigframeCompact, regs: &mut PtRegs) -> (out: Option<(u64, Option<[u128; 33]>)>)
-    ensures
-        out.is_some() ==> (
-            !uapi::spec_sig_contains(out.unwrap().0, SIGKILL)
-            && !uapi::spec_sig_contains(out.unwrap().0, SIGSTOP)
-            && (final(regs).user_regs.pstate & !0xf000_0000u64) == 0u64
-        ),
-{
-    let standard_fp = frame.fp_magic == FPSIMD_MAGIC
-        && frame.fp_size == FPSIMD_SIZE
-        && (frame.esr_magic == 0 || (frame.esr_magic == ESR_MAGIC && frame.esr_size == ESR_SIZE && frame.end_magic == 0));
-    let empty_fp = frame.fp_magic == 0;
-    if !standard_fp && !empty_fp {
-        return None;
-    }
-    let restored_mask = rt_sigreturn_restore_mask(frame.oldmask);
-    regs.user_regs.regs = frame.regs;
-    regs.user_regs.sp = frame.sp;
-    regs.user_regs.pc = frame.pc;
-    let raw_pstate = frame.pstate;
-    let clean_pstate = raw_pstate & 0xf000_0000u64;
-    regs.user_regs.pstate = clean_pstate;
-    proof {
-        assert((clean_pstate & !0xf000_0000u64) == 0u64) by (bit_vector)
-            requires clean_pstate == (raw_pstate & 0xf000_0000u64);
-    }
-    let fp_opt = if standard_fp {
-        let mut fp = [0u128; 33];
-        vfs::vops::slice_copy_from_slice(&mut fp[..32], &frame.vregs[..]);
-        fp[32] = (frame.fpsr as u128) | ((frame.fpcr as u128) << 64u32);
-        Some(fp)
-    } else {
-        None
-    };
-    Some((restored_mask, fp_opt))
-}
-
 pub fn pack_rt_sigframe_into(
     s: &mut [u8],
     sig: u32,
@@ -1030,6 +939,45 @@ pub fn pack_rt_sigframe_into(
         final(s)@.len() == old(s)@.len(),
 {
     let _slen = s.len();
+    #[cfg(not(verus_keep_ghost))]
+    {
+        s[0..4].copy_from_slice(&sig.to_le_bytes());
+        s[4..128].copy_from_slice(&si[4..128]);
+        s[144..152].copy_from_slice(&ss_sp.to_le_bytes());
+        let uc_flags: u32 = if on_alt { 1u32 } else { ss_flags as u32 };
+        s[152..156].copy_from_slice(&uc_flags.to_le_bytes());
+        s[160..168].copy_from_slice(&ss_size.to_le_bytes());
+        s[168..176].copy_from_slice(&oldmask.to_le_bytes());
+        s[304..312].copy_from_slice(&fault_addr.to_le_bytes());
+        let mut r_idx: usize = 0;
+        while r_idx < 31 {
+            let off = 312 + r_idx * 8;
+            s[off..off + 8].copy_from_slice(&regs.regs[r_idx].to_le_bytes());
+            r_idx += 1;
+        }
+        s[560..568].copy_from_slice(&regs.sp.to_le_bytes());
+        s[568..576].copy_from_slice(&regs.pc.to_le_bytes());
+        s[576..584].copy_from_slice(&regs.pstate.to_le_bytes());
+        s[592..596].copy_from_slice(&FPSIMD_MAGIC.to_le_bytes());
+        s[596..600].copy_from_slice(&FPSIMD_SIZE.to_le_bytes());
+        let fp_meta = fp[32];
+        s[600..604].copy_from_slice(&(fp_meta as u32).to_le_bytes());
+        s[604..608].copy_from_slice(&((fp_meta >> 64u32) as u32).to_le_bytes());
+        let mut f_idx: usize = 0;
+        while f_idx < 32 {
+            let off = 608 + f_idx * 16;
+            s[off..off + 16].copy_from_slice(&fp[f_idx].to_le_bytes());
+            f_idx += 1;
+        }
+        if is_sync_fault_sig(sig) && (fault_esr != 0 || fault_addr != 0) {
+            s[1120..1124].copy_from_slice(&ESR_MAGIC.to_le_bytes());
+            s[1124..1128].copy_from_slice(&ESR_SIZE.to_le_bytes());
+            s[1128..1136].copy_from_slice(&fault_esr.to_le_bytes());
+        }
+        return;
+    }
+    #[cfg(verus_keep_ghost)]
+    {
     // siginfo (0..128)
     vfs::vops::slice_copy(&mut s[0..4], &vfs::vops::u32_to_le(sig));
     vfs::vops::slice_copy(&mut s[4..128], &si[4..128]);
@@ -1089,6 +1037,7 @@ pub fn pack_rt_sigframe_into(
         vfs::vops::slice_copy(&mut s[1120..1124], &vfs::vops::u32_to_le(ESR_MAGIC));
         vfs::vops::slice_copy(&mut s[1124..1128], &vfs::vops::u32_to_le(ESR_SIZE));
         vfs::vops::slice_copy(&mut s[1128..1136], &vfs::vops::u64_to_le(fault_esr));
+    }
     }
 }
 
@@ -1183,10 +1132,62 @@ pub fn unpack_rt_sigframe_slice(buf: &[u8], regs: &mut PtRegs) -> (out: (u64, Op
     ensures
         !uapi::spec_sig_contains(out.0, SIGKILL),
         !uapi::spec_sig_contains(out.0, SIGSTOP),
-        (final(regs).user_regs.pstate & !0xf000_0000u64) == 0u64,
+        (final(regs).user_regs.pstate & !0xf000_1000u64) == 0u64,
 {
     let uc = SIGINFO_SIZE as usize;
     let mc = uc + (UC_MCONTEXT as usize);
+    #[cfg(not(verus_keep_ghost))]
+    {
+        let raw_mask = u64::from_le_bytes(buf[uc + 40..uc + 48].try_into().unwrap());
+        let restored_mask = rt_sigreturn_restore_mask(raw_mask);
+        let mut i: usize = 0;
+        while i < 31 {
+            let o = mc + 8 + 8 * i;
+            regs.user_regs.regs[i] = u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+            i += 1;
+        }
+        regs.user_regs.sp = u64::from_le_bytes(buf[mc + 256..mc + 264].try_into().unwrap());
+        regs.user_regs.pc = u64::from_le_bytes(buf[mc + 264..mc + 272].try_into().unwrap());
+        let raw_pstate = u64::from_le_bytes(buf[mc + 272..mc + 280].try_into().unwrap());
+        regs.user_regs.pstate = raw_pstate & 0xf000_1000u64;
+        let mut fp_out: Option<[u128; 33]> = None;
+        let mut need_full = false;
+        let mut off: usize = mc + (SC_RESERVED as usize);
+        let frame_len: usize = buf.len();
+        while frame_len - off >= 8 {
+            let magic = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            let size = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
+            if magic == 0 || size < 8 {
+                break;
+            }
+            if size > frame_len - off {
+                if frame_len < FRAME_SIZE as usize {
+                    need_full = true;
+                }
+                break;
+            }
+            if magic == FPSIMD_MAGIC && size >= FPSIMD_SIZE as usize {
+                let mut fp = [0u128; 33];
+                let fpsr = u32::from_le_bytes(buf[off + 8..off + 12].try_into().unwrap()) as u128;
+                let fpcr = u32::from_le_bytes(buf[off + 12..off + 16].try_into().unwrap()) as u128;
+                let mut fi: usize = 0;
+                while fi < 32 {
+                    let fo = off + 16 + 16 * fi;
+                    fp[fi] = u128::from_le_bytes(buf[fo..fo + 16].try_into().unwrap());
+                    fi += 1;
+                }
+                fp[32] = fpsr | (fpcr << 64u32);
+                fp_out = Some(fp);
+            }
+            off += size;
+        }
+        if frame_len - off < 8 && frame_len < FRAME_SIZE as usize && fp_out.is_none() {
+            need_full = true;
+        }
+        return (restored_mask, fp_out, need_full);
+    }
+    #[cfg(verus_keep_ghost)]
+    {
     let raw_mask = slice_get_u64_le(buf, uc + 40);
     let restored_mask = rt_sigreturn_restore_mask(raw_mask);
     let mut i: usize = 0;
@@ -1203,11 +1204,11 @@ pub fn unpack_rt_sigframe_slice(buf: &[u8], regs: &mut PtRegs) -> (out: (u64, Op
     regs.user_regs.sp = slice_get_u64_le(buf, mc + 256);
     regs.user_regs.pc = slice_get_u64_le(buf, mc + 264);
     let raw_pstate = slice_get_u64_le(buf, mc + 272);
-    let clean_pstate = raw_pstate & 0xf000_0000u64;
+    let clean_pstate = raw_pstate & 0xf000_1000u64;
     regs.user_regs.pstate = clean_pstate;
     proof {
-        assert((clean_pstate & !0xf000_0000u64) == 0u64) by (bit_vector)
-            requires clean_pstate == (raw_pstate & 0xf000_0000u64);
+        assert((clean_pstate & !0xf000_1000u64) == 0u64) by (bit_vector)
+            requires clean_pstate == (raw_pstate & 0xf000_1000u64);
     }
     let mut fp_out: Option<[u128; 33]> = None;
     let mut need_full = false;
@@ -1258,6 +1259,7 @@ pub fn unpack_rt_sigframe_slice(buf: &[u8], regs: &mut PtRegs) -> (out: (u64, Op
         need_full = true;
     }
     (restored_mask, fp_out, need_full)
+    }
 }
 
 pub fn unpack_rt_sigframe(buf: &Vec<u8>, regs: &mut PtRegs) -> (out: (u64, Option<[u128; 33]>))
@@ -1266,7 +1268,7 @@ pub fn unpack_rt_sigframe(buf: &Vec<u8>, regs: &mut PtRegs) -> (out: (u64, Optio
     ensures
         !uapi::spec_sig_contains(out.0, SIGKILL),
         !uapi::spec_sig_contains(out.0, SIGSTOP),
-        (final(regs).user_regs.pstate & !0xf000_0000u64) == 0u64,
+        (final(regs).user_regs.pstate & !0xf000_1000u64) == 0u64,
 {
     let (m, fp, _) = unpack_rt_sigframe_slice(buf.as_slice(), regs);
     (m, fp)

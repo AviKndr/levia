@@ -547,6 +547,16 @@ impl ByteQueue {
         self.len = 0;
     }
 
+    pub fn release_spare(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).view() =~= old(self).view(),
+    {
+        self.spare.clear();
+    }
+
     fn push_new_page(&mut self, chunk: &[u8])
         requires
             old(self).inv(),

@@ -725,6 +725,7 @@ fn pt_new_table(zone: &mut Zone) -> (res: Option<Pfn>)
     Some(pfn)
 }
 
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
 fn pt_read_entry_geom(base: usize, np: usize, va_base: usize, pfn: Pfn, idx: usize) -> u64
     requires
         idx < ENTRIES,
@@ -1370,32 +1371,89 @@ impl PageTables {
         pt_write_entry_geom(base, np, va_base, l3_pfn, index(va, LEVELS - 1), entry);
     }
 
-    /// Write an L3 4 KiB leaf mapping directly into a cached L3 table PFN without locking `Zone`.
+    /// Write an L3 4 KiB leaf mapping directly into a cached L3 table PFN (`0` unmaps) without locking `Zone`.
     pub fn write_l3_leaf_geom(&self, base: usize, np: usize, va_base: usize, l3_pfn: usize, va: u64, pa: u64, attrs: Attrs) {
         pt_write_entry_geom(base, np, va_base, l3_pfn, index(va, LEVELS - 1), encode_leaf_desc(pa, attrs, LEVELS - 1));
     }
 
-    /// Walk L0->L1->L2 without allocating, returning the L3 table PFN for `va` if present.
-    pub fn find_l3_table(&self, zone: &Zone, va: u64) -> Option<usize>
-        requires
-            zone.spec_wf(),
-    {
-        let mut table = self.root;
-        let mut level: usize = 0;
-        while level < LEVELS - 1
-            invariant
-                zone.spec_wf(),
-                0 <= level <= LEVELS - 1,
-            decreases (LEVELS - 1) - level,
-        {
-            let e = pt_read_entry(zone, table, index(va, level));
-            if e & VALID == 0 || e & TABLE == 0 {
-                return None;
+    /// Write an L3 4 KiB leaf CoW/shared mapping into both parent (only if changed) and child
+    /// cached L3 table PFNs without locking `Zone`, returning `true` iff parent changed.
+    pub fn cow_l3_leaf_geom(
+        &self,
+        base: usize,
+        np: usize,
+        va_base: usize,
+        p_l3: usize,
+        c_l3: usize,
+        va: u64,
+        pa: u64,
+        attrs: Attrs,
+        need_wp: bool,
+    ) -> (changed: bool) {
+        let idx = index(va, LEVELS - 1);
+        let desc = encode_leaf_desc(pa, attrs, LEVELS - 1);
+        let changed = if need_wp {
+            let cur = pt_read_entry_geom(base, np, va_base, p_l3, idx);
+            if cur == desc {
+                false
+            } else {
+                pt_write_entry_geom(base, np, va_base, p_l3, idx, desc);
+                true
             }
-            table = decode_desc_pfn(e);
-            level += 1;
+        } else {
+            false
+        };
+        pt_write_entry_geom(base, np, va_base, c_l3, idx, desc);
+        changed
+    }
+
+    /// Scan all `ENTRIES` slots of page-table frame `pfn` once using cached zone geometry
+    /// and append every present child table PFN `(e & 3) == 3` into `out`, returning count.
+    pub fn collect_table_children_geom(
+        &self,
+        base: usize,
+        np: usize,
+        va_base: usize,
+        pfn: usize,
+        out: &mut [usize; ENTRIES],
+    ) -> (cnt: usize)
+        ensures
+            cnt <= ENTRIES,
+    {
+        proof { lemma_pgtable_constants(); }
+        if pfn < base || pfn - base >= np {
+            return 0;
         }
-        Some(table)
+        let off = pfn - base;
+        if off > usize::MAX / PAGE_SIZE {
+            return 0;
+        }
+        let byte_off = off * PAGE_SIZE;
+        if va_base > usize::MAX - byte_off {
+            return 0;
+        }
+        let page_va = va_base + byte_off;
+        if page_va > usize::MAX - PAGE_SIZE {
+            return 0;
+        }
+        let mut cnt: usize = 0;
+        let mut i: usize = 0;
+        while i < ENTRIES
+            invariant
+                0 <= i <= ENTRIES,
+                cnt <= i,
+                ENTRIES == 512usize,
+                out@.len() == ENTRIES,
+            decreases ENTRIES - i,
+        {
+            let e = pt_read_entry_geom(base, np, va_base, pfn, i);
+            if (e & 3u64) == 3u64 {
+                out[cnt] = ((e & 0x0000_ffff_ffff_f000u64) >> 12u64) as usize;
+                cnt += 1;
+            }
+            i += 1;
+        }
+        cnt
     }
 
     /// Walk L0->L1->L2 allocating intermediate page tables as needed, returning the L3 table PFN.

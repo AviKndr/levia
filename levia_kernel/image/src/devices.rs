@@ -483,6 +483,7 @@ impl CharDevice for MemSimple {
         }
     }
     fn pollable(&self) -> bool { false }
+    fn is_null_dev(&self) -> bool { matches!(self.0, MemDevKind::Null) }
 }
 
 pub trait EntropyHooks: Send + Sync {

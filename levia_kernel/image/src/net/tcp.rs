@@ -28,6 +28,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use sync::hooks::{AtomicBoolCell, AtomicI32Cell, AtomicU16Cell, AtomicU32Cell, AtomicUsizeCell};
 use sync::lockdep::LockClass;
+use sync::mutex::{Mutex, TrueInv};
 use sync::shared::{Shared, WeakShared};
 use sync::spin::{LockInv, SpinLock};
 
@@ -159,6 +160,7 @@ exec static TCPM_CLASS: LockClass = LockClass::new("tcp_metrics_hash");
 exec static TCPM_TABLE: SpinLock<TcpMetricsTable> = SpinLock::new(&TCPM_CLASS, TcpMetricsTable { nchains: 0, chains: BTreeMap::new() });
 exec static TCPM_CFG_ENTRIES: AtomicUsizeCell = AtomicUsizeCell::new(2048);
 exec static TCPM_MIX: AtomicU32Cell = AtomicU32Cell::new(0);
+exec static TCPM_NONEMPTY: sync::hooks::AtomicBoolCell = sync::hooks::AtomicBoolCell::new(false);
 
 fn tcpm_mix() -> u32 {
     let m = TCPM_MIX.load();
@@ -342,7 +344,9 @@ fn tcp_init_metrics(t: &mut Tcb)
     }
     let (da, sa) = if is_v4 { (inet::v4_of(t.core.rip) as u128, inet::v4_of(t.core.lip) as u128) } else { (t.core.rip, t.core.lip) };
     let no_ss = t.net.sysctl.tcp_no_ssthresh_metrics_save.load() != 0;
-    let cached = {
+    let cached = if !TCPM_NONEMPTY.load_relaxed() {
+        None
+    } else {
         let tbl = TCPM_TABLE.lock_irqsave();
         let tblref = tbl.borrow();
         let mut hit: Option<TcpMetricBlock> = None;
@@ -455,6 +459,7 @@ fn tcp_update_metrics(t: &Tcb, cookie_upd: Option<(u16, &[u8])>)
     let no_save = t.net.sysctl.tcp_no_metrics_save.load() != 0;
     let no_ss = t.net.sysctl.tcp_no_ssthresh_metrics_save.load() != 0;
     let (sr_raw, rv_raw, ss, cw, reord, ca_st) = t.core.metrics_snapshot();
+    TCPM_NONEMPTY.store(true);
     let mut tbl = TCPM_TABLE.lock_irqsave();
     let tblref = tbl.borrow_mut();
     if tblref.nchains == 0 {
@@ -595,6 +600,9 @@ pub struct Tcb {
     pub released: bool,
     pub fwmark: u32,
     pub uid: u32,
+    pub loop_peer: Option<WeakShared<Tcp>>,
+    pub fast_chunks: VecDeque<(Vec<u8>, usize, usize)>,
+    pub fast_chunks_bytes: usize,
 }
 
 pub(crate) struct TcbInv;
@@ -609,22 +617,133 @@ pub struct Tcp {
     ip: IpOpts,
     ip6: Ipv6Opts,
     family: AtomicU16Cell,
+    tx_mu: Mutex<(), TrueInv>,
     t: SpinLock<Tcb, TcbInv>,
     me: WeakShared<Tcp>,
     id: u64,
     in_listeners: AtomicBoolCell,
     in_bound: AtomicBoolCell,
+    in_tw: AtomicBoolCell,
     tw_deadline_ns: AtomicU64Cell,
+    peer_adv_wnd: AtomicU32Cell,
 }
 
+exec static TCP_TX_CLASS: LockClass = LockClass::new("tcp_tx");
 exec static TCP_CLASS: LockClass = LockClass::new("tcp_sock");
 exec static CONNS_CLASS: LockClass = LockClass::new("tcp_conns");
 exec static LISTEN_CLASS: LockClass = LockClass::new("tcp_listen");
 exec static BOUND_CLASS: LockClass = LockClass::new("tcp_bound");
 type Key = (u32, Addr, u16, Addr, u16);
-exec static CONNS: SpinLock<BTreeMap<Key, Shared<Tcp>>> = SpinLock::new(&CONNS_CLASS, BTreeMap::new());
+const CONNS_BUCKETS: usize = 64;
+exec static CONNS: [SpinLock<BTreeMap<Key, Shared<Tcp>>>; 64] = [
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+    SpinLock::new(&CONNS_CLASS, BTreeMap::new()), SpinLock::new(&CONNS_CLASS, BTreeMap::new()),
+];
+exec static CONNS_LEN: [AtomicUsizeCell; 64] = [
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+];
 exec static LISTENERS: SpinLock<Vec<WeakShared<Tcp>>> = SpinLock::new(&LISTEN_CLASS, Vec::new());
 exec static BOUND: SpinLock<Vec<WeakShared<Tcp>>> = SpinLock::new(&BOUND_CLASS, Vec::new());
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn conns_bucket_idx(net_id: u32, lip: Addr, lport: u16, rip: Addr, rport: u16) -> (idx: usize)
+    ensures
+        idx < 64usize,
+{
+    let h = (net_id as usize)
+        ^ ((lport as usize).wrapping_mul(131usize))
+        ^ ((rport as usize).wrapping_mul(31usize))
+        ^ (lip as usize)
+        ^ (rip as usize);
+    #[verifier::truncate]
+    let idx = h & 63usize;
+    proof {
+        assert(((h & 63usize) < 64usize)) by (bit_vector);
+    }
+    idx
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+fn conns_get(k: &Key) -> Option<Shared<Tcp>> {
+    let b = conns_bucket_idx(k.0, k.1, k.2, k.3, k.4);
+    if CONNS_LEN[b].load() == 0 {
+        return None;
+    }
+    CONNS[b].lock_irqsave().get(k).cloned()
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+fn conns_insert(k: Key, s: Shared<Tcp>) {
+    let b = conns_bucket_idx(k.0, k.1, k.2, k.3, k.4);
+    let mut g = CONNS[b].lock_irqsave();
+    let old = g.insert(k, s);
+    if old.is_none() {
+        let _ = CONNS_LEN[b].fetch_add(1);
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+fn conns_remove_if_id(k: &Key, id: u64) {
+    let b = conns_bucket_idx(k.0, k.1, k.2, k.3, k.4);
+    if CONNS_LEN[b].load() == 0 {
+        return;
+    }
+    let mut g = CONNS[b].lock_irqsave();
+    let mine = match g.get(k) {
+        Some(s) => s.id == id,
+        None => false,
+    };
+    if mine {
+        if g.remove(k).is_some() {
+            let _ = CONNS_LEN[b].fetch_sub(1);
+        }
+    }
+}
 
 fn new_tcb(net: Shared<NetNs>, family: u16) -> (res: Tcb)
     ensures
@@ -652,6 +771,9 @@ fn new_tcb(net: Shared<NetNs>, family: u16) -> (res: Tcb)
         released: false,
         fwmark: 0,
         uid: 0,
+        loop_peer: None,
+        fast_chunks: VecDeque::new(),
+        fast_chunks_bytes: 0,
     }
 }
 
@@ -660,63 +782,79 @@ pub fn create(family: u16) -> super::SocketHandle {
 }
 
 fn collect_all_conns() -> Vec<Shared<Tcp>> {
-    let g = CONNS.lock_irqsave();
-    #[cfg(not(verus_keep_ghost))]
+    let mut out = Vec::new();
+    let mut bi: usize = 0;
+    while bi < CONNS_BUCKETS
+        invariant
+            0 <= bi <= CONNS_BUCKETS,
+        decreases CONNS_BUCKETS - bi,
     {
-        let mut out = Vec::with_capacity(g.len());
-        for s in g.values() {
-            out.push(s.clone());
-        }
-        return out;
-    }
-    #[cfg(verus_keep_ghost)]
-    {
-        let mut out = Vec::new();
-        let keys = vfs::vops::btree_keys(&*g);
-        let mut ki: usize = 0;
-        while ki < keys.len()
-            invariant ki <= keys@.len(),
-            decreases keys@.len() - ki,
-        {
-            if let Some(s) = g.get(&keys[ki]) {
-                out.push(s.clone());
+        if CONNS_LEN[bi].load() != 0 {
+            let g = CONNS[bi].lock_irqsave();
+            #[cfg(not(verus_keep_ghost))]
+            {
+                for s in g.values() {
+                    out.push(s.clone());
+                }
             }
-            ki += 1;
+            #[cfg(verus_keep_ghost)]
+            {
+                let keys = vfs::vops::btree_keys(&*g);
+                let mut ki: usize = 0;
+                while ki < keys.len()
+                    invariant ki <= keys@.len(),
+                    decreases keys@.len() - ki,
+                {
+                    if let Some(s) = g.get(&keys[ki]) {
+                        out.push(s.clone());
+                    }
+                    ki += 1;
+                }
+            }
         }
-        out
+        bi += 1;
     }
+    out
 }
 
 fn collect_tickable_conns(now: u64) -> Vec<Shared<Tcp>> {
-    let g = CONNS.lock_irqsave();
-    #[cfg(not(verus_keep_ghost))]
+    let mut out = Vec::new();
+    let mut bi: usize = 0;
+    while bi < CONNS_BUCKETS
+        invariant
+            0 <= bi <= CONNS_BUCKETS,
+        decreases CONNS_BUCKETS - bi,
     {
-        let mut out = Vec::new();
-        for s in g.values() {
-            let tw = s.tw_deadline_ns.load_relaxed();
-            if tw == 0 || now >= tw {
-                out.push(s.clone());
+        if CONNS_LEN[bi].load() != 0 {
+            let g = CONNS[bi].lock_irqsave();
+            #[cfg(not(verus_keep_ghost))]
+            {
+                for s in g.values() {
+                    let tw = s.tw_deadline_ns.load_relaxed();
+                    if tw == 0 || now >= tw {
+                        out.push(s.clone());
+                    }
+                }
+            }
+            #[cfg(verus_keep_ghost)]
+            {
+                let _ = now;
+                let keys = vfs::vops::btree_keys(&*g);
+                let mut ki: usize = 0;
+                while ki < keys.len()
+                    invariant ki <= keys@.len(),
+                    decreases keys@.len() - ki,
+                {
+                    if let Some(s) = g.get(&keys[ki]) {
+                        out.push(s.clone());
+                    }
+                    ki += 1;
+                }
             }
         }
-        return out;
+        bi += 1;
     }
-    #[cfg(verus_keep_ghost)]
-    {
-        let _ = now;
-        let mut out = Vec::new();
-        let keys = vfs::vops::btree_keys(&*g);
-        let mut ki: usize = 0;
-        while ki < keys.len()
-            invariant ki <= keys@.len(),
-            decreases keys@.len() - ki,
-        {
-            if let Some(s) = g.get(&keys[ki]) {
-                out.push(s.clone());
-            }
-            ki += 1;
-        }
-        out
-    }
+    out
 }
 
 fn upgrade_live_weaks(lock: &SpinLock<Vec<WeakShared<Tcp>>>) -> Vec<Shared<Tcp>> {
@@ -789,12 +927,15 @@ fn new_sock(net: Shared<NetNs>, family: u16) -> Shared<Tcp> {
             ip: IpOpts::new(),
             ip6: Ipv6Opts::new(),
             family: AtomicU16Cell::new(family),
+            tx_mu: Mutex::new(&TCP_TX_CLASS, ()),
             t: SpinLock::new_inv(&TCP_CLASS, new_tcb(net, family)),
             me,
             id,
             in_listeners: AtomicBoolCell::new(false),
             in_bound: AtomicBoolCell::new(false),
+            in_tw: AtomicBoolCell::new(false),
             tw_deadline_ns: AtomicU64Cell::new(0),
+            peer_adv_wnd: AtomicU32Cell::new(0),
         }
     })
 }
@@ -852,7 +993,18 @@ fn put_tcp_seg_buf(mut v: Vec<u8>) {
     }
 }
 
+exec static TCP_64K_POOL_CLASS: LockClass = LockClass::new("tcp_64k_pool");
+exec static TCP_64K_SHARED: SpinLock<Vec<Vec<u8>>> = SpinLock::new(&TCP_64K_POOL_CLASS, Vec::new());
+exec static TCP_64K_POOL: crate::percpu::PerCpu<SpinLock<Vec<Vec<u8>>>> =
+    crate::percpu::PerCpu::new(
+        new_tcp_seg_pool(&TCP_64K_POOL_CLASS), new_tcp_seg_pool(&TCP_64K_POOL_CLASS),
+        new_tcp_seg_pool(&TCP_64K_POOL_CLASS), new_tcp_seg_pool(&TCP_64K_POOL_CLASS),
+        new_tcp_seg_pool(&TCP_64K_POOL_CLASS), new_tcp_seg_pool(&TCP_64K_POOL_CLASS),
+        new_tcp_seg_pool(&TCP_64K_POOL_CLASS), new_tcp_seg_pool(&TCP_64K_POOL_CLASS),
+    );
+
 exec static TCP_PAGE_POOL_CLASS: LockClass = LockClass::new("tcp_page_pool");
+exec static TCP_PAGE_SHARED: SpinLock<Vec<Vec<u8>>> = SpinLock::new(&TCP_PAGE_POOL_CLASS, Vec::new());
 exec static TCP_PAGE_POOL: crate::percpu::PerCpu<SpinLock<Vec<Vec<u8>>>> =
     crate::percpu::PerCpu::new(
         new_tcp_seg_pool(&TCP_PAGE_POOL_CLASS), new_tcp_seg_pool(&TCP_PAGE_POOL_CLASS),
@@ -877,6 +1029,20 @@ fn take_tcp_pages_batch(n_full: usize, out: &mut Vec<Vec<u8>>) {
             }
         }
     }
+    if got < n_full {
+        let mut sg = TCP_PAGE_SHARED.lock_irqsave();
+        while got < n_full
+            decreases n_full - got,
+        {
+            match sg.pop() {
+                Some(v) if v.len() == 4096usize => {
+                    out.push(v);
+                    got += 1;
+                }
+                _ => break,
+            }
+        }
+    }
     while got < n_full
         decreases n_full - got,
     {
@@ -889,12 +1055,29 @@ fn put_tcp_pages_batch(pgs: &mut Vec<Vec<u8>>) {
     if pgs.is_empty() {
         return;
     }
-    let mut g = TCP_PAGE_POOL.this().lock_irqsave();
-    while let Some(v) = pgs.pop()
-        decreases pgs@.len(),
     {
-        if v.len() == 4096usize && g.len() < 16 {
-            g.push(v);
+        let mut g = TCP_PAGE_POOL.this().lock_irqsave();
+        while let Some(v) = pgs.pop()
+            decreases pgs@.len(),
+        {
+            if v.len() == 4096usize {
+                if g.len() < 32 {
+                    g.push(v);
+                } else {
+                    pgs.push(v);
+                    break;
+                }
+            }
+        }
+    }
+    if !pgs.is_empty() {
+        let mut sg = TCP_PAGE_SHARED.lock_irqsave();
+        while let Some(v) = pgs.pop()
+            decreases pgs@.len(),
+        {
+            if v.len() == 4096usize && sg.len() < 64 {
+                sg.push(v);
+            }
         }
     }
 }
@@ -907,7 +1090,7 @@ fn put_tcp_chunks_batch(chunks: &mut Vec<(Vec<u8>, usize, usize)>) {
     while let Some((v, _, _)) = chunks.pop()
         decreases chunks@.len(),
     {
-        if v.len() == 4096usize && g.len() < 16 {
+        if v.len() == 4096usize && g.len() < 32 {
             g.push(v);
         }
     }
@@ -1104,12 +1287,14 @@ impl Tcb {
         let now_ns = crate::time::now_ns();
         let is_loop_v4 = inet::is_v4(self.core.rip)
             && (inet::v4_of(self.core.rip) >> 24) == 127
-            && super::raw::RAW4_ACTIVE.load_relaxed() == 0;
+            && super::raw::RAW4_TCP_ACTIVE.load_relaxed() == 0
+            && !super::packet::PKT_LO_IPV4.load_relaxed();
         let is_loop_v6 = self.core.rip == 1u128
-            && super::raw::RAW6_ACTIVE.load_relaxed() == 0;
+            && super::raw::RAW6_TCP_ACTIVE.load_relaxed() == 0
+            && !super::packet::PKT_LO_IPV6.load_relaxed();
         let skip_csum = (is_loop_v4 || is_loop_v6)
-            && !super::packet::PKT_NONEMPTY.load_relaxed()
             && !super::xfrm::XFRM_ACTIVE.load_relaxed();
+        self.net.snmp.tcp_out_segs.fetch_add(1);
         let mut h = take_tcp_seg_buf();
         self.core.build_and_record_seg_from_sndbuf_into(off, len, seq, flags, cap, now_ns, &sacks, skip_csum, &mut h);
         tx.push(OutSeg { net: self.net.clone(), lip: self.core.lip, rip: self.core.rip, oif: self.core.oif, ttl, skip_csum, fwmark: self.fwmark, uid: self.uid, h });
@@ -1173,29 +1358,63 @@ impl Tcb {
         }
         self.core.arm_zero_wnd_probe(now);
     }
+
+    fn drain_fast_chunks(&mut self)
+        requires
+            old(self).core.inv(),
+        ensures
+            final(self).core.inv(),
+            final(self).core.spec_st() == old(self).core.spec_st(),
+    {
+        while !vfs::vops::vecdeque_is_empty(&self.fast_chunks)
+            invariant
+                self.core.inv(),
+                self.core.spec_st() == old(self).core.spec_st(),
+            decreases self.fast_chunks@.len(),
+        {
+            if let Some((buf_fc, o_fc, e_fc)) = self.fast_chunks.pop_front() {
+                if o_fc < e_fc && e_fc <= buf_fc.len() {
+                    self.core.push_rcvbuf_raw(&buf_fc[o_fc..e_fc]);
+                }
+            }
+        }
+        self.fast_chunks_bytes = 0;
+    }
 }
 
 impl Tcp {
+    fn mark_in_tw(&self) {
+        if !self.in_tw.swap(true) {
+            let _ = self.common.ns.tw_count.fetch_add(1);
+        }
+    }
+
+    fn clear_in_tw(&self) {
+        if self.in_tw.swap(false) {
+            let _ = self.common.ns.tw_count.fetch_sub(1);
+        }
+    }
+
     fn unhash(&self) {
+        self.clear_in_tw();
         let k = {
             let t = self.t.lock_irqsave_inv();
             let tref = t.borrow();
             (tref.net.id, tref.core.lip, tref.core.lport, tref.core.rip, tref.core.rport)
         };
-        let mine = match CONNS.lock_irqsave().get(&k) {
-            Some(s) => s.id == self.id,
-            None => false,
-        };
-        if mine {
-            CONNS.lock_irqsave().remove(&k);
-        }
+        conns_remove_if_id(&k, self.id);
     }
 
     /// Enter CLOSED with an error for the reader and writer.
     fn abort(&self, e: i32) {
         {
             let mut t = self.t.lock_irqsave_inv();
-            t.borrow_mut().core.on_abort();
+            let tref = t.borrow_mut();
+            tref.core.on_abort();
+            tref.ooo.clear();
+            tref.opts.clear();
+            tref.zc_errq.clear();
+            tref.loop_peer = None;
             t.unlock();
         }
         if e != 0 {
@@ -1240,29 +1459,38 @@ impl Tcp {
             k += 1;
         }
         if !reuse && !my_rp {
-            let conns = CONNS.lock_irqsave();
-            #[cfg(not(verus_keep_ghost))]
+            let mut bi: usize = 0;
+            while bi < CONNS_BUCKETS
+                invariant 0 <= bi <= CONNS_BUCKETS,
+                decreases CONNS_BUCKETS - bi,
             {
-                for ck in conns.keys() {
-                    if ck.0 == ns && ck.2 == port && (ck.1 == lip || inet::is_any(lip)) {
-                        return true;
+                if CONNS_LEN[bi].load() != 0 {
+                    let conns = CONNS[bi].lock_irqsave();
+                    #[cfg(not(verus_keep_ghost))]
+                    {
+                        for ck in conns.keys() {
+                            if ck.0 == ns && ck.2 == port && (ck.1 == lip || inet::is_any(lip)) {
+                                return true;
+                            }
+                        }
+                    }
+                    #[cfg(verus_keep_ghost)]
+                    {
+                        let ckeys = vfs::vops::btree_keys(&*conns);
+                        let mut cki: usize = 0;
+                        while cki < ckeys.len()
+                            invariant cki <= ckeys@.len(),
+                            decreases ckeys@.len() - cki,
+                        {
+                            let ck = &ckeys[cki];
+                            if ck.0 == ns && ck.2 == port && (ck.1 == lip || inet::is_any(lip)) {
+                                return true;
+                            }
+                            cki += 1;
+                        }
                     }
                 }
-            }
-            #[cfg(verus_keep_ghost)]
-            {
-                let ckeys = vfs::vops::btree_keys(&*conns);
-                let mut cki: usize = 0;
-                while cki < ckeys.len()
-                    invariant cki <= ckeys@.len(),
-                    decreases ckeys@.len() - cki,
-                {
-                    let ck = &ckeys[cki];
-                    if ck.0 == ns && ck.2 == port && (ck.1 == lip || inet::is_any(lip)) {
-                        return true;
-                    }
-                    cki += 1;
-                }
+                bi += 1;
             }
         }
         false
@@ -1364,6 +1592,9 @@ impl Tcp {
             tref.zc_errq.len() != 0,
             !vfs::vops::vecdeque_is_empty(&tref.backlog),
         );
+        if tref.fast_chunks_bytes >= lowat {
+            mask |= POLLIN;
+        }
         t.unlock();
         if super::BPF_SOCKMAP_ACTIVE.load() {
             let hook = *super::BPF_SOCKMAP_HOOKS.lock_irqsave();
@@ -1460,46 +1691,12 @@ fn ooo_max_key_le(ooo: &BTreeMap<u32, Vec<u8>>, nxt: u32) -> Option<u32> {
     found
 }
 
-fn count_other_timewait(net_id: u32, self_id: u64) -> usize {
-    let cs = collect_all_conns();
-    let mut cnt = 0usize;
-    let mut k = 0usize;
-    while k < cs.len()
-        invariant
-            k <= cs@.len(),
-            cnt <= k,
-        decreases cs@.len() - k,
-    {
-        let x = &cs[k];
-        if x.common.ns.id == net_id && x.id != self_id {
-            let t = x.t.lock_irqsave_inv();
-            let is_tw = t.borrow().core.st() == St::TimeWait;
-            t.unlock();
-            if is_tw {
-                cnt += 1;
-            }
-        }
-        k += 1;
-    }
-    cnt
-}
-
-fn parse_max_tw_buckets(net: &NetNs) -> usize {
-    let key = String::from("ipv4/tcp_max_tw_buckets");
-    let extra = net.extra_sysctls.lock_irqsave();
-    let Some(s) = extra.borrow().get(&key) else { return 262144; };
-    let trimmed = vfs::vops::bytes_trim(s.as_str().as_bytes());
-    match vfs::vops::parse_u64_dec(trimmed) {
-        Some(v) => v as usize,
-        None => 262144,
-    }
-}
-
 /// tcp_v4_rcv() / tcp_v6_rcv().
 pub fn rcv(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8]) {
     rcv_inner(net, src, dst, d, true, 4u8);
 }
 
+#[verifier::rlimit(25)]
 #[verifier::exec_allows_no_decreases_clause]
 fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: bool, depth: u8)
     decreases depth, 2u8,
@@ -1519,7 +1716,7 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
     let data = &d[hdr.doff..];
     let now = crate::time::now_ns();
 
-    let conn = CONNS.lock_irqsave().get(&(net.id, dst, dport, src, sport)).cloned();
+    let conn = conns_get(&(net.id, dst, dport, src, sport));
     let Some(s) = conn else {
         let l_opt = pick_listener_for_syn(net.id, src, dst, sport, dport);
         match l_opt {
@@ -1646,7 +1843,7 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                     tref.core.arm(now);
                     t.unlock();
                 }
-                CONNS.lock_irqsave().insert((net.id, dst, dport, src, sport), c);
+                conns_insert((net.id, dst, dport, src, sport), c);
                 flush_tx_depth(&mut tx, depth);
             }
             _ => send_rst_depth(net, src, dst, sport, dport, seq, ack, flags, data.len() as u32, depth),
@@ -1664,7 +1861,7 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
     let mut wake = false;
     let mut send_rst_now = false;
     let mut tx = Vec::new();
-    {
+    let need_link_peer = {
         let mut t = s.t.lock_irqsave_inv();
         let tref = t.borrow_mut();
         match tref.core.st() {
@@ -1779,6 +1976,12 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                                     check_tw_over = true;
                                     let twd = match tref.core.deadline { Some(d) => d, None => 0 };
                                     s.tw_deadline_ns.store_relaxed(twd);
+                                    if tref.released {
+                                        tref.ooo.clear();
+                                        tref.opts.clear();
+                                        tref.zc_errq.clear();
+                                        tref.loop_peer = None;
+                                    }
                                 }
                                 if let Some((off, rlen)) = partial_hole {
                                     tref.rexmit_one(off, rlen, cap, ttl, &mut tx);
@@ -1788,6 +1991,7 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                         }
                         if !send_rst_now && seq_le(una, ack) {
                             tref.core.repair_set_snd_wnd(eff_wnd);
+                            s.peer_adv_wnd.store_relaxed(0);
                         }
                     }
                     if !send_rst_now {
@@ -1813,6 +2017,9 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                                     true
                                 };
                                 let fdata = &data[..keep];
+                                if sock_keep && !vfs::vops::vecdeque_is_empty(&tref.fast_chunks) {
+                                    tref.drain_fast_chunks();
+                                }
                                 if sock_keep && tref.core.on_recv_data_prefix(seq, fdata, cap, now) {
                                     loop
                                         invariant
@@ -1848,6 +2055,12 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                                 check_tw_over = true;
                                 let twd = match tref.core.deadline { Some(d) => d, None => 0 };
                                 s.tw_deadline_ns.store_relaxed(twd);
+                                if tref.released {
+                                    tref.ooo.clear();
+                                    tref.opts.clear();
+                                    tref.zc_errq.clear();
+                                    tref.loop_peer = None;
+                                }
                             }
                         } else if (flags & FIN) != 0 && tref.core.st() == St::TimeWait {
                             let twd = match tref.core.deadline { Some(d) => d, None => 0 };
@@ -1864,17 +2077,33 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                 }
             }
         }
+        let need_link_peer = !verify_csum
+            && !remove
+            && error.is_none()
+            && !send_rst_now
+            && tref.core.st() == St::Established
+            && tref.loop_peer.is_none();
         t.unlock();
+        need_link_peer
+    };
+    if check_tw_over {
+        s.mark_in_tw();
     }
     flush_tx_depth(&mut tx, depth);
-    if check_tw_over && !remove {
-        let max_tw = parse_max_tw_buckets(net);
-        let total_conns = CONNS.lock_irqsave().len();
-        if max_tw == 0 || total_conns > max_tw {
-            let tw_cnt = count_other_timewait(net.id, s.id);
-            if tw_cnt >= max_tw {
-                remove = true;
+    if need_link_peer {
+        if let Some(peer) = conns_get(&(net.id, src, sport, dst, dport)) {
+            let mut t = s.t.lock_irqsave_inv();
+            let tref = t.borrow_mut();
+            if tref.loop_peer.is_none() && tref.core.st() == St::Established {
+                tref.loop_peer = Some(Shared::downgrade(&peer));
             }
+            t.unlock();
+        }
+    }
+    if check_tw_over && !remove {
+        let max_tw = net.sysctl.tcp_max_tw_buckets.load_relaxed();
+        if max_tw == 0 || net.tw_count.load_relaxed() > max_tw {
+            remove = true;
         }
     }
     if let Some(p) = dec_syn_parent {
@@ -1919,33 +2148,40 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
 /// An ICMP port unreachable for a SYN we sent.
 pub fn refused(net: &NetNs, sport: u16, dst: Addr, dport: u16) {
     let mut hit: Vec<Shared<Tcp>> = Vec::new();
+    let mut bi: usize = 0;
+    while bi < CONNS_BUCKETS
+        invariant 0 <= bi <= CONNS_BUCKETS,
+        decreases CONNS_BUCKETS - bi,
     {
-        let conns = CONNS.lock_irqsave();
-        #[cfg(not(verus_keep_ghost))]
-        {
-            for (k, v) in conns.iter() {
-                if k.0 == net.id && k.2 == sport && k.3 == dst && k.4 == dport {
-                    hit.push(v.clone());
-                }
-            }
-        }
-        #[cfg(verus_keep_ghost)]
-        {
-            let ckeys = vfs::vops::btree_keys(&*conns);
-            let mut cki: usize = 0;
-            while cki < ckeys.len()
-                invariant cki <= ckeys@.len(),
-                decreases ckeys@.len() - cki,
+        if CONNS_LEN[bi].load() != 0 {
+            let conns = CONNS[bi].lock_irqsave();
+            #[cfg(not(verus_keep_ghost))]
             {
-                let k = ckeys[cki];
-                if k.0 == net.id && k.2 == sport && k.3 == dst && k.4 == dport {
-                    if let Some(v) = conns.get(&k) {
+                for (k, v) in conns.iter() {
+                    if k.0 == net.id && k.2 == sport && k.3 == dst && k.4 == dport {
                         hit.push(v.clone());
                     }
                 }
-                cki += 1;
+            }
+            #[cfg(verus_keep_ghost)]
+            {
+                let ckeys = vfs::vops::btree_keys(&*conns);
+                let mut cki: usize = 0;
+                while cki < ckeys.len()
+                    invariant cki <= ckeys@.len(),
+                    decreases ckeys@.len() - cki,
+                {
+                    let k = ckeys[cki];
+                    if k.0 == net.id && k.2 == sport && k.3 == dst && k.4 == dport {
+                        if let Some(v) = conns.get(&k) {
+                            hit.push(v.clone());
+                        }
+                    }
+                    cki += 1;
+                }
             }
         }
+        bi += 1;
     }
     let mut k = 0usize;
     while k < hit.len()
@@ -2104,10 +2340,6 @@ pub fn tick(now: u64) {
     }
 }
 
-fn same_v4_or_ip(a: Addr, b: Addr) -> bool {
-    a == b || (inet::is_v4(a) && inet::is_v4(b) && inet::v4_of(a) == inet::v4_of(b))
-}
-
 fn snapshot_bound_ports(self_id: u64, ns: u32) -> Vec<(u16, Addr, u16, bool, bool, bool, bool)> {
     let bound = upgrade_live_weaks(&BOUND);
     let mut out: Vec<(u16, Addr, u16, bool, bool, bool, bool)> = Vec::with_capacity(bound.len());
@@ -2135,33 +2367,41 @@ fn snapshot_bound_ports(self_id: u64, ns: u32) -> Vec<(u16, Addr, u16, bool, boo
 }
 
 fn snapshot_conn_ports(ns: u32) -> Vec<(u16, Addr)> {
-    let conns = CONNS.lock_irqsave();
     let mut out: Vec<(u16, Addr)> = Vec::new();
-    #[cfg(not(verus_keep_ghost))]
+    let mut bi: usize = 0;
+    while bi < CONNS_BUCKETS
+        invariant 0 <= bi <= CONNS_BUCKETS,
+        decreases CONNS_BUCKETS - bi,
     {
-        for ck in conns.keys() {
-            if ck.0 == ns {
-                out.push((ck.2, ck.1));
+        if CONNS_LEN[bi].load() != 0 {
+            let conns = CONNS[bi].lock_irqsave();
+            #[cfg(not(verus_keep_ghost))]
+            {
+                for ck in conns.keys() {
+                    if ck.0 == ns {
+                        out.push((ck.2, ck.1));
+                    }
+                }
+            }
+            #[cfg(verus_keep_ghost)]
+            {
+                let ckeys = vfs::vops::btree_keys(&*conns);
+                let mut cki: usize = 0;
+                while cki < ckeys.len()
+                    invariant cki <= ckeys@.len(),
+                    decreases ckeys@.len() - cki,
+                {
+                    let ck = &ckeys[cki];
+                    if ck.0 == ns {
+                        out.push((ck.2, ck.1));
+                    }
+                    cki += 1;
+                }
             }
         }
-        return out;
+        bi += 1;
     }
-    #[cfg(verus_keep_ghost)]
-    {
-        let ckeys = vfs::vops::btree_keys(&*conns);
-        let mut cki: usize = 0;
-        while cki < ckeys.len()
-            invariant cki <= ckeys@.len(),
-            decreases ckeys@.len() - cki,
-        {
-            let ck = &ckeys[cki];
-            if ck.0 == ns {
-                out.push((ck.2, ck.1));
-            }
-            cki += 1;
-        }
-        out
-    }
+    out
 }
 
 fn port_used_snapped(
@@ -2218,54 +2458,16 @@ fn conn_port_busy(
     tw_reuse: i32,
     is_lo: bool,
 ) -> bool {
-    let conns = CONNS.lock_irqsave();
-    #[cfg(not(verus_keep_ghost))]
-    {
-        let lo_k: Key = (net_id, lip, p, 0u128, 0u16);
-        let hi_k: Key = (net_id, lip, p, u128::MAX, u16::MAX);
-        for (ck, o) in conns.range(lo_k..=hi_k) {
-            let ot = o.t.lock_irqsave_inv();
-            let is_tw = ot.borrow().core.st() == St::TimeWait;
-            ot.unlock();
-            if !is_tw {
-                return true;
-            }
-            if same_v4_or_ip(ck.3, ip) && ck.4 == port {
-                if !(tw_reuse == 1 || (tw_reuse == 2 && is_lo)) {
-                    return true;
-                }
-            }
-        }
-        false
+    let Some(o) = conns_get(&(net_id, lip, p, ip, port)) else {
+        return false;
+    };
+    let ot = o.t.lock_irqsave_inv();
+    let is_tw = ot.borrow().core.st() == St::TimeWait;
+    ot.unlock();
+    if !is_tw {
+        return true;
     }
-    #[cfg(verus_keep_ghost)]
-    {
-        let ckeys = vfs::vops::btree_keys(&*conns);
-        let mut ci: usize = 0;
-        while ci < ckeys.len()
-            invariant ci <= ckeys@.len(),
-            decreases ckeys@.len() - ci,
-        {
-            let ck = ckeys[ci];
-            ci += 1;
-            if ck.0 != net_id || ck.2 != p || !same_v4_or_ip(ck.1, lip) {
-                continue;
-            }
-            let Some(o) = conns.get(&ck) else { continue; };
-            let ot = o.t.lock_irqsave_inv();
-            let is_tw = ot.borrow().core.st() == St::TimeWait;
-            ot.unlock();
-            if !is_tw {
-                return true;
-            }
-            if same_v4_or_ip(ck.3, ip) && ck.4 == port {
-                if !(tw_reuse == 1 || (tw_reuse == 2 && is_lo)) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
+    !(tw_reuse == 1 || (tw_reuse == 2 && is_lo))
 }
 
 fn connect_port_busy(
@@ -2309,6 +2511,34 @@ fn is_simple_int_tcp_opt(name: u32) -> bool {
         || name == 37
 }
 
+#[cfg_attr(not(verus_keep_ghost), inline)]
+fn is_loopback_direct_env_ok(net: &NetNs, lip: Addr, rip: Addr, oif: u32) -> bool {
+    if !net.lo.up()
+        || (oif != 0 && oif != net.lo.index)
+        || super::xfrm::XFRM_ACTIVE.load_relaxed()
+        || super::BPF_SOCKMAP_ACTIVE.load_relaxed()
+        || net.lo_route_custom.load_relaxed()
+        || net.pmtu4_nonempty.load_relaxed()
+        || net.pmtu6_nonempty.load_relaxed()
+        || net.has_custom_rules.load_relaxed()
+    {
+        return false;
+    }
+    if inet::is_v4(rip) {
+        let d4 = inet::v4_of(rip);
+        let s4 = if inet::is_any(lip) { 0 } else { inet::v4_of(lip) };
+        (d4 >> 24) == 127
+            && (s4 >> 28) != 0xe
+            && !super::packet::PKT_LO_IPV4.load_relaxed()
+            && super::raw::RAW4_TCP_ACTIVE.load_relaxed() == 0
+    } else {
+        rip == 1u128
+            && (lip >> 120) != 0xff
+            && !super::packet::PKT_LO_IPV6.load_relaxed()
+            && super::raw::RAW6_TCP_ACTIVE.load_relaxed() == 0
+    }
+}
+
 impl Tcp {
     /// Zero-scratch-copy send directly from user memory into `sndbuf` pages.
     /// Returns `None` when rare flags/repair/BPF hooks require the generic `send()` path.
@@ -2341,17 +2571,300 @@ impl Tcp {
                     return Some(Ok(done));
                 }
                 let batch = min_usize(rem, 65536usize);
-                let n_full = batch >> 12usize;
+                let mut used_64k = false;
+                if batch >= 16384 && (flags & MSG_MORE) == 0 && limit >= batch {
+                    used_64k = true;
+                    let mut bulk_buf = {
+                        let pcp = {
+                            let mut g = TCP_64K_POOL.this().lock_irqsave();
+                            g.pop()
+                        };
+                        match pcp {
+                            Some(v) if v.len() == 65536usize => v,
+                            _ => {
+                                let sh = {
+                                    let mut sg = TCP_64K_SHARED.lock_irqsave();
+                                    sg.pop()
+                                };
+                                match sh {
+                                    Some(v) if v.len() == 65536usize => v,
+                                    _ => vfs::vops::vec_zeroed(65536usize),
+                                }
+                            }
+                        }
+                    };
+                    if crate::uaccess::copy_from_user(&mut bulk_buf[..batch], ubuf.wrapping_add(done as u64)).is_err() {
+                        if bulk_buf.len() == 65536usize {
+                            let mut rem = Some(bulk_buf);
+                            {
+                                let mut g = TCP_64K_POOL.this().lock_irqsave();
+                                if g.len() < 8 {
+                                    if let Some(v) = rem.take() { g.push(v); }
+                                }
+                            }
+                            if let Some(v) = rem {
+                                let mut sg = TCP_64K_SHARED.lock_irqsave();
+                                if sg.len() < 16 { sg.push(v); }
+                            }
+                        }
+                        return Some(if done > 0 { Ok(done) } else { Err(EFAULT) });
+                    }
+                    let mut bulk_opt: Option<Vec<u8>> = Some(bulk_buf);
+                    let mut fast_ok = false;
+                    {
+                        let _txg = self.tx_mu.lock();
+                        let fast_prep: Option<(Shared<Tcp>, Shared<NetNs>, u32, bool, u32, Option<u64>)> = if self.common.err.load() == 0 {
+                            let mut t = self.t.lock_irqsave_inv();
+                            let tref = t.borrow_mut();
+                            let pw = if self.peer_adv_wnd.load_relaxed() != 0 {
+                                self.peer_adv_wnd.swap(0)
+                            } else {
+                                0
+                            };
+                            if pw != 0 {
+                                tref.core.sync_fast_wnd(pw);
+                            }
+                            let res = if tref.repair == 0 && tref.core.can_fast_loopback_send(batch) {
+                                match &tref.loop_peer {
+                                    Some(wp) => match wp.upgrade() {
+                                        Some(peer) => {
+                                            if !peer.common.has_filter.load_relaxed()
+                                                && is_loopback_direct_env_ok(&tref.net, tref.core.lip, tref.core.rip, tref.core.oif)
+                                            {
+                                                let sn = tref.core.snd_nxt();
+                                                let is4 = inet::is_v4(tref.core.rip);
+                                                let netc = tref.net.clone();
+                                                let (old_una, old_first) = tref.core.begin_fast_loopback_send(batch);
+                                                Some((peer, netc, sn, is4, old_una, old_first))
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        None => None,
+                                    },
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            };
+                            t.unlock();
+                            res
+                        } else {
+                            None
+                        };
+                        if let Some((peer, net, seq, is_v4, old_una, old_first)) = fast_prep {
+                            let peer_cap = peer.common.rcvbuf.load() as usize;
+                            let peer_adv = {
+                                let mut pt = peer.t.lock_irqsave_inv();
+                                let ptref = pt.borrow_mut();
+                                let adv = if !ptref.released && ptref.fast_chunks.len() < 8 && ptref.ooo.is_empty() && ptref.core.rcv_nxt == seq {
+                                    if let Some(adv_w) = ptref.core.advance_rcv_direct_len(batch, ptref.fast_chunks_bytes, peer_cap) {
+                                        if let Some(bb) = vfs::vops::mem_replace(&mut bulk_opt, None) {
+                                            ptref.fast_chunks.push_back((bb, 0, batch));
+                                            ptref.fast_chunks_bytes = ptref.fast_chunks_bytes.saturating_add(batch);
+                                            Some(adv_w)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                pt.unlock();
+                                adv
+                            };
+                            if let Some(new_adv) = peer_adv {
+                                if new_adv != self.peer_adv_wnd.load_relaxed() {
+                                    self.peer_adv_wnd.store_relaxed(new_adv);
+                                }
+                                vfs::vops::drop_val(_txg);
+                                let n_segs: u64 = if batch > 65496usize { 2u64 } else { 1u64 };
+                                let hdr_len: usize = if is_v4 { 20usize } else { 40usize };
+                                let tot_b = (batch as u64).saturating_add(n_segs.saturating_mul(hdr_len as u64));
+                                net.snmp.tcp_out_segs.fetch_add_relaxed(n_segs);
+                                net.snmp.tcp_in_segs.fetch_add_relaxed(n_segs);
+                                if is_v4 {
+                                    net.snmp.ip_out_requests.fetch_add_relaxed(n_segs);
+                                    net.snmp.ip_in_receives.fetch_add_relaxed(n_segs);
+                                    net.snmp.ip_in_delivers.fetch_add_relaxed(n_segs);
+                                } else {
+                                    net.snmp.ip6_out_requests.fetch_add_relaxed(n_segs);
+                                    net.snmp.ip6_in_receives.fetch_add_relaxed(n_segs);
+                                    net.snmp.ip6_in_delivers.fetch_add_relaxed(n_segs);
+                                }
+                                net.lo.stats.tx_packets.fetch_add_relaxed(n_segs);
+                                net.lo.stats.tx_bytes.fetch_add_relaxed(tot_b);
+                                net.lo.stats.rx_packets.fetch_add_relaxed(n_segs);
+                                net.lo.stats.rx_bytes.fetch_add_relaxed(tot_b);
+                                peer.common.wake();
+                                done = done.saturating_add(batch);
+                                fast_ok = true;
+                            } else {
+                                let mut t = self.t.lock_irqsave_inv();
+                                t.borrow_mut().core.rollback_fast_loopback_send(batch, old_una, old_first);
+                                t.unlock();
+                                vfs::vops::drop_val(_txg);
+                            }
+                        } else {
+                            vfs::vops::drop_val(_txg);
+                        }
+                    }
+                    if fast_ok {
+                        pg_idx = pgs.len();
+                        if done >= total_len {
+                            return Some(Ok(done));
+                        }
+                        continue;
+                    }
+                    if let Some(bb) = vfs::vops::mem_replace(&mut bulk_opt, None) {
+                        let n_full = batch >> 12usize;
+                        let tail_rem = batch & 4095usize;
+                        if n_full > 0 {
+                            take_tcp_pages_batch(n_full, &mut pgs);
+                        }
+                        if tail_rem > 0 {
+                            pgs.push(vfs::vops::vec_zeroed(tail_rem));
+                        }
+                        let mut boff: usize = 0;
+                        let mut pgi: usize = 0;
+                        while pgi < pgs.len()
+                            invariant
+                                0 <= pgi <= pgs@.len(),
+                                boff <= batch,
+                            decreases pgs@.len() - pgi,
+                        {
+                            let plen = pgs[pgi].len();
+                            if plen <= batch - boff && batch <= bb.len() {
+                                vfs::vops::slice_copy(pgs[pgi].as_mut_slice(), &bb[boff..boff + plen]);
+                                boff += plen;
+                            }
+                            pgi += 1;
+                        }
+                        if bb.len() == 65536usize {
+                            let mut rem = Some(bb);
+                            {
+                                let mut g = TCP_64K_POOL.this().lock_irqsave();
+                                if g.len() < 8 {
+                                    if let Some(v) = rem.take() { g.push(v); }
+                                }
+                            }
+                            if let Some(v) = rem {
+                                let mut sg = TCP_64K_SHARED.lock_irqsave();
+                                if sg.len() < 16 { sg.push(v); }
+                            }
+                        }
+                    }
+                }
                 let tail_rem = batch & 4095usize;
-                if n_full > 0 {
-                    take_tcp_pages_batch(n_full, &mut pgs);
+                if !used_64k {
+                    let n_full = batch >> 12usize;
+                    if n_full > 0 {
+                        take_tcp_pages_batch(n_full, &mut pgs);
+                    }
+                    if tail_rem > 0 {
+                        pgs.push(vfs::vops::vec_zeroed(tail_rem));
+                    }
+                    if crate::uaccess::copy_from_user_vecs(&mut pgs, ubuf.wrapping_add(done as u64), batch).is_err() {
+                        put_tcp_pages_batch(&mut pgs);
+                        return Some(if done > 0 { Ok(done) } else { Err(EFAULT) });
+                    }
                 }
-                if tail_rem > 0 {
-                    pgs.push(vfs::vops::vec_zeroed(tail_rem));
-                }
-                if crate::uaccess::copy_from_user_vecs(&mut pgs, ubuf.wrapping_add(done as u64), batch).is_err() {
-                    put_tcp_pages_batch(&mut pgs);
-                    return Some(if done > 0 { Ok(done) } else { Err(EFAULT) });
+                if tail_rem == 0 && (flags & MSG_MORE) == 0 && !pgs.is_empty() {
+                    let _txg = self.tx_mu.lock();
+                    let fast_prep: Option<(Shared<Tcp>, Shared<NetNs>, u32, bool, u32, Option<u64>)> = if self.common.err.load() == 0 {
+                        let mut t = self.t.lock_irqsave_inv();
+                        let tref = t.borrow_mut();
+                        let pw = if self.peer_adv_wnd.load_relaxed() != 0 {
+                            self.peer_adv_wnd.swap(0)
+                        } else {
+                            0
+                        };
+                        if pw != 0 {
+                            tref.core.sync_fast_wnd(pw);
+                        }
+                        let res = if tref.repair == 0 && tref.core.can_fast_loopback_send(batch) {
+                            match &tref.loop_peer {
+                                Some(wp) => match wp.upgrade() {
+                                    Some(peer) => {
+                                        if !peer.common.has_filter.load_relaxed()
+                                            && is_loopback_direct_env_ok(&tref.net, tref.core.lip, tref.core.rip, tref.core.oif)
+                                        {
+                                            let sn = tref.core.snd_nxt();
+                                            let is4 = inet::is_v4(tref.core.rip);
+                                            let netc = tref.net.clone();
+                                            let (old_una, old_first) = tref.core.begin_fast_loopback_send(batch);
+                                            Some((peer, netc, sn, is4, old_una, old_first))
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    None => None,
+                                },
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
+                        t.unlock();
+                        res
+                    } else {
+                        None
+                    };
+                    if let Some((peer, net, seq, is_v4, old_una, old_first)) = fast_prep {
+                        let peer_cap = peer.common.rcvbuf.load() as usize;
+                        let peer_adv = {
+                            let mut pt = peer.t.lock_irqsave_inv();
+                            let ptref = pt.borrow_mut();
+                            if !vfs::vops::vecdeque_is_empty(&ptref.fast_chunks) {
+                                ptref.drain_fast_chunks();
+                            }
+                            let adv = if !ptref.released && ptref.ooo.is_empty() && ptref.core.rcv_nxt == seq {
+                                ptref.core.push_recv_direct_pages(&mut pgs, batch, peer_cap)
+                            } else {
+                                None
+                            };
+                            pt.unlock();
+                            adv
+                        };
+                        if let Some(new_adv) = peer_adv {
+                            if new_adv != self.peer_adv_wnd.load_relaxed() {
+                                self.peer_adv_wnd.store_relaxed(new_adv);
+                            }
+                            vfs::vops::drop_val(_txg);
+                            let n_segs: u64 = if batch > 65496usize { 2u64 } else { 1u64 };
+                            let hdr_len: usize = if is_v4 { 20usize } else { 40usize };
+                            let tot_b = (batch as u64).saturating_add(n_segs.saturating_mul(hdr_len as u64));
+                            net.snmp.tcp_out_segs.fetch_add_relaxed(n_segs);
+                            net.snmp.tcp_in_segs.fetch_add_relaxed(n_segs);
+                            if is_v4 {
+                                net.snmp.ip_out_requests.fetch_add_relaxed(n_segs);
+                                net.snmp.ip_in_receives.fetch_add_relaxed(n_segs);
+                                net.snmp.ip_in_delivers.fetch_add_relaxed(n_segs);
+                            } else {
+                                net.snmp.ip6_out_requests.fetch_add_relaxed(n_segs);
+                                net.snmp.ip6_in_receives.fetch_add_relaxed(n_segs);
+                                net.snmp.ip6_in_delivers.fetch_add_relaxed(n_segs);
+                            }
+                            net.lo.stats.tx_packets.fetch_add_relaxed(n_segs);
+                            net.lo.stats.tx_bytes.fetch_add_relaxed(tot_b);
+                            net.lo.stats.rx_packets.fetch_add_relaxed(n_segs);
+                            net.lo.stats.rx_bytes.fetch_add_relaxed(tot_b);
+                            peer.common.wake();
+                            done = done.saturating_add(batch);
+                            pg_idx = pgs.len();
+                            if done >= total_len {
+                                return Some(Ok(done));
+                            }
+                            continue;
+                        } else {
+                            let mut t = self.t.lock_irqsave_inv();
+                            t.borrow_mut().core.rollback_fast_loopback_send(batch, old_una, old_first);
+                            t.unlock();
+                        }
+                    }
+                    vfs::vops::drop_val(_txg);
                 }
             }
             let mut tx = Vec::new();
@@ -2359,8 +2872,13 @@ impl Tcp {
             let mut fall_back = false;
             let mut early: Option<Result<usize, i32>> = None;
             {
+                let _txg = self.tx_mu.lock();
                 let mut t = self.t.lock_irqsave_inv();
                 let tref = t.borrow_mut();
+                let pw = self.peer_adv_wnd.swap(0);
+                if pw != 0 {
+                    tref.core.sync_fast_wnd(pw);
+                }
                 if done == 0 && tref.repair > 0 {
                     fall_back = true;
                 } else {
@@ -2477,6 +2995,7 @@ impl Tcp {
             let mut fall_back = false;
             let mut ret: Option<Result<usize, i32>> = None;
             let mut chunks: Vec<(Vec<u8>, usize, usize)> = Vec::new();
+            let mut direct_fc: Option<(Vec<u8>, usize, usize)> = None;
             let mut k: usize = 0;
             {
                 let mut t = self.t.lock_irqsave_inv();
@@ -2487,32 +3006,66 @@ impl Tcp {
                         fall_back = true;
                     } else if tref.core.st() == St::Listen {
                         ret = Some(Err(ENOTCONN));
-                    } else if tref.core.st() == St::Closed && !tref.core.was_connected && tref.core.rcvbuf_is_empty() && self.common.err.load() == 0 {
+                    } else if tref.core.st() == St::Closed && !tref.core.was_connected && tref.core.rcvbuf_is_empty() && vfs::vops::vecdeque_is_empty(&tref.fast_chunks) && self.common.err.load() == 0 {
                         ret = Some(Err(ENOTCONN));
                     }
                 }
                 if !fall_back && ret.is_none() {
-                    let (ch, got, reopen) = tref.core.recv_take_chunks(total_len.saturating_sub(n), cap);
-                    chunks = ch;
-                    k = got;
-                    if k > 0 {
-                        let poff = self.common.peek_off.load();
-                        if poff >= 0 {
-                            self.common.peek_off.store((poff as usize).saturating_sub(k) as i32);
+                    let mut fc_handled = false;
+                    if !vfs::vops::vecdeque_is_empty(&tref.fast_chunks) {
+                        let front_avail = match vfs::vops::vecdeque_front(&tref.fast_chunks) {
+                            Some((_, o_fc, e_fc)) => if *e_fc > *o_fc { *e_fc - *o_fc } else { 0usize },
+                            None => 0usize,
+                        };
+                        if front_avail > 0 && front_avail <= total_len.saturating_sub(n) {
+                            if let Some((buf_fc, o_fc, e_fc)) = tref.fast_chunks.pop_front() {
+                                if o_fc < e_fc && e_fc <= buf_fc.len() {
+                                    fc_handled = true;
+                                    k = e_fc - o_fc;
+                                    tref.fast_chunks_bytes = tref.fast_chunks_bytes.saturating_sub(k);
+                                    direct_fc = Some((buf_fc, o_fc, e_fc));
+                                    let reopen = tref.core.reopen_rcv_direct(tref.fast_chunks_bytes, cap);
+                                    let poff = self.common.peek_off.load();
+                                    if poff >= 0 {
+                                        self.common.peek_off.store((poff as usize).saturating_sub(k) as i32);
+                                    }
+                                    if reopen {
+                                        let rip = tref.core.rip;
+                                        let ttl = if inet::is_v4(rip) { self.ip.ttl.load() as u8 } else { self.ip6.hop_limit() };
+                                        let sn = tref.core.snd_nxt();
+                                        tref.seg(sn, ACK, &[], cap, ttl, &mut tx);
+                                    }
+                                } else {
+                                    tref.drain_fast_chunks();
+                                }
+                            }
+                        } else {
+                            tref.drain_fast_chunks();
                         }
                     }
-                    if reopen {
-                        let rip = tref.core.rip;
-                        let ttl = if inet::is_v4(rip) { self.ip.ttl.load() as u8 } else { self.ip6.hop_limit() };
-                        let sn = tref.core.snd_nxt();
-                        tref.seg(sn, ACK, &[], cap, ttl, &mut tx);
+                    if !fc_handled {
+                        let (ch, got, reopen) = tref.core.recv_take_chunks(total_len.saturating_sub(n), cap);
+                        chunks = ch;
+                        k = got;
+                        if k > 0 {
+                            let poff = self.common.peek_off.load();
+                            if poff >= 0 {
+                                self.common.peek_off.store((poff as usize).saturating_sub(k) as i32);
+                            }
+                        }
+                        if reopen {
+                            let rip = tref.core.rip;
+                            let ttl = if inet::is_v4(rip) { self.ip.ttl.load() as u8 } else { self.ip6.hop_limit() };
+                            let sn = tref.core.snd_nxt();
+                            tref.seg(sn, ACK, &[], cap, ttl, &mut tx);
+                        }
                     }
                     let next_n = n.saturating_add(k);
                     if next_n >= want {
                         ret = Some(Ok(next_n));
                     } else {
                         let e = self.common.err.load();
-                        if e != 0 && tref.core.rcvbuf_is_empty() {
+                        if e != 0 && tref.core.rcvbuf_is_empty() && vfs::vops::vecdeque_is_empty(&tref.fast_chunks) {
                             ret = Some(if next_n > 0 {
                                 Ok(next_n)
                             } else {
@@ -2531,13 +3084,36 @@ impl Tcp {
             }
             flush_tx(&mut tx);
             if k > 0 {
-                let faulted = crate::uaccess::copy_to_user_vec_slices(ubuf.wrapping_add(n as u64), &chunks, k).is_err();
-                if !faulted {
-                    n = n.saturating_add(k);
-                }
-                put_tcp_chunks_batch(&mut chunks);
-                if faulted {
-                    return Some(if n > 0 { Ok(n) } else { Err(EFAULT) });
+                if let Some((buf_fc, o_fc, e_fc)) = direct_fc {
+                    let faulted = crate::uaccess::copy_to_user(ubuf.wrapping_add(n as u64), &buf_fc[o_fc..e_fc]).is_err();
+                    if !faulted {
+                        n = n.saturating_add(k);
+                    }
+                    if buf_fc.len() == 65536usize {
+                        let mut rem = Some(buf_fc);
+                        {
+                            let mut g = TCP_64K_POOL.this().lock_irqsave();
+                            if g.len() < 8 {
+                                if let Some(v) = rem.take() { g.push(v); }
+                            }
+                        }
+                        if let Some(v) = rem {
+                            let mut sg = TCP_64K_SHARED.lock_irqsave();
+                            if sg.len() < 16 { sg.push(v); }
+                        }
+                    }
+                    if faulted {
+                        return Some(if n > 0 { Ok(n) } else { Err(EFAULT) });
+                    }
+                } else {
+                    let faulted = crate::uaccess::copy_to_user_vec_slices(ubuf.wrapping_add(n as u64), &chunks, k).is_err();
+                    if !faulted {
+                        n = n.saturating_add(k);
+                    }
+                    put_tcp_chunks_batch(&mut chunks);
+                    if faulted {
+                        return Some(if n > 0 { Ok(n) } else { Err(EFAULT) });
+                    }
                 }
             }
             if let Some(r) = ret {
@@ -2546,7 +3122,7 @@ impl Tcp {
             if let Err(e) = self.common.wait(nb, false, || {
                 let t = self.t.lock_irqsave_inv();
                 let tref = t.borrow();
-                let ready = !tref.core.rcvbuf_is_empty() || tref.core.peer_fin || tref.core.shut_rd || tref.core.st() == St::Closed || self.common.err.load() != 0;
+                let ready = !tref.core.rcvbuf_is_empty() || !vfs::vops::vecdeque_is_empty(&tref.fast_chunks) || tref.core.peer_fin || tref.core.shut_rd || tref.core.st() == St::Closed || self.common.err.load() != 0;
                 t.unlock();
                 ready
             }) {
@@ -2781,30 +3357,54 @@ impl Socket for Tcp {
         let tw_reuse = net.sysctl.tcp_tw_reuse.load();
         let srng = self.ip.local_port_range.load();
         let is_lo = ip == 1 || (inet::is_v4(ip) && (inet::v4_of(ip) >> 24) == 127);
-        let lport = if lport != 0 {
-            lport
-        } else {
+        let mut lport = lport;
+        if lport == 0 {
             let any_lip = inet::any_for(fam);
             let sfam = fam;
             let sv6 = sfam == AF_INET6 && self.ip6.v6only.load();
             let bound_snap = snapshot_bound_ports(self.id, net.id);
             let nid = net.id;
-            match inet::pick_port_ns(&net, srng, |p| {
-                connect_port_busy(nid, p, any_lip, sfam, sv6, lip, ip, port, tw_reuse, is_lo, &bound_snap)
-            }) {
-                Some(p) => p,
-                None => return Err(EADDRNOTAVAIL),
+            let mut attempt: usize = 0;
+            loop
+                invariant
+                    0 <= attempt <= 8usize,
+                decreases 8usize - attempt,
+            {
+                let picked = match inet::pick_port_ns(&net, srng, |p| {
+                    connect_port_busy(nid, p, any_lip, sfam, sv6, lip, ip, port, tw_reuse, is_lo, &bound_snap)
+                }) {
+                    Some(p) => p,
+                    None => return Err(EADDRNOTAVAIL),
+                };
+                if let Some(old_s) = conns_get(&(net.id, lip, picked, ip, port)) {
+                    let ot = old_s.t.lock_irqsave_inv();
+                    let is_tw = ot.borrow().core.st() == St::TimeWait;
+                    ot.unlock();
+                    if (tw_reuse == 1 || (tw_reuse == 2 && is_lo)) && is_tw {
+                        old_s.abort(0);
+                        lport = picked;
+                        break;
+                    }
+                    attempt += 1;
+                    if attempt >= 8usize {
+                        return Err(EADDRINUSE);
+                    }
+                    continue;
+                }
+                lport = picked;
+                break;
             }
-        };
-        let existing = CONNS.lock_irqsave().get(&(net.id, lip, lport, ip, port)).cloned();
-        if let Some(old_s) = existing {
-            let ot = old_s.t.lock_irqsave_inv();
-            let is_tw = ot.borrow().core.st() == St::TimeWait;
-            ot.unlock();
-            if (tw_reuse == 1 || (tw_reuse == 2 && is_lo)) && is_tw {
-                old_s.abort(0);
-            } else {
-                return Err(EADDRINUSE);
+        } else {
+            let existing = conns_get(&(net.id, lip, lport, ip, port));
+            if let Some(old_s) = existing {
+                let ot = old_s.t.lock_irqsave_inv();
+                let is_tw = ot.borrow().core.st() == St::TimeWait;
+                ot.unlock();
+                if (tw_reuse == 1 || (tw_reuse == 2 && is_lo)) && is_tw {
+                    old_s.abort(0);
+                } else {
+                    return Err(EADDRINUSE);
+                }
             }
         }
         let Some(me_shared) = self.me.upgrade() else { return Err(EINVAL); };
@@ -2818,7 +3418,7 @@ impl Socket for Tcp {
                 t.borrow_mut().core.repair_connect(lip, lport, ip, port, eff_oif, my_mss);
                 t.unlock();
             }
-            CONNS.lock_irqsave().insert((net.id, lip, lport, ip, port), me_shared);
+            conns_insert((net.id, lip, lport, ip, port), me_shared);
             return Ok(());
         }
         {
@@ -2860,7 +3460,7 @@ impl Socket for Tcp {
             }
             t.unlock();
         }
-        CONNS.lock_irqsave().insert((net.id, lip, lport, ip, port), me_shared);
+        conns_insert((net.id, lip, lport, ip, port), me_shared);
         let cap = self.common.rcvbuf.load() as usize;
         let ttl = if inet::is_v4(ip) { self.ip.ttl.load() as u8 } else { self.ip6.hop_limit() };
         let mut tx = Vec::new();
@@ -2944,6 +3544,89 @@ impl Socket for Tcp {
             }
         }
         let limit = self.common.sndbuf.load() as usize;
+        if (flags & (MSG_MORE | 0x2000_0000 | 0x0400_0000)) == 0 && !data.is_empty() && data.len() <= limit {
+            let _txg = self.tx_mu.lock();
+            let fast_prep: Option<(Shared<Tcp>, Shared<NetNs>, u32, bool, u32, Option<u64>)> = if self.common.err.load() == 0 {
+                let mut t = self.t.lock_irqsave_inv();
+                let tref = t.borrow_mut();
+                let pw = self.peer_adv_wnd.swap(0);
+                if pw != 0 {
+                    tref.core.sync_fast_wnd(pw);
+                }
+                let res = if tref.repair == 0 && tref.core.can_fast_loopback_send(data.len()) {
+                    match &tref.loop_peer {
+                        Some(wp) => match wp.upgrade() {
+                            Some(peer) => {
+                                if !peer.common.has_filter.load_relaxed()
+                                    && is_loopback_direct_env_ok(&tref.net, tref.core.lip, tref.core.rip, tref.core.oif)
+                                {
+                                    let sn = tref.core.snd_nxt();
+                                    let is4 = inet::is_v4(tref.core.rip);
+                                    let netc = tref.net.clone();
+                                    let (old_una, old_first) = tref.core.begin_fast_loopback_send(data.len());
+                                    Some((peer, netc, sn, is4, old_una, old_first))
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
+                        },
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                t.unlock();
+                res
+            } else {
+                None
+            };
+            if let Some((peer, net, seq, is_v4, old_una, old_first)) = fast_prep {
+                let peer_cap = peer.common.rcvbuf.load() as usize;
+                let peer_adv = {
+                    let mut pt = peer.t.lock_irqsave_inv();
+                    let ptref = pt.borrow_mut();
+                    if !vfs::vops::vecdeque_is_empty(&ptref.fast_chunks) {
+                        ptref.drain_fast_chunks();
+                    }
+                    let adv = if !ptref.released && ptref.ooo.is_empty() && ptref.core.rcv_nxt == seq {
+                        ptref.core.push_recv_direct_slice(data, peer_cap)
+                    } else {
+                        None
+                    };
+                    pt.unlock();
+                    adv
+                };
+                if let Some(new_adv) = peer_adv {
+                    self.peer_adv_wnd.store_relaxed(new_adv);
+                    vfs::vops::drop_val(_txg);
+                    let hdr_len: usize = if is_v4 { 20usize } else { 40usize };
+                    let tot_b = (data.len() as u64).saturating_add(hdr_len as u64);
+                    net.snmp.tcp_out_segs.fetch_add(1);
+                    net.snmp.tcp_in_segs.fetch_add(1);
+                    if is_v4 {
+                        net.snmp.ip_out_requests.fetch_add(1);
+                        net.snmp.ip_in_receives.fetch_add(1);
+                        net.snmp.ip_in_delivers.fetch_add(1);
+                    } else {
+                        net.snmp.ip6_out_requests.fetch_add(1);
+                        net.snmp.ip6_in_receives.fetch_add(1);
+                        net.snmp.ip6_in_delivers.fetch_add(1);
+                    }
+                    net.lo.stats.tx_packets.fetch_add(1);
+                    net.lo.stats.tx_bytes.fetch_add(tot_b);
+                    net.lo.stats.rx_packets.fetch_add(1);
+                    net.lo.stats.rx_bytes.fetch_add(tot_b);
+                    peer.common.wake();
+                    return Ok(data.len());
+                } else {
+                    let mut t = self.t.lock_irqsave_inv();
+                    t.borrow_mut().core.rollback_fast_loopback_send(data.len(), old_una, old_first);
+                    t.unlock();
+                }
+            }
+            vfs::vops::drop_val(_txg);
+        }
         let mut done = 0usize;
         let res: Result<usize, i32>;
         loop
@@ -2955,8 +3638,13 @@ impl Socket for Tcp {
             let mut need_connect_wait = false;
             let mut early: Option<Result<usize, i32>> = None;
             {
+                let _txg = self.tx_mu.lock();
                 let mut t = self.t.lock_irqsave_inv();
                 let tref = t.borrow_mut();
+                let pw = self.peer_adv_wnd.swap(0);
+                if pw != 0 {
+                    tref.core.sync_fast_wnd(pw);
+                }
                 if done == 0 && tref.repair > 0 {
                     let out = match tref.repair_queue {
                         0 => Err(EINVAL),
@@ -3144,10 +3832,13 @@ impl Socket for Tcp {
                         t.unlock();
                         return Err(ENOTCONN);
                     }
-                    if tref.core.st() == St::Closed && !tref.core.was_connected && tref.core.rcvbuf_is_empty() && self.common.err.load() == 0 {
+                    if tref.core.st() == St::Closed && !tref.core.was_connected && tref.core.rcvbuf_is_empty() && vfs::vops::vecdeque_is_empty(&tref.fast_chunks) && self.common.err.load() == 0 {
                         t.unlock();
                         return Err(ENOTCONN);
                     }
+                }
+                if !vfs::vops::vecdeque_is_empty(&tref.fast_chunks) {
+                    tref.drain_fast_chunks();
                 }
                 let poff = self.common.peek_off.load();
                 let peek = (flags & MSG_PEEK) != 0;
@@ -3214,7 +3905,7 @@ impl Socket for Tcp {
                 };
                 let t = self.t.lock_irqsave_inv();
                 let tref = t.borrow();
-                let ready = ing > 0 || !tref.core.rcvbuf_is_empty() || tref.core.peer_fin || tref.core.shut_rd || tref.core.st() == St::Closed || self.common.err.load() != 0;
+                let ready = ing > 0 || !tref.core.rcvbuf_is_empty() || !vfs::vops::vecdeque_is_empty(&tref.fast_chunks) || tref.core.peer_fin || tref.core.shut_rd || tref.core.st() == St::Closed || self.common.err.load() != 0;
                 t.unlock();
                 ready
             }) {
@@ -3226,18 +3917,24 @@ impl Socket for Tcp {
     fn shutdown(&self, how: u32) -> Result<(), i32> {
         let now = crate::time::now_ns();
         let cap = self.common.rcvbuf.load() as usize;
+        let _txg = self.tx_mu.lock();
         let rip = self.t.lock_irqsave_inv().borrow().core.rip;
         let ttl = if inet::is_v4(rip) { self.ip.ttl.load() as u8 } else { self.ip6.hop_limit() };
         let mut tx = Vec::new();
         {
             let mut t = self.t.lock_irqsave_inv();
             let tref = t.borrow_mut();
+            let pw = self.peer_adv_wnd.swap(0);
+            if pw != 0 {
+                tref.core.sync_fast_wnd(pw);
+            }
             if tref.core.was_connected && !inet::is_any(tref.core.rip) {
                 tcp_update_metrics(tref, None);
             }
             match tref.core.on_shutdown(how)? {
                 ShutdownOutcome::ListenHandled => {
                     t.unlock();
+                    vfs::vops::drop_val(_txg);
                     self.common.wake();
                     return Ok(());
                 }
@@ -3246,6 +3943,7 @@ impl Socket for Tcp {
             }
             t.unlock();
         }
+        vfs::vops::drop_val(_txg);
         flush_tx(&mut tx);
         self.common.wake();
         Ok(())
@@ -3603,7 +4301,8 @@ impl Socket for Tcp {
                     Some(h) => h.ingress_avail(self.common.cookie),
                     None => 0,
                 };
-                let n = tref.core.rcvbuf_len().saturating_add(ing) as i32;
+                let fc_len = tref.fast_chunks_bytes;
+                let n = tref.core.rcvbuf_len().saturating_add(fc_len).saturating_add(ing) as i32;
                 t.unlock();
                 if write_val(arg, &n).is_err() {
                     return Err(EFAULT);
@@ -3629,8 +4328,6 @@ impl Socket for Tcp {
     fn release(&self) {
         let now = crate::time::now_ns();
         let cap = self.common.rcvbuf.load() as usize;
-        let rip = self.t.lock_irqsave_inv().borrow().core.rip;
-        let ttl = if inet::is_v4(rip) { self.ip.ttl.load() as u8 } else { self.ip6.hop_limit() };
         let linger_raw = self.common.linger.load();
         let linger_on = (linger_raw >> 32) != 0;
         let linger_secs = (linger_raw & 0xffff_ffff) as i32;
@@ -3641,9 +4338,18 @@ impl Socket for Tcp {
         let mut unhash = false;
         let mut tx = Vec::new();
         {
+            let _txg = self.tx_mu.lock();
             let mut t = self.t.lock_irqsave_inv();
             let tref = t.borrow_mut();
+            let pw = self.peer_adv_wnd.swap(0);
+            if pw != 0 {
+                tref.core.sync_fast_wnd(pw);
+            }
+            let rip = tref.core.rip;
+            let ttl = if inet::is_v4(rip) { self.ip.ttl.load() as u8 } else { self.ip6.hop_limit() };
             tref.released = true;
+            tref.fast_chunks.clear();
+            tref.fast_chunks_bytes = 0;
             if tref.core.was_connected && !inet::is_any(tref.core.rip) {
                 tcp_update_metrics(tref, None);
             }
@@ -3680,6 +4386,14 @@ impl Socket for Tcp {
                     }
                     ReleaseAction::Noop => {}
                 }
+            }
+            let cur_st = tref.core.st();
+            if cur_st == St::Closed || cur_st == St::TimeWait {
+                tref.core.release_closed_bufs();
+                tref.ooo.clear();
+                tref.opts.clear();
+                tref.zc_errq.clear();
+                tref.loop_peer = None;
             }
             t.unlock();
         }

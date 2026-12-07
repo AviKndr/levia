@@ -2,6 +2,7 @@
 //! BSD process accounting (`acct(2)`, `kernel/acct.c`): v3 64-byte records.
 extern crate alloc;
 use crate::process::{current_process, Process};
+use sync::hooks::AtomicBoolCell;
 use sync::lockdep::LockClass;
 use sync::mutex::Mutex;
 use vfs::errno::*;
@@ -582,6 +583,7 @@ impl Drop for AcctTarget {
 
 exec static ACCT_CLASS: LockClass = LockClass::new("acct");
 exec static ACCT: Mutex<Option<AcctTarget>> = Mutex::new(&ACCT_CLASS, None);
+exec static ACCT_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 
 /// `acct(const char *filename)` (syscall 89).
 pub fn sys_acct(path_ptr: u64) -> (res: Result<i64, i32>)
@@ -593,6 +595,7 @@ pub fn sys_acct(path_ptr: u64) -> (res: Result<i64, i32>)
     }
     if path_ptr == 0 {
         let mut g = ACCT.lock();
+        ACCT_ACTIVE.store(false);
         let _old = vfs::vops::mem_replace(&mut *g, None);
         return Ok(0);
     }
@@ -624,12 +627,16 @@ pub fn sys_acct(path_ptr: u64) -> (res: Result<i64, i32>)
     let fs = v.fs(l);
     fs.open_ref(l.ino);
     let mut g = ACCT.lock();
+    ACCT_ACTIVE.store(true);
     let _old = vfs::vops::mem_replace(&mut *g, Some(AcctTarget { fs, ino: l.ino }));
     Ok(0)
 }
 
 /// Emit one 64-byte `struct acct_v3` record when the last thread of `p` exits.
 pub fn on_process_exit(p: &Process) {
+    if !ACCT_ACTIVE.load_relaxed() {
+        return;
+    }
     let g = ACCT.lock();
     let target = match *g {
         Some(ref t) => t,

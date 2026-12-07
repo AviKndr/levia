@@ -56,6 +56,7 @@ pub const STATUS_DRIVER_OK: u8 = 4;
 pub const STATUS_FEATURES_OK: u8 = 8;
 pub const STATUS_NEEDS_RESET: u8 = 0x40;
 pub const STATUS_FAILED: u8 = 0x80;
+pub const F_EVENT_IDX: u64 = 1 << 29;
 pub const F_VERSION_1: u64 = 1 << 32;
 
 // virtio-mmio v1/v2 registers (VirtIO spec §4.2)
@@ -1250,6 +1251,12 @@ impl Queue {
         requires self.spec_wf(),
     {
         self.used + 2u64
+    }
+
+    pub fn used_event_addr(&self) -> (a: u64)
+        requires self.spec_wf(),
+    {
+        self.avail + 4u64 + 2u64 * (self.size as u64)
     }
 
     pub fn last_used(&self) -> u16 {

@@ -365,6 +365,9 @@ pub const fn select_cpu_pure(
         c += 1;
     }
     if found_some {
+        if last < SCHED_MAX_CPUS && (avail & (1u64 << (last as u64))) != 0 && loads[last] == best_load {
+            return last;
+        }
         best
     } else {
         proof {
@@ -495,6 +498,9 @@ pub const fn select_cpu_pure_seeded(
                 assert(((((j as int) + (off as int)) % (SCHED_MAX_CPUS as int)) as usize) == k);
                 assert((avail & spec_cpu_bit((((j as int) + (off as int)) % (SCHED_MAX_CPUS as int)) as usize)) != 0u64);
             };
+        }
+        if last < SCHED_MAX_CPUS && (avail & (1u64 << (last as u64))) != 0 && loads[last] == best_load {
+            return last;
         }
         best
     } else {

@@ -11,8 +11,9 @@
 use mm::buddy::Zone;
 use mm::pgtable::{PageTables, Vmalloc, LINEAR_BASE};
 use mm::{PAGE_SHIFT, PAGE_SIZE};
+use sync::hooks::AtomicUsizeCell;
 use sync::lockdep::LockClass;
-use sync::spin::SpinLock;
+use sync::spin::{LockInv, SpinLock};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -771,10 +772,140 @@ fn free_pcp_batch_zone(z: &mut Zone, batch: &[u64; mm::slab::PCP_MAG_CAP], n: us
     }
 }
 
+const KSTACK_CACHE_PAGES: usize = 8;
+const KSTACK_MAG_CAP: usize = 4;
+
+pub struct KstackMag {
+    addrs: [u64; KSTACK_MAG_CAP],
+    len: usize,
+}
+
+impl KstackMag {
+    pub closed spec fn spec_wf(&self) -> bool {
+        self.len <= KSTACK_MAG_CAP
+    }
+
+    pub const fn new() -> (m: Self)
+        ensures
+            m.spec_wf(),
+    {
+        KstackMag {
+            addrs: [0u64; KSTACK_MAG_CAP],
+            len: 0,
+        }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    pub fn pop(&mut self) -> (res: Option<u64>)
+        requires
+            old(self).spec_wf(),
+        ensures
+            final(self).spec_wf(),
+    {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(self.addrs[self.len])
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    pub fn push(&mut self, addr: u64) -> (ok: bool)
+        requires
+            old(self).spec_wf(),
+        ensures
+            final(self).spec_wf(),
+    {
+        if self.len >= KSTACK_MAG_CAP {
+            return false;
+        }
+        self.addrs[self.len] = addr;
+        self.len += 1;
+        true
+    }
+}
+
+pub struct KstackMagInv;
+impl LockInv<KstackMag> for KstackMagInv {
+    open spec fn inv(v: &KstackMag) -> bool {
+        v.spec_wf()
+    }
+}
+
+exec static KSTACK_CACHE_CLASS: LockClass = LockClass::new("kstack_cache");
+exec static KSTACK_CACHE: crate::percpu::PerCpu<SpinLock<KstackMag, KstackMagInv>> =
+    crate::percpu::PerCpu::new(
+        SpinLock::new_inv(&KSTACK_CACHE_CLASS, KstackMag::new()),
+        SpinLock::new_inv(&KSTACK_CACHE_CLASS, KstackMag::new()),
+        SpinLock::new_inv(&KSTACK_CACHE_CLASS, KstackMag::new()),
+        SpinLock::new_inv(&KSTACK_CACHE_CLASS, KstackMag::new()),
+        SpinLock::new_inv(&KSTACK_CACHE_CLASS, KstackMag::new()),
+        SpinLock::new_inv(&KSTACK_CACHE_CLASS, KstackMag::new()),
+        SpinLock::new_inv(&KSTACK_CACHE_CLASS, KstackMag::new()),
+        SpinLock::new_inv(&KSTACK_CACHE_CLASS, KstackMag::new()),
+    );
+exec static KSTACK_CACHE_COUNT: AtomicUsizeCell = AtomicUsizeCell::new(0);
+
+fn drain_kstack_caches() {
+    let mut kc: usize = 0;
+    while kc < crate::percpu::MAX_CPUS
+        invariant
+            0 <= kc <= crate::percpu::MAX_CPUS,
+        decreases crate::percpu::MAX_CPUS - kc,
+    {
+        let mut drained = [0u64; KSTACK_MAG_CAP];
+        let mut d_len: usize = 0;
+        {
+            let mut ks = KSTACK_CACHE.on(kc).lock_irqsave_inv();
+            let mut di: usize = 0;
+            while di < KSTACK_MAG_CAP
+                invariant
+                    0 <= di <= KSTACK_MAG_CAP,
+                    0 <= d_len <= di,
+                    ks@.spec_wf(),
+                decreases KSTACK_MAG_CAP - di,
+            {
+                if let Some(va) = ks.borrow_mut().pop() {
+                    drained[d_len] = va;
+                    d_len += 1;
+                } else {
+                    break;
+                }
+                di += 1;
+            }
+            ks.unlock();
+        }
+        if d_len > 0 {
+            let _ = KSTACK_CACHE_COUNT.fetch_sub(d_len);
+            let mut vm = VMALLOC.lock_irqsave();
+            let mut fi: usize = 0;
+            while fi < d_len
+                invariant
+                    0 <= fi <= d_len <= KSTACK_MAG_CAP,
+                decreases d_len - fi,
+            {
+                crate::memory::with_zone!(|z| free_kstack_zone(z, &mut vm, drained[fi], KSTACK_CACHE_PAGES));
+                fi += 1;
+            }
+            tlbi_vmalle1is();
+        }
+        kc += 1;
+    }
+}
+
 /// Allocate `pages` order-0 frames in the kernel `vmalloc` area with both a leading
 /// (bottom) and trailing (top) unmapped guard page, preventing order-3 buddy exhaustion
 /// and turning stack overflows into deterministic faults.
 pub fn alloc_kstack_guarded(pages: usize) -> Option<u64> {
+    if pages == KSTACK_CACHE_PAGES && KSTACK_CACHE_COUNT.load_relaxed() != 0 {
+        let mut ks = KSTACK_CACHE.this().lock_irqsave_inv();
+        let pop = ks.borrow_mut().pop();
+        ks.unlock();
+        if let Some(va) = pop {
+            let _ = KSTACK_CACHE_COUNT.fetch_sub(1);
+            return Some(va);
+        }
+    }
     if let Some(va) = try_alloc_kstack_once(pages) {
         barrier_dsb_ishst_isb();
         return Some(va);
@@ -794,6 +925,9 @@ pub fn alloc_kstack_guarded(pages: usize) -> Option<u64> {
         }
         c += 1;
     }
+    if KSTACK_CACHE_COUNT.load_relaxed() != 0 {
+        drain_kstack_caches();
+    }
     if !crate::sysreg::irqs_disabled() && !sync::hooks::in_atomic() {
         let _ = crate::memory::invoke_reclaim_hook(pages.saturating_add(4));
     }
@@ -806,6 +940,15 @@ pub fn alloc_kstack_guarded(pages: usize) -> Option<u64> {
 
 /// Unmap, free order-0 pages, flush TLB, and recycle the guard-paged vmalloc VA range.
 pub fn free_kstack_guarded(stack_va: u64, pages: usize) {
+    if pages == KSTACK_CACHE_PAGES {
+        let mut ks = KSTACK_CACHE.this().lock_irqsave_inv();
+        let pushed = ks.borrow_mut().push(stack_va);
+        ks.unlock();
+        if pushed {
+            let _ = KSTACK_CACHE_COUNT.fetch_add(1);
+            return;
+        }
+    }
     {
         let mut vm = VMALLOC.lock_irqsave();
         crate::memory::with_zone!(|z| free_kstack_zone(z, &mut vm, stack_va, pages));

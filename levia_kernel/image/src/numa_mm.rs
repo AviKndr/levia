@@ -365,6 +365,7 @@ exec static NUMA_TOPO: SpinLock<NumaTopology, NumaTopoInv> =
 exec static NUMA_PROC_CLASS: LockClass = LockClass::new("numa_proc");
 exec static NUMA_PROC: SpinLock<BTreeMap<u32, ProcNumaState>> =
     SpinLock::new(&NUMA_PROC_CLASS, BTreeMap::new());
+exec static NUMA_PROC_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 
 exec static PKEY_PROC_CLASS: LockClass = LockClass::new("pkey_proc");
 exec static PKEY_PROC: SpinLock<BTreeMap<u32, ProcPkeyState>> =
@@ -374,6 +375,7 @@ pub exec static PKEY_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static MTE_PROC_CLASS: LockClass = LockClass::new("mte_proc");
 exec static MTE_PROC: SpinLock<BTreeMap<u32, MteCtrl>> =
     SpinLock::new(&MTE_PROC_CLASS, BTreeMap::new());
+exec static MTE_PROC_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 
 exec static HOTPLUG_CLASS: LockClass = LockClass::new("mem_hotplug");
 exec static MEM_HOTPLUG: SpinLock<MemHotplugTable, MemHotplugInv> =
@@ -458,34 +460,46 @@ pub fn init_topology_from_fdt(ncpus: usize, total_ram_bytes: u64) {
 }
 
 pub fn on_process_exit(pid: u32) {
-    NUMA_PROC.lock_irqsave().remove(&pid);
-    PKEY_PROC.lock_irqsave().remove(&pid);
-    MTE_PROC.lock_irqsave().remove(&pid);
+    if NUMA_PROC_ACTIVE.load_relaxed() {
+        NUMA_PROC.lock_irqsave().remove(&pid);
+    }
+    if PKEY_ACTIVE.load_relaxed() {
+        PKEY_PROC.lock_irqsave().remove(&pid);
+    }
+    if MTE_PROC_ACTIVE.load_relaxed() {
+        MTE_PROC.lock_irqsave().remove(&pid);
+    }
 }
 
 pub fn on_fork_inherit(parent_pid: u32, child_pid: u32) {
-    let numa_copy = match NUMA_PROC.lock_irqsave().get(&parent_pid) {
-        Some(st) => Some(st.clone()),
-        None => None,
-    };
-    if let Some(st) = numa_copy {
-        NUMA_PROC.lock_irqsave().insert(child_pid, st);
+    if NUMA_PROC_ACTIVE.load_relaxed() {
+        let numa_copy = match NUMA_PROC.lock_irqsave().get(&parent_pid) {
+            Some(st) => Some(st.clone()),
+            None => None,
+        };
+        if let Some(st) = numa_copy {
+            NUMA_PROC.lock_irqsave().insert(child_pid, st);
+        }
     }
 
-    let pkey_copy = match PKEY_PROC.lock_irqsave().get(&parent_pid) {
-        Some(st) => Some(st.clone()),
-        None => None,
-    };
-    if let Some(st) = pkey_copy {
-        PKEY_PROC.lock_irqsave().insert(child_pid, st);
+    if PKEY_ACTIVE.load_relaxed() {
+        let pkey_copy = match PKEY_PROC.lock_irqsave().get(&parent_pid) {
+            Some(st) => Some(st.clone()),
+            None => None,
+        };
+        if let Some(st) = pkey_copy {
+            PKEY_PROC.lock_irqsave().insert(child_pid, st);
+        }
     }
 
-    let mte_copy = match MTE_PROC.lock_irqsave().get(&parent_pid) {
-        Some(&c) => Some(c),
-        None => None,
-    };
-    if let Some(c) = mte_copy {
-        MTE_PROC.lock_irqsave().insert(child_pid, c);
+    if MTE_PROC_ACTIVE.load_relaxed() {
+        let mte_copy = match MTE_PROC.lock_irqsave().get(&parent_pid) {
+            Some(&c) => Some(c),
+            None => None,
+        };
+        if let Some(c) = mte_copy {
+            MTE_PROC.lock_irqsave().insert(child_pid, c);
+        }
     }
 }
 
@@ -641,6 +655,7 @@ pub fn sys_set_mempolicy(mode_arg: i32, nodemask_ptr: u64, maxnode: u64) -> Resu
         let mut st = ProcNumaState::new();
         st.process_policy = pol;
         np.insert(pid, st);
+        NUMA_PROC_ACTIVE.store(true);
     }
     Ok(0)
 }
@@ -830,6 +845,7 @@ pub fn sys_mbind(
         let mut st = ProcNumaState::new();
         st.set_vma_policy(start, end, pol);
         np.insert(pid, st);
+        NUMA_PROC_ACTIVE.store(true);
     }
     Ok(0)
 }
@@ -1417,6 +1433,7 @@ pub fn prctl_tagged_addr(set: bool, val: u64) -> Result<i64, i32> {
         }
         let sanitized = mc.set(val, mte_ok)?;
         MTE_PROC.lock_irqsave().insert(tid, mc);
+        MTE_PROC_ACTIVE.store(true);
         let _ = sanitized;
         Ok(0)
     } else {

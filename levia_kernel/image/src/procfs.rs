@@ -1272,6 +1272,99 @@ pub fn pid_gen(p: &Process) -> u32 {
     pid_gen_from_id(p.pidfd_id)
 }
 
+exec static MOUNTS_CACHE_CLASS: LockClass = LockClass::new("proc_mounts_cache");
+exec static MOUNTS_TEXT_CACHE: SpinLock<Vec<(u64, u64, u64, u64, bool, Arc<Vec<u8>>)>> =
+    SpinLock::new(&MOUNTS_CACHE_CLASS, Vec::new());
+
+fn render_mounts_cached(vfs: &Vfs, is_mountinfo: bool) -> Arc<Vec<u8>> {
+    let (k0, k1, k2, k3) = vfs.mounts_cache_key();
+    {
+        let g = MOUNTS_TEXT_CACHE.lock_irqsave();
+        let gv = &*g;
+        let mut ci: usize = 0;
+        while ci < gv.len()
+            invariant 0 <= ci <= gv@.len(),
+            decreases gv@.len() - ci,
+        {
+            if gv[ci].0 == k0 && gv[ci].1 == k1 && gv[ci].2 == k2 && gv[ci].3 == k3 && gv[ci].4 == is_mountinfo {
+                return Arc::clone(&gv[ci].5);
+            }
+            ci += 1;
+        }
+    }
+    let mounts = vfs.mounts();
+    let mut s = vfs::vops::string_with_capacity(mounts.len().saturating_mul(96));
+    let mut mi: usize = 0;
+    while mi < mounts.len()
+        invariant 0 <= mi <= mounts@.len(),
+        decreases mounts@.len() - mi,
+    {
+        let m = &mounts[mi];
+        let mut opts = String::from(fmt_mnt_opts(m.flags));
+        if let Some(co) = crate::cgroup::mount_opts_for(m.fstype, &m.target, &m.source) {
+            opts.push(',');
+            opts.push_str(&co);
+        }
+        if is_mountinfo {
+            let mut prop = String::new();
+            if m.shared_group != 0 {
+                prop.push_str(" shared:");
+                vfs::vops::push_dec_u64(&mut prop, m.shared_group as u64);
+            }
+            if m.master_group != 0 {
+                prop.push_str(" master:");
+                vfs::vops::push_dec_u64(&mut prop, m.master_group as u64);
+            }
+            if m.unbindable { prop.push_str(" unbindable"); }
+            let sdev = vfs::source_dev(&m.source, m.id) as u32;
+            vfs::vops::push_dec_u64(&mut s, (m.id.saturating_add(1)) as u64); s.push(' ');
+            vfs::vops::push_dec_u64(&mut s, m.parent_id as u64); s.push(' ');
+            vfs::vops::push_dec_u64(&mut s, vfs::dev_major(sdev) as u64); s.push(':');
+            vfs::vops::push_dec_u64(&mut s, vfs::dev_minor(sdev) as u64); s.push(' ');
+            s.push_str(m.root_path.as_str()); s.push(' ');
+            s.push_str(m.target.as_str()); s.push(' ');
+            s.push_str(opts.as_str());
+            s.push_str(prop.as_str());
+            s.push_str(" - ");
+            s.push_str(m.fstype); s.push(' ');
+            s.push_str(m.source.as_str()); s.push(' ');
+            s.push_str(opts.as_str()); s.push('\n');
+        } else {
+            s.push_str(m.source.as_str()); s.push(' ');
+            s.push_str(m.target.as_str()); s.push(' ');
+            s.push_str(m.fstype); s.push(' ');
+            s.push_str(opts.as_str()); s.push_str(" 0 0\n");
+        }
+        mi += 1;
+    }
+    let arc = Arc::new(vfs::vops::vec_from_slice(s.as_str().as_bytes()));
+    let (ck0, ck1, ck2, ck3) = vfs.mounts_cache_key();
+    if ck0 == k0 && ck1 == k1 && ck2 == k2 && ck3 == k3 {
+        let mut g = MOUNTS_TEXT_CACHE.lock_irqsave();
+        let gv = &mut *g;
+        let mut exists = false;
+        let mut ci: usize = 0;
+        while ci < gv.len()
+            invariant 0 <= ci <= gv@.len(),
+            decreases gv@.len() - ci,
+        {
+            if gv[ci].0 == k0 && gv[ci].1 == k1 && gv[ci].2 == k2 && gv[ci].3 == k3 && gv[ci].4 == is_mountinfo {
+                gv[ci].5 = Arc::clone(&arc);
+                exists = true;
+                break;
+            }
+            ci += 1;
+        }
+        if !exists {
+            if gv.len() >= 8 {
+                let _ = gv.remove(0);
+            }
+            gv.push((k0, k1, k2, k3, is_mountinfo, Arc::clone(&arc)));
+        }
+    }
+    arc
+}
+
 pub struct ProcFs {
     sb_id: usize,
     base: Arc<SynthFs>,
@@ -1460,6 +1553,9 @@ impl ProcFs {
     }
 
     fn vfs_of(&self, p: &Process) -> Arc<Vfs> {
+        if p.ns_is_init_mnt.load_relaxed() {
+            return self.ns.clone();
+        }
         let g = p.ns.lock_irqsave();
         match g.mnt {
             Some(ref m) => m.vfs.clone(),
@@ -1811,67 +1907,12 @@ impl ProcFs {
             }
             E::Maps | E::Smaps => Vec::new(),
             E::Mounts => {
-                let mut s = String::new();
-                let mounts = self.vfs_of(&p).mounts();
-                let mut mi: usize = 0;
-                while mi < mounts.len()
-                    invariant 0 <= mi <= mounts@.len(),
-                    decreases mounts@.len() - mi,
-                {
-                    let m = &mounts[mi];
-                    let mut opts = String::from(fmt_mnt_opts(m.flags));
-                    if let Some(co) = crate::cgroup::mount_opts_for(m.fstype, &m.target, &m.source) {
-                        opts.push(',');
-                        opts.push_str(&co);
-                    }
-                    s.push_str(m.source.as_str()); s.push(' ');
-                    s.push_str(m.target.as_str()); s.push(' ');
-                    s.push_str(m.fstype); s.push(' ');
-                    s.push_str(opts.as_str()); s.push_str(" 0 0\n");
-                    mi += 1;
-                }
-                vfs::vops::vec_from_slice(s.as_str().as_bytes())
+                let arc = render_mounts_cached(&self.vfs_of(&p), false);
+                vfs::vops::vec_from_slice(arc.as_slice())
             }
             E::Mountinfo => {
-                let mut s = String::new();
-                let mounts = self.vfs_of(&p).mounts();
-                let mut mi: usize = 0;
-                while mi < mounts.len()
-                    invariant 0 <= mi <= mounts@.len(),
-                    decreases mounts@.len() - mi,
-                {
-                    let m = &mounts[mi];
-                    let mut opts = String::from(fmt_mnt_opts(m.flags));
-                    if let Some(co) = crate::cgroup::mount_opts_for(m.fstype, &m.target, &m.source) {
-                        opts.push(',');
-                        opts.push_str(&co);
-                    }
-                    let mut prop = String::new();
-                    if m.shared_group != 0 {
-                        prop.push_str(" shared:");
-                        vfs::vops::push_dec_u64(&mut prop, m.shared_group as u64);
-                    }
-                    if m.master_group != 0 {
-                        prop.push_str(" master:");
-                        vfs::vops::push_dec_u64(&mut prop, m.master_group as u64);
-                    }
-                    if m.unbindable { prop.push_str(" unbindable"); }
-                    let sdev = vfs::source_dev(&m.source, m.id) as u32;
-                    vfs::vops::push_dec_u64(&mut s, (m.id.saturating_add(1)) as u64); s.push(' ');
-                    vfs::vops::push_dec_u64(&mut s, m.parent_id as u64); s.push(' ');
-                    vfs::vops::push_dec_u64(&mut s, vfs::dev_major(sdev) as u64); s.push(':');
-                    vfs::vops::push_dec_u64(&mut s, vfs::dev_minor(sdev) as u64); s.push(' ');
-                    s.push_str(m.root_path.as_str()); s.push(' ');
-                    s.push_str(m.target.as_str()); s.push(' ');
-                    s.push_str(opts.as_str());
-                    s.push_str(prop.as_str());
-                    s.push_str(" - ");
-                    s.push_str(m.fstype); s.push(' ');
-                    s.push_str(m.source.as_str()); s.push(' ');
-                    s.push_str(opts.as_str()); s.push('\n');
-                    mi += 1;
-                }
-                vfs::vops::vec_from_slice(s.as_str().as_bytes())
+                let arc = render_mounts_cached(&self.vfs_of(&p), true);
+                vfs::vops::vec_from_slice(arc.as_slice())
             }
             E::Autogroup => {
                 let s = crate::sched::proc_sched_autogroup_read(&p);
@@ -1904,14 +1945,34 @@ impl ProcFs {
                 vfs::vops::vec_from_slice(txt)
             }
             E::Io => {
+                let mut rc = p.rchar.load_relaxed();
+                let mut wc = p.wchar.load_relaxed();
+                let mut sc = p.syscr.load_relaxed();
+                let mut sw = p.syscw.load_relaxed();
+                {
+                    let thsg = p.threads.lock_irqsave();
+                    let ths = thsg.borrow();
+                    let mut ti: usize = 0;
+                    while ti < ths.len()
+                        invariant
+                            0 <= ti <= ths@.len(),
+                        decreases ths@.len() - ti,
+                    {
+                        rc = rc.saturating_add(ths[ti].rchar.load_relaxed());
+                        wc = wc.saturating_add(ths[ti].wchar.load_relaxed());
+                        sc = sc.saturating_add(ths[ti].syscr.load_relaxed());
+                        sw = sw.saturating_add(ths[ti].syscw.load_relaxed());
+                        ti += 1;
+                    }
+                }
                 let mut s = String::from("rchar: ");
-                vfs::vops::push_dec_u64(&mut s, p.rchar.load_relaxed());
+                vfs::vops::push_dec_u64(&mut s, rc);
                 s.push_str("\nwchar: ");
-                vfs::vops::push_dec_u64(&mut s, p.wchar.load_relaxed());
+                vfs::vops::push_dec_u64(&mut s, wc);
                 s.push_str("\nsyscr: ");
-                vfs::vops::push_dec_u64(&mut s, p.syscr.load_relaxed());
+                vfs::vops::push_dec_u64(&mut s, sc);
                 s.push_str("\nsyscw: ");
-                vfs::vops::push_dec_u64(&mut s, p.syscw.load_relaxed());
+                vfs::vops::push_dec_u64(&mut s, sw);
                 s.push_str("\nread_bytes: ");
                 vfs::vops::push_dec_u64(&mut s, p.read_bytes.load_relaxed());
                 s.push_str("\nwrite_bytes: ");
@@ -2010,7 +2071,7 @@ impl ProcFs {
                         None => return Err(ENOENT),
                     }
                 };
-                let pos = *f.off.lock_irqsave();
+                let pos = f.off.load_relaxed();
                 let mut flags = f.flags.load();
                 if cloexec { flags |= process::O_CLOEXEC; }
                 let (mnt_id, ino, extra) = match &f.kind {
@@ -2674,12 +2735,22 @@ impl FileSystem for ProcFs {
                     };
                     let v_start_off = cur_off;
                     let anon_label = vma_format_anon_name(v);
+                    let mut lazy_path = String::new();
                     let (voff, dev, ino_num, path_str): (u64, usize, u64, &str) = if let Some(ref al) = anon_label {
                         let vo = match &v.file { Some((_, o)) => *o, None => 0 };
                         (vo, 0, 0, al.as_str())
                     } else {
                         match (&v.file, &v.special) {
-                            (Some((f, o)), _) => (*o, f.dev, f.ino, f.path.as_str()),
+                            (Some((f, o)), _) => {
+                                if f.path.is_empty() && f.ino != 0 {
+                                    if let Ok(p) = crate::storage::ns().path_of(vfs::Loc { mnt: f.dev, ino: f.ino }) {
+                                        lazy_path = p;
+                                    }
+                                    (*o, f.dev, f.ino, lazy_path.as_str())
+                                } else {
+                                    (*o, f.dev, f.ino, f.path.as_str())
+                                }
+                            }
                             (None, Some((name, _, pgoff))) => ((*pgoff as u64).saturating_mul(4096), 0, 0, *name),
                             (None, None) => (0, 0, 0, if v.grows_down { "[stack]" } else if v.is_brk { "[heap]" } else { "" }),
                         }
@@ -2793,12 +2864,22 @@ impl FileSystem for ProcFs {
                 for (&v_key, v) in g.vmas.range(start_va..) {
                     let v_start_off = cur_off;
                     let anon_label = vma_format_anon_name(v);
+                    let mut lazy_path = String::new();
                     let (voff, dev, ino_num, path_str): (u64, usize, u64, &str) = if let Some(ref al) = anon_label {
                         let vo = match &v.file { Some((_, o)) => *o, None => 0 };
                         (vo, 0, 0, al.as_str())
                     } else {
                         match (&v.file, &v.special) {
-                            (Some((f, o)), _) => (*o, f.dev, f.ino, f.path.as_str()),
+                            (Some((f, o)), _) => {
+                                if f.path.is_empty() && f.ino != 0 {
+                                    if let Ok(p) = crate::storage::ns().path_of(vfs::Loc { mnt: f.dev, ino: f.ino }) {
+                                        lazy_path = p;
+                                    }
+                                    (*o, f.dev, f.ino, lazy_path.as_str())
+                                } else {
+                                    (*o, f.dev, f.ino, f.path.as_str())
+                                }
+                            }
                             (None, Some((name, _, pgoff))) => ((*pgoff as u64).saturating_mul(4096), 0, 0, *name),
                             (None, None) => (0, 0, 0, if v.grows_down { "[stack]" } else if v.is_brk { "[heap]" } else { "" }),
                         }
@@ -3000,30 +3081,24 @@ impl FileSystem for ProcFs {
             }
             return Ok(written);
         }
-        let data = if pid == 0 && e == E::Mounts && crate::process::current_process().is_none() {
-            let mut s = String::new();
-            let mounts = self.ns.mounts();
-            let mut mi: usize = 0;
-            while mi < mounts.len()
-                invariant 0 <= mi <= mounts@.len(),
-                decreases mounts@.len() - mi,
-            {
-                let m = &mounts[mi];
-                let mut opts = String::from(fmt_mnt_opts(m.flags));
-                if let Some(co) = crate::cgroup::mount_opts_for(m.fstype, &m.target, &m.source) {
-                    opts.push(',');
-                    opts.push_str(&co);
+        if e == E::Mounts || e == E::Mountinfo {
+            let is_mi = e == E::Mountinfo;
+            let arc = if pid == 0 && e == E::Mounts {
+                if let Some(p) = crate::process::current_process() {
+                    render_mounts_cached(&self.vfs_of(&p), false)
+                } else {
+                    render_mounts_cached(&self.ns, false)
                 }
-                s.push_str(m.source.as_str()); s.push(' ');
-                s.push_str(m.target.as_str()); s.push(' ');
-                s.push_str(m.fstype); s.push(' ');
-                s.push_str(opts.as_str()); s.push_str(" 0 0\n");
-                mi += 1;
-            }
-            vfs::vops::vec_from_slice(s.as_str().as_bytes())
-        } else {
-            self.content(pid, e, idx)?
-        };
+            } else {
+                let p = self.proc_of(pid)?;
+                render_mounts_cached(&self.vfs_of(&p), is_mi)
+            };
+            if off >= arc.len() as u64 { return Ok(0); }
+            let k = proc_usize_min(buf.len(), arc.len() - off as usize);
+            vfs::vops::slice_copy(&mut buf[..k], &arc.as_slice()[off as usize..off as usize + k]);
+            return Ok(k);
+        }
+        let data = self.content(pid, e, idx)?;
         if off >= data.len() as u64 { return Ok(0); }
         let k = proc_usize_min(buf.len(), data.len() - off as usize);
         vfs::vops::slice_copy(&mut buf[..k], &data.as_slice()[off as usize..off as usize + k]);

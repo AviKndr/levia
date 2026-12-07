@@ -432,32 +432,32 @@ exec static REG_NAMES: [&str; 31] ensures true {
     ]
 }
 
-/// Per CPU, the task running there: what an EL0 entry loads into SP_EL0.
-#[cfg_attr(not(verus_keep_ghost), no_mangle)]
-pub exec static ENTRY_TASK: [AtomicU64Cell; crate::percpu::MAX_CPUS] ensures true {
-    [
-        AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-        AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    ]
+/// Per CPU entry-critical state isolated onto its own 128-byte Apple Silicon
+/// cache line: `entry_task` (loaded into SP_EL0 on EL0 entry) and EL0 `APIAKey`
+/// (`Lo, Hi`, installed in `ret_to_user`). Zero false sharing across cores or with
+/// neighboring globals.
+#[repr(C, align(128))]
+pub struct EntryCpuSlot {
+    pub entry_task: AtomicU64Cell,
+    pub user_apia_lo: AtomicU64Cell,
+    pub user_apia_hi: AtomicU64Cell,
 }
 
-/// Per CPU, the active user thread's EL0 `APIAKeyLo/Hi` installed by `ret_to_user`.
-#[cfg_attr(not(verus_keep_ghost), no_mangle)]
-pub exec static USER_APIA_LO: [AtomicU64Cell; crate::percpu::MAX_CPUS] ensures true {
-    [
-        AtomicU64Cell::new(0x9e37_79b9_7f4a_7c15), AtomicU64Cell::new(0x9e37_79b9_7f4a_7c15),
-        AtomicU64Cell::new(0x9e37_79b9_7f4a_7c15), AtomicU64Cell::new(0x9e37_79b9_7f4a_7c15),
-        AtomicU64Cell::new(0x9e37_79b9_7f4a_7c15), AtomicU64Cell::new(0x9e37_79b9_7f4a_7c15),
-        AtomicU64Cell::new(0x9e37_79b9_7f4a_7c15), AtomicU64Cell::new(0x9e37_79b9_7f4a_7c15),
-    ]
+impl EntryCpuSlot {
+    const fn init() -> Self {
+        EntryCpuSlot {
+            entry_task: AtomicU64Cell::new(0),
+            user_apia_lo: AtomicU64Cell::new(0x9e37_79b9_7f4a_7c15),
+            user_apia_hi: AtomicU64Cell::new(0xbf58_476d_1ce4_e5b9),
+        }
+    }
 }
+
 #[cfg_attr(not(verus_keep_ghost), no_mangle)]
-pub exec static USER_APIA_HI: [AtomicU64Cell; crate::percpu::MAX_CPUS] ensures true {
+pub exec static ENTRY_CPU: [EntryCpuSlot; crate::percpu::MAX_CPUS] ensures true {
     [
-        AtomicU64Cell::new(0xbf58_476d_1ce4_e5b9), AtomicU64Cell::new(0xbf58_476d_1ce4_e5b9),
-        AtomicU64Cell::new(0xbf58_476d_1ce4_e5b9), AtomicU64Cell::new(0xbf58_476d_1ce4_e5b9),
-        AtomicU64Cell::new(0xbf58_476d_1ce4_e5b9), AtomicU64Cell::new(0xbf58_476d_1ce4_e5b9),
-        AtomicU64Cell::new(0xbf58_476d_1ce4_e5b9), AtomicU64Cell::new(0xbf58_476d_1ce4_e5b9),
+        EntryCpuSlot::init(), EntryCpuSlot::init(), EntryCpuSlot::init(), EntryCpuSlot::init(),
+        EntryCpuSlot::init(), EntryCpuSlot::init(), EntryCpuSlot::init(), EntryCpuSlot::init(),
     ]
 }
 
@@ -567,9 +567,15 @@ pub extern "C" fn el0_exception(regs: &mut PtRegs, kind: u64) {
         }
         8 => {
             let esr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadEsrEl1, 0);
-            let far = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadFarEl1, 0);
+            let act = classify_el0_sync(esr);
+            let far = match act {
+                El0SyncAction::UserFault | El0SyncAction::AlignmentBus => {
+                    crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadFarEl1, 0)
+                }
+                _ => 0u64,
+            };
             crate::sysreg::enable_irqs();
-            match classify_el0_sync(esr) {
+            match act {
                 El0SyncAction::Syscall => crate::syscall::dispatch(regs),
                 El0SyncAction::UserFault => crate::usermm::user_fault(regs, far, esr),
                 El0SyncAction::FpTrap => crate::usermm::fp_trap(regs),
@@ -711,7 +717,12 @@ fn oops(regs: &PtRegs, kind: u64) -> ! {
 const _: () = assert!(core::mem::size_of::<PtRegs>() == 320);
 const _: () = assert!(core::mem::offset_of!(PtRegs, user_regs) == 0);
 const _: () = assert!(core::mem::offset_of!(PtRegs, orig_x0) == 272);
-const _: () = assert!(core::mem::size_of::<[sync::hooks::AtomicU64Cell; crate::percpu::MAX_CPUS]>() == 8 * crate::percpu::MAX_CPUS);
+const _: () = assert!(core::mem::size_of::<EntryCpuSlot>() == 128);
+const _: () = assert!(core::mem::align_of::<EntryCpuSlot>() == 128);
+const _: () = assert!(core::mem::offset_of!(EntryCpuSlot, entry_task) == 0);
+const _: () = assert!(core::mem::offset_of!(EntryCpuSlot, user_apia_lo) == 8);
+const _: () = assert!(core::mem::offset_of!(EntryCpuSlot, user_apia_hi) == 16);
+const _: () = assert!(core::mem::size_of::<[EntryCpuSlot; crate::percpu::MAX_CPUS]>() == 128 * crate::percpu::MAX_CPUS);
 
 core::arch::global_asm!(
     r#"
@@ -817,17 +828,17 @@ el0_vector_\kind:
         stp     x22, x23, [sp, #16 * 16]
         str     x0, [sp, #272]
         mrs     x20, tpidr_el1
-        adrp    x21, ENTRY_TASK
-        add     x21, x21, :lo12:ENTRY_TASK
-        ldr     x21, [x21, x20, lsl #3]
+        adrp    x21, ENTRY_CPU
+        add     x21, x21, :lo12:ENTRY_CPU
+        add     x21, x21, x20, lsl #7
+        ldr     x21, [x21]
         msr     sp_el0, x21
         // Restore kernel APIAKey before calling any PAC-signed Rust function.
-        adrp    x21, KERNEL_PAC_ACTIVE
-        ldr     x21, [x21, :lo12:KERNEL_PAC_ACTIVE]
-        cbz     x21, .Lel0_pac_done_\kind
-        adrp    x21, KERNEL_PAC_KEY
-        add     x21, x21, :lo12:KERNEL_PAC_KEY
-        ldp     x22, x23, [x21]
+        adrp    x21, KERNEL_PAC_STATE
+        add     x21, x21, :lo12:KERNEL_PAC_STATE
+        ldr     x22, [x21]
+        cbz     x22, .Lel0_pac_done_\kind
+        ldp     x22, x23, [x21, #8]
         msr     s3_0_c2_c1_0, x22
         msr     s3_0_c2_c1_1, x23
         isb
@@ -869,16 +880,14 @@ ret_to_user:
         mov     x0, sp
         bl      exit_to_user_mode
         // Install this task's EL0 APIAKey right before eret (eret synchronizes context).
-        adrp    x21, KERNEL_PAC_ACTIVE
-        ldr     x21, [x21, :lo12:KERNEL_PAC_ACTIVE]
+        adrp    x21, KERNEL_PAC_STATE
+        ldr     x21, [x21, :lo12:KERNEL_PAC_STATE]
         cbz     x21, .Lret_pac_done
         mrs     x20, tpidr_el1
-        adrp    x21, USER_APIA_LO
-        add     x21, x21, :lo12:USER_APIA_LO
-        ldr     x22, [x21, x20, lsl #3]
-        adrp    x21, USER_APIA_HI
-        add     x21, x21, :lo12:USER_APIA_HI
-        ldr     x23, [x21, x20, lsl #3]
+        adrp    x21, ENTRY_CPU
+        add     x21, x21, :lo12:ENTRY_CPU
+        add     x21, x21, x20, lsl #7
+        ldp     x22, x23, [x21, #8]
         msr     s3_0_c2_c1_0, x22
         msr     s3_0_c2_c1_1, x23
 .Lret_pac_done:

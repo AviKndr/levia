@@ -141,7 +141,8 @@ static void setup_env(void) {
 
 struct smp_ctx {
     pthread_barrier_t bar_start;
-    pthread_barrier_t bar_end;
+    uint64_t t_start[SMP_N];
+    uint64_t t_end[SMP_N];
     uint64_t iters;
     int kind;
     int pfds[SMP_N][2];
@@ -156,6 +157,7 @@ static void *smp_worker(void *arg) {
     uint64_t iters = ctx->iters;
 
     pthread_barrier_wait(&ctx->bar_start);
+    ctx->t_start[tid] = now_ns();
     if (ctx->kind == 0) {
         /* smp4_tmpfs_stat */
         struct stat st;
@@ -198,29 +200,28 @@ static void *smp_worker(void *arg) {
             read_all(afd, rbuf, 64, "smp4_tcp_loopback");
         }
     }
-    pthread_barrier_wait(&ctx->bar_end);
+    ctx->t_end[tid] = now_ns();
     return NULL;
 }
 
 static void run_smp_bench(const char *name, struct smp_ctx *ctx, int kind, uint64_t iters) {
     ctx->kind = kind;
     ctx->iters = iters;
-    pthread_barrier_init(&ctx->bar_start, NULL, SMP_N + 1);
-    pthread_barrier_init(&ctx->bar_end, NULL, SMP_N + 1);
+    pthread_barrier_init(&ctx->bar_start, NULL, SMP_N);
     pthread_t th[SMP_N];
     for (int t = 0; t < SMP_N; t++) {
         void *a = (void *)((uintptr_t)ctx | (uintptr_t)t);
         if (pthread_create(&th[t], NULL, smp_worker, a) != 0) fail_bench(name);
     }
-    pthread_barrier_wait(&ctx->bar_start);
-    uint64_t t0 = now_ns();
-    pthread_barrier_wait(&ctx->bar_end);
-    uint64_t t1 = now_ns();
     for (int t = 0; t < SMP_N; t++) pthread_join(th[t], NULL);
     pthread_barrier_destroy(&ctx->bar_start);
-    pthread_barrier_destroy(&ctx->bar_end);
+    uint64_t min_t0 = ctx->t_start[0], max_t1 = ctx->t_end[0];
+    for (int t = 1; t < SMP_N; t++) {
+        if (ctx->t_start[t] < min_t0) min_t0 = ctx->t_start[t];
+        if (ctx->t_end[t] > max_t1) max_t1 = ctx->t_end[t];
+    }
     /* Report wall_ns / total_ops (aggregate inverse throughput across 4 cores) */
-    report_ns(name, (uint64_t)SMP_N * iters, t1 - t0);
+    report_ns(name, (uint64_t)SMP_N * iters, max_t1 - min_t0);
 }
 
 /* ---- Domain 4: io_uring minimal ABI definitions ---- */

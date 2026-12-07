@@ -27,12 +27,137 @@ pub use image_net::unix::*;
 verus! {
 
 struct Msg {
+    inline: [u8; 128],
+    inline_len: u8,
+    use_inline: bool,
     data: Vec<u8>,
     off: usize,
     from: Vec<u8>, // the sender's address, for recvfrom on a datagram socket
-    rights: Vec<Shared<File>>,
-    cred: (u32, u32, u32),
-    sec_ctx: String,
+    right0: Option<Shared<File>>,
+    rights_extra: Vec<Shared<File>>,
+    cred: Option<(u32, u32, u32)>,
+    sec_ctx: Option<String>,
+}
+
+fn split_rights_vec(mut v: Vec<Shared<File>>) -> (Option<Shared<File>>, Vec<Shared<File>>) {
+    if v.is_empty() {
+        (None, Vec::new())
+    } else if v.len() == 1 {
+        let r0 = v.pop();
+        (r0, Vec::new())
+    } else {
+        (None, v)
+    }
+}
+
+impl Msg {
+    fn from_parts(
+        slice: &[u8],
+        from: Vec<u8>,
+        right0: Option<Shared<File>>,
+        rights_extra: Vec<Shared<File>>,
+        cred: Option<(u32, u32, u32)>,
+        sec_ctx: Option<String>,
+    ) -> Msg {
+        if slice.len() <= 128 {
+            let mut inline = [0u8; 128];
+            let sl = slice.len();
+            if sl > 0 {
+                vfs::vops::slice_copy(&mut inline[..sl], slice);
+            }
+            Msg {
+                inline,
+                inline_len: sl as u8,
+                use_inline: true,
+                data: Vec::new(),
+                off: 0,
+                from,
+                right0,
+                rights_extra,
+                cred,
+                sec_ctx,
+            }
+        } else {
+            Msg {
+                inline: [0u8; 128],
+                inline_len: 0,
+                use_inline: false,
+                data: vfs::vops::vec_from_slice(slice),
+                off: 0,
+                from,
+                right0,
+                rights_extra,
+                cred,
+                sec_ctx,
+            }
+        }
+    }
+
+    closed spec fn spec_len(&self) -> int {
+        if self.use_inline {
+            let l = self.inline_len as int;
+            if l <= 128 { l } else { 128 }
+        } else {
+            self.data@.len() as int
+        }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    fn len(&self) -> (res: usize)
+        ensures
+            (res as int) == self.spec_len(),
+    {
+        if self.use_inline {
+            let l = self.inline_len as usize;
+            if l <= 128 { l } else { 128 }
+        } else {
+            self.data.len()
+        }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    fn payload(&self) -> (res: &[u8])
+        ensures
+            res@.len() == self.spec_len(),
+    {
+        if self.use_inline {
+            let l = self.inline_len as usize;
+            let cl = if l <= 128 { l } else { 128 };
+            let s = self.inline.as_slice();
+            &s[..cl]
+        } else {
+            self.data.as_slice()
+        }
+    }
+
+    fn truncate_payload(&mut self, keep: usize) {
+        if self.use_inline {
+            let cur = self.len();
+            if keep < cur {
+                self.inline_len = keep as u8;
+            }
+        } else if keep < self.data.len() {
+            self.data.truncate(keep);
+        }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    fn has_rights(&self) -> bool {
+        self.right0.is_some() || !self.rights_extra.is_empty()
+    }
+
+    fn take_rights_split(&mut self) -> (Option<Shared<File>>, Vec<Shared<File>>) {
+        (self.right0.take(), vfs::vops::mem_replace(&mut self.rights_extra, Vec::new()))
+    }
+
+    fn take_rights_vec(&mut self) -> Vec<Shared<File>> {
+        let r0 = self.right0.take();
+        let mut ex = vfs::vops::mem_replace(&mut self.rights_extra, Vec::new());
+        if let Some(f) = r0 {
+            ex.push(f);
+        }
+        ex
+    }
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -245,15 +370,19 @@ fn unix_flush_stream_to_rx(g: &mut Inner) {
     let mut v = vfs::vops::vec_zeroed(slen);
     let n = g.stream.read_slice(v.as_mut_slice());
     v.truncate(n);
-    let c = match g.peer_cred {
-        Some(pc) => pc,
-        None => (0u32, 0u32, 0u32),
-    };
-    let sc = match &g.peer_sec_ctx {
-        Some(s) => s.clone(),
-        None => crate::selinux::current_proc_ctx(),
-    };
-    g.rx.push_back(Msg { data: v, off: 0, from: Vec::new(), rights: Vec::new(), cred: c, sec_ctx: sc });
+    let sc = g.peer_sec_ctx.clone();
+    g.rx.push_back(Msg {
+        inline: [0u8; 128],
+        inline_len: 0,
+        use_inline: false,
+        data: v,
+        off: 0,
+        from: Vec::new(),
+        right0: None,
+        rights_extra: Vec::new(),
+        cred: g.peer_cred,
+        sec_ctx: sc,
+    });
     g.rx_bytes = g.rx_bytes.saturating_add(MSG_OVERHEAD);
 }
 
@@ -290,27 +419,28 @@ impl Unix {
     /// overhead, and a datagram socket takes at most max_dgram_qlen (10)
     /// unread -- or a sender of 1-byte datagrams would queue forever.
     fn enqueue(&self, mut m: Msg, force: bool) -> Result<(), Msg> {
-        let Some(keep) = self.common.run_filter(&m.data, 0, 0) else {
+        let Some(keep) = self.common.run_filter(m.payload(), 0, 0) else {
             return Ok(());
         };
-        if self.ty != SOCK_STREAM && keep < m.data.len() {
-            m.data.truncate(keep);
+        if self.ty != SOCK_STREAM && keep < m.len() {
+            m.truncate_payload(keep);
         }
         let mut g = self.inner.lock_irqsave();
         if g.stream.len() != 0 {
             unix_flush_stream_to_rx(&mut *g);
         }
-        let Some(cost) = unix_msg_cost(m.data.len()) else { return Err(m) };
+        let mlen = m.len();
+        let Some(cost) = unix_msg_cost(mlen) else { return Err(m) };
         if !unix_can_enqueue(g.rx_bytes, cost, self.limit(), g.rx.len(), self.ty == SOCK_STREAM, force) {
             return Err(m);
         }
         // a stream's small writes join the last chunk rather than each
         // becoming a message of its own
-        if self.ty == SOCK_STREAM && m.rights.is_empty() {
+        if self.ty == SOCK_STREAM && !m.has_rights() && !m.use_inline {
             if let Some(mut last) = g.rx.pop_back() {
-                if last.rights.is_empty() && unix_stream_coalesce_ok(last.data.len(), last.off, m.data.len()) {
+                if !last.has_rights() && !last.use_inline && unix_stream_coalesce_ok(last.data.len(), last.off, mlen) {
                     vfs::vops::vec_extend_from_slice(&mut last.data, &m.data);
-                    g.rx_bytes = g.rx_bytes.saturating_add(m.data.len());
+                    g.rx_bytes = g.rx_bytes.saturating_add(mlen);
                     g.rx.push_back(last);
                     vfs::vops::drop_val(g);
                     self.common.wake();
@@ -479,6 +609,179 @@ impl Unix {
         }
         self.note_ipc_recv(got);
         Some(Ok(got))
+    }
+
+    pub fn send_fast_scm(
+        &self,
+        data: &[u8],
+        flags: u32,
+        nonblock: bool,
+        mut right0: Option<Shared<File>>,
+        rights_extra: Vec<Shared<File>>,
+    ) -> Result<usize, i32> {
+        if flags & MSG_OOB != 0 { return Err(EOPNOTSUPP); }
+        if self.ty == SOCK_DGRAM && rights_extra.is_empty() {
+            let (from, peer_opt, has_peer) = {
+                let g = self.inner.lock_irqsave();
+                if g.shut_wr { return Err(EPIPE); }
+                let fr = match &g.name {
+                    Some(n) => vfs::vops::vec_from_slice(n),
+                    None => Vec::new(),
+                };
+                (fr, upgrade_peer(&g.peer), g.peer.is_some())
+            };
+            let target = match peer_opt {
+                Some(p) => p,
+                None => return Err(if has_peer { ECONNREFUSED } else { ENOTCONN }),
+            };
+            if target.ty != SOCK_DGRAM { return Err(EPROTOTYPE); }
+            if data.len() > self.common.sndbuf.load() as usize { return Err(EMSGSIZE); }
+            let Some(keep) = target.common.run_filter(data, 0, 0) else {
+                return Ok(data.len());
+            };
+            let fl = min_usize(keep, data.len());
+            let mcred = if target.common.passcred.load_relaxed() { Some(super::cred()) } else { None };
+            let msec = if target.common.passsec.load_relaxed() { Some(crate::selinux::current_proc_ctx()) } else { None };
+            let mut m = Msg::from_parts(&data[..fl], from, right0.take(), Vec::new(), mcred, msec);
+            if let Some(cost) = unix_msg_cost(m.len()) {
+                let mut tg = target.inner.lock_irqsave();
+                if let Some(tp) = upgrade_peer(&tg.peer) {
+                    let Some(me_s) = self.me.upgrade() else { return Err(EPERM); };
+                    if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
+                }
+                let lim = target.limit();
+                if tg.stream.len() == 0 && unix_can_enqueue(tg.rx_bytes, cost, lim, tg.rx.len(), false, false) {
+                    tg.rx_bytes = tg.rx_bytes.saturating_add(cost);
+                    tg.rx.push_back(m);
+                    vfs::vops::drop_val(tg);
+                    target.note_ipc_send(cost);
+                    target.common.wake();
+                    return Ok(data.len());
+                }
+            }
+            let rv = m.take_rights_vec();
+            return self.send(data, None, flags, nonblock, rv);
+        }
+        let mut rights = rights_extra;
+        if let Some(r0) = right0.take() {
+            rights.push(r0);
+        }
+        self.send(data, None, flags, nonblock, rights)
+    }
+
+    pub fn recv_fast_scm(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<(usize, usize, Option<Shared<File>>, Vec<Shared<File>>), i32> {
+        if flags & MSG_OOB != 0 { return Err(EOPNOTSUPP); }
+        let peek = flags & MSG_PEEK != 0;
+        let waitall = flags & MSG_WAITALL != 0;
+        if self.ty == SOCK_DGRAM && !peek {
+            {
+                let mut g = self.inner.lock_irqsave();
+                let gref = g.borrow_mut();
+                let rx_len = gref.rx.len();
+                if rx_len > 0 {
+                    let lim = self.limit();
+                    let was_full = gref.rx_bytes >= lim || rx_len >= MAX_DGRAM_QLEN;
+                    if let Some(mut m) = gref.rx.pop_front() {
+                        let full = m.len();
+                        let n = min_usize(buf.len(), full);
+                        if n > 0 {
+                            let src = m.payload();
+                            vfs::vops::slice_copy(&mut buf[..n], &src[..n]);
+                        }
+                        let (r0, rex) = m.take_rights_split();
+                        if let Some(sc) = m.sec_ctx {
+                            gref.last_msg_secctx = Some(sc);
+                        }
+                        gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, full);
+                        vfs::vops::drop_val(g);
+                        if was_full {
+                            self.wake_peer();
+                        }
+                        self.note_ipc_recv(n);
+                        return Ok((n, full, r0, rex));
+                    }
+                }
+                if gref.shut_rd {
+                    return Ok((0, 0, None, Vec::new()));
+                }
+            }
+            self.common.wait(nonblock, false, || {
+                let g = self.inner.lock_irqsave();
+                g.rx.len() != 0 || g.shut_rd
+            })?;
+            {
+                let mut g = self.inner.lock_irqsave();
+                let gref = g.borrow_mut();
+                let rx_len = gref.rx.len();
+                if rx_len > 0 {
+                    let lim = self.limit();
+                    let was_full = gref.rx_bytes >= lim || rx_len >= MAX_DGRAM_QLEN;
+                    if let Some(mut m) = gref.rx.pop_front() {
+                        let full = m.len();
+                        let n = min_usize(buf.len(), full);
+                        if n > 0 {
+                            let src = m.payload();
+                            vfs::vops::slice_copy(&mut buf[..n], &src[..n]);
+                        }
+                        let (r0, rex) = m.take_rights_split();
+                        if let Some(sc) = m.sec_ctx {
+                            gref.last_msg_secctx = Some(sc);
+                        }
+                        gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, full);
+                        vfs::vops::drop_val(g);
+                        if was_full {
+                            self.wake_peer();
+                        }
+                        self.note_ipc_recv(n);
+                        return Ok((n, full, r0, rex));
+                    }
+                }
+            }
+        }
+        if self.ty == SOCK_STREAM && !peek && !waitall {
+            let mut g = self.inner.lock_irqsave();
+            let st = g.state;
+            if st == State::Listening || st == State::Unconnected {
+                return Err(EINVAL);
+            }
+            if g.stream.len() != 0 && g.rx.len() == 0 {
+                let was_full = g.rx_bytes >= self.limit();
+                let n = g.stream.read_slice(buf);
+                g.rx_bytes = g.rx_bytes.saturating_sub(n);
+                let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
+                vfs::vops::drop_val(g);
+                if let Some(p) = peer_opt {
+                    p.common.wake();
+                }
+                self.note_ipc_recv(n);
+                return Ok((n, n, None, Vec::new()));
+            }
+            if g.rx.len() == 0 && !unix_is_eof(&g) {
+                vfs::vops::drop_val(g);
+                self.common.wait(nonblock, false, || self.is_ready())?;
+                g = self.inner.lock_irqsave();
+                if g.stream.len() != 0 && g.rx.len() == 0 {
+                    let was_full = g.rx_bytes >= self.limit();
+                    let n = g.stream.read_slice(buf);
+                    g.rx_bytes = g.rx_bytes.saturating_sub(n);
+                    let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
+                    vfs::vops::drop_val(g);
+                    if let Some(p) = peer_opt {
+                        p.common.wake();
+                    }
+                    self.note_ipc_recv(n);
+                    return Ok((n, n, None, Vec::new()));
+                }
+            }
+            vfs::vops::drop_val(g);
+        }
+        let (n, full, _from, mut rights, _) = self.recv_with_cred(buf, flags, nonblock)?;
+        if rights.len() == 1 {
+            let r0 = rights.pop();
+            Ok((n, full, r0, Vec::new()))
+        } else {
+            Ok((n, full, None, rights))
+        }
     }
 }
 
@@ -659,8 +962,19 @@ impl Socket for Unix {
     fn send(&self, data: &[u8], to: Option<&[u8]>, flags: u32, nonblock: bool, rights: Vec<Shared<File>>) -> Result<usize, i32> {
         if flags & MSG_OOB != 0 { return Err(EOPNOTSUPP); }
         if self.ty == SOCK_DGRAM {
-            if self.inner.lock_irqsave().shut_wr { return Err(EPIPE); }
-            let from = self.name_bytes();
+            let (from, peer_opt, has_peer) = {
+                let g = self.inner.lock_irqsave();
+                if g.shut_wr { return Err(EPIPE); }
+                let fr = match &g.name {
+                    Some(n) => vfs::vops::vec_from_slice(n),
+                    None => Vec::new(),
+                };
+                if to.is_none() {
+                    (fr, upgrade_peer(&g.peer), g.peer.is_some())
+                } else {
+                    (fr, None, false)
+                }
+            };
             let target = match to {
                 // sendto on a connected datagram socket still goes where it says
                 Some(a) => {
@@ -671,29 +985,48 @@ impl Socket for Unix {
                     }
                     t
                 }
-                None => {
-                    let g = self.inner.lock_irqsave();
-                    match upgrade_peer(&g.peer) {
-                        Some(p) => p,
-                        None => return Err(if g.peer.is_some() { ECONNREFUSED } else { ENOTCONN }),
-                    }
-                }
+                None => match peer_opt {
+                    Some(p) => p,
+                    None => return Err(if has_peer { ECONNREFUSED } else { ENOTCONN }),
+                },
             };
             if target.ty != SOCK_DGRAM { return Err(EPROTOTYPE); }
+            if data.len() > self.common.sndbuf.load() as usize { return Err(EMSGSIZE); }
+            let (r0, rex) = split_rights_vec(rights);
+            let mcred = if target.common.passcred.load_relaxed() { Some(super::cred()) } else { None };
+            let msec = if target.common.passsec.load_relaxed() { Some(crate::selinux::current_proc_ctx()) } else { None };
+            let mut m = if rex.is_empty() && r0.is_none() {
+                if let Some(keep) = target.common.run_filter(data, 0, 0) {
+                    let fl = min_usize(keep, data.len());
+                    let msg = Msg::from_parts(&data[..fl], from, None, Vec::new(), mcred, msec);
+                    if let Some(cost) = unix_msg_cost(msg.len()) {
+                        let mut tg = target.inner.lock_irqsave();
+                        if let Some(tp) = upgrade_peer(&tg.peer) {
+                            let Some(me_s) = self.me.upgrade() else { return Err(EPERM); };
+                            if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
+                        }
+                        let lim = target.limit();
+                        if tg.stream.len() == 0 && unix_can_enqueue(tg.rx_bytes, cost, lim, tg.rx.len(), false, false) {
+                            tg.rx_bytes = tg.rx_bytes.saturating_add(cost);
+                            tg.rx.push_back(msg);
+                            vfs::vops::drop_val(tg);
+                            target.note_ipc_send(cost);
+                            target.common.wake();
+                            return Ok(data.len());
+                        }
+                    }
+                    msg
+                } else {
+                    return Ok(data.len());
+                }
+            } else {
+                Msg::from_parts(data, from, r0, rex, mcred, msec)
+            };
             // the receiver only takes from its peer, if it has one
             if let Some(tp) = upgrade_peer(&target.inner.lock_irqsave().peer) {
                 let Some(me_s) = self.me.upgrade() else { return Err(EPERM); };
                 if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
             }
-            if data.len() > self.common.sndbuf.load() as usize { return Err(EMSGSIZE); }
-            let mut m = Msg {
-                data: vfs::vops::vec_from_slice(data),
-                off: 0,
-                from,
-                rights,
-                cred: super::cred(),
-                sec_ctx: crate::selinux::current_proc_ctx(),
-            };
             loop {
                 match target.enqueue(m, false) {
                     Ok(()) => return Ok(data.len()),
@@ -724,14 +1057,10 @@ impl Socket for Unix {
         if self.ty == SOCK_SEQPACKET {
             if data.len() > self.common.sndbuf.load() as usize { return Err(EMSGSIZE); }
             let from = self.name_bytes();
-            let mut m = Msg {
-                data: vfs::vops::vec_from_slice(data),
-                off: 0,
-                from,
-                rights,
-                cred: super::cred(),
-                sec_ctx: crate::selinux::current_proc_ctx(),
-            };
+            let (r0, rex) = split_rights_vec(rights);
+            let mcred = if peer.common.passcred.load_relaxed() { Some(super::cred()) } else { None };
+            let msec = if peer.common.passsec.load_relaxed() { Some(crate::selinux::current_proc_ctx()) } else { None };
+            let mut m = Msg::from_parts(data, from, r0, rex, mcred, msec);
             loop {
                 { let pg = peer.inner.lock_irqsave(); if pg.shut_rd || pg.state == State::Closed { return Err(EPIPE); } }
                 match peer.enqueue(m, false) {
@@ -791,7 +1120,7 @@ impl Socket for Unix {
                 }
                 let n = unix_stream_chunk(lim, pg.rx_bytes, data.len() - done);
                 vfs::vops::drop_val(pg);
-                let m = Msg { data: vfs::vops::vec_from_slice(&data[done..done + n]), off: 0, from: Vec::new(), rights: Vec::new(), cred: super::cred(), sec_ctx: crate::selinux::current_proc_ctx() };
+                let m = Msg::from_parts(&data[done..done + n], Vec::new(), None, Vec::new(), None, None);
                 let _ = peer.enqueue(m, true);
                 done += n;
             }
@@ -818,7 +1147,10 @@ impl Socket for Unix {
             }
             let n = unix_stream_chunk(peer.limit(), peer.inner.lock_irqsave().rx_bytes, data.len() - done);
             let r_chunk = match rights.take() { Some(r) => r, None => Vec::new() };
-            let m = Msg { data: vfs::vops::vec_from_slice(&data[done..done + n]), off: 0, from: Vec::new(), rights: r_chunk, cred: super::cred(), sec_ctx: crate::selinux::current_proc_ctx() };
+            let (r0, rex) = split_rights_vec(r_chunk);
+            let mcred = if peer.common.passcred.load_relaxed() { Some(super::cred()) } else { None };
+            let msec = if peer.common.passsec.load_relaxed() { Some(crate::selinux::current_proc_ctx()) } else { None };
+            let m = Msg::from_parts(&data[done..done + n], Vec::new(), r0, rex, mcred, msec);
             let _ = peer.enqueue(m, true);
             done += n;
             if data.is_empty() { break; }
@@ -901,46 +1233,63 @@ impl Socket for Unix {
                         vfs::vops::drop_val(g);
                         return Ok((0, 0, None, Vec::new(), pcred));
                     };
-                    let n = min_usize(buf.len(), front.data.len());
-                    vfs::vops::slice_copy(&mut buf[..n], &front.data[..n]);
-                    let full = front.data.len();
+                    let fl = front.len();
+                    let n = min_usize(buf.len(), fl);
+                    if n > 0 {
+                        let src = front.payload();
+                        vfs::vops::slice_copy(&mut buf[..n], &src[..n]);
+                    }
                     let from_addr = if self.ty == SOCK_DGRAM {
                         Some(if front.from.is_empty() { af_unix_unnamed() } else { vfs::vops::vec_from_slice(&front.from) })
                     } else {
                         None
                     };
-                    (n, full, from_addr, front.cred, front.sec_ctx.clone())
+                    let res_cred = match front.cred { Some(c) => Some(c), None => gref.peer_cred };
+                    (n, fl, from_addr, res_cred, front.sec_ctx.clone())
                 };
-                g.borrow_mut().last_msg_secctx = Some(msec);
+                if let Some(sc) = msec {
+                    g.borrow_mut().last_msg_secctx = Some(sc);
+                }
                 vfs::vops::drop_val(g);
-                self.wake_peer();
-                return Ok((n, full, from_addr, Vec::new(), Some(mcred)));
+                return Ok((n, full, from_addr, Vec::new(), mcred));
             } else {
-                let Some(m) = g.borrow_mut().rx.pop_front() else {
+                let lim = self.limit();
+                let rx_len = g.borrow().rx.len();
+                let was_full = g.borrow().rx_bytes >= lim || rx_len >= MAX_DGRAM_QLEN;
+                let Some(mut m) = g.borrow_mut().rx.pop_front() else {
                     let pcred = g.borrow().peer_cred;
                     vfs::vops::drop_val(g);
                     return Ok((0, 0, None, Vec::new(), pcred));
                 };
-                let n = min_usize(buf.len(), m.data.len());
-                vfs::vops::slice_copy(&mut buf[..n], &m.data[..n]);
-                let full = m.data.len();
+                let full = m.len();
+                let n = min_usize(buf.len(), full);
+                if n > 0 {
+                    let src = m.payload();
+                    vfs::vops::slice_copy(&mut buf[..n], &src[..n]);
+                }
                 let from_addr = if self.ty == SOCK_DGRAM {
                     Some(if m.from.is_empty() { af_unix_unnamed() } else { vfs::vops::vec_from_slice(&m.from) })
                 } else {
                     None
                 };
-                let rights = m.rights;
+                let rights = m.take_rights_vec();
                 let mcred = m.cred;
                 let msec = m.sec_ctx;
-                {
+                let res_cred = {
                     let gref = g.borrow_mut();
                     gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, full);
-                    gref.last_msg_secctx = Some(msec);
-                }
+                    if let Some(sc) = msec {
+                        gref.last_msg_secctx = Some(sc);
+                    }
+                    let res_cred = match mcred { Some(c) => Some(c), None => gref.peer_cred };
+                    res_cred
+                };
                 vfs::vops::drop_val(g);
-                self.wake_peer();
+                if was_full {
+                    self.wake_peer();
+                }
                 self.note_ipc_recv(n);
-                return Ok((n, full, from_addr, rights, Some(mcred)));
+                return Ok((n, full, from_addr, rights, res_cred));
             }
         }
         if g.borrow().rx.len() == 0 {
@@ -963,14 +1312,16 @@ impl Socket for Unix {
                         0 <= i <= gref.rx@.len(),
                 {
                     let m = &gref.rx[i];
-                    if !m.rights.is_empty() && n > 0 { break; }
+                    if m.has_rights() && n > 0 { break; }
                     if n == 0 {
-                        mcred = Some(m.cred);
-                        first_sec = Some(m.sec_ctx.clone());
+                        mcred = match m.cred { Some(c) => Some(c), None => gref.peer_cred };
+                        first_sec = m.sec_ctx.clone();
                     }
-                    if m.off > m.data.len() { break; }
-                    let k = unix_stream_take(buf.len() - n, m.data.len(), m.off);
-                    vfs::vops::slice_copy(&mut buf[n..n + k], &m.data[m.off..m.off + k]);
+                    let ml = m.len();
+                    if m.off > ml { break; }
+                    let k = unix_stream_take(buf.len() - n, ml, m.off);
+                    let src = m.payload();
+                    vfs::vops::slice_copy(&mut buf[n..n + k], &src[m.off..m.off + k]);
                     n += k;
                     i += 1;
                 }
@@ -988,29 +1339,34 @@ impl Socket for Unix {
                         0 <= n <= buf@.len(),
                 {
                     let Some(mut m) = g.borrow_mut().rx.pop_front() else { break; };
-                    if !m.rights.is_empty() && n > 0 {
+                    if m.has_rights() && n > 0 {
                         g.borrow_mut().rx.push_front(m);
                         break;
                     }
                     if n == 0 {
-                        mcred = Some(m.cred);
-                        g.borrow_mut().last_msg_secctx = Some(m.sec_ctx.clone());
+                        if m.cred.is_some() {
+                            mcred = m.cred;
+                        }
+                        if m.sec_ctx.is_some() {
+                            g.borrow_mut().last_msg_secctx = m.sec_ctx.clone();
+                        }
                     }
-                    if m.off > m.data.len() {
+                    let ml = m.len();
+                    if m.off > ml {
                         g.borrow_mut().rx.push_front(m);
                         break;
                     }
-                    let k = unix_stream_take(buf.len() - n, m.data.len(), m.off);
-                    vfs::vops::slice_copy(&mut buf[n..n + k], &m.data[m.off..m.off + k]);
+                    let k = unix_stream_take(buf.len() - n, ml, m.off);
+                    let src = m.payload();
+                    vfs::vops::slice_copy(&mut buf[n..n + k], &src[m.off..m.off + k]);
                     n += k;
                     m.off += k;
                     if rights.is_empty() {
-                        rights = vfs::vops::mem_replace(&mut m.rights, Vec::new());
+                        rights = m.take_rights_vec();
                     }
-                    if m.off == m.data.len() {
-                        let l = m.data.len();
+                    if m.off == ml {
                         let gref = g.borrow_mut();
-                        gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, l);
+                        gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, ml);
                     } else {
                         g.borrow_mut().rx.push_front(m);
                         break;
@@ -1036,6 +1392,11 @@ impl Socket for Unix {
     fn recv(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<(usize, usize, Option<Vec<u8>>, Vec<Shared<File>>), i32> {
         let (n, full, from, rights, _) = self.recv_with_cred(buf, flags, nonblock)?;
         Ok((n, full, from, rights))
+    }
+
+    fn recv_no_from(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<(usize, usize), i32> {
+        let (n, full, _r0, _rex) = self.recv_fast_scm(buf, flags, nonblock)?;
+        Ok((n, full))
     }
 
     fn shutdown(&self, how: u32) -> Result<(), i32> {
@@ -1101,14 +1462,15 @@ impl Socket for Unix {
                         decreases gref.rx@.len() - k,
                     {
                         let r = &gref.rx[k];
-                        if r.off <= r.data.len() {
-                            sum = sum.saturating_add(r.data.len() - r.off);
+                        let rl = r.len();
+                        if r.off <= rl {
+                            sum = sum.saturating_add(rl - r.off);
                         }
                         k += 1;
                     }
                     sum
                 } else {
-                    match vfs::vops::vecdeque_front(&g.borrow().rx) { Some(m) => m.data.len(), None => 0 }
+                    match vfs::vops::vecdeque_front(&g.borrow().rx) { Some(m) => m.len(), None => 0 }
                 };
                 vfs::vops::drop_val(g);
                 if write_val(arg, &(n as i32)).is_err() { return Err(EFAULT); }

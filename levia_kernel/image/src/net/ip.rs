@@ -451,7 +451,7 @@ fn try_deliver_loop_udp_v4(net_opt: Option<&NetNs>, i: &Shared<Iface>, p: &[u8])
         || (p[6] & 0x3f) != 0
         || p[7] != 0
         || super::packet::PKT_LO_IPV4.load_relaxed()
-        || super::raw::RAW4_ACTIVE.load_relaxed() != 0
+        || super::raw::RAW4_UDP_ACTIVE.load_relaxed() != 0
         || super::xfrm::XFRM_ACTIVE.load_relaxed()
         || crate::sched::in_atomic_uaccess()
         || !i.up()
@@ -499,7 +499,7 @@ fn try_deliver_loop_udp_v6(net_opt: Option<&NetNs>, i: &Shared<Iface>, p: &[u8])
         || (p[0] >> 4) != 6
         || p[6] != PROTO_UDP
         || super::packet::PKT_LO_IPV6.load_relaxed()
-        || super::raw::RAW6_ACTIVE.load_relaxed() != 0
+        || super::raw::RAW6_UDP_ACTIVE.load_relaxed() != 0
         || super::xfrm::XFRM_ACTIVE.load_relaxed()
         || crate::sched::in_atomic_uaccess()
         || !i.up()
@@ -1973,7 +1973,7 @@ pub fn route_mtu_oif(net: &NetNs, dst: u32, oif: u32) -> Option<u32> {
 }
 
 pub(super) fn try_loopback_tcp_fast(
-    net: &NetNs,
+    net: &Shared<NetNs>,
     src: u32,
     dst: u32,
     payload_len: usize,
@@ -1981,8 +1981,8 @@ pub(super) fn try_loopback_tcp_fast(
 ) -> Option<(Shared<NetNs>, Addr, Addr)> {
     if (src >> 28) == 0xe
         || (dst >> 24) != 127
-        || super::packet::PKT_NONEMPTY.load_relaxed()
-        || super::raw::RAW4_ACTIVE.load_relaxed() != 0
+        || super::packet::PKT_LO_IPV4.load_relaxed()
+        || super::raw::RAW4_TCP_ACTIVE.load_relaxed() != 0
         || super::xfrm::XFRM_ACTIVE.load_relaxed()
         || crate::sched::in_atomic_uaccess()
     {
@@ -2008,7 +2008,7 @@ pub(super) fn try_loopback_tcp_fast(
     if 20usize.saturating_add(payload_len) > mtu {
         return None;
     }
-    let Some(rx_net) = i.net() else { return None; };
+    let rx_net = net.clone();
     let eff_src = if src != 0 { src } else { rsrc };
     net.snmp.ip_out_requests.fetch_add(1);
     let _ = IP_ID.fetch_add(1);

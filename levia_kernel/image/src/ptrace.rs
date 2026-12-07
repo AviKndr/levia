@@ -39,10 +39,15 @@ fn ptrace_meta_default() -> PtraceMeta {
     }
 }
 
+#[repr(C, align(128))]
+pub(crate) struct AlignedCpuMask {
+    pub(crate) val: AtomicU64Cell,
+}
+
 exec static PTRACE_META_CLASS: LockClass = LockClass::new("ptrace_meta");
 exec static PTRACE_META: SpinLock<BTreeMap<u32, PtraceMeta>> =
     SpinLock::new(&PTRACE_META_CLASS, BTreeMap::new());
-pub(crate) exec static SS_CPU_MASK: AtomicU64Cell = AtomicU64Cell::new(0);
+pub(crate) exec static SS_CPU_MASK: AlignedCpuMask = AlignedCpuMask { val: AtomicU64Cell::new(0) };
 
 fn ptrace_set_event_msg(id: u32, msg: u64) {
     let mut map = PTRACE_META.lock_irqsave();
@@ -202,7 +207,7 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
         let cpu = crate::percpu::this_cpu();
         let cpu_bit = if cpu < 64 { 1u64 << (cpu as u64) } else { 0 };
         let traced = p.ptracer_pid.load() != 0;
-        let cpu_ss = cpu_bit != 0 && (SS_CPU_MASK.load() & cpu_bit) != 0;
+        let cpu_ss = cpu_bit != 0 && (SS_CPU_MASK.val.load() & cpu_bit) != 0;
         if !traced && !cpu_ss {
             return;
         }
@@ -219,7 +224,7 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
                 r.user_regs.pstate = r.user_regs.pstate | DBG_SPSR_SS;
             }
             if cpu_bit != 0 {
-                let _ = SS_CPU_MASK.fetch_or(cpu_bit);
+                let _ = SS_CPU_MASK.val.fetch_or(cpu_bit);
             }
             let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteOslarEl1, 0);
             let mdscr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadMdscrEl1, 0);
@@ -235,7 +240,7 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
                 if (mdscr & MDSCR_EL1_SS) != 0 {
                     let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteMdscrEl1, mdscr & !MDSCR_EL1_SS);
                 }
-                let _ = SS_CPU_MASK.fetch_and(!cpu_bit);
+                let _ = SS_CPU_MASK.val.fetch_and(!cpu_bit);
             }
         }
         return;

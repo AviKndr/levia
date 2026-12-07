@@ -168,7 +168,8 @@ pub fn hw_sha256(data: &[u8]) -> (out: Vec<u8>) {
         invariant
             0 <= i <= rem,
             rem < 64,
-            rem_off + rem == data@.len(),
+            n == data@.len(),
+            rem_off + rem == n,
         decreases rem - i,
     {
         pad[i] = data[rem_off + i];

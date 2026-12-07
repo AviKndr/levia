@@ -7,7 +7,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::{AtomicU32Cell, AtomicU64Cell, AtomicUsizeCell, OnceSlot};
+use sync::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicU64Cell, AtomicUsizeCell, OnceSlot};
 use sync::lockdep::LockClass;
 use sync::mutex::{LockInv, Mutex};
 use sync::rwsem::RwSem;
@@ -35,8 +35,16 @@ pub trait PermHooks: Sync {
     fn root(&self) -> Option<Loc>;
 }
 
+/// Non-faulting user copy callback used by in-memory filesystems (`RamFs`/`tmpfs`)
+/// to copy directly from EL0 into page-cache buffers under the filesystem lock.
+pub trait UserCopyFrom: Sync {
+    fn copy_from_user_nofault(&self, dst: &mut [u8], ubuf: u64) -> bool;
+}
+
 pub exec static PERM: OnceSlot<Option<&'static dyn PermHooks>> = OnceSlot::new(None);
 pub exec static SB_ID_SEQ: AtomicUsizeCell = AtomicUsizeCell::new(1);
+pub exec static HAS_ANY_IDMAP: AtomicBoolCell = AtomicBoolCell::new(false);
+pub exec static HAS_NONDIR_MOUNTS: AtomicBoolCell = AtomicBoolCell::new(false);
 
 pub fn alloc_sb_id() -> (id: usize) {
     let id = SB_ID_SEQ.fetch_add(1);
@@ -117,6 +125,14 @@ pub trait FileSystem: Send + Sync {
     fn read_page_arc(&self, _ino: Ino, _pg: usize) -> Result<Option<(Option<Arc<Vec<u8>>>, usize, Attr)>> {
         Ok(None)
     }
+    /// Slimmer zero-copy page fetch returning `(page_opt, file_len, atime_sec)` without
+    /// constructing a full `Attr` struct on the read hot path.
+    fn read_page_arc_fast(&self, ino: Ino, pg: usize) -> Result<Option<(Option<Arc<Vec<u8>>>, usize, u64)>> {
+        match self.read_page_arc(ino, pg)? {
+            Some((p, len, a)) => Ok(Some((p, len, a.atime))),
+            None => Ok(None),
+        }
+    }
     /// Direct page-to-page write from caller-held `Arc<Vec<u8>>` pages (zero intermediate buffer,
     /// in-place copy into uniquely owned pages for `copy_file_range`).
     fn write_pages_from_arcs(
@@ -129,8 +145,8 @@ pub trait FileSystem: Send + Sync {
     ) -> Result<Option<usize>> {
         Ok(None)
     }
-    /// Zero-alloc batch page fetch into caller-owned slice: returns `Some((filled, file_len, attr))`.
-    fn read_pages_arc_into(&self, _ino: Ino, _start_pg: usize, _out: &mut [Option<Arc<Vec<u8>>>]) -> Result<Option<(usize, usize, Attr)>> {
+    /// Zero-alloc batch page fetch into caller-owned slice: returns `Some((filled, file_len, atime_sec))`.
+    fn read_pages_arc_fast(&self, _ino: Ino, _start_pg: usize, _out: &mut [Option<Arc<Vec<u8>>>]) -> Result<Option<(usize, usize, u64)>> {
         Ok(None)
     }
     /// Non-blocking shrink of clean filesystem block/buffer caches (returns blocks evicted).
@@ -146,8 +162,15 @@ pub trait FileSystem: Send + Sync {
     fn swap_pages_arc_slice(&self, _ino: Ino, _start_pg: usize, _pages: &mut [Option<Arc<Vec<u8>>>]) -> Result<bool> {
         Ok(false)
     }
+    /// Single-copy direct non-faulting user write into an existing page (`Some(written)` on hit).
+    fn write_direct_from_user(&self, _ino: Ino, _off: u64, _len: usize, _ubuf: u64, _copier: &'static dyn UserCopyFrom) -> Result<Option<usize>> {
+        Ok(None)
+    }
     /// Zero-alloc direct `linux_dirent64` encoder: returns `Some((bytes_written, next_idx, dir_attr))`
     /// when supported, or `None` to fall back to `readdir()`.
+    fn dir_is_eof(&self, _dir: Ino, _idx: usize) -> bool {
+        false
+    }
     fn getdents64_into(&self, _dir: Ino, _start_idx: usize, _dst: &mut [u8]) -> Result<Option<(usize, usize, Attr)>> {
         Ok(None)
     }
@@ -171,8 +194,18 @@ pub trait FileSystem: Send + Sync {
     }
     /// `mknod(2)`: regular files, devices, fifos, sockets.
     fn create(&self, _dir: Ino, _name: &str, _mode: u32, _rdev: u32) -> Result<Ino> { Err(EACCES) }
+    /// Atomically create a node and take an open reference (when supported cleanly under one lock).
+    fn create_open(&self, dir: Ino, name: &str, mode: u32, rdev: u32) -> Result<Ino> {
+        let ino = self.create(dir, name, mode, rdev)?;
+        self.open_ref(ino);
+        Ok(ino)
+    }
     fn mkdir(&self, _dir: Ino, _name: &str, _mode: u32) -> Result<Ino> { Err(EACCES) }
     fn unlink(&self, _dir: Ino, _name: &str) -> Result<()> { Err(EACCES) }
+    fn unlink_ino(&self, dir: Ino, name: &str) -> Result<Option<Ino>> {
+        self.unlink(dir, name)?;
+        Ok(None)
+    }
     fn rmdir(&self, _dir: Ino, _name: &str) -> Result<()> { Err(EACCES) }
     fn rename(&self, _odir: Ino, _oname: &str, _ndir: Ino, _nname: &str) -> Result<()> { Err(EACCES) }
     fn rename_exchange(&self, _odir: Ino, _oname: &str, _ndir: Ino, _nname: &str) -> Result<()> { Err(EINVAL) }
@@ -297,18 +330,32 @@ impl FsHandle {
     pub fn read(&self, ino: Ino, off: u64, buf: &mut [u8]) -> Result<usize> { self.inner.get().inner.read(ino, off, buf) }
     pub fn read_with_attr(&self, ino: Ino, off: u64, buf: &mut [u8]) -> Result<(usize, Attr)> { self.inner.get().inner.read_with_attr(ino, off, buf) }
     pub fn read_page_arc(&self, ino: Ino, pg: usize) -> Result<Option<(Option<Arc<Vec<u8>>>, usize, Attr)>> { self.inner.get().inner.read_page_arc(ino, pg) }
+    pub fn read_page_arc_fast(&self, ino: Ino, pg: usize) -> Result<Option<(Option<Arc<Vec<u8>>>, usize, u64)>> { self.inner.get().inner.read_page_arc_fast(ino, pg) }
     pub fn write_pages_from_arcs(&self, ino: Ino, off: u64, pages: &[Option<Arc<Vec<u8>>>], first_off: usize, len: usize) -> Result<Option<usize>> { self.inner.get().inner.write_pages_from_arcs(ino, off, pages, first_off, len) }
-    pub fn read_pages_arc_into(&self, ino: Ino, start_pg: usize, out: &mut [Option<Arc<Vec<u8>>>]) -> Result<Option<(usize, usize, Attr)>> { self.inner.get().inner.read_pages_arc_into(ino, start_pg, out) }
+    pub fn read_pages_arc_fast(&self, ino: Ino, start_pg: usize, out: &mut [Option<Arc<Vec<u8>>>]) -> Result<Option<(usize, usize, u64)>> { self.inner.get().inner.read_pages_arc_fast(ino, start_pg, out) }
     pub fn shrink_cache(&self, target_pages: usize) -> usize { self.inner.get().inner.shrink_cache(target_pages) }
     pub fn swap_page_arc(&self, ino: Ino, pg: usize, page: Arc<Vec<u8>>) -> Result<Option<Option<Arc<Vec<u8>>>>> { self.inner.get().inner.swap_page_arc(ino, pg, page) }
     pub fn swap_pages_arc_slice(&self, ino: Ino, start_pg: usize, pages: &mut [Option<Arc<Vec<u8>>>]) -> Result<bool> { self.inner.get().inner.swap_pages_arc_slice(ino, start_pg, pages) }
+    pub fn write_direct_from_user_with<U: UserCopyFrom + 'static>(
+        &self,
+        ino: Ino,
+        off: u64,
+        len: usize,
+        ubuf: u64,
+        copier: &'static U,
+    ) -> Result<Option<usize>> {
+        self.inner.get().inner.write_direct_from_user(ino, off, len, ubuf, copier as &'static dyn UserCopyFrom)
+    }
+    pub fn dir_is_eof(&self, dir: Ino, idx: usize) -> bool { self.inner.get().inner.dir_is_eof(dir, idx) }
     pub fn getdents64_into(&self, dir: Ino, start_idx: usize, dst: &mut [u8]) -> Result<Option<(usize, usize, Attr)>> { self.inner.get().inner.getdents64_into(dir, start_idx, dst) }
     pub fn write(&self, ino: Ino, off: u64, buf: &[u8]) -> Result<usize> { self.inner.get().inner.write(ino, off, buf) }
     pub fn readdir(&self, dir: Ino) -> Result<Vec<DirEntry>> { self.inner.get().inner.readdir(dir) }
     pub fn find_child_name(&self, dir: Ino, child: Ino) -> Result<Option<String>> { self.inner.get().inner.find_child_name(dir, child) }
     pub fn create(&self, dir: Ino, name: &str, mode: u32, rdev: u32) -> Result<Ino> { self.inner.get().inner.create(dir, name, mode, rdev) }
+    pub fn create_open(&self, dir: Ino, name: &str, mode: u32, rdev: u32) -> Result<Ino> { self.inner.get().inner.create_open(dir, name, mode, rdev) }
     pub fn mkdir(&self, dir: Ino, name: &str, mode: u32) -> Result<Ino> { self.inner.get().inner.mkdir(dir, name, mode) }
     pub fn unlink(&self, dir: Ino, name: &str) -> Result<()> { self.inner.get().inner.unlink(dir, name) }
+    pub fn unlink_ino(&self, dir: Ino, name: &str) -> Result<Option<Ino>> { self.inner.get().inner.unlink_ino(dir, name) }
     pub fn rmdir(&self, dir: Ino, name: &str) -> Result<()> { self.inner.get().inner.rmdir(dir, name) }
     pub fn rename(&self, odir: Ino, oname: &str, ndir: Ino, nname: &str) -> Result<()> { self.inner.get().inner.rename(odir, oname, ndir, nname) }
     pub fn rename_exchange(&self, odir: Ino, oname: &str, ndir: Ino, nname: &str) -> Result<()> { self.inner.get().inner.rename_exchange(odir, oname, ndir, nname) }
@@ -383,18 +430,25 @@ impl FileSystem for FsHandle {
     fn read(&self, ino: Ino, off: u64, buf: &mut [u8]) -> Result<usize> { self.inner.get().inner.read(ino, off, buf) }
     fn read_with_attr(&self, ino: Ino, off: u64, buf: &mut [u8]) -> Result<(usize, Attr)> { self.inner.get().inner.read_with_attr(ino, off, buf) }
     fn read_page_arc(&self, ino: Ino, pg: usize) -> Result<Option<(Option<Arc<Vec<u8>>>, usize, Attr)>> { self.inner.get().inner.read_page_arc(ino, pg) }
+    fn read_page_arc_fast(&self, ino: Ino, pg: usize) -> Result<Option<(Option<Arc<Vec<u8>>>, usize, u64)>> { self.inner.get().inner.read_page_arc_fast(ino, pg) }
     fn write_pages_from_arcs(&self, ino: Ino, off: u64, pages: &[Option<Arc<Vec<u8>>>], first_off: usize, len: usize) -> Result<Option<usize>> { self.inner.get().inner.write_pages_from_arcs(ino, off, pages, first_off, len) }
-    fn read_pages_arc_into(&self, ino: Ino, start_pg: usize, out: &mut [Option<Arc<Vec<u8>>>]) -> Result<Option<(usize, usize, Attr)>> { self.inner.get().inner.read_pages_arc_into(ino, start_pg, out) }
+    fn read_pages_arc_fast(&self, ino: Ino, start_pg: usize, out: &mut [Option<Arc<Vec<u8>>>]) -> Result<Option<(usize, usize, u64)>> { self.inner.get().inner.read_pages_arc_fast(ino, start_pg, out) }
     fn shrink_cache(&self, target_pages: usize) -> usize { self.inner.get().inner.shrink_cache(target_pages) }
     fn swap_page_arc(&self, ino: Ino, pg: usize, page: Arc<Vec<u8>>) -> Result<Option<Option<Arc<Vec<u8>>>>> { self.inner.get().inner.swap_page_arc(ino, pg, page) }
     fn swap_pages_arc_slice(&self, ino: Ino, start_pg: usize, pages: &mut [Option<Arc<Vec<u8>>>]) -> Result<bool> { self.inner.get().inner.swap_pages_arc_slice(ino, start_pg, pages) }
+    fn write_direct_from_user(&self, ino: Ino, off: u64, len: usize, ubuf: u64, copier: &'static dyn UserCopyFrom) -> Result<Option<usize>> {
+        self.inner.get().inner.write_direct_from_user(ino, off, len, ubuf, copier)
+    }
+    fn dir_is_eof(&self, dir: Ino, idx: usize) -> bool { self.inner.get().inner.dir_is_eof(dir, idx) }
     fn getdents64_into(&self, dir: Ino, start_idx: usize, dst: &mut [u8]) -> Result<Option<(usize, usize, Attr)>> { self.inner.get().inner.getdents64_into(dir, start_idx, dst) }
     fn write(&self, ino: Ino, off: u64, buf: &[u8]) -> Result<usize> { self.inner.get().inner.write(ino, off, buf) }
     fn readdir(&self, dir: Ino) -> Result<Vec<DirEntry>> { self.inner.get().inner.readdir(dir) }
     fn find_child_name(&self, dir: Ino, child: Ino) -> Result<Option<String>> { self.inner.get().inner.find_child_name(dir, child) }
     fn create(&self, dir: Ino, name: &str, mode: u32, rdev: u32) -> Result<Ino> { self.inner.get().inner.create(dir, name, mode, rdev) }
+    fn create_open(&self, dir: Ino, name: &str, mode: u32, rdev: u32) -> Result<Ino> { self.inner.get().inner.create_open(dir, name, mode, rdev) }
     fn mkdir(&self, dir: Ino, name: &str, mode: u32) -> Result<Ino> { self.inner.get().inner.mkdir(dir, name, mode) }
     fn unlink(&self, dir: Ino, name: &str) -> Result<()> { self.inner.get().inner.unlink(dir, name) }
+    fn unlink_ino(&self, dir: Ino, name: &str) -> Result<Option<Ino>> { self.inner.get().inner.unlink_ino(dir, name) }
     fn rmdir(&self, dir: Ino, name: &str) -> Result<()> { self.inner.get().inner.rmdir(dir, name) }
     fn rename(&self, odir: Ino, oname: &str, ndir: Ino, nname: &str) -> Result<()> { self.inner.get().inner.rename(odir, oname, ndir, nname) }
     fn rename_exchange(&self, odir: Ino, oname: &str, ndir: Ino, nname: &str) -> Result<()> { self.inner.get().inner.rename_exchange(odir, oname, ndir, nname) }
@@ -442,6 +496,8 @@ pub trait CharDevice: Send + Sync {
     fn seek_size(&self) -> Option<u64> { None }
     /// Optional opaque device-instance identity for subtype matching (e.g., DRM files).
     fn dev_id(&self) -> Option<u64> { None }
+    /// Whether writes to this device have `/dev/null` discard semantics.
+    fn is_null_dev(&self) -> bool { false }
 }
 
 /// Concrete handle wrapping a dynamically dispatched [`CharDevice`] for cross-crate
@@ -466,6 +522,7 @@ impl CharDeviceHandle {
     pub fn fuse_conn_id(&self) -> Option<u64> { self.inner.fuse_conn_id() }
     pub fn seek_size(&self) -> Option<u64> { self.inner.seek_size() }
     pub fn dev_id(&self) -> Option<u64> { self.inner.dev_id() }
+    pub fn is_null_dev(&self) -> bool { self.inner.is_null_dev() }
 }
 
 impl Clone for CharDeviceHandle {
@@ -560,19 +617,23 @@ struct MountAux {
     flags: u32,
     unique_id: u64,
     idmap: Option<IdMap>,
+    cached_target: String,
+    cached_root_path: String,
+    cached_path_gen: u64,
 }
 
 #[verifier::allow(autoderive_clone_without_spec)]
 #[derive(Clone)]
 struct TopMount {
     name: String,
+    root_mnt: usize,
     mnt: usize,
     root: Ino,
     fs: FsHandle,
     fs_id: usize,
     ro: bool,
     st_dev: u64,
-    subs: [Ino; 16],
+    subs: [Ino; 64],
     sub_n: usize,
 }
 
@@ -583,6 +644,7 @@ struct NsMounts {
     root_mnt: usize,
     top_mounts: Vec<TopMount>,
     top_mounts_gen: u64,
+    root_fast: Option<TopMount>,
 }
 
 exec static EMPTY_NS: NsMounts = NsMounts {
@@ -591,6 +653,7 @@ exec static EMPTY_NS: NsMounts = NsMounts {
     root_mnt: 0,
     top_mounts: Vec::new(),
     top_mounts_gen: 0,
+    root_fast: None,
 };
 
 impl NsMounts {
@@ -623,6 +686,11 @@ pub exec static NS_ID_SEQ: AtomicU64Cell = AtomicU64Cell::new(1);
 pub exec static SYNC_MOUNTS_ANY: sync::hooks::AtomicBoolCell = sync::hooks::AtomicBoolCell::new(false);
 pub exec static TOP_MOUNT_GEN: AtomicU64Cell = AtomicU64Cell::new(1);
 
+pub fn top_mount_gen() -> u64 {
+    TOP_MOUNT_GEN.load()
+}
+pub exec static RENAME_GEN: AtomicU64Cell = AtomicU64Cell::new(1);
+
 struct MountTable {
     nss: BTreeMap<u64, NsMounts>,
     gens: BTreeMap<u64, Arc<AtomicU64Cell>>,
@@ -639,7 +707,7 @@ impl MountTable {
     fn ns_mut(&mut self, ns_id: u64) -> &mut NsMounts {
         let _ = TOP_MOUNT_GEN.fetch_add(1);
         if !self.nss.contains_key(&ns_id) {
-            self.nss.insert(ns_id, NsMounts { metas: Vec::new(), aux: Vec::new(), root_mnt: 0, top_mounts: Vec::new(), top_mounts_gen: 0 });
+            self.nss.insert(ns_id, NsMounts { metas: Vec::new(), aux: Vec::new(), root_mnt: 0, top_mounts: Vec::new(), top_mounts_gen: 0, root_fast: None });
         }
         match self.nss.get_mut(&ns_id) {
             Some(m) => m,
@@ -666,6 +734,7 @@ pub struct Vfs {
     table: Arc<RwSem<MountTable>>,
     chrdevs: Arc<Mutex<Vec<(u32, CharDeviceNodeHandle)>>>,
     dcache: Arc<Mutex<Dcache, DcacheInv>>,
+    dcache_nonempty: Arc<AtomicBoolCell>,
     gen: Arc<AtomicU64Cell>,
 }
 
@@ -678,6 +747,9 @@ fn clone_aux(a: &MountAux) -> MountAux {
         flags: a.flags,
         unique_id: a.unique_id,
         idmap: clone_opt_idmap(&a.idmap),
+        cached_target: a.cached_target.clone(),
+        cached_root_path: a.cached_root_path.clone(),
+        cached_path_gen: a.cached_path_gen,
     }
 }
 
@@ -727,7 +799,7 @@ fn clone_ns_mounts(src: &NsMounts) -> NsMounts {
         aux.push(clone_aux(&src.aux[j]));
         j += 1;
     }
-    NsMounts { metas, aux, root_mnt: src.root_mnt, top_mounts: Vec::new(), top_mounts_gen: 0 }
+    NsMounts { metas, aux, root_mnt: src.root_mnt, top_mounts: Vec::new(), top_mounts_gen: 0, root_fast: None }
 }
 
 fn first_abs_comp(path: &str) -> Option<(&str, usize)> {
@@ -758,7 +830,7 @@ fn first_abs_comp(path: &str) -> Option<(&str, usize)> {
         start += 1;
     }
     let cend = start;
-    if cend <= cstart || start >= blen {
+    if cend <= cstart {
         return None;
     }
     while start < blen && b[start] == b'/'
@@ -768,9 +840,6 @@ fn first_abs_comp(path: &str) -> Option<(&str, usize)> {
         decreases blen - start,
     {
         start += 1;
-    }
-    if start >= blen {
-        return None;
     }
     match vops::str_subslice(path, cstart, cend) {
         Some(c) if c.len() > 0 && c != "." && c != ".." => Some((c, start)),
@@ -793,7 +862,7 @@ impl Vfs {
         let gen = Arc::new(AtomicU64Cell::new(1));
         let mut nss = BTreeMap::new();
         let mut gens = BTreeMap::new();
-        let mut ns = NsMounts { metas: Vec::new(), aux: Vec::new(), root_mnt: 0, top_mounts: Vec::new(), top_mounts_gen: 0 };
+        let mut ns = NsMounts { metas: Vec::new(), aux: Vec::new(), root_mnt: 0, top_mounts: Vec::new(), top_mounts_gen: 0, root_fast: None };
         ns.push(
             MountNodeMeta {
                 root,
@@ -814,6 +883,9 @@ impl Vfs {
                 flags,
                 unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                 idmap: None,
+                cached_target: String::new(),
+                cached_root_path: String::new(),
+                cached_path_gen: 0,
             },
         );
         nss.insert(ns_id, ns);
@@ -824,6 +896,7 @@ impl Vfs {
             table: Arc::new(RwSem::new(&MOUNTS_CLASS, MountTable { nss, gens, dead_fs })),
             chrdevs: Arc::new(Mutex::new(&DEVS_CLASS, Vec::new())),
             dcache: Arc::new(Mutex::new_inv(&DCACHE_CLASS, Dcache::new(DCACHE_CAP))),
+            dcache_nonempty: Arc::new(AtomicBoolCell::new(false)),
             gen,
         }
     }
@@ -867,7 +940,16 @@ impl Vfs {
             table: self.table.clone(),
             chrdevs: self.chrdevs.clone(),
             dcache: self.dcache.clone(),
+            dcache_nonempty: self.dcache_nonempty.clone(),
             gen,
+        }
+    }
+
+    pub fn invalidate_dcache_if_nonempty(&self, fs_id: usize, dir_ino: Ino, name: &str) {
+        if self.dcache_nonempty.load_relaxed() {
+            let mut dc = self.dcache.lock_inv();
+            dc.borrow_mut().invalidate_entry(fs_id, dir_ino, name.as_bytes());
+            dc.unlock();
         }
     }
 
@@ -948,6 +1030,10 @@ impl Vfs {
         *devs = kept;
     }
 
+    pub fn ns_id_val(&self) -> u64 {
+        self.ns_id
+    }
+
     pub fn unregister_chrdev(&self, rdev: u32) {
         let mut devs = self.chrdevs.lock();
         let kept = {
@@ -997,10 +1083,10 @@ impl Vfs {
     }
 
     fn lookup_one(&self, dir: Loc, name: &str) -> Result<Loc> {
-        self.lookup_one_with_dir_attr(dir, name).0
+        self.lookup_one_with_dir_attr(dir, name, true).0
     }
 
-    fn lookup_one_with_dir_attr(&self, dir: Loc, name: &str) -> (Result<Loc>, Option<Attr>) {
+    fn lookup_one_with_dir_attr(&self, dir: Loc, name: &str, cache_miss: bool) -> (Result<Loc>, Option<Attr>) {
         if name == "." || name.as_bytes().len() == 0 {
             return (Ok(dir), None);
         }
@@ -1076,20 +1162,22 @@ impl Vfs {
         }
         match fs.lookup(dir.ino, name) {
             Ok(ino) => {
-                if use_dcache {
+                if use_dcache && cache_miss {
                     let mut dc = self.dcache.lock_inv();
                     if dc.borrow().gen == gen0 {
                         dc.borrow_mut().insert_positive(fs_id, dir.ino, name.as_bytes(), ino);
+                        self.dcache_nonempty.store(true);
                     }
                     dc.unlock();
                 }
                 (Ok(self.cross_down(Loc { mnt: dir.mnt, ino })), Some(dir_attr))
             }
             Err(e) => {
-                if e == ENOENT && use_dcache {
+                if e == ENOENT && use_dcache && cache_miss {
                     let mut dc = self.dcache.lock_inv();
                     if dc.borrow().gen == gen0 {
                         dc.borrow_mut().insert_negative(fs_id, dir.ino, name.as_bytes());
+                        self.dcache_nonempty.store(true);
                     }
                     dc.unlock();
                 }
@@ -1124,7 +1212,9 @@ impl Vfs {
             decreases 8 - hops,
         {
             let full_len = if use_owned { owned_buf.as_str().len() } else { path.len() };
-            let cur_path = if use_owned {
+            let cur_path = if path_off >= full_len && cross_mount {
+                ""
+            } else if use_owned {
                 match vops::str_subslice(owned_buf.as_str(), path_off, full_len) {
                     Some(s) => s,
                     None => return None,
@@ -1141,26 +1231,28 @@ impl Vfs {
                 None
             };
             let cur_gen = TOP_MOUNT_GEN.load_relaxed();
-            let mut subs: [Ino; 16] = [0u64; 16];
+            let mut subs: [Ino; 64] = [0u64; 64];
             let mut sub_n: usize = 0;
-            let (start_loc, fs, fs_id, is_ro, st_dev, sub_off, top_hit) = {
+            let (start_loc, fs, fs_id, is_ro, st_dev, sub_off, top_hit, need_cache_root) = {
                 let tbl = self.table.read();
                 let ns = tbl.ns(self.ns_id);
-                let mut hit_tm: Option<(Loc, FsHandle, usize, bool, u64, usize)> = None;
+                let mut hit_tm: Option<(Loc, FsHandle, usize, bool, u64, usize, bool)> = None;
                 if let Some((comp, rest_in_cur)) = abs_comp {
-                    if ns.root_mnt == 0 && ns.top_mounts_gen == cur_gen {
+                    if ns.top_mounts_gen == cur_gen {
                         let mut ti: usize = 0;
                         let n_tm = ns.top_mounts.len();
                         while ti < n_tm
                             invariant
                                 0 <= ti <= n_tm == ns.top_mounts@.len(),
-                                sub_n <= 16usize,
+                                sub_n <= 64usize,
                             decreases n_tm - ti,
                         {
                             let tm = &ns.top_mounts[ti];
-                            if vops::str_eq(tm.name.as_str(), comp) {
-                                subs = tm.subs;
-                                sub_n = if tm.sub_n <= 16usize { tm.sub_n } else { 16usize };
+                            if tm.root_mnt == ns.root_mnt && vops::str_eq(tm.name.as_str(), comp) {
+                                sub_n = if tm.sub_n <= 64usize { tm.sub_n } else { 64usize };
+                                if sub_n > 0 {
+                                    subs = tm.subs;
+                                }
                                 hit_tm = Some((
                                     Loc { mnt: tm.mnt, ino: tm.root },
                                     tm.fs.clone(),
@@ -1168,6 +1260,7 @@ impl Vfs {
                                     tm.ro,
                                     tm.st_dev,
                                     rest_in_cur,
+                                    true,
                                 ));
                                 break;
                             }
@@ -1175,8 +1268,27 @@ impl Vfs {
                         }
                     }
                 }
+                if hit_tm.is_none() && cur_start.is_none() && !cross_mount && ns.top_mounts_gen == cur_gen {
+                    if let Some(ref rf) = ns.root_fast {
+                        if rf.root_mnt == ns.root_mnt {
+                            sub_n = if rf.sub_n <= 64usize { rf.sub_n } else { 64usize };
+                            if sub_n > 0 {
+                                subs = rf.subs;
+                            }
+                            hit_tm = Some((
+                                Loc { mnt: rf.mnt, ino: rf.root },
+                                rf.fs.clone(),
+                                rf.fs_id,
+                                rf.ro,
+                                rf.st_dev,
+                                0usize,
+                                false,
+                            ));
+                        }
+                    }
+                }
                 match hit_tm {
-                    Some((sl, fsh, fid, ro, dev, roff)) => (sl, fsh, fid, ro, dev, roff, true),
+                    Some((sl, fsh, fid, ro, dev, roff, is_top)) => (sl, fsh, fid, ro, dev, roff, is_top, false),
                     None => {
                         let mut sl = match cur_start {
                             Some(l) => l,
@@ -1240,14 +1352,14 @@ impl Vfs {
                             invariant
                                 0 <= i <= n_metas,
                                 n_metas == ns.metas@.len(),
-                                sub_n <= 16usize,
+                                sub_n <= 64usize,
                             decreases n_metas - i,
                         {
                             let m = &ns.metas[i];
                             if m.live {
                                 if let Some(on) = m.on {
                                     if on.mnt == sl.mnt {
-                                        if sub_n >= 16 {
+                                        if sub_n >= 64usize {
                                             return None;
                                         }
                                         subs[sub_n] = on.ino;
@@ -1260,21 +1372,47 @@ impl Vfs {
                         let fid = ns.metas[sl.mnt].fs_id;
                         let aux = &ns.aux[sl.mnt];
                         let dev = source_dev(&aux.source, sl.mnt);
-                        (sl, aux.fs.clone(), fid, aux.ro, dev, 0usize, false)
+                        let cache_r = cur_start.is_none() && !cross_mount;
+                        (sl, aux.fs.clone(), fid, aux.ro, dev, 0usize, false, cache_r)
                     }
                 }
             };
+            if need_cache_root && sub_n <= 64usize && TOP_MOUNT_GEN.load_relaxed() == cur_gen {
+                let mut tbl = self.table.write();
+                if TOP_MOUNT_GEN.load_relaxed() == cur_gen {
+                    if let Some(ns) = tbl.ns_mut_cache_only(self.ns_id) {
+                        if ns.top_mounts_gen != cur_gen {
+                            ns.top_mounts.clear();
+                            ns.root_fast = None;
+                            ns.top_mounts_gen = cur_gen;
+                        }
+                        ns.root_fast = Some(TopMount {
+                            name: String::new(),
+                            root_mnt: ns.root_mnt,
+                            mnt: start_loc.mnt,
+                            root: start_loc.ino,
+                            fs: fs.clone(),
+                            fs_id,
+                            ro: is_ro,
+                            st_dev,
+                            subs,
+                            sub_n,
+                        });
+                    }
+                }
+            }
             let cache_comp_now = pending_cache_comp;
             pending_cache_comp = None;
             if cross_mount {
                 if let Some(comp_s) = cache_comp_now {
-                    if start_loc.mnt != 0 && sub_n <= 16usize && TOP_MOUNT_GEN.load_relaxed() == cur_gen {
+                    if sub_n <= 64usize && TOP_MOUNT_GEN.load_relaxed() == cur_gen {
                         let mut tbl = self.table.write();
                         if TOP_MOUNT_GEN.load_relaxed() == cur_gen {
                             if let Some(ns) = tbl.ns_mut_cache_only(self.ns_id) {
-                                if ns.root_mnt == 0 {
+                                if start_loc.mnt != ns.root_mnt {
                                     if ns.top_mounts_gen != cur_gen {
                                         ns.top_mounts.clear();
+                                        ns.root_fast = None;
                                         ns.top_mounts_gen = cur_gen;
                                     }
                                     let mut exists = false;
@@ -1283,15 +1421,18 @@ impl Vfs {
                                         invariant 0 <= ci <= ns.top_mounts@.len(),
                                         decreases ns.top_mounts@.len() - ci,
                                     {
-                                        if vops::str_eq(ns.top_mounts[ci].name.as_str(), comp_s) {
+                                        if ns.top_mounts[ci].root_mnt == ns.root_mnt
+                                            && vops::str_eq(ns.top_mounts[ci].name.as_str(), comp_s)
+                                        {
                                             exists = true;
                                             break;
                                         }
                                         ci += 1;
                                     }
-                                    if !exists && ns.top_mounts.len() < 16usize {
+                                    if !exists && ns.top_mounts.len() < 64usize {
                                         ns.top_mounts.push(TopMount {
                                             name: String::from(comp_s),
+                                            root_mnt: ns.root_mnt,
                                             mnt: start_loc.mnt,
                                             root: start_loc.ino,
                                             fs: fs.clone(),
@@ -1308,7 +1449,10 @@ impl Vfs {
                     }
                 }
             }
-            let walk_path = if sub_off > 0 {
+            let at_mount_root = sub_off >= cur_path.len();
+            let walk_path = if at_mount_root {
+                "."
+            } else if sub_off > 0 {
                 match vops::str_subslice(cur_path, sub_off, cur_path.len()) {
                     Some(s) => s,
                     None => return None,
@@ -1316,6 +1460,7 @@ impl Vfs {
             } else {
                 cur_path
             };
+            let walk_subs = if at_mount_root { &subs[..0] } else { &subs[..sub_n] };
             let walk_start_off = path_off.saturating_add(sub_off);
             let mnt_pfx: Option<&str> = if top_hit {
                 match abs_comp {
@@ -1327,7 +1472,7 @@ impl Vfs {
             } else {
                 None
             };
-            match fs.walk_same_fs(start_loc.ino, walk_path, &subs[..sub_n], mnt_pfx, add_open_ref, follow_final) {
+            match fs.walk_same_fs(start_loc.ino, walk_path, walk_subs, mnt_pfx, add_open_ref, follow_final) {
                 WalkFastRes::Hit(mut hit) => {
                     if had_abs_sym {
                         hit.symlinks_followed = true;
@@ -1344,9 +1489,6 @@ impl Vfs {
                         }
                     }
                     let next_off = walk_start_off.saturating_add(rest_off);
-                    if next_off >= full_len {
-                        return None;
-                    }
                     cur_start = Some(Loc { mnt: start_loc.mnt, ino });
                     path_off = next_off;
                     cross_mount = true;
@@ -1784,6 +1926,7 @@ impl Vfs {
             VfsCtl::DropDcache => {
                 let mut dc = self.dcache.lock_inv();
                 dc.borrow_mut().clear();
+                self.dcache_nonempty.store(false);
                 dc.unlock();
                 Ok(VfsCtlReply::Ok)
             }
@@ -1807,6 +1950,7 @@ impl Vfs {
                         return Err(EINVAL);
                     }
                     m.aux[mnt_root.mnt].idmap = Some(map);
+                    HAS_ANY_IDMAP.store(true);
                 }
                 t.bump_ns_gen(self.ns_id);
                 Ok(VfsCtlReply::Ok)
@@ -1963,6 +2107,9 @@ impl Vfs {
                         flags,
                         unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                         idmap: None,
+                        cached_target: String::new(),
+                        cached_root_path: String::new(),
+                        cached_path_gen: 0,
                     },
                 );
                 idx
@@ -2009,7 +2156,7 @@ impl Vfs {
         if at_attr.nlink == 0 { return Err(ENOENT); }
         let at_mode = at_attr.mode;
         if !is_dir(at_mode) && is_dir(self.stat(src)?.mode) { return Err(ENOTDIR); }
-        let on_parent = if is_dir(at_mode) { None } else { at_parent };
+        let on_parent = if is_dir(at_mode) { None } else { HAS_NONDIR_MOUNTS.store(true); at_parent };
         let added = {
             let mut tbl = self.table.write();
             let (fs, source, mut flags, sg, mg, unbindable, src_idmap, fid) = {
@@ -2051,6 +2198,9 @@ impl Vfs {
                         flags,
                         unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                         idmap: src_idmap,
+                        cached_target: String::new(),
+                        cached_root_path: String::new(),
+                        cached_path_gen: 0,
                     },
                 );
                 idx
@@ -2282,6 +2432,9 @@ impl Vfs {
                         flags: src_aux.flags,
                         unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                         idmap: clone_opt_idmap(&src_aux.idmap),
+                        cached_target: String::new(),
+                        cached_root_path: String::new(),
+                        cached_path_gen: 0,
                     },
                 );
                 k_to_new.push(new_id);
@@ -2599,6 +2752,9 @@ impl Vfs {
                 flags: src_flags,
                 unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                 idmap: src_idmap,
+                cached_target: String::new(),
+                cached_root_path: String::new(),
+                cached_path_gen: 0,
             },
         );
         let mut map: BTreeMap<usize, usize> = BTreeMap::new();
@@ -2664,6 +2820,9 @@ impl Vfs {
                     flags: m.aux[old_id].flags,
                     unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                     idmap: clone_opt_idmap(&m.aux[old_id].idmap),
+                    cached_target: String::new(),
+                    cached_root_path: String::new(),
+                    cached_path_gen: 0,
                 };
                 let new_id = m.len();
                 m.push(new_meta, new_aux);
@@ -2684,7 +2843,7 @@ impl Vfs {
         if at_attr.nlink == 0 { return Err(ENOENT); }
         let at_mode = at_attr.mode;
         if !is_dir(at_mode) && is_dir(self.stat(src)?.mode) { return Err(ENOTDIR); }
-        let on_parent = if is_dir(at_mode) { None } else { at_parent };
+        let on_parent = if is_dir(at_mode) { None } else { HAS_NONDIR_MOUNTS.store(true); at_parent };
         let added = {
             let mut tbl = self.table.write();
             {
@@ -2763,6 +2922,9 @@ impl Vfs {
                     flags,
                     unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                     idmap: None,
+                    cached_target: String::new(),
+                    cached_root_path: String::new(),
+                    cached_path_gen: 0,
                 },
             );
             mnt
@@ -2842,7 +3004,7 @@ impl Vfs {
         let at_mode = at_attr.mode;
         let src_mode = fs.getattr(root)?.mode;
         if !is_dir(at_mode) && is_dir(src_mode) { return Err(ENOTDIR); }
-        let on_parent = if is_dir(at_mode) { None } else { at_parent };
+        let on_parent = if is_dir(at_mode) { None } else { HAS_NONDIR_MOUNTS.store(true); at_parent };
         let added = {
             let mut tbl = self.table.write();
             {
@@ -2915,7 +3077,7 @@ impl Vfs {
         if is_dir(at_mode) != is_dir(src_mode) {
             return Err(EINVAL);
         }
-        let on_parent = if is_dir(at_mode) { None } else { at_parent };
+        let on_parent = if is_dir(at_mode) { None } else { HAS_NONDIR_MOUNTS.store(true); at_parent };
         let added = {
             let mut tbl = self.table.write();
             {
@@ -2952,6 +3114,7 @@ impl Vfs {
         let mut dc = self.dcache.lock_inv();
         dc.borrow_mut().clear();
         dc.unlock();
+        let _ = RENAME_GEN.fetch_add(1);
         Ok(())
     }
 
@@ -3216,6 +3379,7 @@ impl Vfs {
         let mut dc = self.dcache.lock_inv();
         dc.borrow_mut().clear();
         dc.unlock();
+        let _ = RENAME_GEN.fetch_add(1);
         Ok(())
     }
 
@@ -4033,8 +4197,13 @@ impl Vfs {
         freed
     }
 
+    pub fn mounts_cache_key(&self) -> (u64, u64, u64, u64) {
+        (self.ns_id, self.gen.load_relaxed(), TOP_MOUNT_GEN.load_relaxed(), RENAME_GEN.load_relaxed())
+    }
+
     pub fn mounts(&self) -> Vec<MountInfo> {
-        let snapshot: Vec<(usize, usize, String, Option<Loc>, Option<(Loc, String)>, FsHandle, Ino, &'static str, bool, u32, u32, u32, bool)> = {
+        let cur_rgen = RENAME_GEN.load_relaxed();
+        let snapshot: Vec<(usize, usize, String, Option<Loc>, Option<(Loc, String)>, FsHandle, Ino, &'static str, bool, u32, u32, u32, bool, bool, String, String)> = {
             let tbl = self.table.read();
             let ns = tbl.ns(self.ns_id);
             let cnt = if ns.metas.len() < ns.aux.len() { ns.metas.len() } else { ns.aux.len() };
@@ -4048,10 +4217,20 @@ impl Vfs {
                 if meta.live {
                     let aux = &ns.aux[i];
                     let parent_id = match meta.on { Some(o) => o.mnt.saturating_add(1), None => 0 };
+                    let cached_ok = cur_rgen != 0
+                        && aux.cached_path_gen == cur_rgen
+                        && !aux.cached_target.is_empty()
+                        && !aux.cached_root_path.is_empty();
+                    let (ct, cr) = if cached_ok {
+                        (aux.cached_target.clone(), aux.cached_root_path.clone())
+                    } else {
+                        (String::new(), String::new())
+                    };
                     v.push((
                         i, parent_id, aux.source.clone(), meta.on, clone_opt_loc_str(&aux.on_parent),
                         aux.fs.clone(), meta.root, aux.fs.name(), aux.ro, aux.flags,
                         meta.shared_group, meta.master_group, meta.unbindable,
+                        cached_ok, ct, cr,
                     ));
                 }
                 i += 1;
@@ -4059,29 +4238,36 @@ impl Vfs {
             v
         };
         let mut out = Vec::with_capacity(snapshot.len());
+        let mut updates: Vec<(usize, String, String)> = Vec::new();
         let mut i: usize = 0;
         while i < snapshot.len()
             invariant 0 <= i <= snapshot@.len(),
             decreases snapshot@.len() - i,
         {
-            let (id, parent_id, ref source, on, ref on_parent, ref fs, root, fstype, ro, flags, shared_group, master_group, unbindable) = snapshot[i];
-            let root_path = Self::fs_root_path(fs, root);
-            let target = match on_parent {
-                Some((dir, name)) => match self.path_of(*dir) {
-                    Ok(dp) => Some(format_join_path(&dp, name)),
-                    Err(_) => None,
-                },
-                None => None,
-            };
-            let target = match target {
-                Some(t) => t,
-                None => match on {
-                    Some(l) => match self.path_of(l) {
-                        Ok(p) => p,
-                        Err(_) => String::from("?"),
+            let (id, parent_id, ref source, on, ref on_parent, ref fs, root, fstype, ro, flags, shared_group, master_group, unbindable, cached_ok, ref ct, ref cr) = snapshot[i];
+            let (target, root_path) = if cached_ok {
+                (ct.clone(), cr.clone())
+            } else {
+                let rp = Self::fs_root_path(fs, root);
+                let target_p = match on_parent {
+                    Some((dir, name)) => match self.path_of(*dir) {
+                        Ok(dp) => Some(format_join_path(&dp, name)),
+                        Err(_) => None,
                     },
-                    None => String::from("/"),
-                },
+                    None => None,
+                };
+                let t = match target_p {
+                    Some(t) => t,
+                    None => match on {
+                        Some(l) => match self.path_of(l) {
+                            Ok(p) => p,
+                            Err(_) => String::from("?"),
+                        },
+                        None => String::from("/"),
+                    },
+                };
+                updates.push((id, t.clone(), rp.clone()));
+                (t, rp)
             };
             out.push(MountInfo {
                 id,
@@ -4098,6 +4284,24 @@ impl Vfs {
             });
             i += 1;
         }
+        if !updates.is_empty() && cur_rgen != 0 && RENAME_GEN.load_relaxed() == cur_rgen {
+            let mut tbl = self.table.write();
+            if let Some(ns) = tbl.ns_mut_cache_only(self.ns_id) {
+                let mut ui: usize = 0;
+                while ui < updates.len()
+                    invariant 0 <= ui <= updates@.len(),
+                    decreases updates@.len() - ui,
+                {
+                    let (id, ref t, ref rp) = updates[ui];
+                    if id < ns.metas.len() && id < ns.aux.len() && ns.metas[id].live {
+                        ns.aux[id].cached_target = t.clone();
+                        ns.aux[id].cached_root_path = rp.clone();
+                        ns.aux[id].cached_path_gen = cur_rgen;
+                    }
+                    ui += 1;
+                }
+            }
+        }
         out
     }
 
@@ -4113,15 +4317,17 @@ impl Vfs {
         if self.is_ro(d) { return Err(EROFS); }
         if a.nlink == 0 { return Err(ENOENT); }
         may(&a, MAY_WRITE | MAY_EXEC)?;
-        if let Some(p) = perm() {
-            let (uid, gid) = p.fsids();
-            let idmap = {
-                let tbl = self.table.read();
-                let m = tbl.ns(self.ns_id);
-                if d.mnt < m.aux.len() { clone_opt_idmap(&m.aux[d.mnt].idmap) } else { None }
-            };
-            if let Some(ref map) = idmap {
-                map.map_ugid_from_user(uid, gid)?;
+        if HAS_ANY_IDMAP.load_relaxed() {
+            if let Some(p) = perm() {
+                let (uid, gid) = p.fsids();
+                let idmap = {
+                    let tbl = self.table.read();
+                    let m = tbl.ns(self.ns_id);
+                    if d.mnt < m.aux.len() { clone_opt_idmap(&m.aux[d.mnt].idmap) } else { None }
+                };
+                if let Some(ref map) = idmap {
+                    map.map_ugid_from_user(uid, gid)?;
+                }
             }
         }
         Ok(a)
@@ -4132,10 +4338,12 @@ impl Vfs {
         let (uid, caller_gid) = p.fsids();
         let child_mode = if dir && has_sgid(d_attr.mode) { self.stat(l)?.mode } else { 0 };
         let (gid, mode) = inherit_sgid_on_create(d_attr.mode, d_attr.gid, caller_gid, child_mode, dir);
-        let idmap = {
+        let idmap = if HAS_ANY_IDMAP.load_relaxed() {
             let tbl = self.table.read();
             let m = tbl.ns(self.ns_id);
             if l.mnt < m.aux.len() { clone_opt_idmap(&m.aux[l.mnt].idmap) } else { None }
+        } else {
+            None
         };
         let (fs_uid, fs_gid) = match idmap {
             Some(ref map) => map.map_ugid_from_user(uid, gid)?,
@@ -4175,11 +4383,7 @@ impl Vfs {
         let da = self.may_create(d)?;
         let ino = self.fs(d).mkdir(d.ino, &name, mode)?;
         let fid = self.fs_id(d);
-        {
-            let mut dc = self.dcache.lock_inv();
-            dc.borrow_mut().invalidate_entry(fid, d.ino, name.as_str().as_bytes());
-            dc.unlock();
-        }
+        self.invalidate_dcache_if_nonempty(fid, d.ino, &name);
         let l = Loc { mnt: d.mnt, ino };
         self.own_new(&da, l, true)?;
         Ok(l)
@@ -4191,11 +4395,7 @@ impl Vfs {
         let da = self.may_create(d)?;
         let ino = self.fs(d).create(d.ino, &name, mode, rdev)?;
         let fid = self.fs_id(d);
-        {
-            let mut dc = self.dcache.lock_inv();
-            dc.borrow_mut().invalidate_entry(fid, d.ino, name.as_str().as_bytes());
-            dc.unlock();
-        }
+        self.invalidate_dcache_if_nonempty(fid, d.ino, &name);
         let l = Loc { mnt: d.mnt, ino };
         self.own_new(&da, l, false)?;
         Ok(l)
@@ -4207,11 +4407,7 @@ impl Vfs {
         let da = self.may_create(d)?;
         let ino = self.fs(d).symlink(d.ino, &name, target)?;
         let fid = self.fs_id(d);
-        {
-            let mut dc = self.dcache.lock_inv();
-            dc.borrow_mut().invalidate_entry(fid, d.ino, name.as_str().as_bytes());
-            dc.unlock();
-        }
+        self.invalidate_dcache_if_nonempty(fid, d.ino, &name);
         self.own_new(&da, Loc { mnt: d.mnt, ino }, false)
     }
 
@@ -4222,7 +4418,7 @@ impl Vfs {
 
     pub fn unlink_info(&self, cwd: Loc, path: &str) -> Result<(Loc, Loc, Attr)> {
         let (d, name) = self.resolve_parent_no_stat_ex(cwd, cwd, path, 0)?;
-        let (l_res, da_opt) = self.lookup_one_with_dir_attr(d, &name);
+        let (l_res, da_opt) = self.lookup_one_with_dir_attr(d, &name, false);
         let l = l_res?;
         let da = match da_opt {
             Some(a) => a,
@@ -4240,9 +4436,7 @@ impl Vfs {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
         }
         let fid = self.fs_id(d);
-        let mut dc = self.dcache.lock_inv();
-        dc.borrow_mut().invalidate_entry(fid, d.ino, name.as_str().as_bytes());
-        dc.unlock();
+        self.invalidate_dcache_if_nonempty(fid, d.ino, &name);
         Ok((l, d, st))
     }
 
@@ -4300,6 +4494,7 @@ impl Vfs {
             }
         };
         self.fs(od).rename(od.ino, &on, nd.ino, &nn)?;
+        let _ = RENAME_GEN.fetch_add(1);
         if od.mnt == 0 || nd.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
         }
@@ -4323,6 +4518,7 @@ impl Vfs {
         self.may_delete(od, src)?;
         self.may_delete(nd, dst)?;
         self.fs(od).rename_exchange(od.ino, &on, nd.ino, &nn)?;
+        let _ = RENAME_GEN.fetch_add(1);
         if od.mnt == 0 || nd.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
         }
@@ -4401,7 +4597,7 @@ impl Vfs {
             if resolve == 0 && !vops::bytes_ends_with(path.as_bytes(), b"/") {
                 if let Ok((d, name)) = self.resolve_parent_no_stat_ex(cwd, cwd, path, 0) {
                     if !(name.as_str() == ".") && !(name.as_str() == "..") && name.as_str().as_bytes().len() > 0 {
-                        match self.lookup_one_with_dir_attr(d, &name) {
+                        match self.lookup_one_with_dir_attr(d, &name, false) {
                             (Err(e), da_opt) if e == ENOENT => {
                                 let da = match da_opt {
                                     Some(a) => self.may_create_with_attr(d, a)?,
@@ -4409,11 +4605,7 @@ impl Vfs {
                                 };
                                 let ino = self.fs(d).create(d.ino, &name, S_IFREG | mode_perms(cmode), 0)?;
                                 let fid = self.fs_id(d);
-                                {
-                                    let mut dc = self.dcache.lock_inv();
-                                    dc.borrow_mut().invalidate_entry(fid, d.ino, name.as_str().as_bytes());
-                                    dc.unlock();
-                                }
+                                self.invalidate_dcache_if_nonempty(fid, d.ino, &name);
                                 let l = Loc { mnt: d.mnt, ino };
                                 self.own_new(&da, l, false)?;
                                 let rp = if !want_path {
@@ -4465,11 +4657,7 @@ impl Vfs {
                         let da = self.may_create(d)?;
                         let ino = self.fs(d).create(d.ino, &name, S_IFREG | mode_perms(cmode), 0)?;
                         let fid = self.fs_id(d);
-                        {
-                            let mut dc = self.dcache.lock_inv();
-                            dc.borrow_mut().invalidate_entry(fid, d.ino, name.as_str().as_bytes());
-                            dc.unlock();
-                        }
+                        self.invalidate_dcache_if_nonempty(fid, d.ino, &name);
                         let l = Loc { mnt: d.mnt, ino };
                         self.own_new(&da, l, false)?;
                         let rp = if !want_path {
@@ -4538,7 +4726,7 @@ impl Vfs {
             t.gens.remove(&self.ns_id);
             let ms = match t.nss.remove(&self.ns_id) {
                 Some(m) => m,
-                None => NsMounts { metas: Vec::new(), aux: Vec::new(), root_mnt: 0, top_mounts: Vec::new(), top_mounts_gen: 0 },
+                None => NsMounts { metas: Vec::new(), aux: Vec::new(), root_mnt: 0, top_mounts: Vec::new(), top_mounts_gen: 0, root_fast: None },
             };
             let mut dead_sg_map: BTreeMap<u32, u32> = BTreeMap::new();
             let mut i: usize = 0;

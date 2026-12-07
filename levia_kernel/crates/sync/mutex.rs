@@ -308,10 +308,18 @@ impl<T, I: LockInv<T>> RawMutexData<T, I> {
         }
     }
 
+    #[cfg_attr(not(verus_keep_ghost), inline)]
     pub fn is_locked(&self) -> (locked: bool) {
         proof { use_type_invariant(self); }
-        let v = atomic_with_ghost!(&self.locked => load(); ghost g => {});
-        MutexState::from_bool(v).is_locked()
+        #[cfg(verus_keep_ghost)]
+        {
+            let v = atomic_with_ghost!(&self.locked => load(); ghost g => {});
+            MutexState::from_bool(v).is_locked()
+        }
+        #[cfg(not(verus_keep_ghost))]
+        {
+            self.locked.inner.load(core::sync::atomic::Ordering::Relaxed)
+        }
     }
 
     pub fn can_wait_pass(&self) -> (ok: bool) {
@@ -415,6 +423,28 @@ impl<T, I: LockInv<T>> Mutex<T, I> {
                 released: false,
             };
         }
+        let mut spins: usize = 0;
+        while spins < 256
+            invariant
+                self.wf(),
+                0 <= spins <= 256,
+            decreases 256usize - spins,
+        {
+            if !self.raw.is_locked() {
+                if let Some((tok, perm)) = self.raw.try_take() {
+                    return InvMutexGuard {
+                        m: self,
+                        tok,
+                        perm,
+                        #[cfg(not(verus_keep_ghost))]
+                        released: false,
+                    };
+                }
+            }
+            #[cfg(not(verus_keep_ghost))]
+            core::hint::spin_loop();
+            spins += 1;
+        }
         let lid = hooks::lock_id_of(&self.id);
         let _ = self.waiters.fetch_add(1);
         let pred = MutexReady { m: self };
@@ -463,6 +493,7 @@ impl<T, I: LockInv<T>> Mutex<T, I> {
         self.tag
     }
 
+    #[cfg_attr(not(verus_keep_ghost), inline)]
     pub fn is_locked(&self) -> (locked: bool) {
         self.raw.is_locked()
     }
@@ -502,24 +533,26 @@ impl<T> Mutex<T, TrueInv> {
             return MutexGuard { m: self, acq_ns: t0, tok, perm };
         }
         let mut spins: usize = 0;
-        while spins < 32
+        while spins < 512
             invariant
                 self.wf(),
-                0 <= spins <= 32,
-            decreases 32usize - spins,
+                0 <= spins <= 512,
+            decreases 512usize - spins,
         {
+            if !self.raw.is_locked() {
+                if let Some((tok, perm)) = self.raw.try_take() {
+                    let acq_ns = if lstat {
+                        let t1 = hooks::call_op(HookOp::NowNs) as u64;
+                        lockdep::lockstat_record_acquire(self.class, t1.saturating_sub(t0), true);
+                        t1
+                    } else {
+                        0
+                    };
+                    return MutexGuard { m: self, acq_ns, tok, perm };
+                }
+            }
             #[cfg(not(verus_keep_ghost))]
             core::hint::spin_loop();
-            if let Some((tok, perm)) = self.raw.try_take() {
-                let acq_ns = if lstat {
-                    let t1 = hooks::call_op(HookOp::NowNs) as u64;
-                    lockdep::lockstat_record_acquire(self.class, t1.saturating_sub(t0), true);
-                    t1
-                } else {
-                    0
-                };
-                return MutexGuard { m: self, acq_ns, tok, perm };
-            }
             spins += 1;
         }
         let lid = hooks::lock_id_of(&self.id);

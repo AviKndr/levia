@@ -242,6 +242,7 @@ pub fn sys_io_setup(nr_events: u32, ctxp: u64) -> R {
             sealed: false,
             hugetlb: false,
             anon_name: None,
+            wr_guard: None,
         });
         let _ = g.madvise(va, ring_end, 10);
         (va, ring_end)
@@ -336,7 +337,7 @@ fn aio_direct_align(
                         if is_write && (f.flags.load() & O_APPEND != 0) {
                             st.size
                         } else {
-                            *f.off.lock_irqsave()
+                            f.off.load()
                         }
                     }
                 };
@@ -406,7 +407,7 @@ fn aio_run_segs(
                     aborted = true;
                     break;
                 }
-                match crate::syscall::do_write_with_nb(f, &k, cur_off, false, nb) {
+                match crate::syscall::do_write_with_nb(f, &k, cur_off, false, nb, false) {
                     Ok(wrote) => {
                         if wrote <= 0 {
                             aborted = true;
@@ -430,7 +431,7 @@ fn aio_run_segs(
                     }
                 }
             } else {
-                match crate::syscall::do_read_with_nb(f, &mut k, cur_off, nb) {
+                match crate::syscall::do_read_with_nb(f, &mut k, cur_off, nb, false) {
                     Ok(got) => {
                         if got <= 0 {
                             aborted = true;

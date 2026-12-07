@@ -49,10 +49,14 @@ pub use image_mm_sched::sched::*;
 
 verus! {
 
+#[repr(C, align(128))]
+struct AlignedWakeSeed {
+    val: AtomicUsizeCell,
+}
+
 pub exec static SYS_UCLAMP_MIN: AtomicU32Cell = AtomicU32Cell::new(UCLAMP_MAX_VAL);
 pub exec static SYS_UCLAMP_MAX: AtomicU32Cell = AtomicU32Cell::new(UCLAMP_MAX_VAL);
 pub exec static SYS_UCLAMP_MIN_RT_DEFAULT: AtomicU32Cell = AtomicU32Cell::new(UCLAMP_MAX_VAL);
-pub exec static CPU_STALL_PENDING_NS: AtomicU64Cell = AtomicU64Cell::new(0);
 pub exec static ADPF_LOCK: LockClass = LockClass::new("adpf_sessions");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -732,10 +736,32 @@ pub(crate) enum ArchSchedOp<'a> {
     CurProcessArc { out: &'a mut Option<Arc<crate::process::Process>> },
     CurMmId,
     CurFileGet { fd: i32, out: &'a mut Option<Result<sync::shared::Shared<crate::process::File>, i32>> },
+    CurPipeWrite1 { fd: i32, ch: u8, out: &'a mut Option<Result<usize, i32>> },
+    CurPipeRead1 { fd: i32, ubuf: u64, out: &'a mut (Option<Result<usize, i32>>, Option<(Arc<crate::process::Pipe>, bool)>) },
+    CurFilesFast { out: &'a mut Option<sync::shared::Shared<crate::process::FilesTable>> },
     CurSeccompSnapshot { out: &'a mut Option<Arc<Vec<sync::shared::Shared<Vec<crate::seccomp::SockFilter>>>>> },
+    CurSeccompFastAllow { nr: usize },
     CurCwd { out: &'a mut Option<vfs::Loc> },
     CurRlimitAs,
     CurRlimitFsize,
+    CurRlimitNofile,
+    CurPid,
+    CurUmask,
+    CurCredUid,
+    CurCredEuid,
+    CurCredFsuid,
+    CurCredEgid,
+    CurCredFsgid,
+    CurCredUserns,
+    CurCredCapEff,
+    CurIsInitMntNs,
+    CurCanWalkSameFs,
+    CurCgV2Raw,
+    CurSyscallEnter { nr: u64, a0: u64, a1: u64, sp: u64, pc: u64 },
+    CurSyscallExit,
+    CurAccountIo { is_write: bool, bytes: u64 },
+    CurUserSwitch { out_fp: &'a mut u64, out_tpidr: &'a mut u64, out_pac: &'a mut [u64; 10], out_pac_id: &'a mut u64, out_has_pac: &'a mut bool, out_mm_ttbr0: &'a mut u64 },
+    PrevUserSwitchOut { prev: &'a Task, voluntary: bool },
     CopyFramePage { dst: *mut u8, src: *const u8 },
     ZeroFramePage { dst: *mut u8 },
     #[cfg(verus_keep_ghost)]
@@ -856,6 +882,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 task.ctx.sp.store(frame as u64);
                 task.ctx.pc.store(ret_from_fork_user as usize as u64);
                 let ptr = Arc::as_ptr(&th) as usize as u64;
+                task.pid_fast.store(th.process.pid);
                 task.thread_ptr.store(ptr);
                 *task.thread.lock_irqsave() = Some(th);
                 0
@@ -1516,6 +1543,34 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 }
                 0
             }
+            ArchSchedOp::CurPipeWrite1 { fd, ch, out } => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        if !pr.files_unshared.load_relaxed() {
+                            *out = pr.files_init.try_pipe_write_1byte(fd, ch);
+                            return 1;
+                        }
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurPipeRead1 { fd, ubuf, out } => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        if !pr.files_unshared.load_relaxed() {
+                            *out = pr.files_init.try_pipe_read_1byte(fd, ubuf);
+                            return 1;
+                        }
+                    }
+                }
+                0
+            }
             ArchSchedOp::CurSeccompSnapshot { out } => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
@@ -1538,6 +1593,29 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 }
                 0
             }
+            ArchSchedOp::CurSeccompFastAllow { nr } => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        if pr.seccomp_mode.load_relaxed() == 2
+                            && pr.seccomp_bitmap_ready.load_relaxed()
+                            && (pr.ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) == 0
+                            && nr < 512usize
+                        {
+                            let wi = nr >> 6usize;
+                            let bi = nr & 63usize;
+                            if wi < 8usize && bi < 64usize {
+                                if (pr.seccomp_allow_bitmap[wi].load() & (1u64 << bi)) != 0 {
+                                    return 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                0
+            }
             ArchSchedOp::CurCwd { out } => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
@@ -1556,7 +1634,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
                         let pr = &(*tp).process;
-                        return pr.rlimits.lock_irqsave()[9][0];
+                        return pr.rlimit_as.load_relaxed();
                     }
                 }
                 u64::MAX
@@ -1614,6 +1692,12 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                         if pr.cg_frozen.load_relaxed() {
                             bits |= SFLAG_FROZEN;
                         }
+                        if !pr.ns_is_init_pid.load_relaxed() {
+                            bits |= SFLAG_NON_INIT_PID;
+                        }
+                        if pr.thread_count.load_relaxed() > 1 {
+                            bits |= SFLAG_MULTI_THREADED;
+                        }
                         bits
                     }
                 }
@@ -1626,6 +1710,255 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                         let th = &*tp;
                         let _ = th.process.stime_ns.fetch_add(delta_ns);
                     }
+                }
+                0
+            }
+            ArchSchedOp::CurFilesFast { out } => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        if !pr.files_unshared.load_relaxed() {
+                            *out = Some(pr.files_init.clone());
+                            return 1;
+                        }
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurRlimitNofile => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        return pr.rlimit_nofile.load_relaxed();
+                    }
+                }
+                crate::process::NOFILE as u64
+            }
+            ArchSchedOp::CurPid => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        return pr.pid as u64;
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurUmask => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        return pr.umask.load_relaxed() as u64;
+                    }
+                }
+                0o022
+            }
+            ArchSchedOp::CurCredUid => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        return pr.cred_uid.load_relaxed() as u64;
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurCredEuid => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        return pr.cred_euid.load_relaxed() as u64;
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurCredFsuid => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        return pr.cred_fsuid.load_relaxed() as u64;
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurCredEgid => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        return pr.cred_egid.load_relaxed() as u64;
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurCredFsgid => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        return pr.cred_fsgid.load_relaxed() as u64;
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurCredUserns => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        return pr.cred_userns.load_relaxed() as u64;
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurCredCapEff => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        return pr.cred_cap_eff.load_relaxed();
+                    }
+                }
+                u64::MAX
+            }
+            ArchSchedOp::CurIsInitMntNs => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        return if pr.ns_is_init_mnt.load_relaxed() { 1 } else { 0 };
+                    }
+                }
+                if crate::nsproxy::NON_INIT_MNT_NS.load_relaxed() == 0 { 1 } else { 0 }
+            }
+            ArchSchedOp::CurCanWalkSameFs => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        return if !pr.has_chroot.load_relaxed() && pr.ns_is_init_mnt.load_relaxed() { 1 } else { 0 };
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurCgV2Raw => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let pr = &(*tp).process;
+                        return pr.cg_v2_raw.load_relaxed();
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurSyscallEnter { nr, a0, a1, sp, pc } => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let th = &*tp;
+                        th.cur_syscall_a0.store_relaxed(a0);
+                        th.cur_syscall_a1.store_relaxed(a1);
+                        th.cur_syscall_sp.store_relaxed(sp);
+                        th.cur_syscall_pc.store_relaxed(pc);
+                        th.cur_syscall_nr.store_relaxed(nr);
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurSyscallExit => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        (*tp).cur_syscall_nr.store_relaxed(u64::MAX);
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurAccountIo { is_write, bytes } => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let th = &*tp;
+                        if is_write {
+                            th.wchar.store_relaxed(th.wchar.load_relaxed().wrapping_add(bytes));
+                            th.syscw.store_relaxed(th.syscw.load_relaxed().wrapping_add(1));
+                        } else {
+                            th.rchar.store_relaxed(th.rchar.load_relaxed().wrapping_add(bytes));
+                            th.syscr.store_relaxed(th.syscr.load_relaxed().wrapping_add(1));
+                        }
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurUserSwitch { out_fp, out_tpidr, out_pac, out_pac_id, out_has_pac, out_mm_ttbr0 } => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() {
+                        let th = &*tp;
+                        *out_fp = th.fp_addr;
+                        *out_tpidr = th.tpidr.load_relaxed();
+                        *out_mm_ttbr0 = th.process.mm_ttbr0.load_relaxed();
+                        let pac_on = crate::boot::KERNEL_PAC_STATE.active != 0;
+                        if pac_on {
+                            let pac_id = th.pac_key_id.load_relaxed();
+                            *out_pac_id = pac_id;
+                            let cpu_cur = crate::percpu::this_cpu();
+                            let need_pac = pac_id == 0
+                                || cpu_cur >= MAX_CPUS
+                                || CPU_ACTIVE_PAC_ID[cpu_cur].load_relaxed() != pac_id;
+                            *out_has_pac = need_pac;
+                            if need_pac {
+                                let mut ki: usize = 0;
+                                while ki < 10 {
+                                    (*out_pac)[ki] = th.pac_keys[ki].load_relaxed();
+                                    ki += 1;
+                                }
+                            }
+                        } else {
+                            *out_has_pac = false;
+                        }
+                        return 1;
+                    }
+                }
+                0
+            }
+            ArchSchedOp::PrevUserSwitchOut { prev, voluntary } => {
+                let tp = prev.thread_ptr.load_relaxed() as *const crate::process::Thread;
+                if !tp.is_null() {
+                    let th = &*tp;
+                    if voluntary {
+                        th.process.nvcsw.fetch_add_relaxed(1);
+                    } else {
+                        th.process.nivcsw.fetch_add_relaxed(1);
+                    }
+                    let fp = th.fp_addr;
+                    if fp != 0 {
+                        fpsimd_save(fp as *mut u128);
+                    }
+                    th.tpidr.store_relaxed(read_tpidr_el0());
                 }
                 0
             }
@@ -1675,9 +2008,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 (*b).ttbr1 = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadTtbr1El1, 0);
                 (*b).sctlr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSctlrEl1, 0);
                 (*b).vbar = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadVbarEl1, 0);
-                (*b).pac_active = crate::boot::KERNEL_PAC_ACTIVE;
-                (*b).apia_lo = crate::boot::KERNEL_PAC_KEY[0];
-                (*b).apia_hi = crate::boot::KERNEL_PAC_KEY[1];
+                (*b).pac_active = crate::boot::KERNEL_PAC_STATE.active;
+                (*b).apia_lo = crate::boot::KERNEL_PAC_STATE.key[0];
+                (*b).apia_hi = crate::boot::KERNEL_PAC_STATE.key[1];
                 0
             }
             ArchSchedOp::SmpCpuUpPrepare { cpu, stack_top } => {
@@ -1732,7 +2065,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
             ArchSchedOp::CsumPartial { init, data } => {
                 __csum_partial_arm64(init, data.as_ptr(), data.len()) as u64
             }
-            ArchSchedOp::KernelPacStatus => crate::boot::KERNEL_PAC_ACTIVE,
+            ArchSchedOp::KernelPacStatus => crate::boot::KERNEL_PAC_STATE.active,
             ArchSchedOp::BootLoadPa => crate::boot::BOOT_LOAD_PA,
         };
         extern "C" {
@@ -1896,11 +2229,14 @@ pub struct Task {
     pub last_waker_pid: AtomicU32Cell,
     pub last_blocked_pc: AtomicU64Cell,
     pub trace_corr_id: AtomicU64Cell,
+    pub futex_woken: sync::shared::Shared<AtomicBoolCell>,
+    pub futex_bucket: sync::shared::Shared<AtomicUsizeCell>,
     pub(crate) entry: SpinLock<Option<Box<dyn TaskClosure>>>,
     /// Raw cached `*const Thread` while owned by `self.thread` (updated only on
     /// spawn/exec/exit with the task off-CPU or self-exiting), enabling lockless
     /// access from the running task on `SP_EL0`.
     pub(crate) thread_ptr: AtomicU64Cell,
+    pub(crate) pid_fast: AtomicU32Cell,
     /// The user half, for a task that is a thread of a process (M6).
     pub(crate) thread: SpinLock<Option<Arc<crate::process::Thread>>>,
 }
@@ -1969,11 +2305,14 @@ impl Task {
         match t {
             Some(th) => {
                 let ptr = arch_sched_op(ArchSchedOp::ThreadAsPtr { th: &th });
+                let pid = th.process.pid;
                 let mut g = self.thread.lock_irqsave();
+                self.pid_fast.store(pid);
                 self.thread_ptr.store(ptr);
                 *g = Some(th);
             }
             None => {
+                self.pid_fast.store(0);
                 self.thread_ptr.store(0);
                 *self.thread.lock_irqsave() = None;
             }
@@ -2006,6 +2345,12 @@ pub fn save_fp_now(t: &crate::process::Thread) {
     let f = irq_save();
     let _ = arch_sched_op(ArchSchedOp::ThreadFpSave { addr: t.fp_addr });
     t.tpidr.store(read_tpidr_el0());
+    irq_restore(f);
+}
+
+pub fn save_fp_only(t: &crate::process::Thread) {
+    let f = irq_save();
+    let _ = arch_sched_op(ArchSchedOp::ThreadFpSave { addr: t.fp_addr });
     irq_restore(f);
 }
 
@@ -2142,6 +2487,7 @@ pub struct CpuSched {
     pub(crate) rq_len: AtomicUsizeCell,
     pub(crate) rq_max_rt_prio: AtomicI32Cell,
     pub(crate) min_vruntime: AtomicU64Cell,
+    pub(crate) rq_head_vruntime: AtomicU64Cell,
     pub(crate) cur_class: AtomicU8Cell,
     pub(crate) cur_rt_prio: AtomicI32Cell,
     pub(crate) cur_dl_deadline: AtomicU64Cell,
@@ -2154,6 +2500,8 @@ pub struct CpuSched {
     pub(crate) rq_uclamp_min: AtomicU32Cell,
     pub(crate) rq_uclamp_max: AtomicU32Cell,
     pub watchdog_touch_ns: AtomicU64Cell,
+    pub(crate) tick_now_ns: AtomicU64Cell,
+    pub cpu_stall_pending_ns: AtomicU64Cell,
     /// Tasks woken while their CPU was offline, run when it returns.
     pub parked: SpinLock<VecDeque<Arc<Task>>>,
     pub dying: AtomicBoolCell,
@@ -2178,6 +2526,7 @@ const fn new_cpu_sched(rq_class: &'static LockClass, parked_class: &'static Lock
         rq_len: AtomicUsizeCell::new(0),
         rq_max_rt_prio: AtomicI32Cell::new(0),
         min_vruntime: AtomicU64Cell::new(0),
+        rq_head_vruntime: AtomicU64Cell::new(u64::MAX),
         cur_class: AtomicU8Cell::new(SCHED_CLASS_IDLE),
         cur_rt_prio: AtomicI32Cell::new(0),
         cur_dl_deadline: AtomicU64Cell::new(u64::MAX),
@@ -2190,6 +2539,8 @@ const fn new_cpu_sched(rq_class: &'static LockClass, parked_class: &'static Lock
         rq_uclamp_min: AtomicU32Cell::new(0),
         rq_uclamp_max: AtomicU32Cell::new(UCLAMP_MAX_VAL),
         watchdog_touch_ns: AtomicU64Cell::new(0),
+        tick_now_ns: AtomicU64Cell::new(0),
+        cpu_stall_pending_ns: AtomicU64Cell::new(0),
         parked: SpinLock::new(parked_class, VecDeque::new()),
         dying: AtomicBoolCell::new(false),
     }
@@ -2207,6 +2558,21 @@ pub exec static CPUS: PerCpu<CpuSched> = PerCpu::new(
 );
 
 pub exec static STARTED: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static IDLE_CPU_MASK: AtomicU64Cell = AtomicU64Cell::new(0);
+exec static RT_RQ_CPU_MASK: AtomicU64Cell = AtomicU64Cell::new(0);
+
+pub fn take_cpu_stall_pending_ns() -> u64 {
+    let mut sum = 0u64;
+    let mut i: usize = 0;
+    while i < MAX_CPUS
+        invariant 0 <= i <= MAX_CPUS,
+        decreases MAX_CPUS - i,
+    {
+        sum = sum.saturating_add(CPUS.on(i).cpu_stall_pending_ns.swap(0));
+        i += 1;
+    }
+    sum
+}
 
 // ---- current task, preemption -----------------------------------------------
 
@@ -2249,6 +2615,8 @@ pub const SFLAG_SECCOMP: u64 = 2;
 pub const SFLAG_EXIT_WORK: u64 = 4;
 pub const SFLAG_FATAL: u64 = 8;
 pub const SFLAG_FROZEN: u64 = 16;
+pub const SFLAG_NON_INIT_PID: u64 = 32;
+pub const SFLAG_MULTI_THREADED: u64 = 64;
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_syscall_fast_flags() -> u64 {
@@ -2282,10 +2650,29 @@ pub fn current_file_fast(fd: i32) -> Option<Result<sync::shared::Shared<crate::p
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_pipe_write_1byte(fd: i32, ch: u8) -> Option<Result<usize, i32>> {
+    let mut out: Option<Result<usize, i32>> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurPipeWrite1 { fd, ch, out: &mut out });
+    out
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_pipe_read_1byte(fd: i32, ubuf: u64) -> (Option<Result<usize, i32>>, Option<(Arc<crate::process::Pipe>, bool)>) {
+    let mut out: (Option<Result<usize, i32>>, Option<(Arc<crate::process::Pipe>, bool)>) = (None, None);
+    let _ = arch_sched_op(ArchSchedOp::CurPipeRead1 { fd, ubuf, out: &mut out });
+    out
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_seccomp_snapshot() -> (u64, Option<Arc<Vec<sync::shared::Shared<Vec<crate::seccomp::SockFilter>>>>>) {
     let mut out: Option<Arc<Vec<sync::shared::Shared<Vec<crate::seccomp::SockFilter>>>>> = None;
     let mode = arch_sched_op(ArchSchedOp::CurSeccompSnapshot { out: &mut out });
     (mode, out)
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_seccomp_fast_allow(nr: usize) -> bool {
+    arch_sched_op(ArchSchedOp::CurSeccompFastAllow { nr }) != 0
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
@@ -2303,6 +2690,93 @@ pub fn current_rlimit_as_fast() -> u64 {
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_rlimit_fsize_fast() -> u64 {
     arch_sched_op(ArchSchedOp::CurRlimitFsize)
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_rlimit_nofile_fast() -> u64 {
+    arch_sched_op(ArchSchedOp::CurRlimitNofile)
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_files_fast() -> Option<sync::shared::Shared<crate::process::FilesTable>> {
+    let mut out: Option<sync::shared::Shared<crate::process::FilesTable>> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurFilesFast { out: &mut out });
+    out
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_pid_fast() -> u32 {
+    arch_sched_op(ArchSchedOp::CurPid) as u32
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_umask_fast() -> u32 {
+    arch_sched_op(ArchSchedOp::CurUmask) as u32
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_cred_uid_fast() -> u32 {
+    arch_sched_op(ArchSchedOp::CurCredUid) as u32
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_cred_euid_fast() -> u32 {
+    arch_sched_op(ArchSchedOp::CurCredEuid) as u32
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_cred_fsuid_fast() -> u32 {
+    arch_sched_op(ArchSchedOp::CurCredFsuid) as u32
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_cred_egid_fast() -> u32 {
+    arch_sched_op(ArchSchedOp::CurCredEgid) as u32
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_cred_fsgid_fast() -> u32 {
+    arch_sched_op(ArchSchedOp::CurCredFsgid) as u32
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_cred_userns_fast() -> u32 {
+    arch_sched_op(ArchSchedOp::CurCredUserns) as u32
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_cred_cap_eff_fast() -> u64 {
+    arch_sched_op(ArchSchedOp::CurCredCapEff)
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_is_init_mnt_ns() -> bool {
+    arch_sched_op(ArchSchedOp::CurIsInitMntNs) != 0
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_can_walk_same_fs() -> bool {
+    arch_sched_op(ArchSchedOp::CurCanWalkSameFs) != 0
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_cg_v2_raw() -> u64 {
+    arch_sched_op(ArchSchedOp::CurCgV2Raw)
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_syscall_enter(nr: u64, a0: u64, a1: u64, sp: u64, pc: u64) {
+    let _ = arch_sched_op(ArchSchedOp::CurSyscallEnter { nr, a0, a1, sp, pc });
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_syscall_exit() {
+    let _ = arch_sched_op(ArchSchedOp::CurSyscallExit);
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_account_io_fast(is_write: bool, bytes: u64) {
+    let _ = arch_sched_op(ArchSchedOp::CurAccountIo { is_write, bytes });
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
@@ -2761,6 +3235,10 @@ fn update_task_pelt(t: &Task, now: u64, running: bool, cpu: usize) {
     if t.idle {
         return;
     }
+    let last_ns = t.pelt_last_ns.load_relaxed();
+    if last_ns != 0 && now.saturating_sub(last_ns) < 65_536 && !crate::percpu::is_asymmetric_cpu() {
+        return;
+    }
     let ua0 = t.pelt_util_avg.load_relaxed();
     let ua = if ua0 > PELT_MAX_UTIL { PELT_MAX_UTIL } else { ua0 };
     let ue0 = t.pelt_util_est.load_relaxed();
@@ -2947,8 +3425,11 @@ fn new_task(name: &'static str, idle: bool, stack: u64) -> Task {
         last_waker_pid: AtomicU32Cell::new(0),
         last_blocked_pc: AtomicU64Cell::new(0),
         trace_corr_id: AtomicU64Cell::new(0),
+        futex_woken: sync::shared::Shared::new(AtomicBoolCell::new(false)),
+        futex_bucket: sync::shared::Shared::new(AtomicUsizeCell::new(0)),
         entry: SpinLock::new(&TASK_ENTRY_CLASS, None),
         thread_ptr: AtomicU64Cell::new(0),
+        pid_fast: AtomicU32Cell::new(0),
         thread: SpinLock::new(&TASK_THREAD_CLASS, None),
     }
 }
@@ -2961,7 +3442,7 @@ impl crate::gic::IpiHook for SchedIpiHook {
         match ipi {
             crate::gic::IPI_RESCHEDULE => {
                 CPUS.this().need_resched.store(true);
-                crate::time::reprogram();
+                crate::time::reprogram_if_needed();
             }
             crate::gic::IPI_CALL_FUNC => crate::smp::run_call_function(),
             crate::gic::IPI_CPU_STOP => crate::smp::stop_this_cpu(),
@@ -3003,7 +3484,7 @@ pub fn init_idle(cpu: usize) {
     c.last_switch_ns.store(crate::time::now_ns());
     let idle_ptr = arch_sched_op(ArchSchedOp::TaskAsPtr { t: &idle });
     let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteSpEl0, idle_ptr);
-    crate::exceptions::ENTRY_TASK[idx].store(idle_ptr);
+    crate::exceptions::ENTRY_CPU[idx].entry_task.store(idle_ptr);
     c.cur_busy.store(false);
     let _ = arch_sched_op(ArchSchedOp::CpuCurrentSet { cpu: idx, t: idle });
 }
@@ -3041,8 +3522,8 @@ pub fn spawn<F: FnOnce() + Send + 'static>(name: &'static str, allowed: u64, f: 
     t
 }
 
-exec static WAKE_SEED: AtomicUsizeCell ensures true {
-    AtomicUsizeCell::new(0)
+exec static WAKE_SEED: AlignedWakeSeed ensures true {
+    AlignedWakeSeed { val: AtomicUsizeCell::new(0) }
 }
 
 /// The CPU to put a waking task on: idle first, then WF_SYNC affine current CPU
@@ -3060,12 +3541,12 @@ fn select_cpu_ex(t: &Task, prefer: Option<usize>, sync: bool) -> (cpu: usize)
         cpu < MAX_CPUS,
 {
     let raw_mask = t.allowed.load();
-    let mask = match t.thread() {
-        Some(ref th) => {
-            let eff = crate::cgroup::effective_cpu_mask(th.process.pid, raw_mask);
-            effective_task_mask(eff, raw_mask, crate::smp::online_mask())
-        }
-        None => raw_mask,
+    let pid_fast = t.pid_fast.load_relaxed();
+    let mask = if pid_fast != 0 {
+        let eff = crate::cgroup::effective_cpu_mask(pid_fast, raw_mask);
+        effective_task_mask(eff, raw_mask, crate::smp::online_mask())
+    } else {
+        raw_mask
     };
     let online = crate::smp::online_mask();
     let mut dying = 0u64;
@@ -3086,18 +3567,20 @@ fn select_cpu_ex(t: &Task, prefer: Option<usize>, sync: bool) -> (cpu: usize)
             rt_prios@.len() == MAX_CPUS,
         decreases MAX_CPUS - c,
     {
-        let s = CPUS.on(c);
-        if s.dying.load() {
-            dying = dying | (1u64 << (c as u64));
+        if (online & (1u64 << (c as u64))) != 0 {
+            let s = CPUS.on(c);
+            if s.dying.load() {
+                dying = dying | (1u64 << (c as u64));
+            }
+            let busy = if s.cur_busy.load() { 1usize } else { 0usize };
+            let cls = s.cur_class.load();
+            classes[c] = cls;
+            rt_prios[c] = s.cur_rt_prio.load();
+            if cls < SCHED_CLASS_FAIR {
+                has_rt = true;
+            }
+            loads[c] = busy.saturating_add(s.rq_len.load());
         }
-        let busy = if s.cur_busy.load() { 1usize } else { 0usize };
-        let cls = s.cur_class.load();
-        classes[c] = cls;
-        rt_prios[c] = s.cur_rt_prio.load();
-        if cls < SCHED_CLASS_FAIR {
-            has_rt = true;
-        }
-        loads[c] = busy.saturating_add(s.rq_len.load());
         c += 1;
     }
     let pol = t.policy.load();
@@ -3107,25 +3590,31 @@ fn select_cpu_ex(t: &Task, prefer: Option<usize>, sync: bool) -> (cpu: usize)
     let asym = crate::percpu::is_asymmetric_cpu();
     let mut caps = [SCHED_CAPACITY_SCALE; MAX_CPUS];
     let mut cpu_utils = [0u32; MAX_CPUS];
-    let mut ci_prep: usize = 0;
-    while ci_prep < MAX_CPUS
-        invariant
-            0 <= ci_prep <= MAX_CPUS,
-            caps@.len() == MAX_CPUS,
-            cpu_utils@.len() == MAX_CPUS,
-        decreases MAX_CPUS - ci_prep,
-    {
-        caps[ci_prep] = crate::percpu::cpu_capacity(ci_prep);
-        cpu_utils[ci_prep] = CPUS.on(ci_prep).rq_util_avg.load_relaxed();
-        ci_prep += 1;
-    }
-    let (eff_umin, eff_umax) = effective_task_uclamp(t);
-    let eff_u = task_eff_util(t);
-    if sync && cand_cls >= SCHED_CLASS_FAIR && !has_rt {
+    let (eff_umin, eff_umax, eff_u) = if asym {
+        let mut ci_prep: usize = 0;
+        while ci_prep < MAX_CPUS
+            invariant
+                0 <= ci_prep <= MAX_CPUS,
+                caps@.len() == MAX_CPUS,
+                cpu_utils@.len() == MAX_CPUS,
+            decreases MAX_CPUS - ci_prep,
+        {
+            if (online & (1u64 << (ci_prep as u64))) != 0 {
+                caps[ci_prep] = crate::percpu::cpu_capacity(ci_prep);
+                cpu_utils[ci_prep] = CPUS.on(ci_prep).rq_util_avg.load_relaxed();
+            }
+            ci_prep += 1;
+        }
+        let (u0, u1) = effective_task_uclamp(t);
+        (u0, u1, task_eff_util(t))
+    } else {
+        (0u32, UCLAMP_MAX_VAL, 0u32)
+    };
+    let me = this_cpu();
+    if sync && cand_cls >= SCHED_CLASS_FAIR && valid_cpu(me) && classes[me] >= SCHED_CLASS_FAIR {
         let avail = mask & online & !dying & VALID_CPU_MASK;
-        let me = this_cpu();
         let misfit_on_me = asym && eas_is_misfit(me, eff_u, eff_umin, eff_umax, mask, online, dying, &caps);
-        if !misfit_on_me && valid_cpu(me) && (avail & (1u64 << (me as u64))) != 0 {
+        if !misfit_on_me && (avail & (1u64 << (me as u64))) != 0 {
             let mut min_l = usize::MAX;
             let mut ci: usize = 0;
             while ci < MAX_CPUS
@@ -3137,9 +3626,11 @@ fn select_cpu_ex(t: &Task, prefer: Option<usize>, sync: bool) -> (cpu: usize)
                 }
                 ci += 1;
             }
-            // All allowed CPUs busy (no idle CPU available): keep synchronous IPC wakee
-            // on the waker's CPU (which is about to block) if excluding current keeps load <= min_l.
-            if min_l >= 1 && loads[me].saturating_sub(1) <= min_l {
+            // Keep synchronous IPC wakee on waker's CPU when either all allowed CPUs are
+            // busy OR only the waker itself is running on `me` (`loads[me] <= 1`, waker
+            // is about to block), matching Linux `select_idle_sibling(WF_SYNC)` and
+            // avoiding cross-CPU GIC SGI IPIs.
+            if min_l >= 1 || loads[me] <= 1 {
                 return me;
             }
         }
@@ -3186,7 +3677,7 @@ fn select_cpu_ex(t: &Task, prefer: Option<usize>, sync: bool) -> (cpu: usize)
         }
     }
     if cand_cls >= SCHED_CLASS_FAIR && !has_rt && valid_cpu(last) {
-        let seed = WAKE_SEED.fetch_add(1);
+        let seed = WAKE_SEED.val.fetch_add(1);
         if asym {
             let (nc, cpu_cl, clusters) = crate::obs::snapshot_energy_model();
             let tu0 = t.pelt_util_avg.load_relaxed();
@@ -3254,20 +3745,20 @@ fn rq_entry_from_task(tk: &Task, on_cpu: bool) -> (e: RunQueueEntry)
     ensures
         spec_entry_valid(e),
 {
-    let pol = tk.policy.load();
-    let pi = tk.pi_prio.load();
-    let dl_thr = tk.dl_throttled.load();
-    let dl_abs = if dl_thr { u64::MAX } else { tk.dl_abs_deadline.load() };
+    let pol = tk.policy.load_relaxed();
+    let pi = tk.pi_prio.load_relaxed();
+    let dl_thr = tk.dl_throttled.load_relaxed();
+    let dl_abs = if dl_thr { u64::MAX } else { tk.dl_abs_deadline.load_relaxed() };
     make_run_queue_entry(
         tk.id,
         pol,
-        tk.rt_prio.load(),
+        tk.rt_prio.load_relaxed(),
         pi,
-        tk.nice.load(),
-        tk.vruntime.load(),
+        tk.nice.load_relaxed(),
+        tk.vruntime.load_relaxed(),
         dl_abs,
         dl_thr,
-        tk.allowed.load(),
+        tk.allowed.load_relaxed(),
         on_cpu,
     )
 }
@@ -3289,8 +3780,8 @@ fn rq_refresh(rq: &mut LiveRunQueue, now: u64)
         decreases n - idx,
     {
         let tk = &rq.tasks[idx];
-        let pol = tk.policy.load();
-        let pi = tk.pi_prio.load();
+        let pol = tk.policy.load_relaxed();
+        let pi = tk.pi_prio.load_relaxed();
         let cls = effective_sched_class(pol, pi);
         if cls == SCHED_CLASS_DL {
             let st = DlRuntime {
@@ -3313,26 +3804,27 @@ fn rq_refresh(rq: &mut LiveRunQueue, now: u64)
                 tk.dl_throttled.store(nxt.throttled);
             }
         } else if cls == SCHED_CLASS_FAIR {
-            let old_vr = tk.vruntime.load();
+            let old_vr = tk.vruntime.load_relaxed();
             let vr = fair_wakeup_vruntime(old_vr, min_vr);
             if vr != old_vr {
-                tk.vruntime.store(vr);
+                tk.vruntime.store_relaxed(vr);
             }
         }
-        let entry = rq_entry_from_task(tk, tk.on_cpu.load());
+        let entry = rq_entry_from_task(tk, tk.on_cpu.load_relaxed());
         let _ = rq.core.refresh_entry(entry);
         idx += 1;
     }
 }
 
-fn rq_enqueue(rq: &mut LiveRunQueue, tk: Arc<Task>, front: bool, on_cpu: bool)
+fn rq_enqueue(rq: &mut LiveRunQueue, tk: Arc<Task>, front: bool, on_cpu: bool, now_hint: u64)
     requires
         old(rq).core.spec_wf(),
     ensures
         final(rq).core.spec_wf(),
 {
     if !tk.idle && !on_cpu {
-        tk.queued_ns.store(crate::time::now_ns());
+        let qn = if now_hint != 0 { now_hint } else { crate::time::now_ns() };
+        tk.queued_ns.store_relaxed(qn);
     }
     let entry = rq_entry_from_task(&tk, on_cpu);
     let ok = if front {
@@ -3368,13 +3860,45 @@ fn rq_take_task(rq: &mut LiveRunQueue, tid: u64) -> (out: Option<Arc<Task>>)
     None
 }
 
-fn sync_rq_meta(c: &CpuSched, rq: &LiveRunQueue)
+fn sync_rq_meta(c: &CpuSched, cpu: usize, rq: &LiveRunQueue)
     requires
         rq.core.spec_wf(),
 {
-    c.rq_len.store(rq.core.len());
-    c.rq_max_rt_prio.store(rq.core.max_rt_score());
+    let rql = rq.core.len();
+    let max_rt = rq.core.max_rt_score();
+    c.rq_len.store(rql);
+    c.rq_max_rt_prio.store(max_rt);
     c.min_vruntime.store(rq.core.min_vruntime());
+    let mut best_fair_vr: u64 = u64::MAX;
+    let tn = rq.tasks.len();
+    let mut ti: usize = 0;
+    while ti < tn
+        invariant
+            0 <= ti <= tn,
+            tn == rq.tasks@.len(),
+        decreases tn - ti,
+    {
+        let tk = &rq.tasks[ti];
+        if effective_sched_class(tk.policy.load_relaxed(), tk.pi_prio.load_relaxed()) == SCHED_CLASS_FAIR {
+            let tvr = tk.vruntime.load_relaxed();
+            if tvr < best_fair_vr {
+                best_fair_vr = tvr;
+            }
+        }
+        ti += 1;
+    }
+    c.rq_head_vruntime.store_relaxed(best_fair_vr);
+    if cpu < MAX_CPUS {
+        let bit = 1u64 << (cpu as u64);
+        let cur_mask = RT_RQ_CPU_MASK.load_relaxed();
+        if max_rt > 0 {
+            if (cur_mask & bit) == 0 {
+                let _ = RT_RQ_CPU_MASK.fetch_or(bit);
+            }
+        } else if (cur_mask & bit) != 0 {
+            let _ = RT_RQ_CPU_MASK.fetch_and(!bit);
+        }
+    }
 }
 
 /// `do_exit()` for a kernel thread: wake whoever is joining, then switch
@@ -3436,7 +3960,7 @@ fn wake_up_ex(t: &Arc<Task>, sync: bool) -> bool {
     loop {
         let cpu = t.cpu.load();
         let c = CPUS.on(cpu);
-        let rq1 = c.rq.lock_irqsave_inv();
+        let mut rq1 = c.rq.lock_irqsave_inv();
         if t.cpu.load() != cpu {
             rq1.unlock();
             continue; // migrated under us; retry on its new CPU
@@ -3449,26 +3973,28 @@ fn wake_up_ex(t: &Arc<Task>, sync: bool) -> bool {
             rq1.unlock();
             return false;
         }
-        let sleep_start = t.sleep_start_ns.swap(0);
-        if sleep_start != 0 {
-            let s_dt = crate::time::now_ns().saturating_sub(sleep_start);
-            t.sleep_ns.fetch_add(s_dt);
-        }
+        let sleep_start = t.sleep_start_ns.load_relaxed();
+        let (wake_now, sleep_dur) = if sleep_start != 0 {
+            t.sleep_start_ns.store_relaxed(0);
+            let wn = crate::time::now_ns();
+            let sd = wn.saturating_sub(sleep_start);
+            t.sleep_ns.fetch_add_relaxed(sd);
+            (wn, sd)
+        } else {
+            (0, 0)
+        };
         let waker_pid = if STARTED.load_relaxed() {
-            match current_process_fast() {
-                Some(p) => p.pid,
-                None => 0,
-            }
+            (current_syscall_fast_flags() >> 32) as u32
         } else {
             0
         };
         t.last_waker_pid.store_relaxed(waker_pid);
-        let short_burst = sync || sleep_start != 0;
+        let short_burst = sync || sleep_dur >= 400_000u64;
         t.state.store(RUNNING);
-        let pol = t.policy.load();
-        let pi = t.pi_prio.load();
+        let pol = t.policy.load_relaxed();
+        let pi = t.pi_prio.load_relaxed();
         let cand_cls = effective_sched_class(pol, pi);
-        let cand_rt = effective_rt_prio(pol, t.rt_prio.load(), pi);
+        let cand_rt = effective_rt_prio(pol, t.rt_prio.load_relaxed(), pi);
         if cand_cls == SCHED_CLASS_DL {
             let now = crate::time::now_ns();
             let cur_dl = DlRuntime {
@@ -3491,29 +4017,77 @@ fn wake_up_ex(t: &Arc<Task>, sync: bool) -> bool {
                 t.dl_throttled.store(st.throttled);
             }
         }
-        let cand_dl = if t.dl_throttled.load() {
+        let cand_dl = if t.dl_throttled.load_relaxed() {
             u64::MAX
         } else {
-            t.dl_abs_deadline.load()
+            t.dl_abs_deadline.load_relaxed()
         };
         if t.on_rq.load() {
             // Still running (it set SLEEPING but has not reached schedule()
             // yet, or is in it waiting for our lock): it will see RUNNING.
-            let beats = c.cur_class.load() == SCHED_CLASS_IDLE
+            let c_cls = c.cur_class.load();
+            let eff_cur_vr = if c_cls == SCHED_CLASS_FAIR {
+                let now_w = if wake_now != 0 { wake_now } else { crate::time::now_ns() };
+                let lsw = c.last_switch_ns.load_relaxed();
+                c.cur_vruntime.load_relaxed().saturating_add(if now_w > lsw { now_w - lsw } else { 0 })
+            } else {
+                c.cur_vruntime.load_relaxed()
+            };
+            let beats = c_cls == SCHED_CLASS_IDLE
                 || task_beats(
-                    cand_cls, cand_rt, cand_dl, t.vruntime.load(),
-                    c.cur_class.load(), c.cur_rt_prio.load(),
-                    c.cur_dl_deadline.load(), c.cur_vruntime.load(),
+                    cand_cls, cand_rt, cand_dl, t.vruntime.load_relaxed(),
+                    c_cls, c.cur_rt_prio.load_relaxed(),
+                    c.cur_dl_deadline.load_relaxed(), eff_cur_vr,
                 );
             rq1.unlock();
             crate::trace::on_sched_waking(t.name, t.id as u32, cand_rt, cpu);
-            if let Some(th) = t.thread() {
-                crate::cgroup::account_wakeup_pid(th.process.pid);
+            let tpid = t.pid_fast.load_relaxed();
+            if tpid != 0 {
+                crate::cgroup::account_wakeup_pid(tpid);
             }
             if beats && !(sync && cpu == this_cpu() && cand_cls >= SCHED_CLASS_FAIR) {
                 resched_cpu(cpu);
             }
             return true;
+        }
+        // Same-CPU single-lock WF_SYNC fast path: when either `me` has no other runnable
+        // waiter (`rq1` empty -> waker is about to sleep) OR no other allowed CPU is idle
+        // (`IDLE_CPU_MASK`), keep synchronous IPC wakee on `cpu` under `rq1` directly.
+        if sync
+            && cand_cls == SCHED_CLASS_FAIR
+            && cpu < MAX_CPUS
+            && cpu == this_cpu()
+            && !t.on_cpu.load()
+            && !crate::percpu::is_asymmetric_cpu()
+            && !crate::cgroup::has_custom_cpuset()
+            && !c.dying.load()
+            && c.cur_class.load() >= SCHED_CLASS_FAIR
+        {
+            let online = crate::smp::online_mask_relaxed();
+            let avail = t.allowed.load_relaxed() & online & VALID_CPU_MASK;
+            let cpu_bit = 1u64 << (cpu as u64);
+            if (online & cpu_bit) != 0 && (avail & cpu_bit) != 0 {
+                let keep_local = rq1.borrow().core.is_empty()
+                    || (IDLE_CPU_MASK.load_relaxed() & avail) == 0;
+                if keep_local {
+                    let min_vr = rq1.borrow().core.min_vruntime();
+                    let old_vr = t.vruntime.load_relaxed();
+                    let vr = eevdf_wakeup_vruntime(old_vr, min_vr, short_burst);
+                    if vr != old_vr {
+                        t.vruntime.store_relaxed(vr);
+                    }
+                    t.on_rq.store(true);
+                    rq_enqueue(rq1.borrow_mut(), t.clone(), false, false, wake_now);
+                    sync_rq_meta(c, cpu, rq1.borrow());
+                    rq1.unlock();
+                    crate::trace::on_sched_waking(t.name, t.id as u32, cand_rt, cpu);
+                    let tpid = t.pid_fast.load_relaxed();
+                    if tpid != 0 {
+                        crate::cgroup::account_wakeup_pid(tpid);
+                    }
+                    return true;
+                }
+            }
         }
         // Fully off its CPU? A task still saving its registers must not be
         // queued anywhere another CPU could pick it up -- wait it out, as
@@ -3522,7 +4096,28 @@ fn wake_up_ex(t: &Arc<Task>, sync: bool) -> bool {
         while t.on_cpu.load() {
             let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::SpinLoop, 0);
         }
-        let target = select_cpu_ex(t, Some(cpu), sync);
+        let me = this_cpu();
+        let target = if sync
+            && cand_cls == SCHED_CLASS_FAIR
+            && me < MAX_CPUS
+            && !CPUS.on(me).dying.load_relaxed()
+            && crate::smp::is_online(me)
+            && !crate::percpu::is_asymmetric_cpu()
+            && !crate::cgroup::has_custom_cpuset()
+            && {
+                let avail = t.allowed.load() & crate::smp::online_mask_relaxed() & VALID_CPU_MASK;
+                if cpu_mask_allows(avail, me) {
+                    let me_rq = CPUS.on(me).rq_len.load_relaxed();
+                    me_rq == 0 || (IDLE_CPU_MASK.load_relaxed() & avail) == 0
+                } else {
+                    false
+                }
+            }
+        {
+            me
+        } else {
+            select_cpu_ex(t, Some(cpu), sync)
+        };
         if !crate::smp::is_online(target) || CPUS.on(target).dying.load() {
             t.on_rq.store(true);
             CPUS.on(target).parked.lock_irqsave().push_back(t.clone());
@@ -3530,38 +4125,57 @@ fn wake_up_ex(t: &Arc<Task>, sync: bool) -> bool {
         }
         let tc = CPUS.on(target);
         let mut rq2 = tc.rq.lock_irqsave_inv();
-        if cand_cls == SCHED_CLASS_FAIR {
+        let cand_vr = if cand_cls == SCHED_CLASS_FAIR {
             let min_vr = rq2.borrow().core.min_vruntime();
-            let old_vr = t.vruntime.load();
+            let old_vr = t.vruntime.load_relaxed();
             let vr = eevdf_wakeup_vruntime(old_vr, min_vr, short_burst);
             if vr != old_vr {
-                t.vruntime.store(vr);
+                t.vruntime.store_relaxed(vr);
             }
-        }
-        let cand_vr = t.vruntime.load();
+            vr
+        } else {
+            t.vruntime.load_relaxed()
+        };
         let old_wake_cpu = t.cpu.swap(target);
         let migrated = old_wake_cpu != target && t.switches.load() > 0;
         if migrated {
-            t.nr_migrations.fetch_add(1);
+            t.nr_migrations.fetch_add_relaxed(1);
         }
         t.on_rq.store(true);
-        rq_enqueue(rq2.borrow_mut(), t.clone(), false, false);
-        sync_rq_meta(tc, rq2.borrow());
-        sync_rq_eas_meta(tc, rq2.borrow(), None);
-        let need_kick = tc.cur_class.load() == SCHED_CLASS_IDLE
-            || task_beats(
-                cand_cls, cand_rt, cand_dl, cand_vr,
-                tc.cur_class.load(), tc.cur_rt_prio.load(),
-                tc.cur_dl_deadline.load(), tc.cur_vruntime.load(),
-            );
+        rq_enqueue(rq2.borrow_mut(), t.clone(), false, false, wake_now);
+        sync_rq_meta(tc, target, rq2.borrow());
+        if crate::percpu::is_asymmetric_cpu() {
+            sync_rq_eas_meta(tc, rq2.borrow(), None);
+        }
+        let need_kick = if sync && target == this_cpu() && cand_cls >= SCHED_CLASS_FAIR {
+            false
+        } else {
+            let tc_cls = tc.cur_class.load();
+            let eff_cur_vr = if tc_cls == SCHED_CLASS_FAIR {
+                let now_w = if wake_now != 0 { wake_now } else { crate::time::now_ns() };
+                let lsw = tc.last_switch_ns.load_relaxed();
+                tc.cur_vruntime.load_relaxed().saturating_add(if now_w > lsw { now_w - lsw } else { 0 })
+            } else {
+                tc.cur_vruntime.load_relaxed()
+            };
+            tc_cls == SCHED_CLASS_IDLE
+                || task_beats(
+                    cand_cls, cand_rt, cand_dl, cand_vr,
+                    tc_cls, tc.cur_rt_prio.load_relaxed(),
+                    tc.cur_dl_deadline.load_relaxed(), eff_cur_vr,
+                )
+        };
         rq2.unlock();
-        schedutil_update_cluster(target);
+        if crate::percpu::is_asymmetric_cpu() {
+            schedutil_update_cluster(target);
+        }
         crate::trace::on_sched_waking(t.name, t.id as u32, cand_rt, target);
         if migrated {
             crate::trace::on_sched_migrate_task(t.name, t.id as u32, old_wake_cpu, target);
         }
-        if let Some(th) = t.thread() {
-            crate::cgroup::account_wakeup_pid(th.process.pid);
+        let tpid = t.pid_fast.load_relaxed();
+        if tpid != 0 {
+            crate::cgroup::account_wakeup_pid(tpid);
         }
         if need_kick && !(sync && target == this_cpu() && cand_cls >= SCHED_CLASS_FAIR) {
             resched_cpu(target);
@@ -3634,18 +4248,20 @@ fn rq_steal(cpu: usize, now: u64) -> Option<Arc<Task>> {
                             false
                         };
                         if reject_asym {
-                            rq_enqueue(rq.borrow_mut(), t, true, false);
-                            sync_rq_meta(v, rq.borrow());
+                            rq_enqueue(rq.borrow_mut(), t, true, false, now);
+                            sync_rq_meta(v, victim, rq.borrow());
                             rq.unlock();
                         } else {
-                            sync_rq_meta(v, rq.borrow());
-                            sync_rq_eas_meta(v, rq.borrow(), None);
+                            sync_rq_meta(v, victim, rq.borrow());
+                            if asym {
+                                sync_rq_eas_meta(v, rq.borrow(), None);
+                            }
                             rq.unlock();
                             t.cpu.store(cpu);
                             return Some(t);
                         }
                     } else {
-                        sync_rq_meta(v, rq.borrow());
+                        sync_rq_meta(v, victim, rq.borrow());
                         rq.unlock();
                     }
                 } else {
@@ -3676,7 +4292,7 @@ pub fn schedule() {
         }
     };
     {
-        let stk = prev.stack.load();
+        let stk = prev.stack.load_relaxed();
         if !prev.idle && stk != 0 {
             if arch_sched_op(ArchSchedOp::StackCanaryCheck { stack: stk }) == 0 {
                 let mut l = KLine::new();
@@ -3691,21 +4307,25 @@ pub fn schedule() {
         }
     }
     let now = crate::time::now_ns();
-    c.watchdog_touch_ns.store(now);
-    let ran = delta_ns(now, c.last_switch_ns.swap(now));
-    prev.runtime_ns.fetch_add(ran);
+    c.watchdog_touch_ns.store_relaxed(now);
+    let prev_sw = c.last_switch_ns.load_relaxed();
+    c.last_switch_ns.store_relaxed(now);
+    let ran = delta_ns(now, prev_sw);
+    prev.runtime_ns.fetch_add_relaxed(ran);
     if !prev.idle {
-        c.busy_ns.fetch_add(ran);
+        c.busy_ns.fetch_add_relaxed(ran);
         if ran > 0 {
             let _ = crate::obs::account_opp_busy(cpu, ran);
         }
     }
 
-    let prev_pol = prev.policy.load();
-    let prev_pi = prev.pi_prio.load();
+    let prev_pol = prev.policy.load_relaxed();
+    let prev_pi = prev.pi_prio.load_relaxed();
     let prev_cls = effective_sched_class(prev_pol, prev_pi);
     if !prev.idle {
-        update_task_pelt(&prev, now, true, cpu);
+        if crate::percpu::is_asymmetric_cpu() {
+            update_task_pelt(&prev, now, true, cpu);
+        }
         if prev_cls == SCHED_CLASS_DL {
             let st = DlRuntime {
                 runtime_ns: prev.dl_runtime.load(),
@@ -3727,53 +4347,61 @@ pub fn schedule() {
                 prev.dl_throttled.store(nxt.throttled);
             }
         } else if prev_cls == SCHED_CLASS_FAIR {
-            let ag_en = SCHED_AUTOGROUP_ENABLED.load() != 0;
+            let ag_en = SCHED_AUTOGROUP_ENABLED.load_relaxed() != 0;
             let dv = autogroup_weighted_delta(
                 ran,
-                prev.nice.load(),
-                prev.autogroup_nice.load(),
+                prev.nice.load_relaxed(),
+                prev.autogroup_nice.load_relaxed(),
                 ag_en,
                 1,
             );
-            let next_vr = advance_vruntime(prev.vruntime.load(), dv, 0);
-            prev.vruntime.store(next_vr);
+            let next_vr = advance_vruntime(prev.vruntime.load_relaxed(), dv, 0);
+            prev.vruntime.store_relaxed(next_vr);
         }
     }
 
-    let rt_delta = if !prev.idle && prev_cls == SCHED_CLASS_RT { ran } else { 0 };
-    let next_rt_st = rt_bw_update(
-        RtBandwidthState {
-            period_start_ns: c.rt_period_start_ns.load(),
-            used_ns: c.rt_used_ns.load(),
-            throttled: c.rt_throttled.load(),
-        },
-        rt_delta,
-        now,
-        SCHED_RT_PERIOD_US.load(),
-        SCHED_RT_RUNTIME_US.load(),
-    );
-    c.rt_period_start_ns.store(next_rt_st.period_start_ns);
-    c.rt_used_ns.store(next_rt_st.used_ns);
-    c.rt_throttled.store(next_rt_st.throttled);
+    let next_rt_st = if prev_cls == SCHED_CLASS_RT || c.rt_throttled.load_relaxed() {
+        let rt_delta = if !prev.idle && prev_cls == SCHED_CLASS_RT { ran } else { 0 };
+        let st = rt_bw_update(
+            RtBandwidthState {
+                period_start_ns: c.rt_period_start_ns.load(),
+                used_ns: c.rt_used_ns.load(),
+                throttled: c.rt_throttled.load(),
+            },
+            rt_delta,
+            now,
+            SCHED_RT_PERIOD_US.load(),
+            SCHED_RT_RUNTIME_US.load(),
+        );
+        c.rt_period_start_ns.store(st.period_start_ns);
+        c.rt_used_ns.store(st.used_ns);
+        c.rt_throttled.store(st.throttled);
+        st
+    } else {
+        RtBandwidthState { period_start_ns: 0, used_ns: 0, throttled: false }
+    };
 
     let mut rq = c.rq.lock_inv();
     let was_preempt = c.need_resched.swap(false);
     let prev_state = prev.state.load();
-    if !prev.idle && prev_state != RUNNING {
+    if !prev.idle && prev_state == SLEEPING {
+        prev.sleep_start_ns.store_relaxed(now);
+    }
+    if !prev.idle && prev_state != RUNNING && crate::percpu::is_asymmetric_cpu() {
         let new_est = pelt_util_est_on_sleep(
             prev.pelt_util_est.load_relaxed(),
             prev.pelt_util_avg.load_relaxed(),
         );
         prev.pelt_util_est.store_relaxed(new_est);
     }
-    let mut need_migrate = c.dying.load() || !mask_has_cpu(&[prev.allowed.load()], cpu);
+    let mut need_migrate = c.dying.load_relaxed() || !mask_has_cpu(&[prev.allowed.load_relaxed()], cpu);
     if !prev.idle && prev_state == RUNNING && !need_migrate
         && (prev_cls == SCHED_CLASS_FAIR || prev.eas_dirty.load_relaxed())
         && crate::percpu::is_asymmetric_cpu()
     {
         let _ = prev.eas_dirty.swap(false);
         let online = crate::smp::online_mask();
-        let dying_mask = if c.dying.load() { 1u64 << (cpu as u64) } else { 0u64 };
+        let dying_mask = if c.dying.load_relaxed() { 1u64 << (cpu as u64) } else { 0u64 };
         let mut caps_chk = [SCHED_CAPACITY_SCALE; MAX_CPUS];
         let mut ci_m: usize = 0;
         while ci_m < MAX_CPUS
@@ -3802,22 +4430,27 @@ pub fn schedule() {
             }
         }
     }
-    let prev_yielded = prev.yielded.swap(false);
+    let prev_yielded = if prev.yielded.load_relaxed() {
+        prev.yielded.store_relaxed(false);
+        true
+    } else {
+        false
+    };
     if !prev.idle {
         if prev_state == RUNNING && !need_migrate {
             let front = should_requeue_fifo_front(prev_pol, prev_cls, prev_yielded, was_preempt);
-            rq_enqueue(rq.borrow_mut(), prev.clone(), front, true);
+            rq_enqueue(rq.borrow_mut(), prev.clone(), front, true, now);
         } else {
             prev.on_rq.store(false);
         }
     }
 
     // Re-home any queued task that is no longer allowed on this CPU.
+    rq_refresh(rq.borrow_mut(), now);
     loop
         invariant
             rq@.core.spec_wf(),
     {
-        rq_refresh(rq.borrow_mut(), now);
         let bad_id = match rq.borrow().core.first_disallowed(cpu, prev.id) {
             Some(id) => id,
             None => break,
@@ -3829,27 +4462,29 @@ pub fn schedule() {
         let t_opt = rq_take_task(rq.borrow_mut(), moved_entry.task_id);
         match t_opt {
             None => {
-                sync_rq_meta(c, rq.borrow());
+                sync_rq_meta(c, cpu, rq.borrow());
             }
             Some(t) => {
                 t.on_rq.store(false);
-                sync_rq_meta(c, rq.borrow());
+                sync_rq_meta(c, cpu, rq.borrow());
                 rq.unlock();
                 t.state.store(SLEEPING);
                 wake_up(&t);
                 rq = c.rq.lock_inv();
+                rq_refresh(rq.borrow_mut(), now);
             }
         }
     }
 
-    rq_refresh(rq.borrow_mut(), now);
     let _ = rq.borrow_mut().core.advance_min_vruntime();
     let local_rt_score = rq.borrow().core.max_rt_score();
 
     // Pull a strictly higher-priority RT/DL runnable task from another CPU before
     // letting a lower-priority task run locally (critical for SMP RT dominance).
     let mut next: Option<Arc<Task>> = None;
-    if can_pull_remote_rt(c.dying.load(), next_rt_st.throttled, local_rt_score) {
+    if can_pull_remote_rt(c.dying.load_relaxed(), next_rt_st.throttled, local_rt_score)
+        && RT_RQ_CPU_MASK.load_relaxed() != 0
+    {
         let mut pull_from: Option<usize> = None;
         let mut best_remote_score = local_rt_score;
         let mut other: usize = 0;
@@ -3868,7 +4503,7 @@ pub fn schedule() {
             other += 1;
         }
         if let Some(victim) = pull_from {
-            sync_rq_meta(c, rq.borrow());
+            sync_rq_meta(c, cpu, rq.borrow());
             rq.unlock();
             let v = CPUS.on(victim);
             if let Some(mut vrq) = v.rq.try_lock_irqsave_inv() {
@@ -3881,7 +4516,7 @@ pub fn schedule() {
                         t.on_rq.store(true);
                         next = Some(t);
                     }
-                    sync_rq_meta(v, vrq.borrow());
+                    sync_rq_meta(v, victim, vrq.borrow());
                 }
                 vrq.unlock();
             }
@@ -3892,25 +4527,25 @@ pub fn schedule() {
                 if let Some(picked) = rq2.borrow_mut().core.pick_next(next_rt_st.throttled) {
                     next = rq_take_task(rq2.borrow_mut(), picked.task_id);
                 }
-                sync_rq_meta(c, rq2.borrow());
+                sync_rq_meta(c, cpu, rq2.borrow());
                 rq2.unlock();
             }
         } else {
             if let Some(picked) = rq.borrow_mut().core.pick_next(next_rt_st.throttled) {
                 next = rq_take_task(rq.borrow_mut(), picked.task_id);
             }
-            sync_rq_meta(c, rq.borrow());
+            sync_rq_meta(c, cpu, rq.borrow());
             rq.unlock();
         }
     } else {
         if let Some(picked) = rq.borrow_mut().core.pick_next(next_rt_st.throttled) {
             next = rq_take_task(rq.borrow_mut(), picked.task_id);
         }
-        sync_rq_meta(c, rq.borrow());
+        sync_rq_meta(c, cpu, rq.borrow());
         rq.unlock();
     }
 
-    if next.is_none() && !c.dying.load() {
+    if next.is_none() && !c.dying.load_relaxed() {
         next = rq_steal(cpu, now);
     }
     let next = match next {
@@ -3925,17 +4560,20 @@ pub fn schedule() {
         }
     };
     if !next.idle && next.id != prev.id {
-        let qn = next.queued_ns.swap(0);
-        if qn != 0 && now > qn {
-            let wait_dt = now - qn;
-            let _ = next.wait_on_rq_ns.fetch_add(wait_dt);
-            let _ = CPU_STALL_PENDING_NS.fetch_add(wait_dt);
+        let qn = next.queued_ns.load_relaxed();
+        if qn != 0 {
+            next.queued_ns.store_relaxed(0);
+            if now > qn {
+                let wait_dt = now - qn;
+                let _ = next.wait_on_rq_ns.fetch_add_relaxed(wait_dt);
+                c.cpu_stall_pending_ns.fetch_add_relaxed(wait_dt);
+            }
         }
     }
 
     // Push excess runnable RT/DL tasks off this CPU to any online CPU running a lower-urgency task.
-    let rem_rt = c.rq_max_rt_prio.load();
-    if rem_rt > 0 && !c.dying.load() {
+    let rem_rt = c.rq_max_rt_prio.load_relaxed();
+    if rem_rt > 0 && !c.dying.load_relaxed() {
         let mut target_cpu: Option<usize> = None;
         let mut other: usize = 0;
         while other < MAX_CPUS
@@ -3962,7 +4600,7 @@ pub fn schedule() {
                 rq_refresh(rql.borrow_mut(), now);
                 let res = if let Some(moved) = rql.borrow_mut().core.rebalance(dst, dst_throttled, 0) {
                     let popped = rq_take_task(rql.borrow_mut(), moved.task_id);
-                    sync_rq_meta(c, rql.borrow());
+                    sync_rq_meta(c, cpu, rql.borrow());
                     popped
                 } else {
                     None
@@ -3986,8 +4624,70 @@ pub fn schedule() {
                     }
                     pt.cpu.store(dst);
                     pt.on_rq.store(true);
-                    rq_enqueue(drq.borrow_mut(), pt, false, false);
-                    sync_rq_meta(dc, drq.borrow());
+                    rq_enqueue(drq.borrow_mut(), pt, false, false, now);
+                    sync_rq_meta(dc, dst, drq.borrow());
+                    drq.unlock();
+                    resched_cpu(dst);
+                } else {
+                    pt.on_rq.store(false);
+                    pt.state.store(SLEEPING);
+                    wake_up(&pt);
+                }
+            }
+        }
+    }
+    // Active push-to-idle for FAIR tasks left queued behind a waking/continuing task
+    // when another online CPU is sitting in tickless NOHZ idle (`WFI`).
+    if !next.idle && c.rq_len.load_relaxed() > 0 && !c.dying.load_relaxed() && IDLE_CPU_MASK.load_relaxed() != 0 {
+        let mut fair_dst: Option<usize> = None;
+        let mut f_other: usize = 0;
+        while f_other < MAX_CPUS
+            invariant
+                0 <= f_other <= MAX_CPUS,
+            decreases MAX_CPUS - f_other,
+        {
+            if f_other != cpu && crate::smp::is_online(f_other) && !CPUS.on(f_other).dying.load() {
+                let oc = CPUS.on(f_other);
+                if !oc.cur_busy.load_relaxed() && oc.rq_len.load_relaxed() == 0 {
+                    fair_dst = Some(f_other);
+                    break;
+                }
+            }
+            f_other += 1;
+        }
+        if let Some(dst) = fair_dst {
+            let dst_throttled = CPUS.on(dst).rt_throttled.load();
+            let push_task = {
+                let mut rql = c.rq.lock_inv();
+                rq_refresh(rql.borrow_mut(), now);
+                let res = if let Some(moved) = rql.borrow_mut().core.rebalance(dst, dst_throttled, -1) {
+                    let popped = rq_take_task(rql.borrow_mut(), moved.task_id);
+                    sync_rq_meta(c, cpu, rql.borrow());
+                    popped
+                } else {
+                    None
+                };
+                rql.unlock();
+                res
+            };
+            if let Some(pt) = push_task {
+                let dc = CPUS.on(dst);
+                if crate::smp::is_online(dst) && !dc.dying.load() {
+                    let mut drq = dc.rq.lock_inv();
+                    let pt_pol = pt.policy.load();
+                    let pt_pi = pt.pi_prio.load();
+                    if effective_sched_class(pt_pol, pt_pi) == SCHED_CLASS_FAIR {
+                        let min_vr = drq.borrow().core.min_vruntime();
+                        let old_vr = pt.vruntime.load();
+                        let vr = fair_wakeup_vruntime(old_vr, min_vr);
+                        if vr != old_vr {
+                            pt.vruntime.store(vr);
+                        }
+                    }
+                    pt.cpu.store(dst);
+                    pt.on_rq.store(true);
+                    rq_enqueue(drq.borrow_mut(), pt, false, false, now);
+                    sync_rq_meta(dc, dst, drq.borrow());
                     drq.unlock();
                     resched_cpu(dst);
                 } else {
@@ -3999,37 +4699,45 @@ pub fn schedule() {
         }
     }
 
-    let next_pol = next.policy.load();
-    let next_pi = next.pi_prio.load();
+    let next_pol = next.policy.load_relaxed();
+    let next_pi = next.pi_prio.load_relaxed();
     let next_cls = if next.idle { SCHED_CLASS_IDLE } else { effective_sched_class(next_pol, next_pi) };
-    let next_rt = if next.idle { 0 } else { effective_rt_prio(next_pol, next.rt_prio.load(), next_pi) };
-    let next_dl = dl_next_or_default(next.idle, next_cls, next.dl_throttled.load(), next.dl_abs_deadline.load());
+    let next_rt = if next.idle { 0 } else { effective_rt_prio(next_pol, next.rt_prio.load_relaxed(), next_pi) };
+    let next_dl = dl_next_or_default(next.idle, next_cls, next.dl_throttled.load_relaxed(), next.dl_abs_deadline.load_relaxed());
     c.cur_class.store(next_cls);
-    c.cur_rt_prio.store(next_rt);
-    c.cur_dl_deadline.store(next_dl);
-    c.cur_vruntime.store(next.vruntime.load());
-    if !next.idle {
-        if next.id != prev.id {
+    c.cur_rt_prio.store_relaxed(next_rt);
+    c.cur_dl_deadline.store_relaxed(next_dl);
+    c.cur_vruntime.store_relaxed(next.vruntime.load_relaxed());
+    if !next.idle && cpu < MAX_CPUS {
+        let bit = 1u64 << (cpu as u64);
+        if (IDLE_CPU_MASK.load_relaxed() & bit) != 0 {
+            let _ = IDLE_CPU_MASK.fetch_and(!bit);
+        }
+    }
+    if crate::percpu::is_asymmetric_cpu() {
+        if !next.idle && next.id != prev.id {
             update_task_pelt(&next, now, false, cpu);
         }
-        let (n_umin, n_umax) = effective_task_uclamp(&next);
-        let ua = next.pelt_util_avg.load_relaxed();
-        let ue = next.pelt_util_est.load_relaxed();
-        let nu = if ue > ua { ue } else { ua };
-        let rq_u = c.rq_util_avg.load_relaxed().saturating_add(nu);
-        c.rq_util_avg.store_relaxed(if rq_u > PELT_MAX_UTIL { PELT_MAX_UTIL } else { rq_u });
-        let cur_rq_min = c.rq_uclamp_min.load_relaxed();
-        if n_umin > cur_rq_min { c.rq_uclamp_min.store_relaxed(n_umin); }
-        let cur_rq_max = c.rq_uclamp_max.load_relaxed();
-        if n_umax > cur_rq_max || c.rq_len.load_relaxed() == 0 {
-            c.rq_uclamp_max.store_relaxed(n_umax);
+        if !next.idle {
+            let (n_umin, n_umax) = effective_task_uclamp(&next);
+            let ua = next.pelt_util_avg.load_relaxed();
+            let ue = next.pelt_util_est.load_relaxed();
+            let nu = if ue > ua { ue } else { ua };
+            let rq_u = c.rq_util_avg.load_relaxed().saturating_add(nu);
+            c.rq_util_avg.store_relaxed(if rq_u > PELT_MAX_UTIL { PELT_MAX_UTIL } else { rq_u });
+            let cur_rq_min = c.rq_uclamp_min.load_relaxed();
+            if n_umin > cur_rq_min { c.rq_uclamp_min.store_relaxed(n_umin); }
+            let cur_rq_max = c.rq_uclamp_max.load_relaxed();
+            if n_umax > cur_rq_max || c.rq_len.load_relaxed() == 0 {
+                c.rq_uclamp_max.store_relaxed(n_umax);
+            }
+        } else if c.rq_len.load_relaxed() == 0 {
+            c.rq_util_avg.store_relaxed(0);
+            c.rq_uclamp_min.store_relaxed(0);
+            c.rq_uclamp_max.store_relaxed(UCLAMP_MAX_VAL);
         }
-    } else if c.rq_len.load_relaxed() == 0 {
-        c.rq_util_avg.store_relaxed(0);
-        c.rq_uclamp_min.store_relaxed(0);
-        c.rq_uclamp_max.store_relaxed(UCLAMP_MAX_VAL);
+        schedutil_update_cluster(cpu);
     }
-    schedutil_update_cluster(cpu);
 
     if next.id == prev.id {
         let _ = arch_sched_op(ArchSchedOp::CurPreemptSub);
@@ -4040,28 +4748,22 @@ pub fn schedule() {
         // move prev off this CPU once it is switched out
         MIGRATE_AFTER_SWITCH.on(cpu).store(1);
     }
-    c.switches.fetch_add(1);
-    prev.switches.fetch_add(1);
+    c.switches.fetch_add_relaxed(1);
+    prev.switches.fetch_add_relaxed(1);
     if !prev.idle {
         if ran > 0 {
             crate::trace::on_sched_stat_runtime(prev.name, prev.id as u32, ran, prev.vruntime.load_relaxed());
         }
         if prev_state == RUNNING {
-            prev.nivcsw.fetch_add(1);
+            prev.nivcsw.fetch_add_relaxed(1);
             if !need_migrate {
-                prev.queued_ns.store(now);
-            }
-            if let Some(th) = prev.thread() {
-                th.process.nivcsw.fetch_add(1);
+                prev.queued_ns.store_relaxed(now);
             }
         } else {
-            let bpc = sched_caller_pc(prev.stack.load());
-            prev.nvcsw.fetch_add(1);
+            let bpc = sched_caller_pc(prev.stack.load_relaxed());
+            prev.nvcsw.fetch_add_relaxed(1);
             prev.last_blocked_pc.store_relaxed(bpc);
             crate::trace::on_sched_blocked_reason(prev.id as u32, bpc, false);
-            if let Some(th) = prev.thread() {
-                th.process.nvcsw.fetch_add(1);
-            }
         }
     }
     if next.on_cpu.swap(true) {
@@ -4076,19 +4778,26 @@ pub fn schedule() {
         l.push_dec_u64(next.cpu.load() as u64);
         l.print_line();
     }
-    let old_next_cpu = next.cpu.swap(cpu);
-    if old_next_cpu != cpu && next.switches.load() > 0 {
-        next.nr_migrations.fetch_add(1);
+    let old_next_cpu = next.cpu.load_relaxed();
+    if old_next_cpu != cpu {
+        next.cpu.store(cpu);
+        if next.switches.load_relaxed() > 0 {
+            next.nr_migrations.fetch_add_relaxed(1);
+        }
     }
-    next.cpus_run.fetch_or(1u64 << (cpu as u64));
+    let cbit = 1u64 << (cpu as u64);
+    if (next.cpus_run.load_relaxed() & cbit) == 0 {
+        let _ = next.cpus_run.fetch_or(cbit);
+    }
     let prev_ptr = arch_sched_op(ArchSchedOp::TaskAsPtr { t: &prev });
     let next_ptr = arch_sched_op(ArchSchedOp::TaskAsPtr { t: &next });
     crate::trace::on_sched_switch(prev.name, prev.id as u32, next.name, next.id as u32);
     crate::pmu::on_context_switch(prev.id, next.id);
-    if let Some(t) = prev.thread() {
-        save_fp_now(&t);
-    }
-    crate::exceptions::ENTRY_TASK[cpu].store(next_ptr);
+    let _ = arch_sched_op(ArchSchedOp::PrevUserSwitchOut {
+        prev: &prev,
+        voluntary: prev_state != RUNNING,
+    });
+    crate::exceptions::ENTRY_CPU[cpu].entry_task.store(next_ptr);
     c.cur_busy.store(!next.idle);
     let _ = arch_sched_op(ArchSchedOp::CpuCurrentSet { cpu, t: next });
     // `prev` stays alive: the run queue, a waiter, or LAST below holds a ref.
@@ -4112,6 +4821,11 @@ exec static MIGRATE_AFTER_SWITCH: PerCpu<AtomicUsizeCell> = PerCpu::new(
     AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
 );
 
+exec static CPU_ACTIVE_PAC_ID: [AtomicU64Cell; MAX_CPUS] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+];
+
 /// Install a user thread's EL0 `FEAT_PAuth` keys (APIB/APDA/APDB/APGA live in sysregs,
 /// APIA staged in `USER_APIA_{LO,HI}[cpu]` for `ret_to_user`).
 /// Must not migrate CPUs between reading `this_cpu()` and updating per-CPU `USER_APIA`.
@@ -4122,8 +4836,9 @@ pub fn install_user_pac_keys(t: &crate::process::Thread) {
     let f = irq_save();
     let cpu = this_cpu();
     if cpu < MAX_CPUS {
-        crate::exceptions::USER_APIA_LO[cpu].store_relaxed(t.pac_keys[0].load_relaxed());
-        crate::exceptions::USER_APIA_HI[cpu].store_relaxed(t.pac_keys[1].load_relaxed());
+        crate::exceptions::ENTRY_CPU[cpu].user_apia_lo.store_relaxed(t.pac_keys[0].load_relaxed());
+        crate::exceptions::ENTRY_CPU[cpu].user_apia_hi.store_relaxed(t.pac_keys[1].load_relaxed());
+        CPU_ACTIVE_PAC_ID[cpu].store_relaxed(t.pac_key_id.load_relaxed());
     }
     let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApibKeyLo, t.pac_keys[2].load_relaxed());
     let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApibKeyHi, t.pac_keys[3].load_relaxed());
@@ -4138,14 +4853,39 @@ pub fn install_user_pac_keys(t: &crate::process::Thread) {
 
 /// `finish_task_switch()`: the previous task is now fully off this CPU.
 fn finish_task_switch(last_addr: u64) {
-    if let Some(t) = current().thread() {
-        let _ = arch_sched_op(ArchSchedOp::ThreadFpLoad { addr: t.fp_addr });
-        let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteTpidrEl0, t.tpidr.load());
-        install_user_pac_keys(&t);
-        // The root frame never moves for the life of an mm, so it is read
-        // without the mm's (sleeping) lock, which may be held elsewhere.
-        let root = t.process.mm.lock_irqsave().clone();
-        crate::usermm::activate(Some(crate::usermm::root_of(&root)));
+    let mut fp_addr: u64 = 0;
+    let mut tpidr: u64 = 0;
+    let mut pac_keys = [0u64; 10];
+    let mut pac_id: u64 = 0;
+    let mut has_pac = false;
+    let mut mm_ttbr0: u64 = 0;
+    if arch_sched_op(ArchSchedOp::CurUserSwitch {
+        out_fp: &mut fp_addr,
+        out_tpidr: &mut tpidr,
+        out_pac: &mut pac_keys,
+        out_pac_id: &mut pac_id,
+        out_has_pac: &mut has_pac,
+        out_mm_ttbr0: &mut mm_ttbr0,
+    }) != 0 {
+        let _ = arch_sched_op(ArchSchedOp::ThreadFpLoad { addr: fp_addr });
+        let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteTpidrEl0, tpidr);
+        if has_pac {
+            let cpu = this_cpu();
+            if cpu < MAX_CPUS {
+                crate::exceptions::ENTRY_CPU[cpu].user_apia_lo.store_relaxed(pac_keys[0]);
+                crate::exceptions::ENTRY_CPU[cpu].user_apia_hi.store_relaxed(pac_keys[1]);
+                CPU_ACTIVE_PAC_ID[cpu].store_relaxed(pac_id);
+            }
+            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApibKeyLo, pac_keys[2]);
+            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApibKeyHi, pac_keys[3]);
+            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApdaKeyLo, pac_keys[4]);
+            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApdaKeyHi, pac_keys[5]);
+            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApdbKeyLo, pac_keys[6]);
+            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApdbKeyHi, pac_keys[7]);
+            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApgaKeyLo, pac_keys[8]);
+            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApgaKeyHi, pac_keys[9]);
+        }
+        crate::usermm::activate(if mm_ttbr0 != 0 { Some(mm_ttbr0) } else { None });
     } else {
         crate::usermm::activate(None);
     }
@@ -4160,8 +4900,13 @@ fn finish_task_switch(last_addr: u64) {
     // BEFORE clearing prev.on_cpu: once on_cpu is false, another CPU can
     // immediately steal/wake prev, run it to DEAD, free its stack, and
     // reuse that block for a new task.
-    let is_dead = prev.state.load() == DEAD;
-    let migrate = MIGRATE_AFTER_SWITCH.this().swap(0) != 0;
+    let is_dead = prev.state.load_relaxed() == DEAD;
+    let migrate = if MIGRATE_AFTER_SWITCH.this().load_relaxed() != 0 {
+        MIGRATE_AFTER_SWITCH.this().store_relaxed(0);
+        true
+    } else {
+        false
+    };
     if is_dead {
         prev.on_rq.store(false);
         let stk = prev.stack.swap(0);
@@ -4194,8 +4939,14 @@ pub fn tick() {
         return;
     }
     let cpu = this_cpu();
-    let now = crate::time::now_ns();
-    c.watchdog_touch_ns.store(now);
+    let tick_hint = c.tick_now_ns.load_relaxed();
+    let now = if tick_hint != 0 {
+        c.tick_now_ns.store_relaxed(0);
+        tick_hint
+    } else {
+        crate::time::now_ns()
+    };
+    c.watchdog_touch_ns.store_relaxed(now);
     let hz = if crate::time::HZ > 1 { crate::time::HZ } else { 1 };
     let tick_ns = 1_000_000_000u64 / hz;
     let cur = current();
@@ -4204,21 +4955,26 @@ pub fn tick() {
     let cur_cls = if cur.idle { SCHED_CLASS_IDLE } else { effective_sched_class(cur_pol, cur_pi) };
     let cur_rt = if cur.idle { 0 } else { effective_rt_prio(cur_pol, cur.rt_prio.load(), cur_pi) };
 
-    let rt_delta = if cur_cls == SCHED_CLASS_RT { tick_ns } else { 0 };
-    let rt_st = rt_bw_update(
-        RtBandwidthState {
-            period_start_ns: c.rt_period_start_ns.load(),
-            used_ns: c.rt_used_ns.load(),
-            throttled: c.rt_throttled.load(),
-        },
-        rt_delta,
-        now,
-        SCHED_RT_PERIOD_US.load(),
-        SCHED_RT_RUNTIME_US.load(),
-    );
-    c.rt_period_start_ns.store(rt_st.period_start_ns);
-    c.rt_used_ns.store(rt_st.used_ns);
-    c.rt_throttled.store(rt_st.throttled);
+    let rt_st = if cur_cls == SCHED_CLASS_RT || c.rt_throttled.load_relaxed() {
+        let rt_delta = if cur_cls == SCHED_CLASS_RT { tick_ns } else { 0 };
+        let st = rt_bw_update(
+            RtBandwidthState {
+                period_start_ns: c.rt_period_start_ns.load(),
+                used_ns: c.rt_used_ns.load(),
+                throttled: c.rt_throttled.load(),
+            },
+            rt_delta,
+            now,
+            SCHED_RT_PERIOD_US.load(),
+            SCHED_RT_RUNTIME_US.load(),
+        );
+        c.rt_period_start_ns.store(st.period_start_ns);
+        c.rt_used_ns.store(st.used_ns);
+        c.rt_throttled.store(st.throttled);
+        st
+    } else {
+        RtBandwidthState { period_start_ns: 0, used_ns: 0, throttled: false }
+    };
 
     if cur.idle {
         if c.rq_len.load() > 0 {
@@ -4277,7 +5033,7 @@ pub fn tick() {
     }
 
     let rq_rt = c.rq_max_rt_prio.load();
-    if !cur.idle {
+    if !cur.idle && crate::percpu::is_asymmetric_cpu() {
         update_task_pelt(cur, now, true, cpu);
         let (c_umin, c_umax) = effective_task_uclamp(cur);
         let ua = cur.pelt_util_avg.load_relaxed();
@@ -4294,7 +5050,7 @@ pub fn tick() {
             if c_umin > rmin { c.rq_uclamp_min.store_relaxed(c_umin); }
         }
         schedutil_update_cluster(cpu);
-        if cur_cls == SCHED_CLASS_FAIR && crate::percpu::is_asymmetric_cpu() {
+        if cur_cls == SCHED_CLASS_FAIR {
             let mut caps_t = [SCHED_CAPACITY_SCALE; MAX_CPUS];
             let mut ci_t: usize = 0;
             while ci_t < MAX_CPUS
@@ -4361,44 +5117,31 @@ pub fn tick() {
             c.need_resched.store(true);
         } else {
             if cur_cls == SCHED_CLASS_FAIR {
+                let lsw = c.last_switch_ns.load_relaxed();
+                c.last_switch_ns.store_relaxed(now);
+                let ran_t = delta_ns(now, lsw);
+                cur.runtime_ns.fetch_add_relaxed(ran_t);
+                c.busy_ns.fetch_add_relaxed(ran_t);
                 let ag_en = SCHED_AUTOGROUP_ENABLED.load() != 0;
                 let dv = autogroup_weighted_delta(
-                    tick_ns,
-                    cur.nice.load(),
-                    cur.autogroup_nice.load(),
+                    ran_t,
+                    cur.nice.load_relaxed(),
+                    cur.autogroup_nice.load_relaxed(),
                     ag_en,
                     1,
                 );
-                let nvr = advance_vruntime(cur.vruntime.load(), dv, 0);
-                cur.vruntime.store(nvr);
-                c.cur_vruntime.store(nvr);
+                let nvr = advance_vruntime(cur.vruntime.load_relaxed(), dv, 0);
+                cur.vruntime.store_relaxed(nvr);
+                c.cur_vruntime.store_relaxed(nvr);
             }
-            let left = cur.slice_ticks.load();
-            let (next_left, resched) = next_slice_tick(left, cur.nice.load());
-            cur.slice_ticks.store(next_left);
-            if resched && c.rq_len.load() > 0 {
-                c.need_resched.store(true);
-            }
-        }
-        let bt = c.balance_ticks.fetch_add(1);
-        if bt & 15 == (cpu as u64 & 15) && c.rq_len.load() == 0 {
-            let online = crate::smp::online_mask();
-            let mut dying = 0u64;
-            let mut loads = [0usize; MAX_CPUS];
-            let mut i: usize = 0;
-            while i < MAX_CPUS
-                invariant
-                    0 <= i <= MAX_CPUS,
-                    loads@.len() == MAX_CPUS,
-                decreases MAX_CPUS - i,
+            let left = cur.slice_ticks.load_relaxed();
+            let (next_left, resched) = next_slice_tick(left, cur.nice.load_relaxed());
+            cur.slice_ticks.store_relaxed(next_left);
+            if resched
+                && c.rq_len.load_relaxed() > 0
+                && (cur_cls != SCHED_CLASS_FAIR
+                    || cur.vruntime.load_relaxed() >= c.rq_head_vruntime.load_relaxed())
             {
-                let s = CPUS.on(i);
-                if s.dying.load() { dying = dying | (1u64 << (i as u64)); }
-                let busy = if s.cur_busy.load() { 1usize } else { 0usize };
-                loads[i] = busy.saturating_add(s.rq_len.load());
-                i += 1;
-            }
-            if find_busiest_cpu_scalable(&[online], &[dying], &loads, cpu, MAX_CPUS).is_some() {
                 c.need_resched.store(true);
             }
         }
@@ -4446,6 +5189,12 @@ pub fn idle_loop() -> ! {
                 // before tick_nohz_idle_exit() clears tick_stopped and re-arms the 4 ms tick.
                 preempt_disable();
             }
+            if cpu < MAX_CPUS {
+                let bit = 1u64 << (cpu as u64);
+                if (IDLE_CPU_MASK.load_relaxed() & bit) == 0 {
+                    let _ = IDLE_CPU_MASK.fetch_or(bit);
+                }
+            }
             if idle_streak >= 64u32 && crate::psci::has_dt_standby_idle() {
                 cstate = 1;
                 crate::trace::on_cpu_idle(1, cpu);
@@ -4460,6 +5209,12 @@ pub fn idle_loop() -> ! {
                 idle_streak = idle_streak.saturating_add(1);
                 crate::trace::on_cpu_idle(0, cpu);
                 crate::sysreg::wfi();
+            }
+            if cpu < MAX_CPUS {
+                let bit = 1u64 << (cpu as u64);
+                if (IDLE_CPU_MASK.load_relaxed() & bit) != 0 {
+                    let _ = IDLE_CPU_MASK.fetch_and(!bit);
+                }
             }
             // Restore IRQs BEFORE tick_nohz_idle_exit() so any pending level-triggered
             // arch timer PPI fires immediately before CNTV_CVAL_EL0 is reprogrammed.
@@ -4514,13 +5269,23 @@ fn remove_waiter_by_id(w: &mut VecDeque<Arc<Task>>, id: u64) {
 pub struct WaitQueue {
     waiters: SpinLock<VecDeque<Arc<Task>>>,
     waiter_count: AtomicU32Cell,
+    queued_count: AtomicU32Cell,
 }
 
 impl WaitQueue {
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    pub fn has_waiters_relaxed(&self) -> bool {
+        self.waiter_count.load_relaxed() != 0
+    }
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    pub fn has_waiters_seqcst(&self) -> bool {
+        self.waiter_count.load() != 0
+    }
     pub const fn new() -> WaitQueue {
         WaitQueue {
             waiters: SpinLock::new(&WQ_CLASS, VecDeque::new()),
             waiter_count: AtomicU32Cell::new(0),
+            queued_count: AtomicU32Cell::new(0),
         }
     }
     /// A queue with its own lock class, as each init_waitqueue_head() site
@@ -4530,6 +5295,7 @@ impl WaitQueue {
         WaitQueue {
             waiters: SpinLock::new(c, VecDeque::new()),
             waiter_count: AtomicU32Cell::new(0),
+            queued_count: AtomicU32Cell::new(0),
         }
     }
 
@@ -4541,7 +5307,8 @@ impl WaitQueue {
             cond.requires(()),
     {
         sync::lockdep::might_sleep("wait_event");
-        let sleep_start = crate::time::now_ns();
+        let mut have_start = false;
+        let mut start_jiffies: u64 = 0;
         loop
             invariant
                 cond.requires(()),
@@ -4554,20 +5321,35 @@ impl WaitQueue {
                 let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
                 if cond() {
                     me.state.store(RUNNING);
-                    me.sleep_start_ns.store(0);
+                    me.sleep_start_ns.store_relaxed(0);
                     remove_waiter_by_id(&mut *w, me.id);
+                    self.queued_count.store(w.len() as u32);
                     let _ = self.waiter_count.fetch_sub(1);
-                    if hung_task_expired(crate::time::now_ns(), sleep_start, crate::time::HUNG_TASK_TIMEOUT_SECS.load()) {
-                        crate::time::HUNG_TASK_COUNT.fetch_add(1);
-                    }
                     return;
                 }
-                me.sleep_start_ns.store(sleep_start);
+                if !have_start {
+                    start_jiffies = crate::time::JIFFIES.load_relaxed();
+                    have_start = true;
+                }
                 w.push_back(me.clone());
+                self.queued_count.store(w.len() as u32);
             }
             vfs::vops::drop_val(me);
             schedule();
             let _ = self.waiter_count.fetch_sub(1);
+            if self.queued_count.load_relaxed() == 0 && cond() {
+                let timeout_sec = crate::time::HUNG_TASK_TIMEOUT_SECS.load_relaxed();
+                if timeout_sec > 0 {
+                    let dj = crate::time::JIFFIES.load_relaxed().saturating_sub(start_jiffies);
+                    let tick_ns = 1_000_000_000u64 / (crate::time::HZ as u64);
+                    if dj >= timeout_sec.saturating_mul(crate::time::HZ as u64)
+                        && hung_task_expired(dj.saturating_mul(tick_ns), 0, timeout_sec)
+                    {
+                        crate::time::HUNG_TASK_COUNT.fetch_add(1);
+                    }
+                }
+                return;
+            }
         }
     }
 
@@ -4603,11 +5385,12 @@ impl WaitQueue {
                 if ok || stop {
                     me.state.store(RUNNING);
                     remove_waiter_by_id(&mut *w, me.id);
+                    self.queued_count.store(w.len() as u32);
                     let _ = self.waiter_count.fetch_sub(1);
                     return ok;
                 }
-                me.sleep_start_ns.store(crate::time::now_ns());
                 w.push_back(me.clone());
+                self.queued_count.store(w.len() as u32);
             }
             let timer_handle = if let Some(d) = deadline {
                 let rem = d.saturating_sub(crate::time::now_ns());
@@ -4622,6 +5405,9 @@ impl WaitQueue {
                 let _ = crate::time::cancel_timer(tcpu, tseq);
             }
             let _ = self.waiter_count.fetch_sub(1);
+            if self.queued_count.load_relaxed() == 0 && cond() {
+                return true;
+            }
         }
     }
 
@@ -4642,7 +5428,12 @@ impl WaitQueue {
         if self.waiter_count.load_relaxed() == 0 {
             return false;
         }
-        let t = self.waiters.lock_irqsave().pop_front();
+        let t = {
+            let mut w = self.waiters.lock_irqsave();
+            let t = w.pop_front();
+            self.queued_count.store(w.len() as u32);
+            t
+        };
         match t {
             Some(t) => { wake_up(&t); true }
             None => false,
@@ -4654,15 +5445,38 @@ impl WaitQueue {
         // condition update before reading `waiter_count`, pairing with the
         // `FenceSeqCst` in `wait_until` / `wait_until_deadline_ref`.
         crate::sysreg::fence_seq_cst();
+        self.wake_all_nofence()
+    }
+
+    pub fn wake_all_nofence(&self) -> usize {
         if self.waiter_count.load_relaxed() == 0 {
             return 0;
         }
-        let all: VecDeque<Arc<Task>> = {
+        let mut one: Option<Arc<Task>> = None;
+        let all_opt: Option<VecDeque<Arc<Task>>> = {
             let mut w = self.waiters.lock_irqsave();
-            vops::mem_replace(&mut *w, VecDeque::new())
+            let wn = w.len();
+            if wn == 0 {
+                self.queued_count.store(0);
+                None
+            } else if wn == 1 {
+                one = w.pop_front();
+                self.queued_count.store(0);
+                None
+            } else {
+                let rep = vops::mem_replace(&mut *w, VecDeque::new());
+                self.queued_count.store(0);
+                Some(rep)
+            }
         };
-        let n = all.len();
-        let mut q = all;
+        if let Some(t) = one {
+            wake_up(&t);
+            return 1;
+        }
+        let Some(mut q) = all_opt else {
+            return 0;
+        };
+        let n = q.len();
         while q.len() > 0
             decreases q@.len(),
         {
@@ -4677,15 +5491,38 @@ impl WaitQueue {
     /// likely about to block awaiting a reply.
     pub fn wake_all_sync(&self) -> usize {
         crate::sysreg::fence_seq_cst();
+        self.wake_all_sync_nofence()
+    }
+
+    pub fn wake_all_sync_nofence(&self) -> usize {
         if self.waiter_count.load_relaxed() == 0 {
             return 0;
         }
-        let all: VecDeque<Arc<Task>> = {
+        let mut one: Option<Arc<Task>> = None;
+        let all_opt: Option<VecDeque<Arc<Task>>> = {
             let mut w = self.waiters.lock_irqsave();
-            vops::mem_replace(&mut *w, VecDeque::new())
+            let wn = w.len();
+            if wn == 0 {
+                self.queued_count.store(0);
+                None
+            } else if wn == 1 {
+                one = w.pop_front();
+                self.queued_count.store(0);
+                None
+            } else {
+                let rep = vops::mem_replace(&mut *w, VecDeque::new());
+                self.queued_count.store(0);
+                Some(rep)
+            }
         };
-        let n = all.len();
-        let mut q = all;
+        if let Some(t) = one {
+            wake_up_sync(&t);
+            return 1;
+        }
+        let Some(mut q) = all_opt else {
+            return 0;
+        };
+        let n = q.len();
         while q.len() > 0
             decreases q@.len(),
         {
@@ -4746,7 +5583,7 @@ pub fn migrate_all_from(cpu: usize) -> usize {
         let mut rq = c.rq.lock_irqsave_inv();
         rq.borrow_mut().core.clear();
         let taken = vops::mem_replace(&mut rq.borrow_mut().tasks, Vec::new());
-        sync_rq_meta(c, rq.borrow());
+        sync_rq_meta(c, cpu, rq.borrow());
         rq.unlock();
         taken
     };
@@ -4822,7 +5659,7 @@ pub fn set_task_scheduler(t: &Arc<Task>, policy: u32, rt_prio: i32, dl: [u64; 3]
         {
             let mut rq = c.rq.lock_irqsave_inv();
             rq_refresh(rq.borrow_mut(), crate::time::now_ns());
-            sync_rq_meta(c, rq.borrow());
+            sync_rq_meta(c, cpu, rq.borrow());
             rq.unlock();
         }
         resched_cpu(cpu);
@@ -4910,6 +5747,13 @@ pub fn apply_binder_boost(t: &Arc<Task>, st: image_io::binder::BinderSchedState)
     } else {
         st.uclamp_max
     };
+    if t.nice.load_relaxed() == st.nice
+        && t.uclamp_min.load_relaxed() == eff_min
+        && t.uclamp_max.load_relaxed() == eff_max
+        && t.pi_prio.load_relaxed() == st.pi_prio
+    {
+        return;
+    }
     t.set_nice(st.nice);
     t.uclamp_min.store(eff_min);
     t.uclamp_max.store(eff_max);

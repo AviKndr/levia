@@ -281,6 +281,19 @@ impl AtomicU64Cell {
     }
 
     #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    pub fn fetch_add_relaxed(&self, n: u64) -> (old: u64) {
+        proof { use_type_invariant(self); }
+        #[cfg(verus_keep_ghost)]
+        {
+            atomic_with_ghost!(&self.val => fetch_add_wrapping(n); ghost g => {})
+        }
+        #[cfg(not(verus_keep_ghost))]
+        {
+            self.val.inner.fetch_add(n, core::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
     pub fn fetch_sub(&self, n: u64) -> (old: u64) {
         proof { use_type_invariant(self); }
         atomic_with_ghost!(&self.val => fetch_sub_wrapping(n); ghost g => {})

@@ -14,7 +14,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicU64Cell};
+use sync::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicU64Cell, AtomicUsizeCell};
 use sync::lockdep::LockClass;
 use sync::shared::Shared;
 use sync::spin::SpinLock;
@@ -30,7 +30,11 @@ verus! {
 
 pub(crate) exec static CHROOT_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 pub(crate) exec static INODE_FLAGS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+pub(crate) exec static INODE_FLAGS_MAP_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+pub(crate) exec static IMMUTABLE_APPEND_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static XATTRS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static DEFAULT_ACL_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static ZERO_4K: [u8; 4096] = [0u8; 4096];
 
 fn fs_read_u32_le(s: &[u8], off: usize) -> (v: u32)
     requires off + 4 <= s.len(),
@@ -368,36 +372,48 @@ pub(crate) fn notify_attrib(v: &Arc<Vfs>, par: &Option<(Loc, String)>, l: Loc, i
 }
 
 pub(crate) fn notify_file_event(f: &File, mask: u32) {
-    let want_in = crate::anon::has_inotify_mask(mask);
+    let mut in_gen = 0u64;
+    let want_in = if crate::anon::has_inotify_mask(mask) {
+        in_gen = crate::anon::INOTIFY_GEN.load();
+        f.inotify_clean_gen.load_relaxed() != in_gen
+    } else {
+        false
+    };
     let want_dn = crate::anon::has_dnotify_watches();
-    let want_fan = crate::fanotify::has_marks() && !f.no_fanotify.load();
+    let want_fan = crate::fanotify::has_marks() && !f.no_fanotify.load_relaxed();
     if (!want_in && !want_dn && !want_fan) || f.is_path() {
         return;
     }
     if let Kind::Inode { ns, fs, loc } = &f.kind {
-        let mut parent = f.parent_inotify.lock_irqsave().clone();
-        if parent.is_none() {
+        let mut parent_key: Option<(usize, u64)> = {
+            let g = f.parent_inotify.lock_irqsave();
+            match &*g {
+                Some((k, _, _)) => Some(*k),
+                None => None,
+            }
+        };
+        if parent_key.is_none() {
             if let Some(p) = &f.path {
                 if let Some((dk, name)) = parent_key_from_path(ns, p) {
                     let is_d = match ns.stat(*loc) {
                         Ok(a) => vfs::is_dir(a.mode),
                         Err(_) => false,
                     };
-                    *f.parent_inotify.lock_irqsave() = Some((dk, name.clone(), is_d));
-                    parent = Some((dk, name, is_d));
+                    *f.parent_inotify.lock_irqsave() = Some((dk, name, is_d));
+                    parent_key = Some(dk);
                 }
             }
         }
-        let parent_key = match &parent {
-            Some((k, _, _)) => Some(*k),
-            None => None,
-        };
         let fs_id = fs.sb_id();
         let tkey = (fs_id, loc.ino);
         let match_in = want_in && crate::anon::inotify_may_match(tkey, parent_key, mask);
         if !match_in && !want_dn && !want_fan {
+            if want_in && !crate::anon::inotify_may_match(tkey, parent_key, 0x0fff_ffffu32) {
+                f.inotify_clean_gen.store_relaxed(in_gen);
+            }
             return;
         }
+        let parent = f.parent_inotify.lock_irqsave().clone();
         let is_dir = match &parent {
             Some(x) => x.2,
             None => match fs.getattr(loc.ino) {
@@ -570,11 +586,12 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
 {
     const O_NOATIME_FAST: u32 = 0o1000000;
     if resolve == 0
-        && (flags & (O_CREAT | ABI_O_TMPFILE_BIT | O_TRUNC | O_PATH | O_NOATIME_FAST)) == 0
-        && !CHROOT_ACTIVE.load_relaxed()
-        && crate::nsproxy::NON_INIT_MNT_NS.load_relaxed() == 0
+        && ((flags & O_CREAT) == 0 || (flags & (O_EXCL | O_DIRECTORY)) == 0)
+        && (flags & (ABI_O_TMPFILE_BIT | O_TRUNC | O_PATH | O_NOATIME_FAST)) == 0
+        && crate::sched::current_can_walk_same_fs()
         && !crate::landlock::is_active()
         && !crate::selinux::is_enforcing()
+        && crate::selinux::current_fscreate().is_none()
         && !crate::anon::has_dnotify_watches()
         && !crate::fanotify::has_marks()
     {
@@ -584,6 +601,7 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                 return Err(ENOENT);
             }
             let is_abs = vfs::vops::str_starts_with(p_str, "/");
+            let mut dir_path_opt: Option<String> = None;
             let start_loc_opt: Option<Option<Loc>> = if is_abs {
                 Some(None)
             } else if dirfd == AT_FDCWD {
@@ -594,7 +612,10 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
             } else if dirfd >= 0 {
                 match crate::sched::current_file_fast(dirfd) {
                     Some(Ok(f)) => match &f.kind {
-                        Kind::Inode { loc, .. } => Some(Some(*loc)),
+                        Kind::Inode { loc, .. } => {
+                            dir_path_opt = f.path.clone();
+                            Some(Some(*loc))
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -607,11 +628,19 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                     let follow_final = (flags & O_NOFOLLOW) == 0;
                     match v.walk_same_fs_try(start_loc, p_str, true, follow_final) {
                         Some(Err(e)) => {
-                            crate::trace::on_openat(dirfd, p_str, flags, mode);
-                            return Err(e);
+                            if (flags & O_CREAT) == 0 || e != ENOENT {
+                                crate::trace::on_openat(dirfd, p_str, flags, mode);
+                                return Err(e);
+                            }
                         }
                         Some(Ok((loc, hit, fs, fs_id, is_ro, _dev))) => {
-                            let want_inotify = crate::anon::has_inotify_watches();
+                            let in_gen = crate::anon::INOTIFY_GEN.load();
+                            let want_inotify = crate::anon::has_inotify_watches()
+                                && crate::anon::inotify_may_match(
+                                    (fs_id, loc.ino),
+                                    if hit.parent_ino != 0 { Some((fs_id, hit.parent_ino)) } else { None },
+                                    0x3f,
+                                );
                             if want_inotify && hit.symlinks_followed {
                                 fs.release(loc.ino);
                             } else {
@@ -625,7 +654,7 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                     fs.release(loc.ino);
                                     return Err(ENOTDIR);
                                 }
-                                if vfs::is_dir(a.mode) && (flags & O_ACCMODE != O_RDONLY) {
+                                if vfs::is_dir(a.mode) && ((flags & O_ACCMODE != O_RDONLY) || (flags & O_CREAT != 0)) {
                                     fs.release(loc.ino);
                                     return Err(EISDIR);
                                 }
@@ -637,7 +666,7 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                 }
                                 let ifl = if hit.iflags != 0 {
                                     hit.iflags
-                                } else if INODE_FLAGS_ACTIVE.load_relaxed() {
+                                } else if FSVERITY_ACTIVE.load_relaxed() || INODE_FLAGS_MAP_ACTIVE.load_relaxed() {
                                     inode_flags(v, loc)
                                 } else {
                                     0
@@ -654,19 +683,16 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                     fs.release(loc.ino);
                                     return Err(ETXTBSY);
                                 }
-                                let proc_opt = current_process();
                                 let perm_res = if hit.has_xattrs {
                                     crate::perm::check_loc(&fs, loc.ino, &a, mask)
-                                } else if let Some(ref pr) = proc_opt {
-                                    crate::perm::check_for_proc(pr, &a, mask)
                                 } else {
-                                    crate::perm::check(&a, mask)
+                                    crate::perm::check_fast_current(&a, mask)
                                 };
                                 if let Err(e) = perm_res {
                                     fs.release(loc.ino);
                                     return Err(e);
                                 }
-                                if fmt == vfs::S_IFREG && crate::locks::has_any_locks() {
+                                if fmt == vfs::S_IFREG && crate::locks::LEASES_ACTIVE.load_relaxed() {
                                     let want_write = flags & O_ACCMODE != O_RDONLY;
                                     if let Err(e) = crate::locks::break_leases((fs_id, loc.ino), want_write, flags & O_NONBLOCK != 0) {
                                         fs.release(loc.ino);
@@ -675,33 +701,11 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                 }
                                 let fast_path_str = if is_abs {
                                     Some(String::from(p_str))
-                                } else if vfs::is_dir(a.mode) {
-                                    v.path_of(loc).ok()
-                                } else if hit.parent_ino != 0 {
-                                    let pb = p_str.as_bytes();
-                                    let mut bstart = pb.len();
-                                    while bstart > 0 && pb[bstart - 1] != b'/'
-                                        invariant 0 <= bstart <= pb@.len(),
-                                        decreases bstart,
-                                    {
-                                        bstart -= 1;
-                                    }
-                                    let base_name = match vfs::vops::str_subslice(p_str, bstart, pb.len()) {
-                                        Some(s) => s,
-                                        None => "",
-                                    };
-                                    match v.path_of(Loc { mnt: loc.mnt, ino: hit.parent_ino }) {
-                                        Ok(dp) => {
-                                            let mut joined = dp;
-                                            if !vfs::vops::str_eq(joined.as_str(), "/")
-                                                && !vfs::vops::bytes_ends_with(joined.as_str().as_bytes(), b"/")
-                                            {
-                                                joined.push('/');
-                                            }
-                                            joined.push_str(base_name);
-                                            Some(joined)
-                                        }
-                                        Err(_) => None,
+                                } else if let Some(dp) = dir_path_opt {
+                                    if vfs::vops::str_eq(p_str, ".") {
+                                        Some(dp)
+                                    } else {
+                                        Some(join_slash_path(&dp, p_str))
                                     }
                                 } else {
                                     None
@@ -735,13 +739,180 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                     true,
                                     parent_inotify,
                                 );
-                                return match proc_opt {
-                                    Some(pr) => install_with_proc(&pr, f, flags & O_CLOEXEC != 0),
-                                    None => install(f, flags & O_CLOEXEC != 0),
-                                };
+                                if !want_inotify
+                                    && hit.parent_ino != 0
+                                    && (!crate::anon::has_inotify_watches()
+                                        || !crate::anon::inotify_may_match((fs_id, loc.ino), Some((fs_id, hit.parent_ino)), 0x0fff_ffffu32))
+                                {
+                                    f.inotify_clean_gen.store_relaxed(in_gen);
+                                }
+                                return install_fast(f, flags & O_CLOEXEC != 0);
                             }
                         }
                         None => {}
+                    }
+                }
+            }
+        }
+    }
+    if resolve == 0
+        && (flags & O_CREAT) != 0
+        && (flags & (ABI_O_TMPFILE_BIT | O_PATH | O_NOATIME_FAST | O_DIRECTORY)) == 0
+        && crate::sched::current_can_walk_same_fs()
+        && !crate::landlock::is_active()
+        && !crate::selinux::is_enforcing()
+        && crate::selinux::current_fscreate().is_none()
+        && !crate::anon::has_dnotify_watches()
+        && !crate::fanotify::has_marks()
+        && !crate::pstore_quota::QUOTA_ACTIVE.load_relaxed()
+        && !DEFAULT_ACL_ACTIVE.load_relaxed()
+        && !INODE_FLAGS_MAP_ACTIVE.load_relaxed()
+        && !FSVERITY_ACTIVE.load_relaxed()
+        && !TMPFILE_EXCL_ACTIVE.load_relaxed()
+        && !vfs::HAS_ANY_IDMAP.load_relaxed()
+    {
+        let mut pbuf = [0u8; 256];
+        if let Some(p_str) = crate::uaccess::read_cstr_buf(path, &mut pbuf, PATH_MAX)? {
+            let pb = p_str.as_bytes();
+            let plen = pb.len();
+            if plen > 0 && pb[plen - 1] != b'/' {
+                let mut bstart = plen;
+                while bstart > 0 && pb[bstart - 1] != b'/'
+                    invariant 0 <= bstart <= plen == pb@.len(),
+                    decreases bstart,
+                {
+                    bstart -= 1;
+                }
+                let base_name = match vfs::vops::str_subslice(p_str, bstart, plen) {
+                    Some(s) => s,
+                    None => "",
+                };
+                let is_abs = pb[0] == b'/';
+                if (!is_abs || bstart > 0)
+                    && !base_name.is_empty()
+                    && base_name.len() <= 255
+                    && !vfs::vops::str_eq(base_name, ".")
+                    && !vfs::vops::str_eq(base_name, "..")
+                {
+                    let parent_str = if bstart == 0 {
+                        "."
+                    } else if is_abs && bstart == 1 {
+                        "/"
+                    } else {
+                        match vfs::vops::str_subslice(p_str, 0, bstart - 1) {
+                            Some(s) => s,
+                            None => "",
+                        }
+                    };
+                    if !parent_str.is_empty() {
+                        let mut dir_path_opt: Option<String> = None;
+                        let start_loc_opt: Option<Option<Loc>> = if is_abs {
+                            Some(None)
+                        } else if dirfd == AT_FDCWD {
+                            match crate::sched::current_cwd_fast() {
+                                Some(cwd) => Some(Some(cwd)),
+                                None => None,
+                            }
+                        } else if dirfd >= 0 {
+                            match crate::sched::current_file_fast(dirfd) {
+                                Some(Ok(f)) => match &f.kind {
+                                    Kind::Inode { loc, .. } => {
+                                        dir_path_opt = f.path.clone();
+                                        Some(Some(*loc))
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(start_loc) = start_loc_opt {
+                            if let Some(v) = crate::sched::init_vfs_ref() {
+                                match v.walk_same_fs_try(start_loc, parent_str, false, true) {
+                                    Some(Err(e)) => {
+                                        crate::trace::on_openat(dirfd, p_str, flags, mode);
+                                        return Err(e);
+                                    }
+                                    Some(Ok((dir_loc, dir_hit, fs, fs_id, is_ro, _dev))) => {
+                                        let in_gen = crate::anon::INOTIFY_GEN.load();
+                                        if !is_ro
+                                            && vfs::is_dir(dir_hit.attr.mode)
+                                            && !dir_hit.has_xattrs
+                                            && (dir_hit.attr.mode & vfs::S_ISGID) == 0
+                                            && (dir_hit.iflags & (FS_IMMUTABLE_FL | FS_APPEND_FL | FS_VERITY_FL)) == 0
+                                            && !(crate::anon::has_inotify_watches()
+                                                && crate::anon::inotify_may_match((fs_id, dir_loc.ino), None, 0x100 | 0x20))
+                                        {
+                                            if let Err(e) = crate::perm::check_fast_current(&dir_hit.attr, vfs::MAY_WRITE | vfs::MAY_EXEC) {
+                                                crate::trace::on_openat(dirfd, p_str, flags, mode);
+                                                return Err(e);
+                                            }
+                                            let umask = crate::sched::current_umask_fast();
+                                            let new_mode = open_masked_mode(mode, umask);
+                                            if (new_mode & vfs::S_ISGID) == 0 {
+                                                match fs.create_open(dir_loc.ino, base_name, vfs::S_IFREG | new_mode, 0) {
+                                                    Ok(ino) => {
+                                                        let loc = Loc { mnt: dir_loc.mnt, ino };
+                                                        let fsuid = crate::sched::current_cred_fsuid_fast();
+                                                        let fsgid = crate::sched::current_cred_fsgid_fast();
+                                                        if fsuid != 0 || fsgid != 0 {
+                                                            let _ = fs.setattr(
+                                                                ino,
+                                                                &vfs::SetAttr {
+                                                                    uid: Some(fsuid),
+                                                                    gid: Some(fsgid),
+                                                                    ..Default::default()
+                                                                },
+                                                            );
+                                                        }
+                                                        if XATTRS_ACTIVE.load_relaxed() && !vfs::vops::str_eq(fs.name(), "ext4") {
+                                                            clear_xattrs_key((fs_id, ino));
+                                                        }
+                                                        v.invalidate_dcache_if_nonempty(fs_id, dir_loc.ino, base_name);
+                                                        if usermm::PAGE_CACHE_TOTAL_SPACES.load_relaxed() > 0
+                                                            && usermm::pc_inode_maybe_cached(fs_id, ino)
+                                                        {
+                                                            usermm::page_cache_truncate(&fs, ino, 0);
+                                                        }
+                                                        crate::trace::on_openat(dirfd, p_str, flags, mode);
+                                                        let fast_path_str = if is_abs {
+                                                            Some(String::from(p_str))
+                                                        } else if let Some(dp) = dir_path_opt {
+                                                            Some(join_slash_path(&dp, p_str))
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let f = File::new_fast_inode(
+                                                            crate::storage::init_ns(),
+                                                            loc,
+                                                            fs,
+                                                            open_keep_flags(flags, false),
+                                                            fast_path_str,
+                                                            true,
+                                                            None,
+                                                        );
+                                                        if !crate::anon::has_inotify_watches()
+                                                            || !crate::anon::inotify_may_match((fs_id, ino), Some((fs_id, dir_loc.ino)), 0x0fff_ffffu32)
+                                                        {
+                                                            f.inotify_clean_gen.store_relaxed(in_gen);
+                                                        }
+                                                        return install_fast(f, flags & O_CLOEXEC != 0);
+                                                    }
+                                                    Err(e) => {
+                                                        if e != EEXIST || (flags & O_EXCL) != 0 {
+                                                            crate::trace::on_openat(dirfd, p_str, flags, mode);
+                                                            return Err(e);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -844,6 +1015,8 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
     let existed = !created;
     let a = v.stat(l)?;
     let prev_size = a.size;
+    let fs_arc = v.fs(l);
+    let fs_id = v.fs_id(l);
     if crate::landlock::has_rules() && flags & O_PATH == 0 {
         let canon_l = match v.path_of(l) {
             Ok(cp) => cp,
@@ -877,9 +1050,9 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
             return Err(if ifl & FS_VERITY_FL != 0 { EACCES } else { EPERM });
         }
         if ifl & FS_APPEND_FL != 0 && ((flags & O_ACCMODE != O_RDONLY && flags & O_APPEND == 0) || flags & O_TRUNC != 0) { return Err(EPERM); }
-        if mask & vfs::MAY_WRITE != 0 && fmt == vfs::S_IFREG && usermm::text_busy(&v.fs(l), l.ino) { return Err(ETXTBSY); }
-        if !vfs::is_lnk(a.mode) { crate::perm::check_loc(&v.fs(l), l.ino, &a, mask)?; }
-        if crate::selinux::is_enforcing() && !vfs::is_lnk(a.mode) && !vfs::vops::str_eq(v.fs(l).name(), "selinuxfs") {
+        if mask & vfs::MAY_WRITE != 0 && fmt == vfs::S_IFREG && usermm::text_busy(&fs_arc, l.ino) { return Err(ETXTBSY); }
+        if !vfs::is_lnk(a.mode) { crate::perm::check_loc(&fs_arc, l.ino, &a, mask)?; }
+        if crate::selinux::is_enforcing() && !vfs::is_lnk(a.mode) && !vfs::vops::str_eq(fs_arc.name(), "selinuxfs") {
             let mut req_perm = crate::selinux::FILE_PERM_OPEN;
             if flags & O_ACCMODE != O_WRONLY {
                 req_perm |= crate::selinux::FILE_PERM_READ;
@@ -893,30 +1066,38 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
         }
     }
     if created {
-        if crate::pstore_quota::QUOTA_ACTIVE.load() {
+        if crate::pstore_quota::QUOTA_ACTIVE.load_relaxed() {
             let cur = crate::perm::current();
-            if let Err(e) = crate::pstore_quota::quota_check_inode(v.fs_id(l) as u64, cur.uid, cur.gid) {
+            if let Err(e) = crate::pstore_quota::quota_check_inode(fs_id as u64, cur.uid, cur.gid) {
                 if let Some((dl, ref nm)) = open_parent {
                     let _ = v.unlink(dl, nm.as_str());
                 }
                 return Err(e);
             }
         }
-        let key = (v.fs_id(l), l.ino);
-        clear_xattrs_key(key);
-        clear_inode_flags(key);
-        if TMPFILE_EXCL_ACTIVE.load_relaxed() {
-            TMPFILE_EXCL.lock_irqsave().remove(&key);
+        if XATTRS_ACTIVE.load_relaxed() || INODE_FLAGS_ACTIVE.load_relaxed() || TMPFILE_EXCL_ACTIVE.load_relaxed() {
+            let key = (fs_id, l.ino);
+            clear_xattrs_key(key);
+            clear_inode_flags(key);
+            if TMPFILE_EXCL_ACTIVE.load_relaxed() {
+                TMPFILE_EXCL.lock_irqsave().remove(&key);
+            }
         }
-        usermm::page_cache_truncate(&v.fs(l), l.ino, 0);
-        let acl_applied = if let Some((dl, _)) = open_parent {
-            if v.fs_id(dl) == v.fs_id(l) {
-                crate::perm::apply_default_acl(
-                    &v.fs(l),
-                    dl.ino,
-                    l.ino,
-                    vfs::S_IFREG | (mode & 0o777) | (a.mode & (vfs::S_ISUID | vfs::S_ISGID | vfs::S_ISVTX)),
-                )
+        if usermm::PAGE_CACHE_TOTAL_SPACES.load_relaxed() > 0 && usermm::pc_inode_maybe_cached(fs_id, l.ino) {
+            usermm::page_cache_truncate(&fs_arc, l.ino, 0);
+        }
+        let acl_applied = if XATTRS_ACTIVE.load_relaxed() || DEFAULT_ACL_ACTIVE.load_relaxed() {
+            if let Some((dl, _)) = open_parent {
+                if v.fs_id(dl) == fs_id {
+                    crate::perm::apply_default_acl(
+                        &fs_arc,
+                        dl.ino,
+                        l.ino,
+                        vfs::S_IFREG | (mode & 0o777) | (a.mode & (vfs::S_ISUID | vfs::S_ISGID | vfs::S_ISVTX)),
+                    )
+                } else {
+                    false
+                }
             } else {
                 false
             }
@@ -932,18 +1113,18 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
             let c = crate::perm::current();
             if !c.in_group(a.gid) && !crate::perm::capable_wrt_inode(&a, crate::perm::CAP_FSETID) {
                 let nm = (cur_mode & 0o7777) & !vfs::S_ISGID;
-                let _ = v.fs(l).setattr(l.ino, &vfs::SetAttr { mode: Some(nm), ..Default::default() });
+                let _ = fs_arc.setattr(l.ino, &vfs::SetAttr { mode: Some(nm), ..Default::default() });
             }
         }
         apply_fscreate_xattr(&v, l);
     }
-    if existed && flags & O_PATH == 0 && (a.mode & vfs::S_IFMT == vfs::S_IFREG) {
+    if existed && flags & O_PATH == 0 && (a.mode & vfs::S_IFMT == vfs::S_IFREG) && crate::locks::LEASES_ACTIVE.load_relaxed() {
         let want_write = (flags & O_ACCMODE != O_RDONLY) || (flags & O_TRUNC != 0);
-        crate::locks::break_leases((v.fs_id(l), l.ino), want_write, flags & O_NONBLOCK != 0)?;
+        crate::locks::break_leases((fs_id, l.ino), want_write, flags & O_NONBLOCK != 0)?;
     }
     let fmt = a.mode & vfs::S_IFMT;
     if flags & O_PATH == 0 {
-        if let Some((tpid, tfd)) = crate::procfs::proc_fd_target(v.fs(l).name(), l.ino) {
+        if let Some((tpid, tfd)) = crate::procfs::proc_fd_target(fs_arc.name(), l.ino) {
             return open_proc_fd_target(tpid, tfd, flags);
         }
     }
@@ -955,18 +1136,18 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
         let dev = base_dev.open_dev(flags)?;
         Kind::Chr { dev, ns: v.clone(), loc: l }
     } else if fmt == vfs::S_IFIFO && flags & O_PATH == 0 {
-        return open_fifo(v.fs_id(l), l.ino, flags);
+        return open_fifo(fs_id, l.ino, flags);
     } else if fmt == vfs::S_IFSOCK && flags & O_PATH == 0 {
         return Err(ENXIO);
     } else {
-        if flags & O_PATH == 0 && vfs::vops::str_eq(v.fs(l).name(), "selinuxfs") {
+        if flags & O_PATH == 0 && vfs::vops::str_eq(fs_arc.name(), "selinuxfs") {
             if let Some(tx) = crate::selinux::open_tx_ino(l.ino) {
                 Kind::Anon(crate::anon::AnonHandle::SelinuxTx(tx))
             } else {
-                Kind::Inode { ns: v.clone(), loc: l, fs: v.fs(l) }
+                Kind::Inode { ns: v.clone(), loc: l, fs: fs_arc.clone() }
             }
         } else {
-            Kind::Inode { ns: v.clone(), loc: l, fs: v.fs(l) }
+            Kind::Inode { ns: v.clone(), loc: l, fs: fs_arc.clone() }
         }
     };
     let want_inotify = crate::anon::has_inotify_watches();
@@ -990,7 +1171,7 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
     } else {
         None
     };
-    let fan_dir_loc = if (created || want_fanotify)
+    let fan_dir_loc = if want_fanotify
         && (vfs::is_dir(a.mode) || (a.mode & vfs::S_IFMT == vfs::S_IFREG) || vfs::is_lnk(a.mode))
     {
         open_parent
@@ -998,16 +1179,20 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
         None
     };
     if let Some((dl, ref nm)) = fan_dir_loc {
-        crate::fanotify::record_live_name(v.fs_id(l), l.ino, dl.ino, nm);
+        crate::fanotify::record_live_name(fs_id, l.ino, dl.ino, nm);
     }
-    let fan_par = match &parent_inotify {
-        Some(((_, dino), nm, _)) => Some((*dino, nm.clone())),
-        None => match &fan_dir_loc {
-            Some((dl, nm)) => Some((dl.ino, nm.clone())),
-            None => None,
-        },
+    let fan_par = if want_fanotify {
+        match &parent_inotify {
+            Some(((_, dino), nm, _)) => Some((*dino, nm.clone())),
+            None => match &fan_dir_loc {
+                Some((dl, nm)) => Some((dl.ino, nm.clone())),
+                None => None,
+            },
+        }
+    } else {
+        None
     };
-    if created {
+    if created && (want_inotify || want_dnotify || want_fanotify) {
         if let Some((dk, ref nm, _)) = parent_inotify {
             crate::anon::inotify_notify_loc(dk, nm, 0x100); // IN_CREATE
             crate::anon::dnotify_notify(dk, crate::anon::DN_CREATE);
@@ -1027,21 +1212,21 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
     {
         crate::fanotify::notify_perm(&v, l, vfs::is_dir(a.mode), crate::fanotify::FAN_OPEN_PERM)?;
     }
-    if flags & O_TRUNC != 0 && a.mode & vfs::S_IFMT == vfs::S_IFREG && flags & O_ACCMODE != O_RDONLY {
-        let seals = memfd_seals(&v.fs(l), l.ino);
+    if flags & O_TRUNC != 0 && !(created && prev_size == 0) && a.mode & vfs::S_IFMT == vfs::S_IFREG && flags & O_ACCMODE != O_RDONLY {
+        let seals = memfd_seals(&fs_arc, l.ino);
         if prev_size > 0 && seals & F_SEAL_SHRINK != 0 {
             return Err(EPERM);
         }
-        v.fs(l).setattr(l.ino, &vfs::SetAttr { size: Some(0), ..Default::default() })?;
-        usermm::page_cache_truncate(&v.fs(l), l.ino, 0);
-        if fs_is_tmp_or_ram(v.fs(l).name()) {
-            crate::cgroup::uncharge_tmpfs(v.fs_id(l), l.ino, 0);
+        fs_arc.setattr(l.ino, &vfs::SetAttr { size: Some(0), ..Default::default() })?;
+        usermm::page_cache_truncate(&fs_arc, l.ino, 0);
+        if fs_is_tmp_or_ram(fs_arc.name()) {
+            crate::cgroup::uncharge_tmpfs(fs_id, l.ino, 0);
         }
         if !created && prev_size > 0 {
             let par_k = match &parent_inotify { Some((k, _, _)) => Some(*k), None => None };
             let par_n: &str = match &parent_inotify { Some((_, n, _)) => n.as_str(), None => "" };
             if want_inotify {
-                crate::anon::inotify_notify_pair(par_k, (v.fs_id(l), l.ino), par_n, 0x2, false, 0);
+                crate::anon::inotify_notify_pair(par_k, (fs_id, l.ino), par_n, 0x2, false, 0);
             }
             if want_fanotify {
                 crate::fanotify::notify_file(&v, l, fan_par.clone(), crate::fanotify::FAN_MODIFY, false);
@@ -1052,7 +1237,7 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
         let par_k = match &parent_inotify { Some((k, _, _)) => Some(*k), None => None };
         let par_n: &str = match &parent_inotify { Some((_, n, _)) => n.as_str(), None => "" };
         if want_inotify {
-            crate::anon::inotify_notify_pair(par_k, (v.fs_id(l), l.ino), par_n, 0x20, vfs::is_dir(a.mode), 0);
+            crate::anon::inotify_notify_pair(par_k, (fs_id, l.ino), par_n, 0x20, vfs::is_dir(a.mode), 0);
         }
         if want_fanotify {
             crate::fanotify::notify_file(&v, l, fan_par, crate::fanotify::FAN_OPEN, vfs::is_dir(a.mode));
@@ -1214,7 +1399,7 @@ pub(crate) fn direct_io_start_off(
     } else if is_write && !noappend && f.flags.load() & O_APPEND != 0 {
         Ok(fs.getattr(loc.ino)?.size)
     } else {
-        Ok(*f.off.lock_irqsave())
+        Ok(f.off.load())
     }
 }
 
@@ -1238,10 +1423,10 @@ pub(crate) fn check_direct_io(
 }
 
 pub(crate) fn do_read(f: &File, buf: &mut [u8], at: Option<u64>) -> R {
-    do_read_with_nb(f, buf, at, f.nonblock())
+    do_read_with_nb(f, buf, at, f.nonblock(), false)
 }
 
-pub(crate) fn do_read_with_nb(f: &File, buf: &mut [u8], at: Option<u64>, nb: bool) -> R {
+pub(crate) fn do_read_with_nb(f: &File, buf: &mut [u8], at: Option<u64>, nb: bool, skip_pos_lock: bool) -> R {
     crate::trace::on_func("vfs_read");
     if !f.readable() { return Err(EBADF); }
     match &f.kind {
@@ -1252,14 +1437,14 @@ pub(crate) fn do_read_with_nb(f: &File, buf: &mut [u8], at: Option<u64>, nb: boo
                 && (!vfs::vops::str_eq(fs_name, "ext4") || buf.len() > 4096 || usermm::is_ext4_inode_cached(fs.sb_id(), loc.ino));
             let want_perm = !f.no_fanotify.load_relaxed() && crate::fanotify::has_perm_marks();
             let (n, attr) = if !cacheable_fs && !want_perm {
-                let _pos_guard = if at.is_none() { Some(f.pos_lock.lock()) } else { None };
+                let _pos_guard = if at.is_none() && !skip_pos_lock { Some(f.pos_lock.lock()) } else { None };
                 let pos = match at {
                     Some(p) => p,
-                    None => *f.off.lock_irqsave(),
+                    None => f.off.load_relaxed(),
                 };
                 let (n, attr) = fs.read_with_attr(loc.ino, pos, buf)?;
                 if n > 0 { verify_fsverity_read(fs, loc.ino, pos, n)?; }
-                if at.is_none() { *f.off.lock_irqsave() = pos.saturating_add(n as u64); }
+                if at.is_none() { f.off.store_relaxed(pos.saturating_add(n as u64)); }
                 vfs::vops::drop_val(_pos_guard);
                 (n, attr)
             } else {
@@ -1268,10 +1453,10 @@ pub(crate) fn do_read_with_nb(f: &File, buf: &mut [u8], at: Option<u64>, nb: boo
                 if want_perm {
                     crate::fanotify::notify_perm(f_ns, *loc, false, crate::fanotify::FAN_ACCESS_PERM)?;
                 }
-                let _pos_guard = if at.is_none() { Some(f.pos_lock.lock()) } else { None };
+                let _pos_guard = if at.is_none() && !skip_pos_lock { Some(f.pos_lock.lock()) } else { None };
                 let pos = match at {
                     Some(p) => p,
-                    None => *f.off.lock_irqsave(),
+                    None => f.off.load_relaxed(),
                 };
                 let cacheable = (attr.mode & vfs::S_IFMT) == vfs::S_IFREG && cacheable_fs;
                 let is_direct = (f.flags.load_relaxed() & O_DIRECT) != 0;
@@ -1288,7 +1473,7 @@ pub(crate) fn do_read_with_nb(f: &File, buf: &mut [u8], at: Option<u64>, nb: boo
                     if r > 0 { verify_fsverity_read(fs, loc.ino, pos, r)?; }
                     r
                 };
-                if at.is_none() { *f.off.lock_irqsave() = pos.saturating_add(n as u64); }
+                if at.is_none() { f.off.store_relaxed(pos.saturating_add(n as u64)); }
                 vfs::vops::drop_val(_pos_guard);
                 (n, attr)
             };
@@ -1315,11 +1500,10 @@ pub(crate) fn do_read_with_nb(f: &File, buf: &mut [u8], at: Option<u64>, nb: boo
         }
         Kind::Chr { dev, .. } => {
             if at.is_some() && !dev.seekable() { return Err(ESPIPE); }
-            let pos = match at { Some(p) => p, None => *f.off.lock_irqsave() };
+            let pos = match at { Some(p) => p, None => f.off.load() };
             let n = dev.read(pos, buf, nb)?;
             if at.is_none() && dev.seekable() {
-                let mut o = f.off.lock_irqsave();
-                *o = o.saturating_add(n as u64);
+                f.off.store(pos.saturating_add(n as u64));
             }
             Ok(n as i64)
         }
@@ -1331,11 +1515,10 @@ pub(crate) fn do_read_with_nb(f: &File, buf: &mut [u8], at: Option<u64>, nb: boo
         Kind::Socket(_) => { if at.is_some() { return Err(ESPIPE); } crate::net::file_read(f, buf) }
         Kind::Anon(a) => {
             if let Some(tx) = a.as_selinux_tx() {
-                let pos = match at { Some(p) => p, None => *f.off.lock_irqsave() };
+                let pos = match at { Some(p) => p, None => f.off.load() };
                 let n = tx.eval_read(pos, buf);
                 if at.is_none() {
-                    let mut o = f.off.lock_irqsave();
-                    *o = o.saturating_add(n as u64);
+                    f.off.store(pos.saturating_add(n as u64));
                 }
                 return Ok(n as i64);
             }
@@ -1346,14 +1529,17 @@ pub(crate) fn do_read_with_nb(f: &File, buf: &mut [u8], at: Option<u64>, nb: boo
 }
 
 pub(crate) fn do_write(f: &File, buf: &[u8], at: Option<u64>) -> R {
-    do_write_at(f, buf, at, false)
+    do_write_at(f, buf, at, false, false)
 }
 
-pub(crate) fn do_write_at(f: &File, buf: &[u8], at: Option<u64>, noappend: bool) -> R {
-    do_write_with_nb(f, buf, at, noappend, f.nonblock())
+pub(crate) fn do_write_at(f: &File, buf: &[u8], at: Option<u64>, noappend: bool, skip_pos_lock: bool) -> R {
+    if f.atime_skip_sec.load_relaxed() != 0 {
+        f.atime_skip_sec.store_relaxed(0);
+    }
+    do_write_with_nb(f, buf, at, noappend, f.nonblock(), skip_pos_lock)
 }
 
-pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: bool, nb: bool) -> R {
+pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: bool, nb: bool, skip_pos_lock: bool) -> R {
     crate::trace::on_func("vfs_write");
     if !f.writable() { return Err(EBADF); }
     match &f.kind {
@@ -1365,14 +1551,14 @@ pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: 
             let fs_name = fs.name();
             if vfs::vops::str_eq(fs_name, "hugetlbfs") { return Err(EINVAL); }
             if FSVERITY_ACTIVE.load_relaxed() && is_fsverity_enabled(fs.sb_id(), loc.ino) { return Err(EACCES); }
-            let _pos_guard = if at.is_none() { Some(f.pos_lock.lock()) } else { None };
+            let _pos_guard = if at.is_none() && !skip_pos_lock { Some(f.pos_lock.lock()) } else { None };
             let f_flags = f.flags.load_relaxed();
             let pos = if !noappend && f_flags & O_APPEND != 0 {
                 fs.getattr(loc.ino)?.size
             } else {
                 match at {
                     Some(p) => p,
-                    None => *f.off.lock_irqsave(),
+                    None => f.off.load_relaxed(),
                 }
             };
             if vfs::vops::str_eq(fs_name, "memfd") {
@@ -1422,18 +1608,17 @@ pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: 
                     let _ = fs.fs_ctl(loc.ino, vfs::FsOp::FsyncFile(data_only));
                 }
             }
-            if at.is_none() { *f.off.lock_irqsave() = pos.saturating_add(n as u64); }
+            if at.is_none() { f.off.store_relaxed(pos.saturating_add(n as u64)); }
             vfs::vops::drop_val(_pos_guard);
             notify_file_event(f, 0x2);
             Ok(n as i64)
         }
         Kind::Chr { dev, .. } => {
             if at.is_some() && !dev.seekable() { return Err(ESPIPE); }
-            let pos = match at { Some(p) => p, None => *f.off.lock_irqsave() };
+            let pos = match at { Some(p) => p, None => f.off.load() };
             let n = dev.write(pos, buf)?;
             if at.is_none() && dev.seekable() {
-                let mut o = f.off.lock_irqsave();
-                *o = o.saturating_add(n as u64);
+                f.off.store(pos.saturating_add(n as u64));
             }
             Ok(n as i64)
         }
@@ -1446,7 +1631,7 @@ pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: 
         Kind::Anon(a) => {
             if let Some(tx) = a.as_selinux_tx() {
                 if at.is_some() { return Err(ESPIPE); }
-                *f.off.lock_irqsave() = 0;
+                f.off.store(0);
                 return Ok(tx.eval_write(buf)? as i64);
             }
             if at.is_some() { return Err(ESPIPE); }
@@ -1468,29 +1653,234 @@ exec static TMPFS_PAGE_SCRATCH: crate::percpu::PerCpu<SpinLock<Vec<Arc<Vec<u8>>>
         SpinLock::new(&TMPFS_SCRATCH_CLASS, Vec::new()),
     );
 
-pub(crate) fn take_tmpfs_page() -> Arc<Vec<u8>> {
+exec static TMPFS_PAGE_SCRATCH_LEN: crate::percpu::PerCpu<AtomicUsizeCell> =
+    crate::percpu::PerCpu::new(
+        AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+        AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+    );
+
+#[derive(Clone, Copy)]
+pub(crate) struct RamStatEntry {
+    valid: bool,
+    mount_gen: u64,
+    ram_gen: u64,
+    ns_id: u64,
+    follow: bool,
+    plen: u8,
+    path: [u8; 64],
+    st_dev: u64,
+    attr: vfs::Attr,
+    atime_ns: u32,
+    mtime_ns: u32,
+    ctime_ns: u32,
+}
+
+const EMPTY_RAM_STAT_ENTRY: RamStatEntry = RamStatEntry {
+    valid: false,
+    mount_gen: 0,
+    ram_gen: 0,
+    ns_id: 0,
+    follow: false,
+    plen: 0,
+    path: [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ],
+    st_dev: 0,
+    attr: vfs::Attr {
+        ino: 0, mode: 0, nlink: 0, uid: 0, gid: 0, rdev: 0,
+        size: 0, blocks: 0, blksize: 0, atime: 0, mtime: 0, ctime: 0,
+    },
+    atime_ns: 0,
+    mtime_ns: 0,
+    ctime_ns: 0,
+};
+
+const EMPTY_RAM_STAT_BUCKET: [RamStatEntry; 16] = [
+    EMPTY_RAM_STAT_ENTRY, EMPTY_RAM_STAT_ENTRY, EMPTY_RAM_STAT_ENTRY, EMPTY_RAM_STAT_ENTRY,
+    EMPTY_RAM_STAT_ENTRY, EMPTY_RAM_STAT_ENTRY, EMPTY_RAM_STAT_ENTRY, EMPTY_RAM_STAT_ENTRY,
+    EMPTY_RAM_STAT_ENTRY, EMPTY_RAM_STAT_ENTRY, EMPTY_RAM_STAT_ENTRY, EMPTY_RAM_STAT_ENTRY,
+    EMPTY_RAM_STAT_ENTRY, EMPTY_RAM_STAT_ENTRY, EMPTY_RAM_STAT_ENTRY, EMPTY_RAM_STAT_ENTRY,
+];
+exec static RAM_STAT_CLASS: LockClass = LockClass::new("ram_stat_cache");
+exec static PER_CPU_RAM_STAT: crate::percpu::PerCpu<SpinLock<[RamStatEntry; 16]>> =
+    crate::percpu::PerCpu::new(
+        SpinLock::new(&RAM_STAT_CLASS, EMPTY_RAM_STAT_BUCKET),
+        SpinLock::new(&RAM_STAT_CLASS, EMPTY_RAM_STAT_BUCKET),
+        SpinLock::new(&RAM_STAT_CLASS, EMPTY_RAM_STAT_BUCKET),
+        SpinLock::new(&RAM_STAT_CLASS, EMPTY_RAM_STAT_BUCKET),
+        SpinLock::new(&RAM_STAT_CLASS, EMPTY_RAM_STAT_BUCKET),
+        SpinLock::new(&RAM_STAT_CLASS, EMPTY_RAM_STAT_BUCKET),
+        SpinLock::new(&RAM_STAT_CLASS, EMPTY_RAM_STAT_BUCKET),
+        SpinLock::new(&RAM_STAT_CLASS, EMPTY_RAM_STAT_BUCKET),
+    );
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+fn hash_ram_stat_path(p: &[u8]) -> (idx: usize)
+    ensures idx < 16usize,
+{
+    let n = p.len();
+    let b0 = if n > 0 { p[0] as usize } else { 0usize };
+    let b1 = if n > 1 { p[n - 1] as usize } else { 0usize };
+    let b2 = if n > 2 { p[n / 2usize] as usize } else { 0usize };
+    let h = n ^ b0 ^ (b1.wrapping_mul(31usize)) ^ (b2.wrapping_mul(131usize));
+    #[verifier::truncate]
+    let idx = h & 15usize;
+    proof {
+        assert((h & 15usize) < 16usize) by (bit_vector);
+    }
+    idx
+}
+
+pub(crate) fn ram_stat_try_get(
+    ns_id: u64,
+    mount_gen: u64,
+    ram_gen: u64,
+    follow: bool,
+    path: &[u8],
+) -> Option<(u64, vfs::Attr, u32, u32, u32)> {
+    let plen = path.len();
+    if plen == 0 || plen > 64 {
+        return None;
+    }
+    let idx = hash_ram_stat_path(path);
+    let g = PER_CPU_RAM_STAT.this().lock();
+    let e = &g[idx];
+    if e.valid
+        && e.mount_gen == mount_gen
+        && e.ram_gen == ram_gen
+        && e.ns_id == ns_id
+        && e.follow == follow
+        && (e.plen as usize) == plen
+        && vfs::vops::bytes_eq(&e.path[..plen], path)
     {
+        return Some((e.st_dev, e.attr, e.atime_ns, e.mtime_ns, e.ctime_ns));
+    }
+    None
+}
+
+pub(crate) fn ram_stat_put(
+    ns_id: u64,
+    mount_gen: u64,
+    ram_gen: u64,
+    follow: bool,
+    path: &[u8],
+    st_dev: u64,
+    attr: vfs::Attr,
+    atime_ns: u32,
+    mtime_ns: u32,
+    ctime_ns: u32,
+) {
+    let plen = path.len();
+    if plen == 0 || plen > 64 {
+        return;
+    }
+    let idx = hash_ram_stat_path(path);
+    let mut g = PER_CPU_RAM_STAT.this().lock();
+    let e = &mut g[idx];
+    e.valid = true;
+    e.mount_gen = mount_gen;
+    e.ram_gen = ram_gen;
+    e.ns_id = ns_id;
+    e.follow = follow;
+    e.plen = plen as u8;
+    vfs::vops::slice_copy(&mut e.path[..plen], path);
+    e.st_dev = st_dev;
+    e.attr = attr;
+    e.atime_ns = atime_ns;
+    e.mtime_ns = mtime_ns;
+    e.ctime_ns = ctime_ns;
+}
+
+struct NoFaultUserCopier;
+impl vfs::UserCopyFrom for NoFaultUserCopier {
+    fn copy_from_user_nofault(&self, dst: &mut [u8], ubuf: u64) -> bool {
+        crate::sched::preempt_disable();
+        let ok = copy_from_user(dst, ubuf).is_ok();
+        crate::sched::preempt_enable();
+        ok
+    }
+}
+exec static NOFAULT_USER_COPIER: NoFaultUserCopier = NoFaultUserCopier;
+
+pub(crate) fn take_tmpfs_page() -> Arc<Vec<u8>> {
+    if TMPFS_PAGE_SCRATCH_LEN.this().load_relaxed() != 0 {
         let mut g = TMPFS_PAGE_SCRATCH.this().lock();
-        if let Some(p) = g.pop() {
+        let pop_opt = g.pop();
+        TMPFS_PAGE_SCRATCH_LEN.this().store_relaxed(g.len());
+        if let Some(p) = pop_opt {
             return p;
         }
     }
     Arc::new(vfs::vops::vec_zeroed(4096))
 }
 
+pub(crate) fn take_tmpfs_page_from_user(ubuf: u64) -> (res: Result<Arc<Vec<u8>>, ()>)
+    ensures
+        !crate::uaccess::spec_access_ok(ubuf, 4096usize) ==> res.is_err(),
+{
+    if !crate::uaccess::access_ok(ubuf, 4096usize) {
+        return Err(());
+    }
+    if TMPFS_PAGE_SCRATCH_LEN.this().load_relaxed() != 0 {
+        let pop_opt = {
+            let mut g = TMPFS_PAGE_SCRATCH.this().lock();
+            let p = g.pop();
+            TMPFS_PAGE_SCRATCH_LEN.this().store_relaxed(g.len());
+            p
+        };
+        if let Some(mut p) = pop_opt {
+            let copy_ok = vfs::vops::arc_vec_with_mut(&mut p, |s: &mut [u8]| -> bool {
+                s.len() >= 4096 && copy_from_user(&mut s[..4096], ubuf).is_ok()
+            });
+            if copy_ok {
+                return Ok(p);
+            }
+            put_tmpfs_page(p);
+            return Err(());
+        }
+    }
+    crate::uaccess::copy_from_user_new_page_4k(ubuf)
+}
+
 pub(crate) fn put_tmpfs_page(p: Arc<Vec<u8>>) {
     if p.len() == 4096 && vfs::vops::arc_is_unique(&p) {
         let mut g = TMPFS_PAGE_SCRATCH.this().lock();
-        if g.len() < 16 {
+        if g.len() < 1024 {
             g.push(p);
+            TMPFS_PAGE_SCRATCH_LEN.this().store_relaxed(g.len());
         }
     }
+}
+
+pub(crate) fn take_tmpfs_pages_from_scratch_only(out: &mut [Option<Arc<Vec<u8>>>]) {
+    if TMPFS_PAGE_SCRATCH_LEN.this().load_relaxed() == 0 {
+        return;
+    }
+    let n = out.len();
+    let mut i: usize = 0;
+    let mut g = TMPFS_PAGE_SCRATCH.this().lock();
+    while i < n
+        invariant 0 <= i <= n, n == out@.len(),
+        decreases n - i,
+    {
+        match g.pop() {
+            Some(p) => {
+                out[i] = Some(p);
+                i += 1;
+            }
+            None => break,
+        }
+    }
+    TMPFS_PAGE_SCRATCH_LEN.this().store_relaxed(g.len());
 }
 
 pub(crate) fn take_tmpfs_pages_into(out: &mut [Option<Arc<Vec<u8>>>]) {
     let n = out.len();
     let mut i: usize = 0;
-    {
+    if TMPFS_PAGE_SCRATCH_LEN.this().load_relaxed() != 0 {
         let mut g = TMPFS_PAGE_SCRATCH.this().lock();
         while i < n
             invariant 0 <= i <= n, n == out@.len(),
@@ -1504,6 +1894,7 @@ pub(crate) fn take_tmpfs_pages_into(out: &mut [Option<Arc<Vec<u8>>>]) {
                 None => break,
             }
         }
+        TMPFS_PAGE_SCRATCH_LEN.this().store_relaxed(g.len());
     }
     while i < n
         invariant 0 <= i <= n, n == out@.len(),
@@ -1526,12 +1917,13 @@ pub(crate) fn put_tmpfs_pages_from(pages: &mut [Option<Arc<Vec<u8>>>]) {
         decreases n - i,
     {
         if let Some(p) = pages[i].take() {
-            if g.len() < 16 && p.len() == 4096 && vfs::vops::arc_is_unique(&p) {
+            if g.len() < 1024 && p.len() == 4096 && vfs::vops::arc_is_unique(&p) {
                 g.push(p);
             }
         }
         i += 1;
     }
+    TMPFS_PAGE_SCRATCH_LEN.this().store_relaxed(g.len());
 }
 
 pub(crate) fn sys_read(fd: i32, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
@@ -1541,11 +1933,160 @@ pub(crate) fn sys_read(fd: i32, ubuf: u64, count: usize, at: Option<u64>) -> (re
                 || (ubuf as int) + (count as int) > (crate::uaccess::USER_TOP as int)))
             ==> res.is_err(),
 {
+    if count == 1usize && at.is_none() && crate::uaccess::access_ok(ubuf, 1usize) {
+        let (done_opt, slow_opt) = crate::sched::current_pipe_read_1byte(fd, ubuf);
+        if let Some(Ok(1usize)) = done_opt {
+            crate::trace::on_func("vfs_read");
+            crate::cgroup::account_io_char_current(false, 1);
+            return Ok(1);
+        }
+        if let Some((pipe, nonblock)) = slow_opt {
+            crate::trace::on_func("vfs_read");
+            let n = pipe.read_to_user(ubuf, 1usize, nonblock)?;
+            crate::cgroup::account_io_char_current(false, n as u64);
+            return Ok(n as i64);
+        }
+    }
     let f = file(fd)?;
-    sys_read_file(&f, ubuf, count, at)
+    let skip_pos_lock = at.is_some()
+        || (sync::shared::Shared::strong_count(&f) <= 2usize
+            && (crate::sched::current_syscall_fast_flags() & crate::sched::SFLAG_MULTI_THREADED) == 0u64);
+    sys_read_file(&f, ubuf, count, at, skip_pos_lock)
 }
 
-fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
+pub(crate) fn sys_read_file_pub(f: &File, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
+    ensures
+        (count > 0usize
+            && (ubuf >= crate::uaccess::USER_TOP
+                || (ubuf as int) + (count as int) > (crate::uaccess::USER_TOP as int)))
+            ==> res.is_err(),
+{
+    sys_read_file(f, ubuf, count, at, false)
+}
+
+/// Batch direct-user read for contiguous 4 KiB `IORING_OP_READ` SQEs on an uncached
+/// VFS/ramfs file (`iouring_read_4k_b8`). Fetches all `run <= 16` pages in one
+/// `read_pages_arc_into` lock acquisition, copies directly to user buffers, and charges
+/// atime/inotify/cgroup I/O once. Returns `false` if any precondition isn't met.
+pub(crate) fn io_uring_fast_read_batch_pages(
+    f: &File,
+    base_off: u64,
+    uaddrs: &[u64],
+    out_res: &mut [i32],
+) -> bool {
+    let run = uaddrs.len();
+    if run == 0 || run > 16usize || out_res.len() < run {
+        return false;
+    }
+    if !f.readable() || (f.flags.load_relaxed() & O_DIRECT) != 0 {
+        return false;
+    }
+    if !(f.no_fanotify.load_relaxed() || !crate::fanotify::has_perm_marks()) {
+        return false;
+    }
+    if (base_off & 4095u64) != 0 || base_off > (usize::MAX as u64).saturating_sub(65536u64) {
+        return false;
+    }
+    let (f_ns, fs, loc) = match &f.kind {
+        Kind::Inode { ns, fs, loc } => (ns, fs, loc),
+        _ => return false,
+    };
+    let fs_name = fs.name();
+    let is_ext4 = vfs::vops::str_eq(fs_name, "ext4");
+    if !((is_ext4 && !usermm::is_ext4_inode_cached(fs.sb_id(), loc.ino))
+        || (!is_ext4 && fs_is_mem_name(fs_name) && !usermm::is_memfs_inode_cached(fs.sb_id(), loc.ino)))
+    {
+        return false;
+    }
+    let start_pg = (base_off >> 12u64) as usize;
+    let mut pages: [Option<Arc<Vec<u8>>>; 16] = [
+        None, None, None, None, None, None, None, None,
+        None, None, None, None, None, None, None, None,
+    ];
+    let (filled, file_len, atime_sec) = match fs.read_pages_arc_fast(loc.ino, start_pg, &mut pages[..run]) {
+        Ok(Some(v)) => v,
+        Ok(None) => return false,
+        Err(e) => {
+            let mut k: usize = 0;
+            while k < run
+                invariant 0 <= k <= run <= out_res@.len(),
+                decreases run - k,
+            {
+                out_res[k] = if e == i32::MIN { -EINVAL } else { -e };
+                k += 1;
+            }
+            return true;
+        }
+    };
+    let filled_c = filled.min(run);
+    let zeros = [0u8; 4096];
+    let mut total_bytes: u64 = 0;
+    let mut k: usize = 0;
+    while k < run
+        invariant
+            0 <= k <= run <= 16usize,
+            run <= uaddrs@.len(),
+            run <= out_res@.len(),
+        decreases run - k,
+    {
+        let cur_pos = (base_off as usize).saturating_add(k * 4096usize);
+        let avail = file_len.saturating_sub(cur_pos);
+        let n = 4096usize.min(avail);
+        if n == 0 {
+            out_res[k] = 0;
+        } else {
+            let ubuf = uaddrs[k];
+            let ok = if !crate::uaccess::access_ok(ubuf, n) {
+                false
+            } else if k < filled_c {
+                match &pages[k] {
+                    Some(p) if n <= p.len() => copy_to_user(ubuf, &p.as_slice()[..n]).is_ok(),
+                    _ => copy_to_user(ubuf, &zeros[..n]).is_ok(),
+                }
+            } else {
+                copy_to_user(ubuf, &zeros[..n]).is_ok()
+            };
+            if ok {
+                out_res[k] = n as i32;
+                total_bytes = total_bytes.saturating_add(n as u64);
+            } else {
+                out_res[k] = -EFAULT;
+            }
+        }
+        k += 1;
+    }
+    let rf = f.flags.load_relaxed();
+    if rf & 0o1000000 == 0 && fs.has_atime() {
+        let fast_now = crate::time::realtime_sec_fast();
+        if atime_sec != fast_now && !f_ns.is_ro(*loc) {
+            let now = crate::time::realtime_ns() / 1_000_000_000;
+            if atime_sec != now {
+                let mf = f_ns.mount_flags(*loc);
+                if mf & vfs::MNT_NOATIME == 0 {
+                    let need_update = if mf & vfs::MNT_RELATIME == 0 {
+                        true
+                    } else if let Ok(attr) = fs.getattr(loc.ino) {
+                        attr.atime <= attr.mtime
+                            || attr.atime <= attr.ctime
+                            || now.saturating_sub(attr.atime) >= 86400
+                    } else {
+                        false
+                    };
+                    if need_update {
+                        let _ = fs.setattr(loc.ino, &vfs::SetAttr { atime: Some(now), ..Default::default() });
+                    }
+                }
+            }
+        }
+    }
+    notify_file_event(f, 0x1);
+    if total_bytes > 0 {
+        crate::cgroup::account_io_current(false, total_bytes);
+    }
+    true
+}
+
+fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, skip_pos_lock: bool) -> (res: R)
     ensures
         (count > 0usize
             && (ubuf >= crate::uaccess::USER_TOP
@@ -1560,7 +2101,7 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
             crate::trace::on_func("vfs_read");
             let n = p.read_to_user(ubuf, count, f.nonblock())?;
             if n > 0 {
-                crate::cgroup::account_io_current(false, n as u64);
+                crate::cgroup::account_io_char_current(false, n as u64);
             }
             return Ok(n as i64);
         }
@@ -1569,7 +2110,7 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
                 if count < 8 { return Err(EINVAL); }
                 let v = efd.read_u64(f.nonblock())?;
                 if write_val(ubuf, &v).is_err() { return Err(EFAULT); }
-                crate::cgroup::account_io_current(false, 8);
+                crate::cgroup::account_io_char_current(false, 8);
                 return Ok(8);
             }
         }
@@ -1604,10 +2145,10 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
                 && (f.flags.load_relaxed() & O_DIRECT) == 0
                 && (f.no_fanotify.load_relaxed() || !crate::fanotify::has_perm_marks())
             {
-                let _pos_guard = if at.is_none() { Some(f.pos_lock.lock()) } else { None };
+                let _pos_guard = if at.is_none() && !skip_pos_lock { Some(f.pos_lock.lock()) } else { None };
                 let pos = match at {
                     Some(p) => p,
-                    None => *f.off.lock_irqsave(),
+                    None => f.off.load_relaxed(),
                 };
                 let o = (pos & 4095u64) as usize;
                 proof {
@@ -1615,7 +2156,7 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
                 }
                 if o + count <= 4096 && pos <= (usize::MAX as u64) {
                     let pg = (pos >> 12u64) as usize;
-                    if let Some((page_opt, file_len, attr)) = fs.read_page_arc(loc.ino, pg)? {
+                    if let Some((page_opt, file_len, atime_sec)) = fs.read_page_arc_fast(loc.ino, pg)? {
                         crate::trace::on_func("vfs_read");
                         let avail = file_len.saturating_sub(pos as usize);
                         let n = count.min(avail);
@@ -1627,29 +2168,38 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
                                     }
                                 }
                                 _ => {
-                                    let zeros = [0u8; 4096];
-                                    if copy_to_user(ubuf, &zeros[..n]).is_err() {
+                                    if copy_to_user(ubuf, &ZERO_4K[..n]).is_err() {
                                         return Err(EFAULT);
                                     }
                                 }
                             }
                         }
-                        if at.is_none() { *f.off.lock_irqsave() = pos.saturating_add(n as u64); }
+                        if at.is_none() { f.off.store_relaxed(pos.saturating_add(n as u64)); }
                         vfs::vops::drop_val(_pos_guard);
                         let rf = f.flags.load_relaxed();
                         if rf & 0o1000000 == 0 && fs.has_atime() {
                             let fast_now = crate::time::realtime_sec_fast();
-                            if attr.atime != fast_now && !f_ns.is_ro(*loc) {
+                            if atime_sec != fast_now && f.atime_skip_sec.load_relaxed() != fast_now && !f_ns.is_ro(*loc) {
                                 let now = crate::time::realtime_ns() / 1_000_000_000;
-                                if attr.atime != now {
+                                if atime_sec != now {
                                     let mf = f_ns.mount_flags(*loc);
-                                    if mf & vfs::MNT_NOATIME == 0
-                                        && (mf & vfs::MNT_RELATIME == 0
-                                            || attr.atime <= attr.mtime
-                                            || attr.atime <= attr.ctime
-                                            || now.saturating_sub(attr.atime) >= 86400)
-                                    {
-                                        let _ = fs.setattr(loc.ino, &vfs::SetAttr { atime: Some(now), ..Default::default() });
+                                    if mf & vfs::MNT_NOATIME != 0 {
+                                        f.atime_skip_sec.store_relaxed(fast_now);
+                                    } else {
+                                        let need_update = if mf & vfs::MNT_RELATIME == 0 {
+                                            true
+                                        } else if let Ok(attr) = fs.getattr(loc.ino) {
+                                            attr.atime <= attr.mtime
+                                                || attr.atime <= attr.ctime
+                                                || now.saturating_sub(attr.atime) >= 86400
+                                        } else {
+                                            false
+                                        };
+                                        if need_update {
+                                            let _ = fs.setattr(loc.ino, &vfs::SetAttr { atime: Some(now), ..Default::default() });
+                                        } else {
+                                            f.atime_skip_sec.store_relaxed(fast_now);
+                                        }
                                     }
                                 }
                             }
@@ -1664,7 +2214,7 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
             }
         }
     }
-    if count > 4096 && count <= MAX_IO {
+    if count > 0 && count <= MAX_IO {
         if let Kind::Inode { ns: f_ns, fs, loc } = &f.kind {
             let fs_name = fs.name();
             let is_ext4 = vfs::vops::str_eq(fs_name, "ext4");
@@ -1673,81 +2223,107 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
                 && (f.flags.load_relaxed() & O_DIRECT) == 0
                 && (f.no_fanotify.load_relaxed() || !crate::fanotify::has_perm_marks())
             {
-                let _pos_guard = if at.is_none() { Some(f.pos_lock.lock()) } else { None };
+                let _pos_guard = if at.is_none() && !skip_pos_lock { Some(f.pos_lock.lock()) } else { None };
                 let pos = match at {
                     Some(p) => p,
-                    None => *f.off.lock_irqsave(),
+                    None => f.off.load_relaxed(),
                 };
-                if pos <= (usize::MAX as u64).saturating_sub(count as u64) {
+                if (count > 4096 || ((pos & 4095u64) as usize) > 4096usize - count)
+                    && pos <= (usize::MAX as u64).saturating_sub(count as u64)
+                {
                     let start_pg = (pos >> 12u64) as usize;
                     let end_pg = ((pos.saturating_add(count as u64).saturating_add(4095u64)) >> 12u64) as usize;
                     let n_pages = end_pg.saturating_sub(start_pg);
-                    if n_pages > 0 && n_pages <= 17usize {
-                        let mut pages: [Option<Arc<Vec<u8>>>; 17] = [
+                    let req_pages = if n_pages <= 33usize { n_pages } else { 33usize };
+                    if req_pages > 0 {
+                        let mut pages: [Option<Arc<Vec<u8>>>; 33] = [
+                            None, None, None, None, None, None, None, None,
+                            None, None, None, None, None, None, None, None,
                             None, None, None, None, None, None, None, None,
                             None, None, None, None, None, None, None, None, None,
                         ];
-                        if let Some((filled, file_len, attr)) = fs.read_pages_arc_into(loc.ino, start_pg, &mut pages[..n_pages])? {
-                            crate::trace::on_func("vfs_read");
+                        if let Some((filled, file_len, atime_sec)) = fs.read_pages_arc_fast(loc.ino, start_pg, &mut pages[..req_pages])? {
                             let avail = file_len.saturating_sub(pos as usize);
                             let n = count.min(avail);
-                            let filled_c = filled.min(n_pages);
-                            let mut slices: [(Option<Arc<Vec<u8>>>, usize, usize); 17] = [
-                                (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
-                                (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
-                                (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
-                                (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
-                                (None, 0, 0),
-                            ];
-                            let mut copied: usize = 0;
-                            let mut pi: usize = 0;
-                            while copied < n && pi < filled_c
-                                invariant
-                                    0 <= copied <= n <= count,
-                                    0 <= pi <= filled_c <= n_pages <= 17usize,
-                                decreases n - copied,
-                            {
-                                let cur_pos = (pos as usize).saturating_add(copied);
-                                let o = cur_pos & 4095usize;
-                                proof {
-                                    assert((cur_pos & 4095usize) < 4096usize) by (bit_vector);
+                            let filled_c = filled.min(req_pages);
+                            let max_fit = filled_c.saturating_mul(4096usize).saturating_sub((pos & 4095u64) as usize);
+                            if n <= max_fit {
+                                crate::trace::on_func("vfs_read");
+                                let mut slices: [(Option<Arc<Vec<u8>>>, usize, usize); 33] = [
+                                    (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
+                                    (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
+                                    (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
+                                    (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
+                                    (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
+                                    (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
+                                    (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
+                                    (None, 0, 0), (None, 0, 0), (None, 0, 0), (None, 0, 0),
+                                    (None, 0, 0),
+                                ];
+                                let mut copied: usize = 0;
+                                let mut pi: usize = 0;
+                                while copied < n && pi < filled_c
+                                    invariant
+                                        0 <= copied <= n <= count,
+                                        0 <= pi <= filled_c <= req_pages <= 33usize,
+                                    decreases n - copied,
+                                {
+                                    let cur_pos = (pos as usize).saturating_add(copied);
+                                    let o = cur_pos & 4095usize;
+                                    proof {
+                                        assert((cur_pos & 4095usize) < 4096usize) by (bit_vector);
+                                    }
+                                    let step = (4096usize - o).min(n - copied);
+                                    let pg_opt = vfs::vops::mem_replace(&mut pages[pi], None);
+                                    slices[pi] = (pg_opt, o, step);
+                                    copied += step;
+                                    pi += 1;
                                 }
-                                let step = (4096usize - o).min(n - copied);
-                                let pg_opt = vfs::vops::mem_replace(&mut pages[pi], None);
-                                slices[pi] = (pg_opt, o, step);
-                                copied += step;
-                                pi += 1;
-                            }
-                            if copied > 0 {
-                                if crate::uaccess::copy_to_user_arc_slices(ubuf, &slices[..pi], copied).is_err() {
-                                    return Err(EFAULT);
+                                if copied > 0 {
+                                    if crate::uaccess::copy_to_user_arc_slices(ubuf, &slices[..pi], copied).is_err() {
+                                        return Err(EFAULT);
+                                    }
                                 }
-                            }
-                            if at.is_none() { *f.off.lock_irqsave() = pos.saturating_add(copied as u64); }
-                            vfs::vops::drop_val(_pos_guard);
-                            let rf = f.flags.load_relaxed();
-                            if rf & 0o1000000 == 0 && fs.has_atime() {
-                                let fast_now = crate::time::realtime_sec_fast();
-                                if attr.atime != fast_now && !f_ns.is_ro(*loc) {
-                                    let now = crate::time::realtime_ns() / 1_000_000_000;
-                                    if attr.atime != now {
-                                        let mf = f_ns.mount_flags(*loc);
-                                        if mf & vfs::MNT_NOATIME == 0
-                                            && (mf & vfs::MNT_RELATIME == 0
-                                                || attr.atime <= attr.mtime
-                                                || attr.atime <= attr.ctime
-                                                || now.saturating_sub(attr.atime) >= 86400)
-                                        {
-                                            let _ = fs.setattr(loc.ino, &vfs::SetAttr { atime: Some(now), ..Default::default() });
+                                if at.is_none() { f.off.store_relaxed(pos.saturating_add(copied as u64)); }
+                                vfs::vops::drop_val(_pos_guard);
+                                let rf = f.flags.load_relaxed();
+                                if rf & 0o1000000 == 0 && fs.has_atime() {
+                                    let fast_now = crate::time::realtime_sec_fast();
+                                    if atime_sec != fast_now && f.atime_skip_sec.load_relaxed() != fast_now && !f_ns.is_ro(*loc) {
+                                        let now = crate::time::realtime_ns() / 1_000_000_000;
+                                        if atime_sec != now {
+                                            let mf = f_ns.mount_flags(*loc);
+                                            if mf & vfs::MNT_NOATIME != 0 {
+                                                f.atime_skip_sec.store_relaxed(fast_now);
+                                            } else {
+                                                let need_update = if mf & vfs::MNT_RELATIME == 0 {
+                                                    true
+                                                } else if let Ok(attr) = fs.getattr(loc.ino) {
+                                                    attr.atime <= attr.mtime
+                                                        || attr.atime <= attr.ctime
+                                                        || now.saturating_sub(attr.atime) >= 86400
+                                                } else {
+                                                    false
+                                                };
+                                                if need_update {
+                                                    let _ = fs.setattr(loc.ino, &vfs::SetAttr { atime: Some(now), ..Default::default() });
+                                                } else {
+                                                    f.atime_skip_sec.store_relaxed(fast_now);
+                                                }
+                                            }
                                         }
                                     }
                                 }
+                                notify_file_event(f, 0x1);
+                                if copied > 0 {
+                                    if is_ext4 {
+                                        crate::cgroup::account_io_current(false, copied as u64);
+                                    } else {
+                                        crate::cgroup::account_io_char_current(false, copied as u64);
+                                    }
+                                }
+                                return Ok(copied as i64);
                             }
-                            notify_file_event(f, 0x1);
-                            if copied > 0 {
-                                crate::cgroup::account_io_current(false, copied as u64);
-                            }
-                            return Ok(copied as i64);
                         }
                     }
                 }
@@ -1769,6 +2345,18 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
     }
     if count <= 256 {
         let mut sb = [0u8; 256];
+        let n_raw = do_read(f, &mut sb[..count], at)?;
+        if n_raw < 0 { return Err(EINVAL); }
+        #[verifier::truncate]
+        let n = (n_raw as usize).min(count);
+        if copy_to_user(ubuf, &sb[..n]).is_err() { return Err(EFAULT); }
+        if n > 0 {
+            crate::cgroup::account_io_current(false, n as u64);
+        }
+        return Ok(n as i64);
+    }
+    if count <= 1024 {
+        let mut sb = [0u8; 1024];
         let n_raw = do_read(f, &mut sb[..count], at)?;
         if n_raw < 0 { return Err(EINVAL); }
         #[verifier::truncate]
@@ -1874,11 +2462,23 @@ pub(crate) fn sys_write_opt(fd: i32, ubuf: u64, count: usize, at: Option<u64>, n
                 || (ubuf as int) + (count as int) > (crate::uaccess::USER_TOP as int)))
             ==> res.is_err(),
 {
+    if count == 1usize && at.is_none() {
+        if let Ok(ch) = read_val::<u8>(ubuf) {
+            if let Some(Ok(1usize)) = crate::sched::current_pipe_write_1byte(fd, ch) {
+                crate::trace::on_func("vfs_write");
+                crate::cgroup::account_io_char_current(true, 1);
+                return Ok(1);
+            }
+        }
+    }
     let f = file(fd)?;
-    sys_write_file(&f, ubuf, count, at, noappend)
+    let skip_pos_lock = at.is_some()
+        || (sync::shared::Shared::strong_count(&f) <= 2usize
+            && (crate::sched::current_syscall_fast_flags() & crate::sched::SFLAG_MULTI_THREADED) == 0u64);
+    sys_write_file(&f, ubuf, count, at, noappend, skip_pos_lock)
 }
 
-fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: bool) -> (res: R)
+fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: bool, skip_pos_lock: bool) -> (res: R)
     ensures
         (count > 0usize
             && (ubuf >= crate::uaccess::USER_TOP
@@ -1888,12 +2488,22 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
     check_rw_at(f, at)?;
     if !f.writable() { return Err(EBADF); }
     if count > 0 && !crate::uaccess::access_ok(ubuf, count) { return Err(EFAULT); }
+    if let Kind::Chr { dev, .. } = &f.kind {
+        if dev.is_null_dev() {
+            let n = clamp_rw_count(count);
+            crate::trace::on_func("vfs_write");
+            if n > 0 {
+                crate::cgroup::account_io_char_current(true, n as u64);
+            }
+            return Ok(n as i64);
+        }
+    }
     if at.is_none() {
         if let Kind::PipeWrite(p) | Kind::PipeRW(p) = &f.kind {
             crate::trace::on_func("vfs_write");
             let n = p.write_from_user(ubuf, count, f.nonblock())?;
             if n > 0 {
-                crate::cgroup::account_io_current(true, n as u64);
+                crate::cgroup::account_io_char_current(true, n as u64);
             }
             return Ok(n as i64);
         }
@@ -1902,7 +2512,7 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
                 if count < 8 { return Err(EINVAL); }
                 let v: u64 = match read_val(ubuf) { Ok(x) => x, Err(_) => return Err(EFAULT) };
                 let res = efd.write_u64(v, f.nonblock())?;
-                crate::cgroup::account_io_current(true, 8);
+                crate::cgroup::account_io_char_current(true, 8);
                 return Ok(res);
             }
         }
@@ -1920,7 +2530,7 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
                             }
                         };
                         if n > 0 {
-                            crate::cgroup::account_io_current(true, n as u64);
+                            crate::cgroup::account_io_char_current(true, n as u64);
                         }
                         return Ok(n as i64);
                     }
@@ -1936,7 +2546,7 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
                             }
                         };
                         if n > 0 {
-                            crate::cgroup::account_io_current(true, n as u64);
+                            crate::cgroup::account_io_char_current(true, n as u64);
                         }
                         return Ok(n as i64);
                     }
@@ -1944,11 +2554,13 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
             }
         }
     }
-    check_direct_io(f, ubuf, count, at, true, noappend)?;
+    if (f.flags.load_relaxed() & O_DIRECT) != 0 {
+        check_direct_io(f, ubuf, count, at, true, noappend)?;
+    }
     if count <= 64 {
         let mut sb = [0u8; 64];
         if copy_from_user(&mut sb[..count], ubuf).is_err() { return Err(EFAULT); }
-        let res = do_write_at(f, &sb[..count], at, noappend)?;
+        let res = do_write_at(f, &sb[..count], at, noappend, skip_pos_lock)?;
         if res > 0 {
             crate::cgroup::account_io_current(true, res as u64);
         }
@@ -1957,7 +2569,7 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
     if count <= 256 {
         let mut sb = [0u8; 256];
         if copy_from_user(&mut sb[..count], ubuf).is_err() { return Err(EFAULT); }
-        let res = do_write_at(f, &sb[..count], at, noappend)?;
+        let res = do_write_at(f, &sb[..count], at, noappend, skip_pos_lock)?;
         if res > 0 {
             crate::cgroup::account_io_current(true, res as u64);
         }
@@ -1971,31 +2583,28 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
             let is_ext4_fast = vfs::vops::str_eq(fs_name, "ext4")
                 && !usermm::is_ext4_inode_cached(fs.sb_id(), loc.ino);
             if !is_append
-                && ((fs_is_mem_name(fs_name) && !usermm::is_memfs_inode_cached(fs.sb_id(), loc.ino))
-                    || is_ext4_fast)
+                && (is_ext4_fast
+                    || (fs_is_mem_name(fs_name)
+                        && !usermm::is_memfs_inode_cached(fs.sb_id(), loc.ino)
+                        && !usermm::ro_run_inode_maybe_mapped(fs.sb_id(), loc.ino)
+                        && (!vfs::vops::str_eq(fs_name, "memfd") || memfd_seals(fs, loc.ino) == 0)))
                 && (f_flags & (O_DSYNC | O_SYNC | O_DIRECT)) == 0
                 && !crate::pstore_quota::QUOTA_ACTIVE.load_relaxed()
-                && (!vfs::vops::str_eq(fs_name, "memfd") || memfd_seals(fs, loc.ino) == 0)
             {
-                let _pos_guard = if at.is_none() { Some(f.pos_lock.lock()) } else { None };
+                let _pos_guard = if at.is_none() && !skip_pos_lock { Some(f.pos_lock.lock()) } else { None };
                 let pos = match at {
                     Some(p) => p,
-                    None => *f.off.lock_irqsave(),
+                    None => f.off.load_relaxed(),
                 };
                 if (pos & 4095u64) == 0 && pos <= (usize::MAX as u64 - 4096u64) {
                     let fsize_lim = crate::sched::current_rlimit_fsize_fast();
                     if fsize_lim == u64::MAX || pos.saturating_add(4096) <= fsize_lim {
-                        if fs_is_tmp_or_ram(fs_name) {
+                        if !is_ext4_fast && fs_is_tmp_or_ram(fs_name) {
                             crate::cgroup::charge_tmpfs(fs.sb_id(), loc.ino, pos.saturating_add(4096))?;
                         }
-                        let mut page = take_tmpfs_page();
-                        let copy_ok = vfs::vops::arc_vec_with_mut(&mut page, |s: &mut [u8]| -> bool {
-                            s.len() >= 4096 && copy_from_user(&mut s[..4096], ubuf).is_ok()
-                        });
-                        if !copy_ok {
-                            put_tmpfs_page(page);
+                        let Ok(page) = take_tmpfs_page_from_user(ubuf) else {
                             return Err(EFAULT);
-                        }
+                        };
                         match fs.swap_page_arc(loc.ino, (pos >> 12u64) as usize, page)? {
                             Some(old_opt) => {
                                 crate::trace::on_func("vfs_write");
@@ -2005,10 +2614,17 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
                                 if f_ns.has_sync_mounts() && (f_ns.mount_flags(*loc) & vfs::MNT_SYNCHRONOUS) != 0 {
                                     let _ = fs.fs_ctl(loc.ino, vfs::FsOp::FsyncFile(false));
                                 }
-                                if at.is_none() { *f.off.lock_irqsave() = pos.saturating_add(4096); }
+                                if at.is_none() { f.off.store_relaxed(pos.saturating_add(4096)); }
+                                if f.atime_skip_sec.load_relaxed() != 0 {
+                                    f.atime_skip_sec.store_relaxed(0);
+                                }
                                 vfs::vops::drop_val(_pos_guard);
                                 notify_file_event(f, 0x2);
-                                crate::cgroup::account_io_current(true, 4096);
+                                if is_ext4_fast {
+                                    crate::cgroup::account_io_current(true, 4096);
+                                } else {
+                                    crate::cgroup::account_io_char_current(true, 4096);
+                                }
                                 return Ok(4096);
                             }
                             None => {}
@@ -2022,42 +2638,55 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
         if count > 0 {
             if let Kind::Inode { ns: f_ns, fs, loc } = &f.kind {
                 let fs_name = fs.name();
+                let is_tmp_ram = fs_is_tmp_or_ram(fs_name);
+                let is_mem_fast = is_tmp_ram
+                    || (vfs::vops::str_eq(fs_name, "memfd") && memfd_seals(fs, loc.ino) == 0);
                 let f_flags = f.flags.load_relaxed();
                 let is_append = !noappend && (f_flags & O_APPEND) != 0;
                 if !is_append
-                    && fs_is_mem_name(fs_name)
+                    && is_mem_fast
                     && !usermm::is_memfs_inode_cached(fs.sb_id(), loc.ino)
+                    && !usermm::ro_run_inode_maybe_mapped(fs.sb_id(), loc.ino)
                     && (f_flags & (O_DSYNC | O_SYNC | O_DIRECT)) == 0
                     && !crate::pstore_quota::QUOTA_ACTIVE.load_relaxed()
-                    && (!vfs::vops::str_eq(fs_name, "memfd") || memfd_seals(fs, loc.ino) == 0)
                 {
-                    let _pos_guard = if at.is_none() { Some(f.pos_lock.lock()) } else { None };
+                    let _pos_guard = if at.is_none() && !skip_pos_lock { Some(f.pos_lock.lock()) } else { None };
                     let pos = match at {
                         Some(p) => p,
-                        None => *f.off.lock_irqsave(),
+                        None => f.off.load_relaxed(),
                     };
                     let fsize_lim = crate::sched::current_rlimit_fsize_fast();
                     if fsize_lim == u64::MAX || pos.saturating_add(count as u64) <= fsize_lim {
-                        if fs_is_tmp_or_ram(fs_name) {
+                        if is_tmp_ram {
                             crate::cgroup::charge_tmpfs(fs.sb_id(), loc.ino, pos.saturating_add(count as u64))?;
                         }
-                        let mut page = take_tmpfs_page();
-                        let res = vfs::vops::arc_vec_with_mut(&mut page, |s: &mut [u8]| -> Result<usize, i32> {
-                            if s.len() < count { return Err(ENOMEM); }
-                            if copy_from_user(&mut s[..count], ubuf).is_err() { return Err(EFAULT); }
-                            fs.write(loc.ino, pos, &s[..count])
-                        });
-                        put_tmpfs_page(page);
-                        let n = res?;
+                        let direct_n = fs.write_direct_from_user_with(loc.ino, pos, count, ubuf, &NOFAULT_USER_COPIER)?;
+                        let n = match direct_n {
+                            Some(dn) => dn,
+                            None => if count <= 1024 {
+                                let mut sb = [0u8; 1024];
+                                if copy_from_user(&mut sb[..count], ubuf).is_err() { return Err(EFAULT); }
+                                fs.write(loc.ino, pos, &sb[..count])?
+                            } else {
+                                let mut page = take_tmpfs_page();
+                                let wr_res = vfs::vops::arc_vec_with_mut(&mut page, |s: &mut [u8]| -> Result<usize, i32> {
+                                    if s.len() < count { return Err(ENOMEM); }
+                                    if copy_from_user(&mut s[..count], ubuf).is_err() { return Err(EFAULT); }
+                                    fs.write(loc.ino, pos, &s[..count])
+                                });
+                                put_tmpfs_page(page);
+                                wr_res?
+                            },
+                        };
                         crate::trace::on_func("vfs_write");
                         if n > 0 && f_ns.has_sync_mounts() && (f_ns.mount_flags(*loc) & vfs::MNT_SYNCHRONOUS) != 0 {
                             let _ = fs.fs_ctl(loc.ino, vfs::FsOp::FsyncFile(false));
                         }
-                        if at.is_none() { *f.off.lock_irqsave() = pos.saturating_add(n as u64); }
+                        if at.is_none() { f.off.store_relaxed(pos.saturating_add(n as u64)); }
                         vfs::vops::drop_val(_pos_guard);
                         notify_file_event(f, 0x2);
                         if n > 0 {
-                            crate::cgroup::account_io_current(true, n as u64);
+                            crate::cgroup::account_io_char_current(true, n as u64);
                         }
                         return Ok(n as i64);
                     }
@@ -2068,7 +2697,7 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
         let res = vfs::vops::arc_vec_with_mut(&mut page, |s: &mut [u8]| -> R {
             if s.len() < count { return Err(ENOMEM); }
             if copy_from_user(&mut s[..count], ubuf).is_err() { return Err(EFAULT); }
-            do_write_at(f, &s[..count], at, noappend)
+            do_write_at(f, &s[..count], at, noappend, skip_pos_lock)
         });
         put_tmpfs_page(page);
         let n = res?;
@@ -2082,17 +2711,21 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
             let fs_name = fs.name();
             let f_flags = f.flags.load_relaxed();
             let is_append = !noappend && (f_flags & O_APPEND) != 0;
+            let is_ext4_fast = vfs::vops::str_eq(fs_name, "ext4")
+                && !usermm::is_ext4_inode_cached(fs.sb_id(), loc.ino);
             if !is_append
-                && fs_is_mem_name(fs_name)
-                && !usermm::is_memfs_inode_cached(fs.sb_id(), loc.ino)
+                && ((fs_is_mem_name(fs_name)
+                    && !usermm::is_memfs_inode_cached(fs.sb_id(), loc.ino)
+                    && !usermm::ro_run_inode_maybe_mapped(fs.sb_id(), loc.ino))
+                    || is_ext4_fast)
                 && (f_flags & (O_DSYNC | O_SYNC | O_DIRECT)) == 0
                 && !crate::pstore_quota::QUOTA_ACTIVE.load_relaxed()
                 && (!vfs::vops::str_eq(fs_name, "memfd") || memfd_seals(fs, loc.ino) == 0)
             {
-                let _pos_guard = if at.is_none() { Some(f.pos_lock.lock()) } else { None };
+                let _pos_guard = if at.is_none() && !skip_pos_lock { Some(f.pos_lock.lock()) } else { None };
                 let pos = match at {
                     Some(p) => p,
-                    None => *f.off.lock_irqsave(),
+                    None => f.off.load_relaxed(),
                 };
                 if (pos & 4095u64) == 0 && pos <= (usize::MAX as u64).saturating_sub(count as u64) {
                     let fsize_lim = crate::sched::current_rlimit_fsize_fast();
@@ -2106,7 +2739,7 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
                                 None, None, None, None, None, None, None, None,
                                 None, None, None, None, None, None, None, None,
                             ];
-                            take_tmpfs_pages_into(&mut pages[..n_pages]);
+                            take_tmpfs_pages_from_scratch_only(&mut pages[..n_pages]);
                             if crate::uaccess::copy_from_user_arc_pages(&mut pages[..n_pages], ubuf, count).is_err() {
                                 put_tmpfs_pages_from(&mut pages[..n_pages]);
                                 return Err(EFAULT);
@@ -2118,7 +2751,10 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
                                 if f_ns.has_sync_mounts() && (f_ns.mount_flags(*loc) & vfs::MNT_SYNCHRONOUS) != 0 {
                                     let _ = fs.fs_ctl(loc.ino, vfs::FsOp::FsyncFile(false));
                                 }
-                                if at.is_none() { *f.off.lock_irqsave() = pos.saturating_add(count as u64); }
+                                if at.is_none() { f.off.store_relaxed(pos.saturating_add(count as u64)); }
+                                if f.atime_skip_sec.load_relaxed() != 0 {
+                                    f.atime_skip_sec.store_relaxed(0);
+                                }
                                 vfs::vops::drop_val(_pos_guard);
                                 notify_file_event(f, 0x2);
                                 crate::cgroup::account_io_current(true, count as u64);
@@ -2137,7 +2773,7 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
             put_io_buf(k);
             return Err(EFAULT);
         }
-        let r = do_write_at(f, &k.as_slice()[..want], at, noappend);
+        let r = do_write_at(f, &k.as_slice()[..want], at, noappend, skip_pos_lock);
         put_io_buf(k);
         let res = r?;
         if res > 0 {
@@ -2162,13 +2798,13 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
             if copy_from_user(&mut k, ubuf.saturating_add(done as u64)).is_err() {
                 return if done > 0 { Ok(done as i64) } else { Err(EFAULT) };
             }
-            do_write_at(f, &k, off, noappend)
+            do_write_at(f, &k, off, noappend, skip_pos_lock)
         } else {
             let mut tail = vfs::vops::vec_zeroed(chunk);
             if copy_from_user(&mut tail, ubuf.saturating_add(done as u64)).is_err() {
                 return if done > 0 { Ok(done as i64) } else { Err(EFAULT) };
             }
-            do_write_at(f, &tail, off, noappend)
+            do_write_at(f, &tail, off, noappend, skip_pos_lock)
         };
         match write_res {
             Ok(0) => break,
@@ -2314,7 +2950,7 @@ pub(crate) fn sys_splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len
             }
             let buf_len = if is_fuse_in { len } else { len.min(b.room().max(1)) };
             let mut k = vfs::vops::vec_zeroed(buf_len);
-            let n_raw = do_read_with_nb(&fi, &mut k, at, nb || fi.nonblock())?;
+            let n_raw = do_read_with_nb(&fi, &mut k, at, nb || fi.nonblock(), false)?;
             if n_raw <= 0 { return Ok(0); }
             #[verifier::truncate]
             let n = (n_raw as usize).min(k.len());
@@ -2453,7 +3089,7 @@ pub(crate) fn sys_readv(fd: i32, iov: u64, cnt: usize, at: Option<u64>) -> R {
         let l = raw[1] as usize;
         if l > isize::MAX as usize { return Err(EINVAL); }
         if l == 0 { return Ok(0); }
-        return sys_read_file(&f, raw[0], l, at);
+        return sys_read_file(&f, raw[0], l, at, false);
     }
     let iovs = iovecs(iov, cnt)?;
     if let Some((fs, loc)) = is_direct_ext4_reg(&f) {
@@ -2575,8 +3211,8 @@ pub(crate) fn sys_readv(fd: i32, iov: u64, cnt: usize, at: Option<u64>) -> R {
             total = total.saturating_add(off_k);
             if faulted {
                 if at.is_none() && n > off_k {
-                    let mut o = f.off.lock_irqsave();
-                    *o = o.saturating_sub((n - off_k) as u64);
+                    let cur = f.off.load();
+                    f.off.store(cur.saturating_sub((n - off_k) as u64));
                 }
                 if total > 0 {
                     if let Some(p) = current_process() {
@@ -2630,7 +3266,7 @@ pub(crate) fn sys_writev_opt(fd: i32, iov: u64, cnt: usize, at: Option<u64>, noa
         let l = raw[1] as usize;
         if l > isize::MAX as usize { return Err(EINVAL); }
         if l == 0 { return Ok(0); }
-        return sys_write_file(&f, raw[0], l, at, noappend);
+        return sys_write_file(&f, raw[0], l, at, noappend, false);
     }
     let iovs = iovecs(iov, cnt)?;
     if at.is_none() {
@@ -2650,7 +3286,7 @@ pub(crate) fn sys_writev_opt(fd: i32, iov: u64, cnt: usize, at: Option<u64>, noa
                 if copy_from_user(&mut combined[off..], b).is_err() { return Err(EFAULT); }
             }
             if combined.is_empty() { return Ok(0); }
-            return do_write_at(&f, &combined, None, noappend);
+            return do_write_at(&f, &combined, None, noappend, false);
         }
     }
     if let Some((fs, loc)) = is_direct_ext4_reg(&f) {
@@ -2755,7 +3391,7 @@ pub(crate) fn sys_writev_opt(fd: i32, iov: u64, cnt: usize, at: Option<u64>, noa
                 }
                 return Err(EFAULT);
             }
-            match do_write_at(&f, &k[..chunk_len], checked_rw_at_offset(at, total), noappend) {
+            match do_write_at(&f, &k[..chunk_len], checked_rw_at_offset(at, total), noappend, false) {
                 Ok(n_raw) => {
                     #[verifier::truncate]
                     let n = if n_raw >= 0 { (n_raw as usize).min(chunk_len) } else { 0usize };
@@ -2812,7 +3448,7 @@ pub(crate) fn sys_preadv2(fd: i32, iov: u64, cnt: usize, off: i64, flags: u32) -
         match at {
             Some(p) => Some(p),
             None => match file(fd) {
-                Ok(f) => Some(*f.off.lock_irqsave()),
+                Ok(f) => Some(f.off.load()),
                 Err(_) => None,
             },
         }
@@ -2839,7 +3475,7 @@ pub(crate) fn sys_pwritev2(fd: i32, iov: u64, cnt: usize, off: i64, flags: u32) 
         match at {
             Some(p) => Some(p),
             None => match file(fd) {
-                Ok(f) => Some(*f.off.lock_irqsave()),
+                Ok(f) => Some(f.off.load()),
                 Err(_) => None,
             },
         }
@@ -2906,9 +3542,11 @@ pub(crate) fn sys_lseek(fd: i32, off: i64, whence: u32) -> R {
             _ => return Err(ESPIPE),
         };
         let mut d = f.dir.lock_irqsave();
-        let mut o = f.off.lock_irqsave();
-        *o = new;
-        if new == 0 { *d = None; }
+        f.off.store(new);
+        if new == 0 {
+            *d = None;
+            f.has_dir_cache.store_relaxed(false);
+        }
         return Ok(new as i64);
     }
     let size = match &f.kind {
@@ -2918,11 +3556,41 @@ pub(crate) fn sys_lseek(fd: i32, off: i64, whence: u32) -> R {
         _ => return Err(ESPIPE),
     };
     let mut d = f.dir.lock_irqsave();
-    let mut o = f.off.lock_irqsave();
-    let new = lseek_compute(*o, size, off, whence)?;
-    *o = new;
+    let new = lseek_compute(f.off.load(), size, off, whence)?;
+    f.off.store(new);
     if new == 0 { *d = None; }
     Ok(new as i64)
+}
+
+fn finish_getdents64_fast(
+    f: &process::File,
+    f_ns: &Vfs,
+    fs: &vfs::FsHandle,
+    loc: Loc,
+    i_init: usize,
+    ubuf: u64,
+    written: usize,
+    dir_attr: &vfs::Attr,
+    src: &[u8],
+) -> R {
+    if i_init == 0 && (f.flags.load_relaxed() & 0o1000000) == 0 {
+        let now = crate::time::realtime_ns() / 1_000_000_000;
+        if dir_attr.atime != now && !f_ns.is_ro(loc) {
+            let mf = f_ns.mount_flags(loc);
+            if mf & (vfs::MNT_NOATIME | vfs::MNT_NODIRATIME) == 0
+                && (mf & vfs::MNT_RELATIME == 0
+                    || dir_attr.atime <= dir_attr.mtime
+                    || dir_attr.atime <= dir_attr.ctime
+                    || now.saturating_sub(dir_attr.atime) >= 86400)
+            {
+                let _ = fs.setattr(loc.ino, &vfs::SetAttr { atime: Some(now), ..Default::default() });
+            }
+        }
+    }
+    if written > 0 && written <= src.len() && copy_to_user(ubuf, &src[..written]).is_err() {
+        return Err(EFAULT);
+    }
+    Ok(written as i64)
 }
 
 pub(crate) fn sys_getdents64(fd: i32, ubuf: u64, count: usize) -> R {
@@ -2935,32 +3603,28 @@ pub(crate) fn sys_getdents64(fd: i32, ubuf: u64, count: usize) -> R {
     };
     if count == 0 { return Err(EINVAL); }
     if !crate::uaccess::access_ok(ubuf, count) { return Err(EFAULT); }
-    if count <= 4096 {
+    {
         let _pos_guard = f.pos_lock.lock();
-        if f.dir.lock_irqsave().is_none() {
-            let i_init = *f.off.lock_irqsave() as usize;
-            let mut sbuf = [0u8; 4096];
-            if let Some((written, next_idx, dir_attr)) = fs.getdents64_into(loc.ino, i_init, &mut sbuf[..count])? {
-                *f.off.lock_irqsave() = next_idx as u64;
-                vfs::vops::drop_val(_pos_guard);
-                if i_init == 0 && (f.flags.load_relaxed() & 0o1000000) == 0 {
-                    let now = crate::time::realtime_ns() / 1_000_000_000;
-                    if dir_attr.atime != now && !f_ns.is_ro(*loc) {
-                        let mf = f_ns.mount_flags(*loc);
-                        if mf & (vfs::MNT_NOATIME | vfs::MNT_NODIRATIME) == 0
-                            && (mf & vfs::MNT_RELATIME == 0
-                                || dir_attr.atime <= dir_attr.mtime
-                                || dir_attr.atime <= dir_attr.ctime
-                                || now.saturating_sub(dir_attr.atime) >= 86400)
-                        {
-                            let _ = fs.setattr(loc.ino, &vfs::SetAttr { atime: Some(now), ..Default::default() });
-                        }
-                    }
+        if !f.has_dir_cache.load_relaxed() {
+            let i_init = f.off.load() as usize;
+            if i_init > 0 && fs.dir_is_eof(loc.ino, i_init) {
+                return Ok(0);
+            }
+            if count <= 4096 {
+                let mut sbuf = [0u8; 4096];
+                if let Some((written, next_idx, dir_attr)) = fs.getdents64_into(loc.ino, i_init, &mut sbuf[..count])? {
+                    f.off.store(next_idx as u64);
+                    vfs::vops::drop_val(_pos_guard);
+                    return finish_getdents64_fast(&f, f_ns, fs, *loc, i_init, ubuf, written, &dir_attr, &sbuf);
                 }
-                if written > 0 && written <= sbuf.len() && copy_to_user(ubuf, &sbuf[..written]).is_err() {
-                    return Err(EFAULT);
+            } else {
+                let cap = if count > 32768 { 32768 } else { count };
+                let mut hbuf = vfs::vops::vec_zeroed(cap);
+                if let Some((written, next_idx, dir_attr)) = fs.getdents64_into(loc.ino, i_init, &mut hbuf.as_mut_slice()[..cap])? {
+                    f.off.store(next_idx as u64);
+                    vfs::vops::drop_val(_pos_guard);
+                    return finish_getdents64_fast(&f, f_ns, fs, *loc, i_init, ubuf, written, &dir_attr, hbuf.as_slice());
                 }
-                return Ok(written as i64);
             }
         }
     }
@@ -2968,9 +3632,12 @@ pub(crate) fn sys_getdents64(fd: i32, ubuf: u64, count: usize) -> R {
     if f.dir.lock_irqsave().is_none() {
         let list = fs.readdir(loc.ino)?;
         let mut c = f.dir.lock_irqsave();
-        if c.is_none() { *c = Some(list); }
+        if c.is_none() {
+            *c = Some(list);
+            f.has_dir_cache.store_relaxed(true);
+        }
     }
-    if *f.off.lock_irqsave() == 0 {
+    if f.off.load() == 0 {
         touch_atime(f_ns, fs, *loc, f.flags.load(), true);
     }
     let cache = f.dir.lock_irqsave();
@@ -2978,9 +3645,8 @@ pub(crate) fn sys_getdents64(fd: i32, ubuf: u64, count: usize) -> R {
         Some(v) => v,
         None => return Err(EBADF),
     };
-    let mut off = f.off.lock_irqsave();
     let mut out = Vec::new();
-    let i_init = *off as usize;
+    let i_init = f.off.load() as usize;
     if i_init >= ents.len() { return Ok(0); }
     let mut i = i_init;
     while i < ents.len()
@@ -3029,8 +3695,7 @@ pub(crate) fn sys_getdents64(fd: i32, ubuf: u64, count: usize) -> R {
         i += 1;
     }
     if out.is_empty() && i < ents.len() { return Err(EINVAL); }
-    *off = i as u64;
-    vfs::vops::drop_val(off);
+    f.off.store(i as u64);
     vfs::vops::drop_val(cache);
     if copy_to_user(ubuf, &out).is_err() { return Err(EFAULT); }
     Ok(out.len() as i64)
@@ -3065,8 +3730,12 @@ pub(crate) fn sys_dup3(old: i32, new: i32, flags: u32) -> R {
     let f = t.get_fd(old)?;
     let prev = t.set(new_idx, Fd { file: f, cloexec });
     if let Some(pfile) = prev {
-        if let (Some(proc_), Some(key)) = (current_process(), crate::locks::inode_key(&pfile)) {
-            crate::locks::release_posix_locks(proc_.pid, key);
+        if let Some(proc_) = current_process() {
+            if proc_.posix_lock_bloom.load_relaxed() != 0 && crate::locks::has_any_locks() {
+                if let Some(key) = crate::locks::inode_key(&pfile) {
+                    crate::locks::release_posix_locks_for_proc(&proc_, key);
+                }
+            }
         }
     }
     Ok(new as i64)
@@ -3372,12 +4041,22 @@ pub(crate) fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> R {
             match fs.fs_ctl(loc.ino, vfs::FsOp::SetIflags(fl)) {
                 Ok(_) => {
                     if fl != 0 { INODE_FLAGS_ACTIVE.store(true); }
+                    if (fl & (FS_IMMUTABLE_FL | FS_APPEND_FL | FS_VERITY_FL)) != 0 {
+                        IMMUTABLE_APPEND_ACTIVE.store(true);
+                    }
                     clear_inode_flags(key);
                 }
                 Err(e) => {
                     if e == ENOTTY || e == EOPNOTSUPP {
                         let mut g = INODE_FLAGS.lock_irqsave();
-                        if fl == 0 { g.remove(&key); } else { g.insert(key, fl); INODE_FLAGS_ACTIVE.store(true); }
+                        if fl == 0 { g.remove(&key); } else {
+                            g.insert(key, fl);
+                            INODE_FLAGS_ACTIVE.store(true);
+                            INODE_FLAGS_MAP_ACTIVE.store(true);
+                            if (fl & (FS_IMMUTABLE_FL | FS_APPEND_FL | FS_VERITY_FL)) != 0 {
+                                IMMUTABLE_APPEND_ACTIVE.store(true);
+                            }
+                        }
                     } else {
                         return Err(e);
                     }
@@ -3726,9 +4405,9 @@ pub(crate) fn sys_sendfile(out: i32, inp: i32, offp: u64, count: usize) -> R {
                 let _pos_guard = if off.is_none() { Some(fi.pos_lock.lock()) } else { None };
                 let mut cur_pos = match off {
                     Some(p) => p,
-                    None => *fi.off.lock_irqsave(),
+                    None => fi.off.load(),
                 };
-                let mut last_attr: Option<vfs::Attr> = None;
+                let mut last_atime: Option<u64> = None;
                 while total < count
                     invariant 0 <= total <= count,
                     decreases count - total,
@@ -3750,9 +4429,9 @@ pub(crate) fn sys_sendfile(out: i32, inp: i32, offp: u64, count: usize) -> R {
                         None, None, None, None, None, None, None, None,
                     ];
                     let n_req = n_pages.min(16usize);
-                    match fs.read_pages_arc_into(loc.ino, start_pg, &mut pages_buf[..n_req])? {
-                        Some((filled, file_len, attr)) => {
-                            last_attr = Some(attr);
+                    match fs.read_pages_arc_fast(loc.ino, start_pg, &mut pages_buf[..n_req])? {
+                        Some((filled, file_len, atime_sec)) => {
+                            last_atime = Some(atime_sec);
                             let avail = file_len.saturating_sub(cur_pos as usize);
                             let first_off = (cur_pos as usize) & 4095usize;
                             let filled_c = filled.min(n_req);
@@ -3780,22 +4459,31 @@ pub(crate) fn sys_sendfile(out: i32, inp: i32, offp: u64, count: usize) -> R {
                 }
                 if fast_ok {
                     if off.is_none() {
-                        *fi.off.lock_irqsave() = cur_pos;
+                        fi.off.store(cur_pos);
                     }
                     vfs::vops::drop_val(_pos_guard);
-                    if let Some(attr) = last_attr {
+                    if let Some(atime_sec) = last_atime {
                         let rf = fi.flags.load_relaxed();
                         if rf & 0o1000000 == 0 && fs.has_atime() {
-                            let now = crate::time::realtime_ns() / 1_000_000_000;
-                            if attr.atime != now && !f_ns.is_ro(*loc) {
-                                let mf = f_ns.mount_flags(*loc);
-                                if mf & vfs::MNT_NOATIME == 0
-                                    && (mf & vfs::MNT_RELATIME == 0
-                                        || attr.atime <= attr.mtime
-                                        || attr.atime <= attr.ctime
-                                        || now.saturating_sub(attr.atime) >= 86400)
-                                {
-                                    let _ = fs.setattr(loc.ino, &vfs::SetAttr { atime: Some(now), ..Default::default() });
+                            let fast_now = crate::time::realtime_sec_fast();
+                            if atime_sec != fast_now && !f_ns.is_ro(*loc) {
+                                let now = crate::time::realtime_ns() / 1_000_000_000;
+                                if atime_sec != now {
+                                    let mf = f_ns.mount_flags(*loc);
+                                    if mf & vfs::MNT_NOATIME == 0 {
+                                        let need_update = if mf & vfs::MNT_RELATIME == 0 {
+                                            true
+                                        } else if let Ok(attr) = fs.getattr(loc.ino) {
+                                            attr.atime <= attr.mtime
+                                                || attr.atime <= attr.ctime
+                                                || now.saturating_sub(attr.atime) >= 86400
+                                        } else {
+                                            false
+                                        };
+                                        if need_update {
+                                            let _ = fs.setattr(loc.ino, &vfs::SetAttr { atime: Some(now), ..Default::default() });
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -3945,6 +4633,123 @@ pub(crate) fn sys_mknodat(dirfd: i32, path: u64, mode: u32, dev: u32) -> (res: R
 
 pub(crate) fn sys_unlinkat(dirfd: i32, path: u64, flags: u32) -> R {
     if flags & !AT_REMOVEDIR != 0 { return Err(EINVAL); }
+    if flags == 0
+        && crate::sched::current_can_walk_same_fs()
+        && !crate::landlock::is_active()
+        && !crate::selinux::is_enforcing()
+        && !IMMUTABLE_APPEND_ACTIVE.load_relaxed()
+        && !INODE_FLAGS_MAP_ACTIVE.load_relaxed()
+        && !FSVERITY_ACTIVE.load_relaxed()
+        && !crate::pstore_quota::QUOTA_ACTIVE.load_relaxed()
+        && !crate::anon::has_dnotify_watches()
+        && !crate::fanotify::has_marks()
+        && !vfs::HAS_ANY_IDMAP.load_relaxed()
+        && !vfs::HAS_NONDIR_MOUNTS.load_relaxed()
+    {
+        let mut pbuf = [0u8; 256];
+        if let Some(p_str) = crate::uaccess::read_cstr_buf(path, &mut pbuf, PATH_MAX)? {
+            let pb = p_str.as_bytes();
+            let plen = pb.len();
+            if plen > 0 && pb[plen - 1] != b'/' {
+                let mut bstart = plen;
+                while bstart > 0 && pb[bstart - 1] != b'/'
+                    invariant 0 <= bstart <= plen == pb@.len(),
+                    decreases bstart,
+                {
+                    bstart -= 1;
+                }
+                let base_name = match vfs::vops::str_subslice(p_str, bstart, plen) {
+                    Some(s) => s,
+                    None => "",
+                };
+                let is_abs = pb[0] == b'/';
+                if (!is_abs || bstart > 0)
+                    && !base_name.is_empty()
+                    && base_name.len() <= 255
+                    && !vfs::vops::str_eq(base_name, ".")
+                    && !vfs::vops::str_eq(base_name, "..")
+                {
+                    let parent_str = if bstart == 0 {
+                        "."
+                    } else if is_abs && bstart == 1 {
+                        "/"
+                    } else {
+                        match vfs::vops::str_subslice(p_str, 0, bstart - 1) {
+                            Some(s) => s,
+                            None => "",
+                        }
+                    };
+                    if !parent_str.is_empty() {
+                        let start_loc_opt: Option<Option<Loc>> = if is_abs {
+                            Some(None)
+                        } else if dirfd == AT_FDCWD {
+                            match crate::sched::current_cwd_fast() {
+                                Some(cwd) => Some(Some(cwd)),
+                                None => None,
+                            }
+                        } else if dirfd >= 0 {
+                            match crate::sched::current_file_fast(dirfd) {
+                                Some(Ok(f)) => match &f.kind {
+                                    Kind::Inode { loc, .. } => Some(Some(*loc)),
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(start_loc) = start_loc_opt {
+                            if let Some(v) = crate::sched::init_vfs_ref() {
+                                match v.walk_same_fs_try(start_loc, parent_str, false, true) {
+                                    Some(Err(e)) => return Err(e),
+                                    Some(Ok((dir_loc, dir_hit, fs, fs_id, is_ro, _dev))) => {
+                                        if !is_ro
+                                            && vfs::is_dir(dir_hit.attr.mode)
+                                            && !dir_hit.has_xattrs
+                                            && (dir_hit.iflags & (FS_IMMUTABLE_FL | FS_APPEND_FL | FS_VERITY_FL)) == 0
+                                            && ((dir_hit.attr.mode & vfs::S_ISVTX) == 0 || crate::perm::current_euid() == 0)
+                                            && !(crate::anon::has_inotify_watches()
+                                                && (crate::anon::has_inotify_mask(0x400 | 0x4)
+                                                    || crate::anon::inotify_may_match((fs_id, dir_loc.ino), None, 0x200)))
+                                        {
+                                            crate::perm::check_fast_current(&dir_hit.attr, vfs::MAY_WRITE | vfs::MAY_EXEC)?;
+                                            let victim_opt = fs.unlink_ino(dir_loc.ino, base_name)?;
+                                            if dir_loc.mnt == 0 && dir_loc.ino == fs.root() {
+                                                let _ = vfs::TOP_MOUNT_GEN.fetch_add(1);
+                                            }
+                                            v.invalidate_dcache_if_nonempty(fs_id, dir_loc.ino, base_name);
+                                            if let Some(victim_ino) = victim_opt {
+                                                if crate::cgroup::tmpfs_charged_any() && fs_is_tmp_or_ram(fs.name()) {
+                                                    crate::cgroup::uncharge_tmpfs(fs_id, victim_ino, 0);
+                                                }
+                                                let victim_gone = (XATTRS_ACTIVE.load_relaxed() && !vfs::vops::str_eq(fs.name(), "ext4"))
+                                                    || (usermm::PAGE_CACHE_TOTAL_SPACES.load_relaxed() > 0
+                                                        && usermm::pc_inode_maybe_cached(fs_id, victim_ino)
+                                                        && usermm::fs_may_have_page_cache(fs.name()));
+                                                if victim_gone && fs.getattr(victim_ino).is_err() {
+                                                    if XATTRS_ACTIVE.load_relaxed() && !vfs::vops::str_eq(fs.name(), "ext4") {
+                                                        clear_xattrs_key((fs_id, victim_ino));
+                                                    }
+                                                    if usermm::PAGE_CACHE_TOTAL_SPACES.load_relaxed() > 0
+                                                        && usermm::pc_inode_maybe_cached(fs_id, victim_ino)
+                                                        && usermm::fs_may_have_page_cache(fs.name())
+                                                    {
+                                                        usermm::evict_file_cache(&fs, victim_ino, 0, u64::MAX);
+                                                    }
+                                                }
+                                            }
+                                            return Ok(0);
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let p = path_arg(path)?;
     let v = ns();
     let b = base_for(dirfd, &p)?;
@@ -4021,11 +4826,18 @@ pub(crate) fn sys_unlinkat(dirfd: i32, path: u64, flags: u32) -> R {
         let (tl, dl, st) = v.unlink_info(b, &p)?;
         let need_tmpfs_uncharge = crate::cgroup::tmpfs_charged_any();
         let need_pc_check = st.nlink <= 1 && usermm::PAGE_CACHE_TOTAL_SPACES.load_relaxed() > 0;
+        let tl_fs_id = if need_tmpfs_uncharge
+            || (st.nlink <= 1 && (crate::pstore_quota::QUOTA_ACTIVE.load_relaxed() || XATTRS_ACTIVE.load_relaxed() || INODE_FLAGS_ACTIVE.load_relaxed()))
+        {
+            v.fs_id(tl)
+        } else {
+            0
+        };
         if need_tmpfs_uncharge || need_pc_check {
             if let Some(fs) = v.try_fs(tl) {
                 let fs_name = fs.name();
                 if need_tmpfs_uncharge && fs_is_tmp_or_ram(fs_name) {
-                    crate::cgroup::uncharge_tmpfs(v.fs_id(tl), tl.ino, 0);
+                    crate::cgroup::uncharge_tmpfs(tl_fs_id, tl.ino, 0);
                 }
                 if need_pc_check && usermm::fs_may_have_page_cache(fs_name) {
                     if fs.getattr(tl.ino).is_err() {
@@ -4036,10 +4848,14 @@ pub(crate) fn sys_unlinkat(dirfd: i32, path: u64, flags: u32) -> R {
         }
         if st.nlink <= 1 {
             if crate::pstore_quota::QUOTA_ACTIVE.load_relaxed() {
-                crate::pstore_quota::quota_on_unlink_truncate(v.fs_id(tl) as u64, st.uid, st.gid, st.size, 1);
+                crate::pstore_quota::quota_on_unlink_truncate(tl_fs_id as u64, st.uid, st.gid, st.size, 1);
             }
-            clear_xattrs_key((v.fs_id(tl), tl.ino));
-            clear_inode_flags((v.fs_id(tl), tl.ino));
+            if XATTRS_ACTIVE.load_relaxed() {
+                clear_xattrs_key((tl_fs_id, tl.ino));
+            }
+            if INODE_FLAGS_ACTIVE.load_relaxed() {
+                clear_inode_flags((tl_fs_id, tl.ino));
+            }
         }
         if crate::anon::has_dnotify_watches() {
             crate::anon::dnotify_notify((v.fs_id(dl), dl.ino), crate::anon::DN_DELETE);
@@ -4848,6 +5664,7 @@ pub(crate) fn sys_chroot(path: u64) -> (res: R)
         fs.root = l;
         fs.failfs_root = false;
     }
+    cur.has_chroot.store(true);
     CHROOT_ACTIVE.store(true);
     Ok(0)
 }
@@ -4876,6 +5693,7 @@ pub(crate) fn sys_fchroot(fd: i32, flags: u32) -> (res: R)
         let already_chrooted = cur_root != ns_root;
         validate_fchroot_failfs(has_cap, nnp, fs_shared, already_chrooted)?;
         cur.fs.lock_irqsave().failfs_root = true;
+        cur.has_chroot.store(true);
         CHROOT_ACTIVE.store(true);
         return Ok(0);
     }
@@ -4893,6 +5711,7 @@ pub(crate) fn sys_fchroot(fd: i32, flags: u32) -> (res: R)
         fs.root = l;
         fs.failfs_root = false;
     }
+    cur.has_chroot.store(true);
     CHROOT_ACTIVE.store(true);
     Ok(0)
 }
@@ -4932,12 +5751,14 @@ pub(crate) fn sys_close_range(first: u32, last: u32, flags: u32) -> R {
     }
     vfs::vops::drop_val(dropped);
     if let Some(proc_) = current_process() {
-        let mut ki: usize = 0;
-        while ki < dropped_keys.len()
-            decreases dropped_keys.len() - ki,
-        {
-            crate::locks::release_posix_locks(proc_.pid, dropped_keys[ki]);
-            ki += 1;
+        if proc_.posix_lock_bloom.load_relaxed() != 0 && crate::locks::has_any_locks() {
+            let mut ki: usize = 0;
+            while ki < dropped_keys.len()
+                decreases dropped_keys.len() - ki,
+            {
+                crate::locks::release_posix_locks_for_proc(&proc_, dropped_keys[ki]);
+                ki += 1;
+            }
         }
     }
     Ok(0)
@@ -4976,8 +5797,8 @@ pub(crate) fn sys_copy_file_range(fin: i32, offin: u64, fout: i32, offout: u64, 
         _ => false,
     };
     if same {
-        let s0 = match pi { Some(x) => x, None => *a.off.lock_irqsave() };
-        let d0 = match po { Some(x) => x, None => *b.off.lock_irqsave() };
+        let s0 = match pi { Some(x) => x, None => a.off.load() };
+        let d0 = match po { Some(x) => x, None => b.off.load() };
         if (s0 as u128) < (d0 as u128) + (len as u128) && (d0 as u128) < (s0 as u128) + (len as u128) { return Err(EINVAL); }
     }
     let pi_base = match pi { Some(x) => x, None => 0 };
@@ -4998,14 +5819,15 @@ pub(crate) fn sys_copy_file_range(fin: i32, offin: u64, fout: i32, offout: u64, 
                 && fs_is_mem_name(fn_b)
                 && !usermm::is_memfs_inode_cached(fs_a.sb_id(), loc_a.ino)
                 && !usermm::is_memfs_inode_cached(fs_b.sb_id(), loc_b.ino)
+                && !usermm::ro_run_inode_maybe_mapped(fs_b.sb_id(), loc_b.ino)
                 && (fa_flags & O_DIRECT) == 0
                 && (fb_flags & (O_DSYNC | O_SYNC | O_DIRECT)) == 0
                 && (a.no_fanotify.load_relaxed() || !crate::fanotify::has_perm_marks())
                 && !crate::pstore_quota::QUOTA_ACTIVE.load_relaxed()
                 && (!vfs::vops::str_eq(fn_b, "memfd") || memfd_seals(fs_b, loc_b.ino) == 0)
             {
-                let mut cur_pi = match pi { Some(x) => x, None => *a.off.lock_irqsave() };
-                let mut cur_po = match po { Some(x) => x, None => *b.off.lock_irqsave() };
+                let mut cur_pi = match pi { Some(x) => x, None => a.off.load() };
+                let mut cur_po = match po { Some(x) => x, None => b.off.load() };
                 let fsize_lim = crate::sched::current_rlimit_fsize_fast();
                 let aligned = (cur_pi & 4095u64) == 0 && (cur_po & 4095u64) == 0 && (len & 4095usize) == 0;
                 if aligned
@@ -5028,7 +5850,7 @@ pub(crate) fn sys_copy_file_range(fin: i32, offin: u64, fout: i32, offout: u64, 
                             None, None, None, None, None, None, None, None,
                             None, None, None, None, None, None, None, None,
                         ];
-                        match fs_a.read_pages_arc_into(loc_a.ino, start_pg, &mut pages_buf[..n_req])? {
+                        match fs_a.read_pages_arc_fast(loc_a.ino, start_pg, &mut pages_buf[..n_req])? {
                             Some((filled, file_len, _)) => {
                                 let avail = file_len.saturating_sub(cur_pi as usize);
                                 let take = chunk.min(avail);
@@ -5063,8 +5885,8 @@ pub(crate) fn sys_copy_file_range(fin: i32, offin: u64, fout: i32, offout: u64, 
                         }
                     }
                     if fast_ok {
-                        if pi.is_none() { *a.off.lock_irqsave() = cur_pi; }
-                        if po.is_none() { *b.off.lock_irqsave() = cur_po; }
+                        if pi.is_none() { a.off.store(cur_pi); }
+                        if po.is_none() { b.off.store(cur_po); }
                         if ns_b.has_sync_mounts() && (ns_b.mount_flags(*loc_b) & vfs::MNT_SYNCHRONOUS) != 0 {
                             let _ = fs_b.fs_ctl(loc_b.ino, vfs::FsOp::FsyncFile(false));
                         }
@@ -5086,8 +5908,8 @@ pub(crate) fn sys_copy_file_range(fin: i32, offin: u64, fout: i32, offout: u64, 
                         return Ok(fast_done as i64);
                     } else if fast_done > 0 {
                         // Advance offsets past already-copied prefix before falling through.
-                        if pi.is_some() { pi = Some(cur_pi); } else { *a.off.lock_irqsave() = cur_pi; }
-                        if po.is_some() { po = Some(cur_po); } else { *b.off.lock_irqsave() = cur_po; }
+                        if pi.is_some() { pi = Some(cur_pi); } else { a.off.store(cur_pi); }
+                        if po.is_some() { po = Some(cur_po); } else { b.off.store(cur_po); }
                         done = fast_done;
                     }
                 }
@@ -6379,6 +7201,7 @@ pub(crate) fn sys_pivot_root(new_root: u64, put_old: u64) -> R {
         f.root = new_l;
         if f.cwd == cur_root { f.cwd = new_l; }
     }
+    p.has_chroot.store(true);
     CHROOT_ACTIVE.store(true);
     v.bump_gen();
     crate::anon::global_poll_hub().notify();
@@ -6411,6 +7234,9 @@ pub(crate) fn sys_openat2(dfd: i32, path: u64, how_ptr: u64, size: usize) -> R {
 }
 
 pub(crate) fn proc_vfs(p: &crate::process::Process) -> Arc<Vfs> {
+    if p.ns_is_init_mnt.load_relaxed() {
+        return crate::storage::init_ns();
+    }
     if let Some(m) = p.ns.lock_irqsave().mnt.clone() {
         m.vfs.clone()
     } else {
@@ -7013,6 +7839,7 @@ fn fsverity_ioctl_enable(f: &File, ns: &Arc<Vfs>, fs: &vfs::FsHandle, loc: Loc, 
     });
     FSVERITY_ACTIVE.store(true);
     INODE_FLAGS_ACTIVE.store(true);
+    IMMUTABLE_APPEND_ACTIVE.store(true);
     Ok(0)
 }
 
@@ -7253,6 +8080,9 @@ pub(crate) fn do_setxattr((v, l, mode): (Arc<Vfs>, Loc, u32), name_ptr: u64, val
         let parts = crate::selinux::validate_sec_context(&val[..trim])?;
         val = vfs::vops::vec_from_slice(parts.canonical.as_str().as_bytes());
         val.push(0);
+    }
+    if vfs::vops::str_eq(&name, "system.posix_acl_default") {
+        DEFAULT_ACL_ACTIVE.store(true);
     }
     match v.fs(l).fs_ctl(l.ino, vfs::FsOp::SetXattr { name: &name, val: &val, flags }) {
         Ok(_) => return Ok(0),
@@ -7610,12 +8440,22 @@ pub(crate) fn sys_file_setattr(dfd: i32, path: u64, ufattr: u64, usize_: usize, 
     match v.fs(l).fs_ctl(l.ino, vfs::FsOp::SetIflags(fl)) {
         Ok(_) => {
             if fl != 0 { INODE_FLAGS_ACTIVE.store(true); }
+            if (fl & (FS_IMMUTABLE_FL | FS_APPEND_FL | FS_VERITY_FL)) != 0 {
+                IMMUTABLE_APPEND_ACTIVE.store(true);
+            }
             clear_inode_flags(key);
         }
         Err(e) => {
             if e == ENOTTY || e == EOPNOTSUPP {
                 let mut g = INODE_FLAGS.lock_irqsave();
-                if fl == 0 { g.remove(&key); } else { g.insert(key, fl); INODE_FLAGS_ACTIVE.store(true); }
+                if fl == 0 { g.remove(&key); } else {
+                    g.insert(key, fl);
+                    INODE_FLAGS_ACTIVE.store(true);
+                    INODE_FLAGS_MAP_ACTIVE.store(true);
+                    if (fl & (FS_IMMUTABLE_FL | FS_APPEND_FL | FS_VERITY_FL)) != 0 {
+                        IMMUTABLE_APPEND_ACTIVE.store(true);
+                    }
+                }
             } else {
                 return Err(e);
             }

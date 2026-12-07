@@ -29,6 +29,7 @@ impl<D: Disk> Ext4<D> {
             self.sb = txn.sb_snap;
             self.gdt = txn.gdt_snap;
             self.sb_dirty = txn.sb_dirty_snap;
+            self.sb_other_dirty = true;
             self.gd_dirty = txn.gd_dirty_snap;
             self.next_gen = txn.next_gen_snap;
             let keys = txn.meta_blocks.keys();
@@ -44,7 +45,10 @@ impl<D: Disk> Ext4<D> {
                 i += 1;
             }
             self.dirty_inodes = jbd2::VSet::new();
+            self.last_dirty_ino = 0;
             self.inode_cache.clear();
+            #[cfg(not(verus_keep_ghost))]
+            { self.read_fast_ino = 0u32; }
         }
         let st = le16(&self.sb, SB_STATE) | EXT4_ERROR_FS;
         set16(&mut self.sb, SB_STATE, st);
@@ -52,6 +56,10 @@ impl<D: Disk> Ext4<D> {
         let _ = self.disk.write_at(1024, &self.sb);
         let _ = self.disk.flush();
         self.sb_dirty = false;
+        self.sb_other_dirty = false;
+        self.bm_committed = None;
+        self.trunc_reuse = None;
+        self.blk_rover = 0u64;
         match self.errors_behavior {
             ErrorsBehavior::Continue => {}
             ErrorsBehavior::RemountRo => {
@@ -110,6 +118,7 @@ impl<D: Disk> Ext4<D> {
         if self.journal.is_none() {
             return Ok(false);
         }
+        self.trunc_reuse = None;
         match self.flush_dirty_data() {
             Ok(()) => {}
             Err(e) => return Err(e),
@@ -231,6 +240,7 @@ impl<D: Disk> Ext4<D> {
                 let res = self.journal_commit_finish(jw, txn, home_blocks, pos, written_jblks, seq, start_jblk);
                 if matches!(res, Ok(true)) {
                     self.clear_datasync_meta_dirty();
+                    self.blk_rover = 0u64;
                 }
                 res
             }
@@ -347,12 +357,103 @@ impl<D: Disk> Ext4<D> {
         Ok(true)
     }
 
+    #[verifier::spinoff_prover]
+    pub(crate) fn discard_prealloc(&mut self) -> (res: Result<()>)
+        requires old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_same_geom(old(self)),
+    {
+        if let Some((_, p, r)) = self.prealloc.take() {
+            if self.active_txn.is_none() && self.journal.is_some() {
+                let mut sb_snap: Vec<u8> = Vec::new();
+                core::mem::swap(&mut sb_snap, &mut self.sb_snap_pool);
+                if sb_snap.len() == self.sb.len() {
+                    copy_bytes(sb_snap.as_mut_slice(), self.sb.as_slice());
+                } else {
+                    sb_snap = slice_to_vec(self.sb.as_slice());
+                }
+                let mut gdt_snap: Vec<u8> = Vec::new();
+                core::mem::swap(&mut gdt_snap, &mut self.gdt_snap_pool);
+                if gdt_snap.len() == self.gdt.len() {
+                    copy_bytes(gdt_snap.as_mut_slice(), self.gdt.as_slice());
+                } else {
+                    gdt_snap = slice_to_vec(self.gdt.as_slice());
+                }
+                self.active_txn = Some(jbd2::ActiveTxn {
+                    meta_blocks: jbd2::VMap::new(),
+                    revokes: jbd2::VSet::new(),
+                    alloced_blocks: jbd2::VBlockSet::new(),
+                    freed_blocks: jbd2::VSet::new(),
+                    discard_ranges: Vec::new(),
+                    ordered_data_dirty: false,
+                    sb_snap,
+                    gdt_snap,
+                    sb_dirty_snap: self.sb_dirty,
+                    gd_dirty_snap: self.gd_dirty,
+                    next_gen_snap: self.next_gen,
+                });
+                let fr = self.free_blocks_run(p, r, false);
+                if let Some(txn) = self.active_txn.take() {
+                    match fr {
+                        Ok(()) => {
+                            let now_sec = self.now_ns().0;
+                            let jbd2::ActiveTxn {
+                                mut meta_blocks,
+                                revokes,
+                                alloced_blocks,
+                                freed_blocks,
+                                discard_ranges,
+                                ordered_data_dirty,
+                                sb_snap: ss,
+                                gdt_snap: gs,
+                                ..
+                            } = txn;
+                            self.sb_snap_pool = ss;
+                            self.gdt_snap_pool = gs;
+                            let mut metas = meta_blocks.take_entries();
+                            self.txn_stage_deferred_metas(&mut metas, now_sec);
+                            let _ = self.txn_stage_deferred_sets(
+                                alloced_blocks,
+                                freed_blocks,
+                                revokes,
+                                discard_ranges,
+                                ordered_data_dirty,
+                                now_sec,
+                            );
+                        }
+                        Err(e) => {
+                            let mkeys = txn.meta_blocks.keys();
+                            self.txn_rollback_snapshot(
+                                txn.sb_snap,
+                                txn.gdt_snap,
+                                txn.sb_dirty_snap,
+                                txn.gd_dirty_snap,
+                                txn.next_gen_snap,
+                                mkeys,
+                            );
+                            return Err(e);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            return self.free_blocks_run(p, r, false);
+        }
+        Ok(())
+    }
+
     pub(crate) fn commit_txn(&mut self) -> (res: Result<()>)
         requires old(self).wf(),
         ensures
             final(self).wf(),
             final(self).spec_same_geom(old(self)),
     {
+        if self.prealloc.is_some() {
+            if let Err(e) = self.discard_prealloc() {
+                return Err(e);
+            }
+        }
         match self.journal_commit() {
             Ok(_) => Ok(()),
             Err(e) => Err(e),
@@ -370,6 +471,11 @@ impl<D: Disk> Ext4<D> {
             Ok(()) => {}
             Err(e) => return Err(e),
         }
+        if self.active_txn.is_none() && self.prealloc.is_some() {
+            if let Err(e) = self.discard_prealloc() {
+                return Err(e);
+            }
+        }
         if self.opts.defer_commit && self.active_txn.is_none() {
             let need_pre_commit = if let Some(ref jw) = self.journal {
                 let p = &jw.pending;
@@ -383,7 +489,7 @@ impl<D: Disk> Ext4<D> {
                 if has_pending {
                     let cap = jbd2::journal_ring_cap(jw.first, jw.maxlen) as usize;
                     let cap4 = cap / 4;
-                    let c_min = if cap4 < 128 { cap4 } else { 128 };
+                    let c_min = if cap4 < 512 { cap4 } else { 512 };
                     let limit = if c_min > 8 { c_min } else { 8 };
                     let gdt_blks = if self.gd_dirty { (self.gdt.len() + self.bs - 1) / self.bs } else { 0 };
                     let est_meta = p.meta_blocks.len().saturating_add(gdt_blks).saturating_add(if self.sb_dirty { 1 } else { 0 });
@@ -421,7 +527,7 @@ impl<D: Disk> Ext4<D> {
             self.active_txn = Some(jbd2::ActiveTxn {
                 meta_blocks: jbd2::VMap::new(),
                 revokes: jbd2::VSet::new(),
-                alloced_blocks: jbd2::VSet::new(),
+                alloced_blocks: jbd2::VBlockSet::new(),
                 freed_blocks: jbd2::VSet::new(),
                 discard_ranges: Vec::new(),
                 ordered_data_dirty: false,

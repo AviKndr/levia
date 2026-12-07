@@ -29,9 +29,14 @@ verus! {
 /// From the calling process: si_pid and si_uid filled.
 pub fn info_from_current(sig: u32, code: i32) -> Info {
     match current_thread() {
-        Some(t) => info_with_sender(sig, code, t.process.pid, t.process.cred().uid),
+        Some(t) => info_with_sender(sig, code, t.process.pid, t.process.cred_uid.load_relaxed()),
         None => info(sig, code),
     }
+}
+
+/// Fast-path SI_USER / kill info when `pid` and `uid` are already known in the root PID namespace.
+pub fn info_from_process_fast(sig: u32, code: i32, pid: u32, uid: u32) -> Info {
+    info_with_sender(sig, code, pid, uid)
 }
 
 fn thread_comm_str(t: &Thread) -> alloc::string::String {
@@ -249,6 +254,54 @@ pub fn send_process_info(p: &Arc<Process>, sig: u32, i: Info) {
     if !valid_sig(sig) || p.zombie.load() { return; }
     handle_cont_or_kill(p, sig);
     send_process_info_body(p, sig, i);
+}
+
+pub fn send_self_user_signal(sig: u32, cur_pid: u32) -> Result<(), i32> {
+    let t = match current_thread() {
+        Some(th) => th,
+        None => return Err(vfs::errno::ESRCH),
+    };
+    let p = &t.process;
+    if p.zombie.load_relaxed() {
+        return Ok(());
+    }
+    if sig == 0 {
+        return Ok(());
+    }
+    let si = info_from_process_fast(sig, SI_USER, cur_pid, p.cred_uid.load_relaxed());
+    if valid_sig(sig)
+        && sig != SIGKILL
+        && !is_stop_signal(sig)
+        && sig != SIGCONT
+        && p.thread_count.load_relaxed() == 1
+        && p.ptracer_pid.load_relaxed() == 0
+    {
+        let fast_caught = p.sighand_unshared.load_relaxed()
+            && (p.sig_caught_mask.load_relaxed() & bit(sig)) != 0;
+        let caught = if fast_caught {
+            true
+        } else {
+            let sa_handler = {
+                let h = p.sighand.lock_irqsave().clone();
+                let a = h.lock_irqsave()[sig as usize];
+                a.sa_handler
+            };
+            sa_handler != SIG_DFL && sa_handler != SIG_IGN
+        };
+        if caught {
+            enqueue(&p.sigq, &p.pending, sig, si);
+            crate::trace::on_signal_generate(sig, 0, SI_USER, || proc_comm_str(p), p.pid, 1, 0);
+            if p.has_signalfd.load_relaxed() {
+                p.signalfd_hub.notify();
+                if crate::anon::SIGNALFD_CROSS_PROC.load_relaxed() {
+                    crate::anon::global_poll_hub().notify();
+                }
+            }
+            return Ok(());
+        }
+    }
+    send_process_info(p, sig, si);
+    Ok(())
 }
 
 fn send_process_info_body(p: &Arc<Process>, sig: u32, i: Info)
@@ -570,25 +623,25 @@ pub fn sigreturn(regs: &mut PtRegs) -> i64 {
         force(regs, SIGSEGV, sp);
         return 0;
     }
-    let frame: RtSigframeCompact = match uaccess::read_val(sp) {
-        Ok(v) => v,
-        Err(()) => {
+    let mut fbuf = [0u8; COMPACT_FRAME_SIZE];
+    if uaccess::copy_from_user(&mut fbuf, sp).is_err() {
+        force(regs, SIGSEGV, sp);
+        return 0;
+    }
+    let (restored_mask, fp_opt, need_full) = unpack_rt_sigframe_slice(&fbuf, regs);
+    let (restored_mask, fp_opt) = if !need_full {
+        (restored_mask, fp_opt)
+    } else {
+        let mut f = vfs::vops::vec_zeroed(FRAME_SIZE as usize);
+        if uaccess::copy_from_user(&mut f, sp).is_err() {
             force(regs, SIGSEGV, sp);
             return 0;
         }
+        unpack_rt_sigframe(&f, regs)
     };
-    let (restored_mask, fp_opt) = match unpack_rt_sigframe_struct(&frame, regs) {
-        Some(pair) => pair,
-        None => {
-            let mut f = vfs::vops::vec_zeroed(FRAME_SIZE as usize);
-            if uaccess::copy_from_user(&mut f, sp).is_err() {
-                force(regs, SIGSEGV, sp);
-                return 0;
-            }
-            unpack_rt_sigframe(&f, regs)
-        }
-    };
-    t.sigmask.store(restored_mask);
+    if t.sigmask.load_relaxed() != restored_mask {
+        t.sigmask.store(restored_mask);
+    }
     if let Some(fp_vals) = fp_opt {
         t.fp_restore(&fp_vals);
         crate::sched::load_fp_now(&t);
@@ -644,7 +697,7 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
         Some(th) => th,
         None => return None,
     };
-    let p = t.process.clone();
+    let p = &t.process;
     let continue_addr: u64 = regs.user_regs.pc;
     let mut pre_restarted = false;
     if let Some(r) = handled_ret {
@@ -654,9 +707,9 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
         }
     }
     loop {
-        let blocked = t.sigmask.load();
-        let own = t.pending.load();
-        let shared = p.pending.load();
+        let blocked = t.sigmask.load_relaxed();
+        let own = t.pending.load_relaxed();
+        let shared = p.pending.load_relaxed();
         let (mut sig, from_own) = match next_deliverable_pair(own, shared, blocked) {
             Some(pair) => pair,
             None => {
@@ -673,7 +726,7 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
             }
         };
         let mut si = if from_own { dequeue(&t.sigq, &t.pending, sig) } else { dequeue(&p.sigq, &p.pending, sig) };
-        if sig != SIGKILL && p.ptracer_pid.load() != 0 {
+        if sig != SIGKILL && p.ptracer_pid.load_relaxed() != 0 {
             *p.ptrace_siginfo.lock_irqsave() = si;
             p.ptrace_stop_sig.store(sig);
             p.ptrace_stop_reported.store(false);
@@ -715,8 +768,11 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
             sig = rsig;
             si = *p.ptrace_siginfo.lock_irqsave();
         }
-        let h = p.sighand.lock_irqsave().clone();
-        let act = h.lock_irqsave()[sig as usize];
+        let act = {
+            let h = p.sighand.lock_irqsave();
+            let a = h.lock_irqsave()[sig as usize];
+            a
+        };
         match plan_signal_delivery(p.pid, sig, act.sa_handler) {
             DeliveryPlan::ContinueLoop => continue,
             DeliveryPlan::StopProcess { status } => {
@@ -724,7 +780,7 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
                 p.stop_reported.store(false);
                 p.continued.store(false);
                 p.stopped.store(true);
-                notify_parent_state(&p, status);
+                notify_parent_state(p, status);
                 let ths = p.threads.lock_irqsave().clone();
                 let mut ti: usize = 0;
                 while ti < ths.len()
@@ -785,7 +841,7 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
                         if let Ok(l) = ns.open(base, &path, Some(0o600), false, true) {
                             let fs = ns.fs(l);
                             if fs.setattr(l.ino, &vfs::SetAttr { size: Some(0), ..core::default::Default::default() }).is_ok() {
-                                crate::elf::write_core_dump(&p, sig, Some(regs), max_bytes, &fs, l.ino)
+                                crate::elf::write_core_dump(p, sig, Some(regs), max_bytes, &fs, l.ino)
                             } else {
                                 false
                             }
@@ -847,11 +903,21 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
                 ss_size,
                 ss_flags as i32,
             ) {
-                let fault_addr = FAULT_ADDR.this().swap(0);
-                let fault_esr = FAULT_ESR.this().swap(0);
-                crate::sched::save_fp_now(&t);
+                let fault_addr = if FAULT_ADDR.this().load_relaxed() != 0 {
+                    FAULT_ADDR.this().swap(0)
+                } else {
+                    0
+                };
+                let fault_esr = if FAULT_ESR.this().load_relaxed() != 0 {
+                    FAULT_ESR.this().swap(0)
+                } else {
+                    0
+                };
+                crate::sched::save_fp_only(&t);
                 let fp = t.fp_snapshot();
-                let frame = pack_rt_sigframe_struct(
+                let mut fbuf = [0u8; COMPACT_FRAME_SIZE];
+                pack_rt_sigframe_into(
+                    &mut fbuf,
                     sig,
                     &si,
                     ss_sp,
@@ -865,14 +931,11 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
                     &fp,
                 );
                 let rb = encode_frame_record(regs.user_regs.regs[29], regs.user_regs.pc);
-                if uaccess::write_val(sp, &frame).is_ok() && uaccess::copy_to_user(record, &rb).is_ok() {
+                if uaccess::copy_to_user(sp, &fbuf).is_ok() && uaccess::copy_to_user(record, &rb).is_ok() {
                     let (vdso_base, sigtramp) = if (act.sa_flags & SA_RESTORER) != 0 {
                         (0u64, 0u64)
                     } else {
-                        let vb = match crate::process::current_mm() {
-                            Some(m) => m.lock().vdso,
-                            None => 0,
-                        };
+                        let vb = t.process.vdso_base.load_relaxed();
                         let st = if vb != 0 {
                             match crate::vdso::get() {
                                 Some(v) => v.sigtramp,
@@ -896,12 +959,16 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
             return Some(SIGSEGV as i32);
         }
         let newmask = next_handler_sigmask(t.sigmask.load_relaxed(), act.sa_mask, act.sa_flags, sig);
-        t.sigmask.store(newmask);
+        if t.sigmask.load_relaxed() != newmask {
+            t.sigmask.store(newmask);
+        }
         if should_reset_handler(act.sa_flags) {
+            let h = p.sighand.lock_irqsave();
             let mut acts = h.lock_irqsave();
             let mut a_copy = acts[sig as usize];
             a_copy.sa_handler = SIG_DFL;
             acts[sig as usize] = a_copy;
+            let _ = p.sig_caught_mask.fetch_and(!bit(sig));
         }
         return None;
     }
@@ -960,8 +1027,14 @@ pub fn set_action(sig: u32, new: Option<uapi::Sigaction>) -> (res: Result<uapi::
     let old = acts[sig as usize];
     if let Some((n, clear_pending)) = prepared {
         acts[sig as usize] = n;
+        let b = bit(sig);
+        if n.sa_handler != SIG_DFL && n.sa_handler != SIG_IGN {
+            let _ = p.sig_caught_mask.fetch_or(b);
+        } else {
+            let _ = p.sig_caught_mask.fetch_and(!b);
+        }
         if clear_pending {
-            let _ = p.pending.fetch_and(!bit(sig));
+            let _ = p.pending.fetch_and(!b);
         }
     }
     Ok(old)

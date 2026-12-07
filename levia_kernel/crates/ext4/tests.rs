@@ -934,6 +934,7 @@ fn orphan_recovery_and_orphan_file_cleanup() {
     fs.write_inode(&mut i2).unwrap();
     set32(&mut fs.sb, SB_LAST_ORPHAN, o1);
     fs.sb_dirty = true;
+    fs.sb_other_dirty = true;
     fs.sync().unwrap();
 
     let mut fs = remount(fs);
@@ -978,6 +979,7 @@ fn orphan_recovery_and_orphan_file_cleanup() {
         set32(&mut fs.sb, SB_FEATURE_INCOMPAT, cur_inc | INCOMPAT_RECOVER);
         set32(&mut fs.sb, SB_ORPHAN_FILE_INUM, of_ino);
         fs.sb_dirty = true;
+        fs.sb_other_dirty = true;
         fs.sync().unwrap();
         img = fs.disk.0.borrow().clone();
 
@@ -1862,7 +1864,7 @@ fn extent_alloc_and_insert_sorted_non_overlapping_invariants() {
     assert!(!freed.is_empty());
     with_test_txn(&mut fs, |fs| {
         fs.truncate_inner(f, 0)?;
-        let f2 = fs.create_node_inner(ROOT_INO, "holdback_dst", S_IFREG | 0o644, 0)?;
+        let f2 = fs.create_node_inner(ROOT_INO, "holdback_dst", S_IFREG | 0o644, 0, false)?;
         let (p0, got) = fs.alloc_blocks_contig(freed[0], 4)?;
         for off in 0..got as u64 {
             assert!(!freed.contains(&(p0 + off)), "allocated block reused freed block in same txn");
@@ -2000,4 +2002,210 @@ fn inode_cache_evict_clean_preserves_dirty_deferred() {
     assert_eq!(&got, b"dirty_payload");
     fs.unmount().unwrap();
     e2fsck(&fs, "inode-cache-evict-clean");
+}
+
+#[test]
+fn ext4_trunc_reuse_ckpt_fdatasync_crash_safe() {
+    let mut opts = default_mount_opts();
+    opts.defer_commit = true;
+    let mut fs = Ext4::mount_with_opts(MemDisk::new(fixture()), opts).unwrap();
+    fs.set_env(test_env());
+
+    let ino = fs.create(ROOT_INO, "ckpt_bin", S_IFREG | 0o644).unwrap();
+    let payload0 = [0x11u8; 32];
+    fs.write(ino, 0, &payload0).unwrap();
+    fs.fdatasync(ino).unwrap();
+    let seq_after_init = fs.journal.as_ref().unwrap().next_seq;
+
+    for round in 1u8..=5u8 {
+        fs.truncate(ino, 0).unwrap();
+        let st_zero = fs.stat(ino).unwrap();
+        assert_eq!(st_zero.size, 0);
+        let payload = [round.wrapping_add(0x20); 32];
+        fs.write(ino, 0, &payload).unwrap();
+        assert!(!fs.is_datasync_meta_dirty(ino));
+        fs.fdatasync(ino).unwrap();
+        assert_eq!(fs.journal.as_ref().unwrap().next_seq, seq_after_init);
+        let mut rd = [0u8; 32];
+        assert_eq!(fs.read(ino, 0, &mut rd).unwrap(), 32);
+        assert_eq!(rd, payload);
+    }
+
+    let crash_bytes = fs.disk.0.borrow().clone();
+    drop(fs);
+    let mut fs2 = Ext4::mount_with_opts(MemDisk::new(crash_bytes), opts).unwrap();
+    fs2.set_env(test_env());
+    let mut rd2 = [0u8; 32];
+    assert_eq!(fs2.read(ino, 0, &mut rd2).unwrap(), 32);
+    assert_eq!(rd2, [0x25u8; 32]);
+    fs2.unmount().unwrap();
+    e2fsck(&fs2, "trunc-reuse-ckpt");
+}
+
+#[test]
+fn ext4_htree_getdents64_returns_all_entries_and_paginates() {
+    let mut fs = mount();
+    let dir = fs.resolve("/dir").unwrap();
+    let d = fs.read_inode(dir).unwrap();
+    assert!(d.flags() & IFLAG_INDEX != 0, "/dir must be htree indexed");
+
+    let mut names = Vec::new();
+    let mut start = 0usize;
+    let mut buf = [0u8; 512];
+    loop {
+        let (used, next_idx, _) = fs.getdents64_into(dir, start, &mut buf).unwrap();
+        if used == 0 {
+            break;
+        }
+        let mut off = 0usize;
+        while off < used {
+            let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+            let raw_name = &buf[off + 19..off + reclen];
+            let end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+            names.push(String::from_utf8(raw_name[..end].to_vec()).unwrap());
+            off += reclen;
+        }
+        start = next_idx;
+    }
+    assert_eq!(names[0], ".");
+    assert_eq!(names[1], "..");
+    assert_eq!(names.len(), fs.readdir(dir).unwrap().len());
+    for i in 1..=200 {
+        let target = format!("f{i}");
+        assert!(names.contains(&target), "missing {target} from htree getdents64");
+    }
+    fs.unmount().unwrap();
+}
+
+#[test]
+fn ext4_vblockset_and_create_after_large_unlink_e2fsck() {
+    let mut s = crate::jbd2_map::VBlockSet::new();
+    assert!(s.is_empty());
+    s.insert_range(1000, 512);
+    assert!(!s.is_empty());
+    assert!(s.contains(&1000));
+    assert!(s.contains(&1255));
+    assert!(s.contains(&1511));
+    assert!(!s.contains(&1512));
+
+    assert!(s.remove(&1000));
+    assert!(!s.contains(&1000));
+    assert!(s.contains(&1001));
+    assert!(s.remove(&1511));
+    assert!(!s.contains(&1511));
+    assert!(s.contains(&1510));
+    assert!(s.remove(&1255));
+    assert!(!s.contains(&1255));
+    assert!(s.contains(&1254));
+    assert!(s.contains(&1256));
+    assert!(!s.remove(&9999));
+
+    let mut dst = crate::jbd2_map::VBlockSet::new();
+    dst.insert(50);
+    dst.merge_from(s.clone());
+    assert!(dst.contains(&50));
+    assert!(dst.contains(&1254));
+    assert!(!dst.contains(&1255));
+
+    let mut empty_dst = crate::jbd2_map::VBlockSet::new();
+    empty_dst.merge_from(s);
+    assert!(empty_dst.contains(&1001));
+    assert!(!empty_dst.contains(&1000));
+
+    // Exercise sequential 512-block write -> unlink -> 64 create+write+stat+unlink iterations.
+    let mut fs = mount();
+    let seq_ino = fs.create(2, "seq512", 0o100644).unwrap();
+    let blk = vec![0xabu8; 4096];
+    for p in 0..512u64 {
+        fs.write(seq_ino, p * 4096, &blk).unwrap();
+    }
+    fs.unlink(2, "seq512").unwrap();
+
+    for i in 0..64u32 {
+        let name = format!("cu_{i}");
+        let cino = fs.create(2, &name, 0o100644).unwrap();
+        fs.write(cino, 0, &blk[..64]).unwrap();
+        let st = fs.stat(cino).unwrap();
+        assert_eq!(st.size, 64);
+        fs.unlink(2, &name).unwrap();
+    }
+    fs.unmount().unwrap();
+    e2fsck(&fs, "vblockset-create-after-unlink");
+}
+
+#[test]
+fn ext4_single_block_dx_hash_order_and_deferred_setattr() {
+    let mut opts = default_mount_opts();
+    opts.defer_commit = true;
+    let mut fs = Ext4::mount_with_opts(MemDisk::new(fixture()), opts).unwrap();
+    fs.set_env(test_env());
+
+    let d_ino = fs.mkdir(ROOT_INO, "dx_single", 0o755).unwrap();
+    let d_pre = fs.read_inode(d_ino).unwrap();
+    assert_eq!(d_pre.flags() & IFLAG_INDEX, 0);
+    assert_eq!(d_pre.size() as usize, fs.block_size());
+
+    let names_in = ["__pycache__", "alpha.py", "beta.py", "gamma.py", "zeta.py", "delta.py"];
+    let mut created_ino = 0u32;
+    for (idx, nm) in names_in.iter().enumerate() {
+        let ino = fs.create(d_ino, nm, S_IFREG | 0o644).unwrap();
+        if idx == 1 {
+            created_ino = ino;
+        }
+    }
+
+    let raw_ver = fs.sb[crate::raw::SB_DEF_HASH_VERSION];
+    let hver = if raw_ver <= 5 { raw_ver } else { crate::htree::DX_HASH_HALF_MD4 };
+    let h_uns = (crate::raw::le32(&fs.sb, crate::raw::SB_FLAGS) & crate::htree::EXT2_FLAGS_UNSIGNED_HASH) != 0;
+    let h_seed = [
+        crate::raw::le32(&fs.sb, crate::raw::SB_HASH_SEED),
+        crate::raw::le32(&fs.sb, crate::raw::SB_HASH_SEED + 4),
+        crate::raw::le32(&fs.sb, crate::raw::SB_HASH_SEED + 8),
+        crate::raw::le32(&fs.sb, crate::raw::SB_HASH_SEED + 12),
+    ];
+    let mut expected_rest: Vec<(u32, u32, &str)> = names_in
+        .iter()
+        .map(|&nm| {
+            let (h1, h2) = crate::htree::dirhash(hver, h_uns, &h_seed, nm.as_bytes()).unwrap();
+            (h1, h2, nm)
+        })
+        .collect();
+    expected_rest.sort_by_key(|x| (x.0, x.1));
+    let mut expected: Vec<String> = vec![".".to_string(), "..".to_string()];
+    expected.extend(expected_rest.iter().map(|x| x.2.to_string()));
+
+    let rd_names: Vec<String> = fs.readdir(d_ino).unwrap().into_iter().map(|e| e.name).collect();
+    assert_eq!(rd_names, expected);
+
+    let mut buf = [0u8; 4096];
+    let (used, _, _) = fs.getdents64_into(d_ino, 0, &mut buf).unwrap();
+    let mut gd_names = Vec::new();
+    let mut off = 0usize;
+    while off < used {
+        let reclen = u16::from_le_bytes([buf[off + 16], buf[off + 17]]) as usize;
+        let raw_name = &buf[off + 19..off + reclen];
+        let end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+        gd_names.push(String::from_utf8(raw_name[..end].to_vec()).unwrap());
+        off += reclen;
+    }
+    assert_eq!(gd_names, expected);
+
+    // Deferred set_mode / set_owner / set_times_ns must persist after fsync + remount.
+    fs.set_mode(created_ino, 0o750).unwrap();
+    fs.set_owner(created_ino, 1001, 1002).unwrap();
+    fs.set_times_ns(created_ino, Some((1_700_000_111, 123)), Some((1_700_000_222, 456)), None)
+        .unwrap();
+    assert!(fs.dirty_inodes.contains(&created_ino));
+    fs.fsync().unwrap();
+    assert!(!fs.dirty_inodes.contains(&created_ino));
+
+    let mut fs2 = remount(fs);
+    let st = fs2.stat(created_ino).unwrap();
+    assert_eq!(st.mode & 0o7777, 0o750);
+    assert_eq!(st.uid, 1001);
+    assert_eq!(st.gid, 1002);
+    assert_eq!(st.atime, 1_700_000_111);
+    assert_eq!(st.mtime, 1_700_000_222);
+    fs2.unmount().unwrap();
+    e2fsck(&fs2, "single-dx-deferred-setattr");
 }

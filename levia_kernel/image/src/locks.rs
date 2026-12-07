@@ -315,6 +315,7 @@ exec static OPEN_CNT_CLASS: LockClass = LockClass::new("open_counts");
 exec static LOCK_TBL: SpinLock<BTreeMap<InodeKey, Arc<InodeLocks>>> =
     SpinLock::new(&LOCK_TBL_CLASS, BTreeMap::new());
 pub exec static LOCK_TBL_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+pub exec static LEASES_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static POSIX_WAITS: SpinLock<Vec<(u32, u32)>> = SpinLock::new(&WAIT_GRAPH_CLASS, Vec::new());
 exec static OPEN_COUNTS: SpinLock<BTreeMap<InodeKey, OpenCount>> =
     SpinLock::new(&OPEN_CNT_CLASS, BTreeMap::new());
@@ -576,7 +577,7 @@ fn resolve_range(f: &File, fl: &FlockArg) -> (res: Result<(i64, i64), i32>)
     ensures
         res.is_ok() ==> spec_valid_range(res.unwrap().0, res.unwrap().1),
 {
-    let cur_off = *f.off.lock_irqsave();
+    let cur_off = f.off.load();
     let end_size = if fl.l_whence == SEEK_END {
         match &f.kind {
             Kind::Inode { fs, loc, .. } => fs.getattr(loc.ino)?.size,
@@ -650,6 +651,11 @@ pub fn fcntl_setlk(f: &File, fl: &FlockArg, ofd: bool, wait: bool) -> Result<(),
             match g.core.setlk(owner, fl.l_type, start, end, rec_pid) {
                 Ok(()) => {
                     sg.unlock();
+                    if ofd {
+                        f.has_file_lock.store_relaxed(true);
+                    } else if let Some(p) = process::current_process() {
+                        let _ = p.posix_lock_bloom.fetch_or(posix_bloom_bit(key));
+                    }
                     il.wq.wake_all();
                     return Ok(());
                 }
@@ -717,6 +723,7 @@ pub fn sys_flock(fd: i32, op: u32) -> Result<i64, i32> {
             let ok = sg.borrow_mut().core.flock_try_lock(fid, want_excl);
             sg.unlock();
             if ok {
+                f.has_file_lock.store_relaxed(true);
                 il.wq.wake_all();
                 return Ok(0);
             }
@@ -736,6 +743,25 @@ pub fn sys_flock(fd: i32, op: u32) -> Result<i64, i32> {
         if crate::signal::pending_for_current() {
             return Err(EINTR);
         }
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn posix_bloom_bit(key: InodeKey) -> u64 {
+    let h = (key.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15u64) ^ key.1;
+    let bit = h & 63u64;
+    proof {
+        assert(bit < 64u64) by (bit_vector)
+            requires bit == (h & 63u64);
+    }
+    1u64 << bit
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline)]
+pub fn release_posix_locks_for_proc(p: &process::Process, key: InodeKey) {
+    let bm = p.posix_lock_bloom.load_relaxed();
+    if bm != 0 && (bm & posix_bloom_bit(key)) != 0 {
+        release_posix_locks(p.pid, key);
     }
 }
 
@@ -993,6 +1019,8 @@ pub fn fcntl_setlease(f: &Shared<File>, arg: i64) -> Result<i64, i32> {
                 });
             }
             sg.unlock();
+            f.has_file_lock.store_relaxed(true);
+            LEASES_ACTIVE.store(true);
             il.wq.wake_all();
             Ok(0)
         }
@@ -1035,6 +1063,8 @@ pub fn fcntl_setlease(f: &Shared<File>, arg: i64) -> Result<i64, i32> {
                 });
             }
             sg.unlock();
+            f.has_file_lock.store_relaxed(true);
+            LEASES_ACTIVE.store(true);
             il.wq.wake_all();
             Ok(0)
         }
@@ -1048,7 +1078,7 @@ pub fn fcntl_setlease(f: &Shared<File>, arg: i64) -> Result<i64, i32> {
 /// Break conflicting leases when opening `key` with `want_write` or `trunc`.
 #[verifier::exec_allows_no_decreases_clause]
 pub fn break_leases(key: InodeKey, want_write: bool, nonblock: bool) -> Result<(), i32> {
-    if !LOCK_TBL_ACTIVE.load_relaxed() {
+    if !LEASES_ACTIVE.load_relaxed() || !LOCK_TBL_ACTIVE.load_relaxed() {
         return Ok(());
     }
     let il = {
