@@ -155,7 +155,9 @@ def main():
     ap.add_argument("--filter", default="")
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--per-test-timeout", type=int, default=20)
-    ap.add_argument("--stock-image", default=os.path.join(VM_OUT, "stock-linux-6.18-arm64.Image"))
+    _def_73 = os.path.join(VM_OUT, "stock-linux-7.3-arm64.Image")
+    _def_618 = os.path.join(VM_OUT, "stock-linux-6.18-arm64.Image")
+    ap.add_argument("--stock-image", default=_def_73 if os.path.exists(_def_73) else _def_618)
     ap.add_argument("--rust-image", default=os.path.join(REPO_ROOT, "bazel-bin/levia_kernel/image/Image"))
     ap.add_argument("--suites-disk", default=os.path.join(VM_OUT, "suites-arm64.ext4"))
     ap.add_argument("--manifest", default=os.path.join(VM_OUT, "suites-manifest.json"))
@@ -251,8 +253,9 @@ def main():
         bid = cid.split("::", 1)[0]
         reg_by_bin.setdefault(bid, []).append((cid.split("::", 1)[1], ls))
 
+    stock_label = os.path.basename(args.stock_image)
     summary_lines = [
-        "# Differential Suites Report (Stock Linux 6.18 vs Levia)",
+        f"# Differential Suites Report ({stock_label} vs Levia)",
         "",
         f"- Binaries selected: `{len(tests)}` (gVisor + arm64 kselftest)",
         f"- Total test cases parsed: `{len(all_case_ids)}`",

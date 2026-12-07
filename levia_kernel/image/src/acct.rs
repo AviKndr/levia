@@ -588,12 +588,16 @@ exec static ACCT_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 /// `acct(const char *filename)` (syscall 89).
 pub fn sys_acct(path_ptr: u64) -> (res: Result<i64, i32>)
     ensures
-        (path_ptr != 0u64 && path_ptr >= crate::uaccess::USER_TOP) ==> res.is_err(),
+        (crate::uaccess::spec_untagged_user_va(path_ptr) != 0u64
+            && crate::uaccess::spec_untagged_user_va(path_ptr) >= crate::uaccess::USER_TOP) ==> res.is_err(),
 {
     if !crate::perm::has(CAP_SYS_PACCT) {
         return Err(EPERM);
     }
     if path_ptr == 0 {
+        proof {
+            assert(crate::uaccess::spec_untagged_user_va(0u64) == 0u64) by (bit_vector);
+        }
         let mut g = ACCT.lock();
         ACCT_ACTIVE.store(false);
         let _old = vfs::vops::mem_replace(&mut *g, None);

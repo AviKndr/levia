@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check whether Levia beats Stock Linux (stock618) and Android 15 GKI (android15)
+"""Check whether Levia beats Stock Linux (stock73 / stock618) and Android GKI (android17 / android15)
 across all Tiers 1-4 benchmarks with zero apples-to-apples losses.
 """
 
@@ -74,21 +74,36 @@ def is_win(levia: float, opp: float, higher: bool) -> bool:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Verify zero losses vs Stock Linux and Android 15.")
+    ap = argparse.ArgumentParser(description="Verify zero losses vs Stock Linux and Android GKI.")
     ap.add_argument("--levia", required=True, help="JSON path containing levia results")
-    ap.add_argument("--baseline", default="", help="JSON path containing stock618/android15 baselines (defaults to --levia)")
+    ap.add_argument("--baseline", default="", help="JSON path containing stock/android baselines (defaults to --levia)")
+    ap.add_argument("--opponents", default="", help="Comma-separated opponent kernel keys (auto-detected if omitted)")
     ap.add_argument(
         "--strict-all-android",
         action="store_true",
-        help="Treat non-systemd fallback_nixos_root android15 Tier 2/3/4b metrics as failures too.",
+        help="Treat non-systemd fallback_nixos_root android Tier 2/3/4b metrics as failures too.",
     )
     args = ap.parse_args()
 
     lev_doc = load_json(args.levia)
     base_doc = load_json(args.baseline) if args.baseline else lev_doc
 
-    a15_init = base_doc.get("tier2", {}).get("android15", {}).get("init_mode", "unknown")
-    a15_non_systemd = a15_init != "systemd"
+    if args.opponents:
+        opponents = tuple(x.strip() for x in args.opponents.split(",") if x.strip())
+    else:
+        avail = set(base_doc.get("tier1", {}).keys()) | set(base_doc.get("tier2", {}).keys())
+        avail.discard("levia")
+        if "stock73" in avail or "android17" in avail:
+            opponents = tuple(k for k in ("stock73", "android17") if k in avail)
+        else:
+            opponents = tuple(k for k in ("stock618", "android15") if k in avail) or ("stock618", "android15")
+
+    non_systemd_opps = {}
+    for opp in opponents:
+        if opp.startswith("android"):
+            init_mode = base_doc.get("tier2", {}).get(opp, {}).get("init_mode", "unknown")
+            if init_mode != "systemd":
+                non_systemd_opps[opp] = init_mode
 
     checks: list[dict[str, Any]] = []
 
@@ -115,7 +130,7 @@ def main() -> int:
 
     # Tier 1
     t1_l = lev_doc.get("tier1", {}).get("levia", {})
-    for opp in ("stock618", "android15"):
+    for opp in opponents:
         t1_o = base_doc.get("tier1", {}).get(opp, {})
         if not t1_o:
             continue
@@ -132,12 +147,12 @@ def main() -> int:
 
     # Tier 2
     t2_l = lev_doc.get("tier2", {}).get("levia", {})
-    for opp in ("stock618", "android15"):
+    for opp in opponents:
         t2_o = base_doc.get("tier2", {}).get(opp, {})
         if not t2_o:
             continue
-        apples = not (opp == "android15" and a15_non_systemd)
-        note = "fallback_nixos_root (non-systemd)" if not apples else ""
+        apples = opp not in non_systemd_opps
+        note = f"{non_systemd_opps.get(opp, '')} (non-systemd)" if not apples else ""
         for k in ("boot_wall_s", "guest_uptime_s", "idle_ctxt_per_s", "idle_intr_per_s"):
             if k in t2_l and k in t2_o:
                 rec("T2.distro", k, opp, t2_l.get(k), t2_o.get(k), higher=False, apples_to_apples=apples, note=note)
@@ -154,12 +169,12 @@ def main() -> int:
 
     # Tier 3
     t3_l = lev_doc.get("tier3", {}).get("levia", {})
-    for opp in ("stock618", "android15"):
+    for opp in opponents:
         t3_o = base_doc.get("tier3", {}).get(opp, {})
         if not t3_o:
             continue
-        apples = not (opp == "android15" and a15_non_systemd)
-        note = "fallback_nixos_root (non-systemd)" if not apples else ""
+        apples = opp not in non_systemd_opps
+        note = f"{non_systemd_opps.get(opp, '')} (non-systemd)" if not apples else ""
         # App A
         la, oa = t3_l.get("app_a", {}), t3_o.get("app_a", {})
         for ak in ("req_s", "early_req_s", "late_req_s", "p50_ms", "p95_ms", "p99_ms", "early_p99_ms", "late_p99_ms", "errs"):
@@ -182,7 +197,7 @@ def main() -> int:
 
     # Tier 4a
     t4a_l = lev_doc.get("tier4a", {}).get("levia", {}).get("workloads", {})
-    for opp in ("stock618", "android15"):
+    for opp in opponents:
         t4a_o = base_doc.get("tier4a", {}).get(opp, {}).get("workloads", {})
         if not t4a_o:
             continue
@@ -194,12 +209,12 @@ def main() -> int:
 
     # Tier 4b
     t4b_l = lev_doc.get("tier4b", {}).get("levia", {})
-    for opp in ("stock618", "android15"):
+    for opp in opponents:
         t4b_o = base_doc.get("tier4b", {}).get(opp, {})
         if not t4b_o:
             continue
-        apples = not (opp == "android15" and a15_non_systemd)
-        note = "fallback_nixos_root (non-systemd)" if not apples else ""
+        apples = opp not in non_systemd_opps
+        note = f"{non_systemd_opps.get(opp, '')} (non-systemd)" if not apples else ""
         for fk in ("req_s", "early_req_s", "late_req_s", "p50_ms", "p95_ms", "p99_ms", "early_p99_ms", "late_p99_ms", "errs"):
             if fk in t4b_l and fk in t4b_o:
                 rec("T4b.distro_sust", fk, opp, t4b_l.get(fk), t4b_o.get(fk), higher=(fk in HIGHER_IS_BETTER), apples_to_apples=apples, note=note)
@@ -209,9 +224,9 @@ def main() -> int:
     total_apples = sum(1 for c in checks if c["apples"])
     total_wins_apples = sum(1 for c in checks if c["apples"] and c["win"])
 
-    print(f"Bench Victory Check: {total_wins_apples}/{total_apples} apples-to-apples checks WON ({len(hard_losses)} hard losses)")
-    if a15_non_systemd:
-        print(f"Note: android15 Tier 2 init_mode={a15_init!r}; Tier 2/3/4b android15 comparisons marked non-apples-to-apples.")
+    print(f"Bench Victory Check ({', '.join(opponents)}): {total_wins_apples}/{total_apples} apples-to-apples checks WON ({len(hard_losses)} hard losses)")
+    for opp, imode in non_systemd_opps.items():
+        print(f"Note: {opp} Tier 2 init_mode={imode!r}; Tier 2/3/4b {opp} comparisons marked non-apples-to-apples.")
 
     if hard_losses:
         print("\nHARD LOSSES (must fix):")
@@ -219,7 +234,7 @@ def main() -> int:
             print(f"  [LOSS] {c['tier']}.{c['metric']} vs {c['opp']}: levia={c['levia']} vs {c['opp']}={c['other']} ({c['pct']})")
 
     if non_apples_losses:
-        print("\nNON-APPLES ANDROID15 DELTAS (fallback_nixos_root without systemd):")
+        print("\nNON-APPLES ANDROID DELTAS (fallback_nixos_root without systemd):")
         for c in non_apples_losses:
             print(f"  [INFO] {c['tier']}.{c['metric']} vs {c['opp']}: levia={c['levia']} vs {c['opp']}={c['other']} ({c['pct']})")
 

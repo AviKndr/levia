@@ -105,8 +105,8 @@ pub fn create(ty: u32, proto: u32) -> Result<super::SocketHandle, i32> {
     if ty != SOCK_RAW && ty != SOCK_DGRAM {
         return Err(ESOCKTNOSUPPORT);
     }
-    // ROUTE (0), SOCK_DIAG (4), XFRM (6), FIB_LOOKUP (10), KOBJECT_UEVENT (15), GENERIC (16), CRYPTO (21).
-    if proto != 0 && proto != 4 && proto != 6 && proto != 10 && proto != 15 && proto != 16 && proto != 21 {
+    // ROUTE (0), SOCK_DIAG (4), NFLOG (5), XFRM (6), FIB_LOOKUP (10), NETFILTER (12), KOBJECT_UEVENT (15), GENERIC (16), CRYPTO (21).
+    if proto != 0 && proto != 4 && proto != 5 && proto != 6 && proto != 10 && proto != 12 && proto != 15 && proto != 16 && proto != 21 {
         return Err(EPROTONOSUPPORT);
     }
     let s = Shared::new_cyclic(|me| {
@@ -2677,7 +2677,7 @@ impl Netlink {
                         let oname = cstr_string(ob);
                         match net.by_exact_name(oname.as_str()) {
                             Some(d) => d.index,
-                            None => 0,
+                            None => u32::MAX,
                         }
                     }
                     None => 0,
@@ -4040,6 +4040,26 @@ impl Socket for Netlink {
                     if empty_msgs && (flags & F_ACK) != 0 {
                         self.push(nl_err_msg(0, req, seq, pid));
                     }
+                }
+                o = next_o;
+            }
+            self.common.wake();
+            return Ok(data.len());
+        }
+        if self.proto == 5 || self.proto == 12 {
+            let pid = *self.pid.lock_irqsave();
+            let mut o = 0usize;
+            loop
+                invariant 0 <= o <= data@.len(),
+            {
+                let Some((_ty, flags, seq, start, end, next_o)) = parse_nlmsg_hdr(data, o) else { break; };
+                let req = &data[start..end];
+                if (flags & F_DUMP) == F_DUMP {
+                    let mut d = NlPkt::new(NLMSG_DONE, F_MULTI, seq, pid);
+                    d.put(&[0u8; 4]);
+                    self.push(d.done());
+                } else if (flags & F_ACK) != 0 {
+                    self.push(nl_err_msg(0, req, seq, pid));
                 }
                 o = next_o;
             }

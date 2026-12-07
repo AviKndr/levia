@@ -28,6 +28,9 @@ fn signal_masks_and_defaults() {
     assert!(signal::is_default_core(signal::SIGQUIT));
     let sanitized = signal::sanitize_sigmask(signal::bit(9) | signal::bit(15));
     assert_eq!(sanitized, signal::bit(15));
+    let si = signal::info_with_fault_addr(signal::SIGBUS, 0x1234_0000);
+    assert_eq!(i32::from_le_bytes(si[8..12].try_into().unwrap()), signal::BUS_ADRERR);
+    assert_eq!(u64::from_le_bytes(si[16..24].try_into().unwrap()), 0x1234_0000);
 }
 
 #[test]

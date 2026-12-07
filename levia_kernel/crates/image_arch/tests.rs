@@ -84,6 +84,8 @@ fn test_highmap_and_gic_helpers() {
     assert!(!gic::is_sgi(33));
     assert!(uart::pl011_reg_offset_ok(uart::DR));
     assert!(!uart::pl011_reg_offset_ok(0x48));
+    assert!(uart::pl011_tx_empty(uart::FR_TXFE));
+    assert!(!uart::pl011_tx_empty(uart::FR_TXFF));
 }
 
 #[test]

@@ -204,43 +204,100 @@ pub fn add_timens_offset(sec: i64, ns: u64, off_sec: i64, off_nsec: i64) -> (res
                 ==> (res.0 as int) * n + (res.1 as int) == tot
         }),
 {
-    let n: i128 = NSEC_PER_SEC as i128;
-    let total_ns: i128 = (ns as i128) + (off_nsec as i128);
-    let (extra_128, rem_128) = if total_ns >= 0 {
-        let q: i128 = total_ns / n;
-        let r: i128 = total_ns % n;
-        (q, r)
+    let q_ns: u64 = ns / NSEC_PER_SEC;
+    let r_ns: u64 = ns % NSEC_PER_SEC;
+    let (q_off, r_off): (i64, i64) = if off_nsec >= 0 {
+        let u: u64 = off_nsec as u64;
+        let qo: u64 = u / NSEC_PER_SEC;
+        let ro: u64 = u % NSEC_PER_SEC;
+        proof {
+            let n: int = NSEC_PER_SEC as int;
+            assert((qo as int) * n + (ro as int) == (u as int)) by (nonlinear_arith)
+                requires
+                    qo == u / NSEC_PER_SEC,
+                    ro == u % NSEC_PER_SEC,
+                    n == NSEC_PER_SEC as int;
+        }
+        (qo as i64, ro as i64)
     } else {
-        let neg: i128 = -total_ns;
-        let q: i128 = neg / n;
-        let r: i128 = neg % n;
-        if r == 0 {
-            (-q, 0)
+        let mag: u64 = if off_nsec == i64::MIN {
+            0x8000_0000_0000_0000u64
         } else {
-            (-q - 1, n - r)
+            (-off_nsec) as u64
+        };
+        let qm: u64 = mag / NSEC_PER_SEC;
+        let rm: u64 = mag % NSEC_PER_SEC;
+        proof {
+            let n: int = NSEC_PER_SEC as int;
+            assert((mag as int) == -(off_nsec as int));
+            assert((qm as int) * n + (rm as int) == (mag as int)) by (nonlinear_arith)
+                requires
+                    qm == mag / NSEC_PER_SEC,
+                    rm == mag % NSEC_PER_SEC,
+                    n == NSEC_PER_SEC as int;
+        }
+        if rm == 0 {
+            let qo = -(qm as i64);
+            proof {
+                let n: int = NSEC_PER_SEC as int;
+                assert((qo as int) * n == -(qm as int) * n) by (nonlinear_arith)
+                    requires (qo as int) == -(qm as int);
+            }
+            (qo, 0i64)
+        } else {
+            let qo = -(qm as i64) - 1i64;
+            let ro = (NSEC_PER_SEC - rm) as i64;
+            proof {
+                let n: int = NSEC_PER_SEC as int;
+                assert((qo as int) * n + (ro as int) == -((qm as int) * n + (rm as int))) by (nonlinear_arith)
+                    requires
+                        (qo as int) == -(qm as int) - 1int,
+                        (ro as int) == n - (rm as int);
+            }
+            (qo, ro)
         }
     };
+    let r_sum: i64 = (r_ns as i64) + r_off;
+    let (carry, rem): (i64, i64) = if r_sum >= (NSEC_PER_SEC as i64) {
+        (1i64, r_sum - (NSEC_PER_SEC as i64))
+    } else {
+        (0i64, r_sum)
+    };
+    let extra_128: i128 = (q_ns as i128) + (q_off as i128) + (carry as i128);
     proof {
-        assert(0 <= rem_128 && rem_128 < n);
-        assert((extra_128 as int) * (n as int) + (rem_128 as int) == (total_ns as int));
+        let n: int = NSEC_PER_SEC as int;
+        assert(0 <= rem && rem < (NSEC_PER_SEC as i64));
+        assert((q_ns as int) * n + (r_ns as int) == (ns as int)) by (nonlinear_arith)
+            requires
+                q_ns == ns / NSEC_PER_SEC,
+                r_ns == ns % NSEC_PER_SEC,
+                n == NSEC_PER_SEC as int;
+        assert((q_off as int) * n + (r_off as int) == (off_nsec as int));
+        assert((carry as int) * n + (rem as int) == (r_ns as int) + (r_off as int));
+        assert((extra_128 as int) * n + (rem as int) == (ns as int) + (off_nsec as int)) by (nonlinear_arith)
+            requires
+                (extra_128 as int) == (q_ns as int) + (q_off as int) + (carry as int),
+                (q_ns as int) * n + (r_ns as int) == (ns as int),
+                (q_off as int) * n + (r_off as int) == (off_nsec as int),
+                (carry as int) * n + (rem as int) == (r_ns as int) + (r_off as int);
         let sum_sec: int = (sec as int) + (off_sec as int) + (extra_128 as int);
-        let tot_int: int = (sec as int) * (n as int) + (ns as int) + (off_sec as int) * (n as int) + (off_nsec as int);
-        assert(sum_sec * (n as int) + (rem_128 as int) == tot_int) by (nonlinear_arith)
+        let tot_int: int = (sec as int) * n + (ns as int) + (off_sec as int) * n + (off_nsec as int);
+        assert(sum_sec * n + (rem as int) == tot_int) by (nonlinear_arith)
             requires
                 sum_sec == (sec as int) + (off_sec as int) + (extra_128 as int),
-                (extra_128 as int) * (n as int) + (rem_128 as int) == (ns as int) + (off_nsec as int),
-                tot_int == (sec as int) * (n as int) + (ns as int) + (off_sec as int) * (n as int) + (off_nsec as int);
-        let q_int = tot_int / (n as int);
+                (extra_128 as int) * n + (rem as int) == (ns as int) + (off_nsec as int),
+                tot_int == (sec as int) * n + (ns as int) + (off_sec as int) * n + (off_nsec as int);
+        let q_int = tot_int / n;
         assert(sum_sec == q_int) by (nonlinear_arith)
             requires
-                sum_sec * (n as int) + (rem_128 as int) == tot_int,
-                0 <= (rem_128 as int) && (rem_128 as int) < (n as int),
-                q_int == tot_int / (n as int);
+                sum_sec * n + (rem as int) == tot_int,
+                0 <= (rem as int) && (rem as int) < n,
+                q_int == tot_int / n;
     }
     let sum_i128: i128 = (sec as i128) + (off_sec as i128) + extra_128;
     #[verifier::truncate]
     let out_sec = sum_i128 as i64;
-    (out_sec, rem_128 as i64)
+    (out_sec, rem)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

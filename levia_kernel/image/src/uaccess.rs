@@ -797,8 +797,42 @@ verus! {
 
 pub const USER_TOP: u64 = 0x0001_0000_0000_0000;
 
+pub open spec fn spec_untagged_user_va(addr: u64) -> u64 {
+    if (addr & (1u64 << 55u64)) == 0u64 {
+        addr & 0x00ff_ffff_ffff_ffffu64
+    } else {
+        addr
+    }
+}
+
 pub open spec fn spec_access_ok(addr: u64, len: usize) -> bool {
-    addr < USER_TOP && (addr as int) + (len as int) <= (USER_TOP as int)
+    let ua = spec_untagged_user_va(addr);
+    ua < USER_TOP && (ua as int) + (len as int) <= (USER_TOP as int)
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn untagged_user_va(addr: u64) -> (out: u64)
+    ensures
+        out == spec_untagged_user_va(addr),
+        spec_untagged_user_va(out) == out,
+        out < USER_TOP ==> addr < 0xffff_0000_0000_0000u64,
+{
+    let out = if (addr & (1u64 << 55u64)) == 0u64 {
+        addr & 0x00ff_ffff_ffff_ffffu64
+    } else {
+        addr
+    };
+    proof {
+        assert(
+            out == spec_untagged_user_va(addr)
+                && spec_untagged_user_va(out) == out
+                && (out < USER_TOP ==> addr < 0xffff_0000_0000_0000u64)
+        ) by (bit_vector)
+            requires
+                USER_TOP == 0x0001_0000_0000_0000u64,
+                out == (if (addr & (1u64 << 55u64)) == 0u64 { addr & 0x00ff_ffff_ffff_ffffu64 } else { addr });
+    }
+    out
 }
 
 pub proof fn lemma_user_top_pow2()
@@ -808,17 +842,19 @@ pub proof fn lemma_user_top_pow2()
     assert(USER_TOP == (1u64 << 48u64)) by (bit_vector);
 }
 
-/// Verified `access_ok`: `[addr, addr + len)` lies strictly within `[0, USER_TOP)` without overflow.
+/// Verified `access_ok`: untagged `[ua, ua + len)` lies strictly within `[0, USER_TOP)` without overflow.
 fn user_range_ok(addr: u64, len: usize) -> (ok: bool)
     ensures
         ok <==> spec_access_ok(addr, len),
-        ok ==> (addr as u64) + (len as u64) <= USER_TOP,
+        ok ==> addr < 0xffff_0000_0000_0000u64,
+        ok ==> (spec_untagged_user_va(addr) as u64) + (len as u64) <= USER_TOP,
 {
-    if addr >= USER_TOP {
+    let ua = untagged_user_va(addr);
+    if ua >= USER_TOP {
         return false;
     }
     let len64 = len as u64;
-    match addr.checked_add(len64) {
+    match ua.checked_add(len64) {
         Some(end) => end <= USER_TOP,
         None => false,
     }
@@ -827,7 +863,8 @@ fn user_range_ok(addr: u64, len: usize) -> (ok: bool)
 pub fn access_ok(addr: u64, len: usize) -> (ok: bool)
     ensures
         ok <==> spec_access_ok(addr, len),
-        ok ==> (addr as u64) + (len as u64) <= USER_TOP,
+        ok ==> addr < 0xffff_0000_0000_0000u64,
+        ok ==> (spec_untagged_user_va(addr) as u64) + (len as u64) <= USER_TOP,
 {
     user_range_ok(addr, len)
 }
@@ -835,17 +872,19 @@ pub fn access_ok(addr: u64, len: usize) -> (ok: bool)
 /// Validate starting user address for C-string scan and compute bounded length up to `USER_TOP`.
 pub fn max_cstr_window(addr: u64, max: usize) -> (res: Result<usize, i32>)
     ensures
-        res.is_ok() <==> (addr != 0u64 && addr < USER_TOP),
+        res.is_ok() <==> (spec_untagged_user_va(addr) != 0u64 && spec_untagged_user_va(addr) < USER_TOP),
         res.is_ok() ==> ({
             let bound = res.unwrap();
-            bound <= max && spec_access_ok(addr, bound)
+            let ua = spec_untagged_user_va(addr);
+            bound <= max && spec_access_ok(addr, bound) && spec_access_ok(ua, bound)
         }),
         res.is_err() ==> res.unwrap_err() == vfs::errno::EFAULT,
 {
-    if addr == 0 || !user_range_ok(addr, 1) {
+    let ua = untagged_user_va(addr);
+    if ua == 0 || !user_range_ok(ua, 1) {
         return Err(vfs::errno::EFAULT);
     }
-    let rem = USER_TOP - addr;
+    let rem = USER_TOP - ua;
     let max64 = max as u64;
     let bound = if max64 <= rem { max } else { rem as usize };
     Ok(bound)
@@ -1232,11 +1271,13 @@ fn uaccess_op(
 pub trait UserBytes: Sized {
     fn read_from_user(addr: u64) -> (res: Result<Self, ()>)
         ensures
-            addr >= USER_TOP ==> res.is_err();
+            spec_untagged_user_va(addr) >= USER_TOP ==> res.is_err(),
+            res.is_ok() ==> addr < 0xffff_0000_0000_0000u64;
 
     fn write_to_user(&self, addr: u64) -> (res: Result<(), ()>)
         ensures
-            addr >= USER_TOP ==> res.is_err();
+            spec_untagged_user_va(addr) >= USER_TOP ==> res.is_err(),
+            res.is_ok() ==> addr < 0xffff_0000_0000_0000u64;
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
@@ -2818,13 +2859,15 @@ pub fn is_dc_zva_64_enabled() -> bool {
 pub fn copy_from_user(dst: &mut [u8], src: u64) -> (res: Result<(), ()>)
     ensures
         !spec_access_ok(src, old(dst)@.len() as usize) ==> res.is_err(),
+        res.is_ok() ==> src < 0xffff_0000_0000_0000u64,
         old(dst)@.len() == final(dst)@.len(),
 {
     if !user_range_ok(src, dst.len()) {
         crate::sysreg::spec_barrier();
         return Err(());
     }
-    let left = raw_copy_from_user(dst, src);
+    let ua = untagged_user_va(src);
+    let left = raw_copy_from_user(dst, ua);
     if left == 0 { Ok(()) } else { Err(()) }
 }
 
@@ -2832,12 +2875,14 @@ pub fn copy_from_user(dst: &mut [u8], src: u64) -> (res: Result<(), ()>)
 pub fn copy_to_user(dst: u64, src: &[u8]) -> (res: Result<(), ()>)
     ensures
         !spec_access_ok(dst, src@.len() as usize) ==> res.is_err(),
+        res.is_ok() ==> dst < 0xffff_0000_0000_0000u64,
 {
     if !user_range_ok(dst, src.len()) {
         crate::sysreg::spec_barrier();
         return Err(());
     }
-    let left = raw_copy_to_user(dst, src);
+    let ua = untagged_user_va(dst);
+    let left = raw_copy_to_user(ua, src);
     if left == 0 { Ok(()) } else { Err(()) }
 }
 
@@ -2859,11 +2904,12 @@ pub fn copy_from_user_arc_pages(
     if total == 0 {
         return Ok(());
     }
+    let ua = untagged_user_va(src);
     let mut empty: [u8; 0] = [];
     let mut empty_v: [alloc::vec::Vec<u8>; 0] = [];
     let (err, _) = uaccess_op(
         UaccessOp::CopyFromUserArcPages,
-        src,
+        ua,
         total,
         &mut empty,
         &[],
@@ -2884,12 +2930,13 @@ pub fn copy_from_user_new_page_4k(src: u64) -> (res: Result<alloc::sync::Arc<all
     if !user_range_ok(src, 4096usize) {
         return Err(());
     }
+    let ua = untagged_user_va(src);
     let mut empty: [u8; 0] = [];
     let mut empty_v: [alloc::vec::Vec<u8>; 0] = [];
     let mut slot: [Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>; 1] = [None];
     let (err, _) = uaccess_op(
         UaccessOp::CopyFromUserNewPage4k,
-        src,
+        ua,
         4096usize,
         &mut empty,
         &[],
@@ -2924,11 +2971,12 @@ pub fn copy_from_user_vecs(
     if total == 0 {
         return Ok(());
     }
+    let ua = untagged_user_va(src);
     let mut empty: [u8; 0] = [];
     let mut empty_ap: [Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>; 0] = [];
     let (err, _) = uaccess_op(
         UaccessOp::CopyFromUserVecs,
-        src,
+        ua,
         total,
         &mut empty,
         &[],
@@ -2957,12 +3005,13 @@ pub fn copy_to_user_arc_slices(
     if total == 0 {
         return Ok(());
     }
+    let ua = untagged_user_va(dst);
     let mut empty: [u8; 0] = [];
     let mut empty_ap: [Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>; 0] = [];
     let mut empty_v: [alloc::vec::Vec<u8>; 0] = [];
     let (err, _) = uaccess_op(
         UaccessOp::CopyToUserArcSlices,
-        dst,
+        ua,
         total,
         &mut empty,
         &[],
@@ -2991,12 +3040,13 @@ pub fn copy_to_user_vec_slices(
     if total == 0 {
         return Ok(());
     }
+    let ua = untagged_user_va(dst);
     let mut empty: [u8; 0] = [];
     let mut empty_ap: [Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>; 0] = [];
     let mut empty_v: [alloc::vec::Vec<u8>; 0] = [];
     let (err, _) = uaccess_op(
         UaccessOp::CopyToUserVecSlices,
-        dst,
+        ua,
         total,
         &mut empty,
         &[],
@@ -3012,10 +3062,11 @@ pub fn copy_to_user_vec_slices(
 /// there is no NUL within `max`.
 pub fn read_cstr(addr: u64, max: usize) -> (res: Result<alloc::string::String, i32>)
     ensures
-        (addr == 0u64 || addr >= USER_TOP) ==> res.is_err(),
+        (spec_untagged_user_va(addr) == 0u64 || spec_untagged_user_va(addr) >= USER_TOP) ==> res.is_err(),
 {
-    let bound = max_cstr_window(addr, max)?;
-    let n = raw_strnlen_user(addr, bound);
+    let ua = untagged_user_va(addr);
+    let bound = max_cstr_window(ua, max)?;
+    let n = raw_strnlen_user(ua, bound);
     if n == usize::MAX {
         return Err(vfs::errno::EFAULT);
     }
@@ -3023,7 +3074,7 @@ pub fn read_cstr(addr: u64, max: usize) -> (res: Result<alloc::string::String, i
         return Err(vfs::errno::ENAMETOOLONG);
     }
     let mut v = vfs::vops::vec_zeroed(n);
-    match copy_from_user(&mut v, addr) {
+    match copy_from_user(&mut v, ua) {
         Ok(()) => {}
         Err(()) => return Err(vfs::errno::EFAULT),
     }
@@ -3049,12 +3100,13 @@ fn raw_strncpy_from_user(dst: &mut [u8], src: u64, max: usize) -> (n: usize)
 /// `buf.len()` (caller should fall back to `read_cstr`), or `Err(errno)` on fault/overflow/invalid UTF-8.
 pub fn read_cstr_buf<'a>(addr: u64, buf: &'a mut [u8], max: usize) -> (res: Result<Option<&'a str>, i32>)
     ensures
-        (addr == 0u64 || addr >= USER_TOP) ==> res.is_err(),
+        (spec_untagged_user_va(addr) == 0u64 || spec_untagged_user_va(addr) >= USER_TOP) ==> res.is_err(),
 {
-    let bound = max_cstr_window(addr, max)?;
+    let ua = untagged_user_va(addr);
+    let bound = max_cstr_window(ua, max)?;
     let blen = buf.len();
     let limit = if bound < blen { bound } else { blen };
-    let n = raw_strncpy_from_user(buf, addr, limit);
+    let n = raw_strncpy_from_user(buf, ua, limit);
     if n == usize::MAX {
         return Err(vfs::errno::EFAULT);
     }
@@ -3072,23 +3124,29 @@ pub fn read_cstr_buf<'a>(addr: u64, buf: &'a mut [u8], max: usize) -> (res: Resu
 }
 
 /// Security theorem: every user address range passing `spec_access_ok(addr, len)`
-/// lies strictly below `USER_TOP` (TTBR0 space, bit 48..63 clear) and never wraps
+/// lies strictly below `USER_TOP` (after ARM64 TBI0 untagging `[63:56]`) and never wraps
 /// or aliases the kernel TTBR1 address space (`>= 0xffff_0000_0000_0000`).
 pub proof fn theorem_user_kernel_va_disjoint(addr: u64, len: usize)
     requires
         spec_access_ok(addr, len),
     ensures
-        (addr as int) + (len as int) <= (USER_TOP as int),
+        (spec_untagged_user_va(addr) as int) + (len as int) <= (USER_TOP as int),
         addr < 0xffff_0000_0000_0000u64,
-        (addr as int) + (len as int) < (0xffff_0000_0000_0000u64 as int),
+        (spec_untagged_user_va(addr) as int) + (len as int) < (0xffff_0000_0000_0000u64 as int),
 {
+    let ua = spec_untagged_user_va(addr);
     assert(USER_TOP <= 0x0001_0000_0000_0000u64);
+    assert(ua < USER_TOP ==> addr < 0xffff_0000_0000_0000u64) by (bit_vector)
+        requires
+            USER_TOP == 0x0001_0000_0000_0000u64,
+            ua == (if (addr & (1u64 << 55u64)) == 0u64 { addr & 0x00ff_ffff_ffff_ffffu64 } else { addr });
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn read_val<T: UserBytes>(addr: u64) -> (res: Result<T, ()>)
     ensures
-        addr >= USER_TOP ==> res.is_err(),
+        spec_untagged_user_va(addr) >= USER_TOP ==> res.is_err(),
+        res.is_ok() ==> addr < 0xffff_0000_0000_0000u64,
 {
     T::read_from_user(addr)
 }
@@ -3096,7 +3154,8 @@ pub fn read_val<T: UserBytes>(addr: u64) -> (res: Result<T, ()>)
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn write_val<T: UserBytes>(addr: u64, v: &T) -> (res: Result<(), ()>)
     ensures
-        addr >= USER_TOP ==> res.is_err(),
+        spec_untagged_user_va(addr) >= USER_TOP ==> res.is_err(),
+        res.is_ok() ==> addr < 0xffff_0000_0000_0000u64,
 {
     v.write_to_user(addr)
 }
@@ -3104,12 +3163,13 @@ pub fn write_val<T: UserBytes>(addr: u64, v: &T) -> (res: Result<(), ()>)
 /// Atomically perform a 32-bit `FUTEX_WAKE_OP` RMW operation on aligned user word `uaddr`.
 pub fn futex_atomic_op(uaddr: u64, op_code: u32, oparg: u32) -> (res: Result<u32, i32>)
     ensures
-        uaddr >= USER_TOP ==> res.is_err(),
+        spec_untagged_user_va(uaddr) >= USER_TOP ==> res.is_err(),
 {
     if op_code > 4 {
         return Err(vfs::errno::ENOSYS);
     }
-    if (uaddr & 3) != 0 || !access_ok(uaddr, 4) {
+    let ua = untagged_user_va(uaddr);
+    if (ua & 3) != 0 || !access_ok(ua, 4) {
         return Err(vfs::errno::EFAULT);
     }
     let oparg_bytes: [u8; 4] = [
@@ -3123,7 +3183,7 @@ pub fn futex_atomic_op(uaddr: u64, op_code: u32, oparg: u32) -> (res: Result<u32
     let mut empty_v: [alloc::vec::Vec<u8>; 0] = [];
     let (rc, oldval) = uaccess_op(
         UaccessOp::FutexAtomicOp,
-        uaddr,
+        ua,
         op_code as usize,
         &mut empty,
         &oparg_bytes,

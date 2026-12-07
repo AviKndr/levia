@@ -529,6 +529,10 @@ pub(crate) fn epoll_watch_hub(f: &File) -> Option<&PollHub> {
             Some(p) => Some(&p.hub),
             None => None,
         },
+        Kind::Chr { .. } => match &f.chr_hub {
+            Some(h) => Some(&**h),
+            None => None,
+        },
         Kind::Anon(a) => {
             if let Some(e) = a.as_eventfd() { Some(&e.hub) }
             else if let Some(t) = a.as_timerfd() { Some(&t.core.hub) }
@@ -550,7 +554,6 @@ pub(crate) fn epoll_watch_hub(f: &File) -> Option<&PollHub> {
             }
             else { None }
         }
-        _ => None,
     }
 }
 
@@ -823,10 +826,10 @@ impl EventFd {
                 return Err(crate::signal::ERESTARTSYS);
             }
         }
-        if self.waiters.load_relaxed() != 0 {
+        if self.waiters.load() != 0 {
             self.wq.wake_all_sync_nofence();
         }
-        if self.hub.sub_count.load_relaxed() != 0 {
+        if self.hub.sub_count.load() != 0 {
             let _ = self.edge_gen.fetch_add(1);
             self.hub.notify_mask_nofence(0x004u32);
         }
@@ -866,10 +869,10 @@ impl EventFd {
                 return Err(crate::signal::ERESTARTSYS);
             }
         }
-        if self.waiters.load_relaxed() != 0 {
+        if self.waiters.load() != 0 {
             self.wq.wake_all_sync_nofence();
         }
-        if self.hub.sub_count.load_relaxed() != 0 {
+        if self.hub.sub_count.load() != 0 {
             let _ = self.edge_gen.fetch_add(1);
             self.hub.notify_mask_nofence(0x001u32);
         }
@@ -1342,9 +1345,12 @@ fn file_edge_gen(f: &File) -> u64 {
     match &f.kind {
         Kind::Socket(sk) => sk.0.common().edge_gen.load_relaxed(),
         Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRW(p) => p.edge_gen.load_relaxed(),
-        Kind::Inode { .. } => match &f.psi {
+        Kind::Inode { fs, loc, .. } => match &f.psi {
             Some(p) => p.edge_gen.load_relaxed(),
-            None => 0,
+            None => match crate::cgroup::cgroup_event_gen(fs.name(), loc.ino) {
+                Some(g) => g,
+                None => 0,
+            },
         },
         Kind::Anon(a) => {
             if let Some(e) = a.as_eventfd() { e.edge_gen.load_relaxed() }
@@ -1399,13 +1405,13 @@ impl EpollCore {
         {
             let mut q = self.ready.lock_irqsave();
             ready_queue_push(&mut *q, slot, gen);
+            let _ = self.edge_gen.fetch_add(1);
         }
-        let _ = self.edge_gen.fetch_add(1);
         let _ = self.wait_seq.fetch_add(1);
         if self.wait_wq.has_waiters_seqcst() {
             let _ = self.wait_wq.wake_all_sync_nofence();
         }
-        if depth < 8u8 && self.hub.sub_count.load_relaxed() != 0 {
+        if depth < 8u8 && self.hub.sub_count.load() != 0 {
             self.hub.notify_depth(depth);
         }
     }
@@ -1439,7 +1445,10 @@ impl EpollCore {
         let raw_now = dispatch_poll_file_ex(f, want, consume, depth);
         let now = raw_now & want;
         let is_proc_ev = match &f.kind {
-            Kind::Inode { fs, loc, .. } => crate::procfs::proc_event_of(fs.name(), loc.ino).is_some(),
+            Kind::Inode { fs, loc, .. } => {
+                crate::procfs::proc_event_of(fs.name(), loc.ino).is_some()
+                    || crate::cgroup::cgroup_event_gen(fs.name(), loc.ino).is_some()
+            }
             _ => false,
         };
         let last = w.last.load_relaxed() as u16;
@@ -1514,15 +1523,15 @@ impl EpollCore {
             }
             if let Some((slot, gen)) = queue_ready {
                 ready_queue_push(qr, slot, gen);
+                let _ = self.edge_gen.fetch_add(1);
             }
         }
         if queue_ready.is_some() {
-            let _ = self.edge_gen.fetch_add(1);
             let _ = self.wait_seq.fetch_add(1);
             if self.wait_wq.has_waiters_seqcst() {
                 let _ = self.wait_wq.wake_all_sync_nofence();
             }
-            if self.hub.sub_count.load_relaxed() != 0 {
+            if self.hub.sub_count.load() != 0 {
                 self.hub.notify_depth(0u8);
             }
         }
@@ -1588,7 +1597,10 @@ impl EpollCore {
             return Some(Some((now as u32, w.data.load_relaxed())));
         }
         let is_proc_ev = match &f.kind {
-            Kind::Inode { fs, loc, .. } => crate::procfs::proc_event_of(fs.name(), loc.ino).is_some(),
+            Kind::Inode { fs, loc, .. } => {
+                crate::procfs::proc_event_of(fs.name(), loc.ino).is_some()
+                    || crate::cgroup::cgroup_event_gen(fs.name(), loc.ino).is_some()
+            }
             _ => false,
         };
         let last = w.last.load_relaxed() as u16;
@@ -1670,6 +1682,7 @@ impl EpollCore {
         let mut remaining: usize = 0;
         let mut popped = [(0usize, 0u32); EPOLL_READY_BATCH];
         let mut requeue = [(0usize, 0u32); EPOLL_READY_BATCH];
+        let mut s_res: [Option<(usize, u32, Shared<Watch>, Shared<File>)>; 4] = [None, None, None, None];
         let mut resolved: Vec<(usize, u32, Shared<Watch>, Shared<File>)> = Vec::new();
         let mut first_pass = true;
 
@@ -1682,6 +1695,8 @@ impl EpollCore {
             let take_cap = if first_pass { EPOLL_READY_BATCH } else { remaining.min(EPOLL_READY_BATCH) };
             let mut pop_len: usize = 0;
             let mut need_inner: bool = false;
+            let mut s_res_n: usize = 0;
+            let mut total_popped: usize = 0;
             resolved.clear();
             {
                 let mut q = self.ready.lock_irqsave();
@@ -1691,11 +1706,11 @@ impl EpollCore {
                     first_pass = false;
                 }
                 let batch_lim = take_cap.min(remaining);
-                let mut total_popped: usize = 0;
                 while total_popped < batch_lim
                     invariant
                         0 <= total_popped <= batch_lim <= EPOLL_READY_BATCH,
                         0 <= pop_len <= total_popped,
+                        0 <= s_res_n <= 4usize,
                     decreases batch_lim - total_popped,
                 {
                     match qr.items.pop_front() {
@@ -1709,7 +1724,12 @@ impl EpollCore {
                                 if let Some((wg, ref w)) = qr.watches[slot] {
                                     if wg == gen && !w.disabled.load_relaxed() {
                                         if let Some(f) = w.file.upgrade() {
-                                            resolved.push((slot, gen, w.clone(), f));
+                                            if s_res_n < 4usize {
+                                                s_res[s_res_n] = Some((slot, gen, w.clone(), f));
+                                                s_res_n += 1;
+                                            } else {
+                                                resolved.push((slot, gen, w.clone(), f));
+                                            }
                                             fast_hit = true;
                                         }
                                     }
@@ -1727,10 +1747,13 @@ impl EpollCore {
                         None => break,
                     }
                 }
-                remaining = remaining.saturating_sub(pop_len).saturating_sub(resolved.len());
+                remaining = remaining.saturating_sub(total_popped);
             }
-            if pop_len == 0 && resolved.is_empty() {
+            if total_popped == 0 {
                 break;
+            }
+            if pop_len == 0 && s_res_n == 0 && resolved.is_empty() {
+                continue;
             }
 
             if need_inner {
@@ -1742,6 +1765,7 @@ impl EpollCore {
                     invariant
                         0 <= pi <= pop_len <= EPOLL_READY_BATCH,
                         slen == gw.slots@.len(),
+                        0 <= s_res_n <= 4usize,
                     decreases pop_len - pi,
                 {
                     let (slot, gen) = popped[pi];
@@ -1750,7 +1774,12 @@ impl EpollCore {
                         if let Some(ref w) = gw.slots[slot] {
                             if w.gen == gen && !w.disabled.load_relaxed() {
                                 if let Some(f) = w.file.upgrade() {
-                                    resolved.push((slot, gen, w.clone(), f));
+                                    if s_res_n < 4usize {
+                                        s_res[s_res_n] = Some((slot, gen, w.clone(), f));
+                                        s_res_n += 1;
+                                    } else {
+                                        resolved.push((slot, gen, w.clone(), f));
+                                    }
                                 }
                             }
                         }
@@ -1759,6 +1788,34 @@ impl EpollCore {
             }
 
             let mut req_len: usize = 0;
+            let mut si: usize = 0;
+            while si < s_res_n
+                invariant
+                    0 <= si <= s_res_n <= 4usize,
+                    out_count <= max,
+                    out_count <= EPOLL_OUT_STACK_CAP + out_heap@.len(),
+                    req_len <= EPOLL_READY_BATCH,
+                decreases s_res_n - si,
+            {
+                if let Some((slot, gen, ref w, ref f)) = s_res[si] {
+                    let keep = Self::eval_watch_and_emit(
+                        &**w,
+                        f,
+                        consume,
+                        max,
+                        &mut out_count,
+                        out_stack,
+                        out_heap,
+                        depth,
+                    );
+                    if keep && req_len < EPOLL_READY_BATCH {
+                        requeue[req_len] = (slot, gen);
+                        req_len += 1;
+                    }
+                }
+                s_res[si] = None;
+                si += 1;
+            }
             let rlen = resolved.len();
             let mut ri: usize = 0;
             while ri < rlen
@@ -1922,7 +1979,10 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
     }
     match &target.kind {
         Kind::Inode { fs, loc, .. } => {
-            if target.psi.is_none() && crate::procfs::proc_event_of(fs.name(), loc.ino).is_none() {
+            if target.psi.is_none()
+                && crate::procfs::proc_event_of(fs.name(), loc.ino).is_none()
+                && crate::cgroup::cgroup_event_gen(fs.name(), loc.ino).is_none()
+            {
                 return Err(EPERM);
             }
         }
@@ -2191,7 +2251,10 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
 #[verifier::exec_allows_no_decreases_clause]
 pub fn sys_epoll_pwait(epfd: i32, evs: u64, max: i32, timeout_ms: i32, sigmask: u64) -> R {
     let max_n = epoll_validate_maxevents(max)?;
-    let ef = crate::syscall::file(epfd)?;
+    let ef = match crate::sched::current_file_fast(epfd) {
+        Some(r) => r?,
+        None => crate::syscall::file(epfd)?,
+    };
     let ep = match &ef.kind {
         Kind::Anon(a) => match a.as_epoll() {
             Some(e) => &e.core,
@@ -2220,13 +2283,19 @@ pub fn sys_epoll_pwait(epfd: i32, evs: u64, max: i32, timeout_ms: i32, sigmask: 
     }
     let mut stack_out = [(0u32, 0u64); EPOLL_OUT_STACK_CAP];
     let mut heap_out: Vec<(u32, u64)> = Vec::new();
+    let mut w_seq0: u64 = 0;
+    let mut ctl_seq0: u64 = 0;
+    let mut skip_first_poll = false;
     let fast_n = if sigmask == 0 {
+        w_seq0 = ep.wait_seq.load();
+        ctl_seq0 = ep.ctl_gen.load();
         let n0 = ep.poll_ready_into(true, max_n, &mut stack_out, &mut heap_out);
         if n0 > 0 {
             Some(n0)
         } else if timeout_ms == 0 {
             return Ok(0);
         } else {
+            skip_first_poll = true;
             None
         }
     } else {
@@ -2260,11 +2329,16 @@ pub fn sys_epoll_pwait(epfd: i32, evs: u64, max: i32, timeout_ms: i32, sigmask: 
                     let w_seq = ep.wait_seq.load();
                     let ctl_seq = ep.ctl_gen.load();
 
-                    heap_out.clear();
-                    let ready = ep.poll_ready_into(true, max_n, &mut stack_out, &mut heap_out);
-                    if ready > 0 {
-                        res = Ok(ready);
-                        break;
+                    if !(skip_first_poll && w_seq == w_seq0 && ctl_seq == ctl_seq0) {
+                        skip_first_poll = false;
+                        heap_out.clear();
+                        let ready = ep.poll_ready_into(true, max_n, &mut stack_out, &mut heap_out);
+                        if ready > 0 {
+                            res = Ok(ready);
+                            break;
+                        }
+                    } else {
+                        skip_first_poll = false;
                     }
                     let expired = match deadline {
                         Some(d) => crate::time::now_ns() >= d,

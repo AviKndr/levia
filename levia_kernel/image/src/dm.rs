@@ -53,6 +53,8 @@ const BLKFLSBUF: u32 = 0x1261;
 const BLKSSZGET: u32 = 0x1268;
 const BLKBSZGET: u32 = 0x8008_1270;
 const BLKGETSIZE64: u32 = 0x8008_1272;
+const BLKRASET: u32 = 0x1262;
+const BLKRAGET: u32 = 0x1263;
 const BLKPBSZGET: u32 = 0x127b;
 
 #[derive(Clone)]
@@ -60,6 +62,8 @@ pub struct DmVerityTable {
     pub sector_start: u64,
     pub sector_count: u64,
     pub version: u32,
+    pub is_linear: bool,
+    pub linear_start_sector: u64,
     pub data_rdev: u32,
     pub hash_rdev: u32,
     pub data_block_size: usize,
@@ -145,6 +149,24 @@ impl DmDevice {
         }
         let rem_avail = total_sz - off;
         let to_read = if (out.len() as u64) < rem_avail { out.len() } else { rem_avail as usize };
+        if tbl.is_linear {
+            let base_off = tbl.linear_start_sector.saturating_mul(512).saturating_add(off);
+            let mut done: usize = 0;
+            while done < to_read
+                invariant 0 <= done <= to_read <= out@.len(),
+                decreases to_read - done,
+            {
+                let rem = to_read - done;
+                let take = if rem > 4_194_304 { 4_194_304 } else { rem };
+                let end = done + take;
+                match read_raw_rdev(tbl.data_rdev, base_off.saturating_add(done as u64), &mut out[done..end]) {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
+                done += take;
+            }
+            return Ok(done);
+        }
         let bsz = tbl.data_block_size;
         if bsz < 512 || bsz > 65536 {
             return Err(EIO);
@@ -622,6 +644,8 @@ fn parse_verity_target(
         sector_start,
         sector_count,
         version,
+        is_linear: false,
+        linear_start_sector: 0,
         data_rdev,
         hash_rdev,
         data_block_size,
@@ -838,17 +862,23 @@ impl CharDevice for DmControl {
         match nr {
             DM_VERSION_CMD | DM_TARGET_MSG_CMD => {}
             DM_LIST_VERSIONS_CMD => {
-                // struct dm_target_versions { next: u32, version: [u32; 3], name: "verity\0" }
-                if data_size < DM_IOCTL_SIZE + 24 {
+                // struct dm_target_versions { next: u32, version: [u32; 3], name: ... }
+                if data_size < DM_IOCTL_SIZE + 48 {
                     put_le32_vec(&mut out_buf, 28, in_flags | DM_BUFFER_FULL_FLAG);
                 } else {
                     put_le32_vec(&mut out_buf, 16, DM_IOCTL_SIZE as u32);
-                    put_le32_vec(&mut out_buf, DM_IOCTL_SIZE, 0); // next = 0 (last entry)
+                    put_le32_vec(&mut out_buf, DM_IOCTL_SIZE, 24);
                     put_le32_vec(&mut out_buf, DM_IOCTL_SIZE + 4, 1);
                     put_le32_vec(&mut out_buf, DM_IOCTL_SIZE + 8, 9);
                     put_le32_vec(&mut out_buf, DM_IOCTL_SIZE + 12, 0);
                     copy_vec_bytes(&mut out_buf, DM_IOCTL_SIZE + 16, b"verity\0");
-                    put_le32_vec(&mut out_buf, 12, (DM_IOCTL_SIZE + 24) as u32);
+                    let p2 = DM_IOCTL_SIZE + 24;
+                    put_le32_vec(&mut out_buf, p2, 0);
+                    put_le32_vec(&mut out_buf, p2 + 4, 1);
+                    put_le32_vec(&mut out_buf, p2 + 8, 2);
+                    put_le32_vec(&mut out_buf, p2 + 12, 1);
+                    copy_vec_bytes(&mut out_buf, p2 + 16, b"linear\0");
+                    put_le32_vec(&mut out_buf, 12, (DM_IOCTL_SIZE + 48) as u32);
                 }
             }
             DM_LIST_DEVICES_CMD => {
@@ -1084,11 +1114,35 @@ impl CharDevice for DmControl {
                 let s_start = le64(&in_buf, spec_s);
                 let s_len = le64(&in_buf, spec_s + 8);
                 let ttype = cstr_from_slice(&in_buf.as_slice()[spec_s + 24..spec_s + 40]);
-                if !vfs::vops::str_eq(ttype.as_str(), "verity") {
-                    return Err(EOPNOTSUPP);
-                }
                 let params = cstr_from_slice(&in_buf.as_slice()[spec_s + 40..]);
-                let parsed = parse_verity_target(s_start, s_len, params.as_str())?;
+                let parsed = if vfs::vops::str_eq(ttype.as_str(), "verity") {
+                    parse_verity_target(s_start, s_len, params.as_str())?
+                } else if vfs::vops::str_eq(ttype.as_str(), "linear") {
+                    let toks = split_ws_tokens(params.as_str().as_bytes());
+                    if toks.len() < 2 {
+                        return Err(EINVAL);
+                    }
+                    let data_rdev = resolve_dm_dev_arg(toks[0].as_str())?;
+                    let linear_start_sector = vfs::vops::parse_u64_dec(toks[1].as_str().as_bytes()).ok_or(EINVAL)?;
+                    DmVerityTable {
+                        sector_start: s_start,
+                        sector_count: s_len,
+                        version: 1,
+                        is_linear: true,
+                        linear_start_sector,
+                        data_rdev,
+                        hash_rdev: 0,
+                        data_block_size: 4096,
+                        hash_block_size: 4096,
+                        num_data_blocks: 0,
+                        root_hash: [0u8; 32],
+                        salt: Vec::new(),
+                        levels: Vec::new(),
+                        raw_params: params,
+                    }
+                } else {
+                    return Err(EOPNOTSUPP);
+                };
                 let old_inact = {
                     let mut st = dev.st.lock();
                     let prev = st.inactive.take();
@@ -1123,24 +1177,27 @@ impl CharDevice for DmControl {
                     }
                 };
                 if let Some(t) = tbl {
-                    if data_size < DM_IOCTL_SIZE + 24 {
+                    let dep_need = if t.is_linear { DM_IOCTL_SIZE + 16 } else { DM_IOCTL_SIZE + 24 };
+                    if data_size < dep_need {
                         let cur_f = le32(out_buf.as_slice(), 28);
                         put_le32_vec(&mut out_buf, 28, cur_f | DM_BUFFER_FULL_FLAG);
                     } else {
                         put_le32_vec(&mut out_buf, 16, DM_IOCTL_SIZE as u32);
-                        put_le32_vec(&mut out_buf, DM_IOCTL_SIZE, 2); // count = 2
+                        put_le32_vec(&mut out_buf, DM_IOCTL_SIZE, if t.is_linear { 1 } else { 2 });
                         put_le32_vec(&mut out_buf, DM_IOCTL_SIZE + 4, 0);
                         put_le64_vec(
                             &mut out_buf,
                             DM_IOCTL_SIZE + 8,
                             huge_encode_dev(dev_major(t.data_rdev), dev_minor(t.data_rdev)),
                         );
-                        put_le64_vec(
-                            &mut out_buf,
-                            DM_IOCTL_SIZE + 16,
-                            huge_encode_dev(dev_major(t.hash_rdev), dev_minor(t.hash_rdev)),
-                        );
-                        put_le32_vec(&mut out_buf, 12, (DM_IOCTL_SIZE + 24) as u32);
+                        if !t.is_linear {
+                            put_le64_vec(
+                                &mut out_buf,
+                                DM_IOCTL_SIZE + 16,
+                                huge_encode_dev(dev_major(t.hash_rdev), dev_minor(t.hash_rdev)),
+                            );
+                        }
+                        put_le32_vec(&mut out_buf, 12, dep_need as u32);
                     }
                 }
             }
@@ -1159,6 +1216,8 @@ impl CharDevice for DmControl {
                 if let Some(t) = tbl {
                     let line = if (in_flags & DM_STATUS_TABLE_FLAG) != 0 {
                         t.raw_params.clone()
+                    } else if t.is_linear {
+                        String::new()
                     } else if corrupted {
                         String::from("C")
                     } else {
@@ -1177,7 +1236,7 @@ impl CharDevice for DmControl {
                         put_le64_vec(&mut out_buf, DM_IOCTL_SIZE + 8, t.sector_count);
                         put_le32_vec(&mut out_buf, DM_IOCTL_SIZE + 16, 0);
                         put_le32_vec(&mut out_buf, DM_IOCTL_SIZE + 20, 0);
-                        put_cstr_vec(&mut out_buf, DM_IOCTL_SIZE + 24, 16, "verity");
+                        put_cstr_vec(&mut out_buf, DM_IOCTL_SIZE + 24, 16, if t.is_linear { "linear" } else { "verity" });
                         copy_vec_bytes(&mut out_buf, DM_IOCTL_SIZE + 40, line.as_str().as_bytes());
                         put_le32_vec(&mut out_buf, 12, need as u32);
                     }
@@ -1232,6 +1291,11 @@ impl CharDevice for DmNode {
             BLKROGET => {
                 let ro = 1i32;
                 crate::uaccess::write_val(arg, &ro).map_err(|_| EFAULT)?;
+                Ok(0)
+            }
+            BLKRASET => Ok(0),
+            BLKRAGET => {
+                crate::uaccess::write_val(arg, &256u64).map_err(|_| EFAULT)?;
                 Ok(0)
             }
             BLKFLSBUF => Ok(0),

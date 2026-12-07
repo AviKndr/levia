@@ -179,6 +179,8 @@ pub struct Ext4<D: Disk> {
     pub(crate) read_fast_ext_cnt: u8,
     #[cfg(not(verus_keep_ghost))]
     pub(crate) read_fast_exts: [(u32, u32, u64); 4],
+    #[cfg(not(verus_keep_ghost))]
+    pub(crate) read_fast_pages: Vec<Option<Arc<Vec<u8>>>>,
     pub read_only: bool,
 }
 

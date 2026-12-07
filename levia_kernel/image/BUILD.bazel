@@ -71,6 +71,7 @@ rust_static_library(
         "src/net/unix.rs",
         "src/net/vsock.rs",
         "src/net/xfrm.rs",
+        "src/net/xtables.rs",
         "src/numa_mm.rs",
         "src/obs.rs",
         "src/perm.rs",

@@ -733,8 +733,13 @@ impl<D: Disk> Ext4<D> {
     {
         if !d.is_dir() { return Err(Error::NotDir); }
         if d.links() == 0 { return Err(Error::NoEntry); }
+        let casefold = (d.flags() & IFLAG_CASEFOLD) != 0;
         if (d.flags() & IFLAG_INDEX) != 0 {
-            return self.htree_lookup(d, name);
+            match self.htree_lookup(d, name) {
+                Ok(ino) => return Ok(ino),
+                Err(Error::NoEntry) if casefold => {}
+                Err(e) => return Err(e),
+            }
         }
         let bs = self.bs;
         if d.size() == (bs as u64) {
@@ -748,6 +753,11 @@ impl<D: Disk> Ext4<D> {
                 };
                 if let Some(ino) = dirblock_lookup(blk, bs, name) {
                     return Ok(ino);
+                }
+                if casefold {
+                    if let Some(ino) = dirblock_lookup_casefold(blk, bs, name) {
+                        return Ok(ino);
+                    }
                 }
             }
             return Err(Error::NoEntry);
@@ -774,6 +784,27 @@ impl<D: Disk> Ext4<D> {
                 return Ok(ino);
             }
             bi += 1;
+        }
+        if casefold {
+            let mut bi2: usize = 0;
+            while bi2 < blocks.len()
+                invariant
+                    0 <= bi2 <= blocks@.len(),
+                    self.wf(),
+                    self.spec_same_geom(old(self)),
+                    bs == self.bs,
+                decreases blocks@.len() - bi2,
+            {
+                let p = blocks[bi2].1;
+                let blk = match self.read_block_ref(p) {
+                    Ok(s) => s,
+                    Err(e) => return Err(e),
+                };
+                if let Some(ino) = dirblock_lookup_casefold(blk, bs, name) {
+                    return Ok(ino);
+                }
+                bi2 += 1;
+            }
         }
         Err(Error::NoEntry)
     }

@@ -21,6 +21,8 @@ rust_static_library(
     rustc_flags = KERNEL_RUSTC_FLAGS + [
         "-Crelocation-model=pic",
         "-Ccodegen-units=1",
+        "-Zfixed-x18=yes",
+        "-Cunsafe-allow-abi-mismatch=fixed-x18",
     ],
 )
 

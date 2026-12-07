@@ -418,6 +418,11 @@ impl<D: Disk> Ext4<D> {
                 if pg_off >= size64 {
                     return Ok(Some((None, size, atime)));
                 }
+                if pg < self.read_fast_pages.len() {
+                    if let Some(ref cached_arc) = self.read_fast_pages[pg] {
+                        return Ok(Some((Some(Arc::clone(cached_arc)), size, atime)));
+                    }
+                }
                 let lblk = pg as u32;
                 let cnt = (self.read_fast_ext_cnt as usize).min(4);
                 let mut mapped_p: Option<u64> = None;
@@ -431,13 +436,25 @@ impl<D: Disk> Ext4<D> {
                     ei += 1;
                 }
                 if let Some(p) = mapped_p {
+                    let mut hit: Option<Arc<Vec<u8>>> = None;
                     if self.dirty_data.len() > 0 {
                         if let Some(da) = self.dirty_data.get(&p) {
-                            return Ok(Some((Some(Arc::clone(da)), size, atime)));
+                            hit = Some(Arc::clone(da));
                         }
                     }
-                    if let Some((Some(cv), _)) = self.cache.get(&p) {
-                        return Ok(Some((Some(Arc::clone(cv)), size, atime)));
+                    if hit.is_none() {
+                        if let Some((Some(cv), _)) = self.cache.get(&p) {
+                            hit = Some(Arc::clone(cv));
+                        }
+                    }
+                    if let Some(arc) = hit {
+                        if pg < 1024usize {
+                            if pg >= self.read_fast_pages.len() {
+                                self.read_fast_pages.resize(pg + 1, None);
+                            }
+                            self.read_fast_pages[pg] = Some(Arc::clone(&arc));
+                        }
+                        return Ok(Some((Some(arc), size, atime)));
                     }
                     return Ok(None);
                 } else {
@@ -490,6 +507,7 @@ impl<D: Disk> Ext4<D> {
                                 self.read_fast_atime = atime;
                                 self.read_fast_ext_cnt = n_ent as u8;
                                 self.read_fast_exts = exts;
+                                self.read_fast_pages.clear();
                             }
                         }
                     }
@@ -676,6 +694,7 @@ impl<D: Disk> Ext4<D> {
                     self.read_fast_atime = atime;
                     self.read_fast_ext_cnt = n_ent as u8;
                     self.read_fast_exts = exts;
+                    self.read_fast_pages.clear();
                 }
             }
         }

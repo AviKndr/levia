@@ -466,8 +466,11 @@ const BLKROSET: u32 = 0x125d;
 const BLKROGET: u32 = 0x125e;
 const BLKGETSIZE: u32 = 0x1260;
 const BLKFLSBUF: u32 = 0x1261;
+const BLKRASET: u32 = 0x1262;
+const BLKRAGET: u32 = 0x1263;
 const BLKSSZGET: u32 = 0x1268;
 const BLKBSZGET: u32 = 0x8008_1270;
+const BLKBSZSET: u32 = 0x4008_1271;
 const BLKGETSIZE64: u32 = 0x8008_1272;
 const BLKPBSZGET: u32 = 0x127b;
 const HDIO_GETGEO: u32 = 0x0301;
@@ -518,6 +521,7 @@ struct LoopInner {
     device: u64,
     ino: u64,
     rdevice: u64,
+    ra_sectors: u64,
 }
 
 impl LoopInner {
@@ -538,6 +542,7 @@ impl LoopInner {
             device: 0,
             ino: 0,
             rdevice: 0,
+            ra_sectors: 256,
         }
     }
 
@@ -557,6 +562,7 @@ impl LoopInner {
         self.device = 0;
         self.ino = 0;
         self.rdevice = 0;
+        self.ra_sectors = 256;
         old
     }
 }
@@ -1128,6 +1134,18 @@ fn loop_ioctl(dev: &Arc<LoopDev>, cmd: u32, arg: u64) -> vfs::Result<i64> {
         }
         BLKFLSBUF => {
             dev.flush()?;
+            Ok(0)
+        }
+        BLKRASET => {
+            dev.inner.lock_irqsave().ra_sectors = arg;
+            Ok(0)
+        }
+        BLKRAGET => {
+            let ra = dev.inner.lock_irqsave().ra_sectors;
+            write_val_efault(arg, &ra)
+        }
+        BLKBSZSET => {
+            let Ok(_bs) = crate::uaccess::read_val::<u32>(arg) else { return Err(EFAULT); };
             Ok(0)
         }
         HDIO_GETGEO => {

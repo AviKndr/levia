@@ -13,7 +13,7 @@ use crate::usermm::Frame;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::{AtomicU32Cell, AtomicU64Cell};
+use sync::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicU64Cell};
 use sync::lockdep::LockClass;
 use sync::shared::{Shared, WeakShared};
 use sync::spin::SpinLock;
@@ -35,39 +35,45 @@ pub use image_sec::bpf::{
     in_mem_region, insn_mem_bytes, jit_calc_order, lpm_prefix_matches, validate_btf_bytes,
     validate_map_create, BpfInsn, BpfMapMeta, BPF_ABS, BPF_ADD, BPF_ALU, BPF_ALU64, BPF_ANY,
     BPF_ATOMIC, BPF_ATOMIC_CMPXCHG, BPF_ATOMIC_FETCH, BPF_ATOMIC_XCHG, BPF_BTF_GET_FD_BY_ID,
-    BPF_BTF_LOAD, BPF_CALL, BPF_CGROUP_DEVICE, BPF_CGROUP_INET4_BIND, BPF_CGROUP_INET4_CONNECT,
-    BPF_CGROUP_INET6_BIND, BPF_CGROUP_INET6_CONNECT, BPF_CGROUP_INET_EGRESS,
-    BPF_CGROUP_INET_INGRESS, BPF_CGROUP_INET_SOCK_CREATE, BPF_CGROUP_SOCK_OPS,
+    BPF_BTF_LOAD, BPF_CALL, BPF_CGROUP_DEVICE, BPF_CGROUP_GETSOCKOPT, BPF_CGROUP_INET4_BIND,
+    BPF_CGROUP_INET4_CONNECT, BPF_CGROUP_INET6_BIND, BPF_CGROUP_INET6_CONNECT,
+    BPF_CGROUP_INET_EGRESS, BPF_CGROUP_INET_INGRESS, BPF_CGROUP_INET_SOCK_CREATE,
+    BPF_CGROUP_INET_SOCK_RELEASE, BPF_CGROUP_SETSOCKOPT, BPF_CGROUP_SOCK_OPS,
     BPF_CGROUP_UDP4_RECVMSG, BPF_CGROUP_UDP4_SENDMSG, BPF_CGROUP_UDP6_RECVMSG,
-    BPF_CGROUP_UDP6_SENDMSG, BPF_ENABLE_STATS, BPF_END, BPF_EXIST,
-    BPF_EXIT, BPF_FS_MAGIC, BPF_FUNC_GET_CURRENT_CGROUP_ID, BPF_FUNC_GET_CURRENT_COMM,
+    BPF_CGROUP_UDP6_SENDMSG, BPF_ENABLE_STATS, BPF_END, BPF_EXIST, BPF_EXIT, BPF_FS_MAGIC,
+    BPF_FUNC_FOR_EACH_MAP_ELEM, BPF_FUNC_GET_CURRENT_CGROUP_ID, BPF_FUNC_GET_CURRENT_COMM,
     BPF_FUNC_GET_CURRENT_PID_TGID, BPF_FUNC_GET_CURRENT_TASK, BPF_FUNC_GET_CURRENT_UID_GID,
-    BPF_FUNC_GET_NUMA_NODE_ID, BPF_FUNC_GET_PRANDOM_U32, BPF_FUNC_GET_SMP_PROCESSOR_ID,
-    BPF_FUNC_JIFFIES64, BPF_FUNC_KTIME_GET_BOOT_NS, BPF_FUNC_KTIME_GET_COARSE_NS,
-    BPF_FUNC_KTIME_GET_NS, BPF_FUNC_MAP_DELETE_ELEM, BPF_FUNC_MAP_LOOKUP_ELEM,
-    BPF_FUNC_MAP_UPDATE_ELEM, BPF_FUNC_MSG_APPLY_BYTES, BPF_FUNC_MSG_CORK_BYTES,
-    BPF_FUNC_MSG_REDIRECT_HASH, BPF_FUNC_MSG_REDIRECT_MAP, BPF_FUNC_PERF_EVENT_OUTPUT,
-    BPF_FUNC_PROBE_READ, BPF_FUNC_PROBE_READ_KERNEL, BPF_FUNC_PROBE_READ_KERNEL_STR,
-    BPF_FUNC_PROBE_READ_STR, BPF_FUNC_PROBE_READ_USER, BPF_FUNC_PROBE_READ_USER_STR,
-    BPF_FUNC_RINGBUF_DISCARD, BPF_FUNC_RINGBUF_OUTPUT, BPF_FUNC_RINGBUF_QUERY,
-    BPF_FUNC_RINGBUF_RESERVE, BPF_FUNC_RINGBUF_SUBMIT, BPF_FUNC_SEND_SIGNAL,
-    BPF_FUNC_SEND_SIGNAL_THREAD, BPF_FUNC_SKB_LOAD_BYTES, BPF_FUNC_SKB_LOAD_BYTES_RELATIVE,
-    BPF_FUNC_SKB_STORE_BYTES, BPF_FUNC_SK_REDIRECT_HASH, BPF_FUNC_SK_REDIRECT_MAP,
-    BPF_FUNC_TAIL_CALL, BPF_FUNC_TRACE_PRINTK, BPF_IND, BPF_JA, BPF_JEQ, BPF_JMP, BPF_JMP32,
-    BPF_JNE, BPF_LD, BPF_LDX, BPF_LINK_CREATE, BPF_LINK_UPDATE, BPF_MAP_CREATE,
-    BPF_MAP_DELETE_ELEM, BPF_MAP_GET_FD_BY_ID, BPF_MAP_GET_NEXT_ID, BPF_MAP_GET_NEXT_KEY,
-    BPF_MAP_LOOKUP_ELEM, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_LPM_TRIE,
-    BPF_MAP_TYPE_LRU_HASH, BPF_MAP_TYPE_LRU_PERCPU_HASH, BPF_MAP_TYPE_PERCPU_ARRAY,
-    BPF_MAP_TYPE_PERCPU_HASH, BPF_MAP_TYPE_PERF_EVENT_ARRAY, BPF_MAP_TYPE_PROG_ARRAY,
-    BPF_MAP_TYPE_RINGBUF, BPF_MAP_TYPE_SOCKHASH, BPF_MAP_TYPE_SOCKMAP, BPF_MAP_UPDATE_ELEM,
-    BPF_MEM, BPF_MEMSX, BPF_MOV, BPF_NOEXIST, BPF_OBJ_GET, BPF_OBJ_GET_INFO_BY_FD, BPF_OBJ_PIN,
-    BPF_PERF_EVENT, BPF_PROG_ATTACH, BPF_PROG_DETACH, BPF_PROG_GET_FD_BY_ID, BPF_PROG_GET_NEXT_ID,
-    BPF_PROG_LOAD, BPF_PROG_QUERY, BPF_PROG_TEST_RUN, BPF_PROG_TYPE_CGROUP_SKB,
-    BPF_PROG_TYPE_KPROBE, BPF_PROG_TYPE_SK_SKB, BPF_PROG_TYPE_SOCKET_FILTER,
-    BPF_PROG_TYPE_TRACEPOINT, BPF_PSEUDO_CALL, BPF_PSEUDO_MAP_FD, BPF_PSEUDO_MAP_VALUE,
-    BPF_SK_MSG_VERDICT, BPF_SK_SKB_STREAM_PARSER, BPF_SK_SKB_STREAM_VERDICT, BPF_ST, BPF_STX,
-    BPF_SUB, MAX_BPF_ARRAY_BYTES, MAX_BPF_ENTRIES, MAX_BPF_INSNS, MAX_BPF_KEY_SIZE,
-    MAX_BPF_STACK, MAX_BPF_VALUE_SIZE,
+    BPF_FUNC_GET_NUMA_NODE_ID, BPF_FUNC_GET_PRANDOM_U32, BPF_FUNC_GET_RETVAL,
+    BPF_FUNC_GET_SMP_PROCESSOR_ID, BPF_FUNC_GET_SOCKET_COOKIE, BPF_FUNC_GET_SOCKET_UID,
+    BPF_FUNC_JIFFIES64, BPF_FUNC_KTIME_GET_BOOT_NS,
+    BPF_FUNC_KTIME_GET_COARSE_NS, BPF_FUNC_KTIME_GET_NS,
+    BPF_FUNC_MAP_DELETE_ELEM, BPF_FUNC_MAP_LOOKUP_ELEM, BPF_FUNC_MAP_UPDATE_ELEM,
+    BPF_FUNC_MSG_APPLY_BYTES, BPF_FUNC_MSG_CORK_BYTES, BPF_FUNC_MSG_REDIRECT_HASH,
+    BPF_FUNC_MSG_REDIRECT_MAP, BPF_FUNC_PERF_EVENT_OUTPUT, BPF_FUNC_PROBE_READ,
+    BPF_FUNC_PROBE_READ_KERNEL, BPF_FUNC_PROBE_READ_KERNEL_STR, BPF_FUNC_PROBE_READ_STR,
+    BPF_FUNC_PROBE_READ_USER, BPF_FUNC_PROBE_READ_USER_STR, BPF_FUNC_RINGBUF_DISCARD,
+    BPF_FUNC_RINGBUF_OUTPUT, BPF_FUNC_RINGBUF_QUERY, BPF_FUNC_RINGBUF_RESERVE,
+    BPF_FUNC_RINGBUF_SUBMIT, BPF_FUNC_SEND_SIGNAL, BPF_FUNC_SEND_SIGNAL_THREAD,
+    BPF_FUNC_SET_RETVAL, BPF_FUNC_SKB_LOAD_BYTES, BPF_FUNC_SKB_LOAD_BYTES_RELATIVE,
+    BPF_FUNC_SKB_STORE_BYTES, BPF_FUNC_SK_FULLSOCK,
+    BPF_FUNC_SK_REDIRECT_HASH, BPF_FUNC_SK_REDIRECT_MAP,
+    BPF_FUNC_SK_STORAGE_GET, BPF_FUNC_TAIL_CALL,
+    BPF_FUNC_TRACE_PRINTK, BPF_IND, BPF_JA, BPF_JEQ, BPF_JMP, BPF_JMP32, BPF_JNE, BPF_LD,
+    BPF_LDX, BPF_LINK_CREATE, BPF_LINK_UPDATE, BPF_MAP_CREATE, BPF_MAP_DELETE_ELEM,
+    BPF_MAP_FREEZE, BPF_MAP_GET_FD_BY_ID, BPF_MAP_GET_NEXT_ID, BPF_MAP_GET_NEXT_KEY,
+    BPF_MAP_LOOKUP_ELEM, BPF_MAP_TYPE_ARRAY, BPF_MAP_TYPE_DEVMAP, BPF_MAP_TYPE_DEVMAP_HASH,
+    BPF_MAP_TYPE_HASH, BPF_MAP_TYPE_LPM_TRIE, BPF_MAP_TYPE_LRU_HASH, BPF_MAP_TYPE_LRU_PERCPU_HASH,
+    BPF_MAP_TYPE_PERCPU_ARRAY, BPF_MAP_TYPE_PERCPU_HASH, BPF_MAP_TYPE_PERF_EVENT_ARRAY,
+    BPF_MAP_TYPE_PROG_ARRAY, BPF_MAP_TYPE_RINGBUF, BPF_MAP_TYPE_SK_STORAGE, BPF_MAP_TYPE_SOCKHASH,
+    BPF_MAP_TYPE_SOCKMAP, BPF_MAP_UPDATE_ELEM, BPF_MEM, BPF_MEMSX, BPF_MOV, BPF_NOEXIST,
+    BPF_OBJ_GET, BPF_OBJ_GET_INFO_BY_FD, BPF_OBJ_PIN, BPF_PERF_EVENT, BPF_PROG_ATTACH,
+    BPF_PROG_DETACH, BPF_PROG_GET_FD_BY_ID, BPF_PROG_GET_NEXT_ID, BPF_PROG_LOAD, BPF_PROG_QUERY,
+    BPF_PROG_TEST_RUN, BPF_PROG_TYPE_CGROUP_SKB, BPF_PROG_TYPE_KPROBE,
+    BPF_PROG_TYPE_SK_SKB, BPF_PROG_TYPE_SOCKET_FILTER, BPF_PROG_TYPE_TRACEPOINT, BPF_PSEUDO_CALL,
+    BPF_PSEUDO_FUNC, BPF_PSEUDO_MAP_FD, BPF_PSEUDO_MAP_VALUE, BPF_SK_MSG_VERDICT,
+    BPF_SK_SKB_STREAM_PARSER, BPF_SK_SKB_STREAM_VERDICT, BPF_ST, BPF_STX, BPF_SUB,
+    MAX_BPF_ARRAY_BYTES, MAX_BPF_ENTRIES, MAX_BPF_INSNS, MAX_BPF_KEY_SIZE, MAX_BPF_STACK,
+    MAX_BPF_VALUE_SIZE,
 };
 #[cfg(verus_keep_ghost)]
 pub use image_sec::bpf::{lemma_max_bpf_stack_aligned, MAX_BPF_REGS};
@@ -79,6 +85,10 @@ verus! {
 
 /// Controlled via `/proc/sys/kernel/unprivileged_bpf_disabled`.
 pub exec static UNPRIVILEGED_BPF_DISABLED: AtomicU32Cell = AtomicU32Cell::new(2);
+pub exec static BPF_JIT_ENABLE: AtomicU32Cell = AtomicU32Cell::new(1);
+pub exec static BPF_JIT_HARDEN: AtomicU32Cell = AtomicU32Cell::new(0);
+pub exec static BPF_JIT_KALLSYMS: AtomicU32Cell = AtomicU32Cell::new(1);
+pub exec static BPF_JIT_LIMIT: AtomicU32Cell = AtomicU32Cell::new(268_435_456);
 
 #[allow(dead_code)]
 
@@ -270,6 +280,9 @@ fn jit_compile(insns: &[BpfInsn]) -> (res: Option<JitImage>)
     ensures
         res.is_some() ==> spec_jit_image_sound(res.unwrap()),
 {
+    if BPF_JIT_ENABLE.load() == 0 {
+        return None;
+    }
     jit_emit(insns)
 }
 
@@ -1126,6 +1139,7 @@ exec static BPF_LINKS: SpinLock<Vec<(u32, WeakShared<BpfLink>)>> = SpinLock::new
 exec static CGROUP_ATTACH: SpinLock<Vec<(u64, u32, Vec<(u32, u32)>)>> =
     SpinLock::new(&ATTACH_CLASS, Vec::new());
 pub exec static CGROUP_BPF_MASK: AtomicU64Cell = AtomicU64Cell::new(0);
+pub exec static SK_STORAGE_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static CGROUP_BPF_GEN: AtomicU64Cell = AtomicU64Cell::new(1);
 exec static CG_BPF_CACHE_CLASS: LockClass = LockClass::new("bpf_cg_cache");
 /// Cached resolved cgroup program list: `(cgroup_id, attach_type, gen, all_fast_array, all_fast_acct, Arc<Vec<Arc<BpfProg>>>)`.
@@ -1169,8 +1183,8 @@ impl Clone for BpfAnon {
 }
 
 enum BpfFsNode {
-    Dir { parent: Ino, children: Vec<(String, Ino)> },
-    Pin { obj: BpfAnon },
+    Dir { parent: Ino, children: Vec<(String, Ino)>, mode: u32, uid: u32, gid: u32 },
+    Pin { obj: BpfAnon, mode: u32, uid: u32, gid: u32 },
 }
 
 struct BpfFsTree {
@@ -1344,11 +1358,48 @@ pub struct BpfMap {
     pub map_flags: u32,
     pub name: [u8; 16],
     pub(crate) btf_id: AtomicU32Cell,
+    pub(crate) frozen: AtomicBoolCell,
     pub(crate) entry_count: AtomicU32Cell,
     pub(crate) fast_array_u64: Option<Vec<AtomicU64Cell>>,
+    pub(crate) mmap_frames: Option<Arc<Vec<Shared<Frame>>>>,
     pub(crate) rb_hub: Option<PollHub>,
     pub(crate) sock_progs: SpinLock<[Option<u32>; 3]>,
     pub(crate) storage: SpinLock<MapStorage>,
+}
+
+fn mmap_frames_rw(frames: &[Shared<Frame>], byte_off: usize, write: bool, ro: &[u8], rw: &mut [u8])
+    ensures
+        final(rw)@.len() == old(rw)@.len(),
+{
+    let len = if write { ro.len() } else { rw.len() };
+    let mut pos = byte_off;
+    let mut idx: usize = 0;
+    while idx < len
+        invariant
+            0 <= idx <= len,
+            rw@.len() == old(rw)@.len(),
+            write ==> ro@.len() == len,
+            !write ==> rw@.len() == len,
+        decreases len - idx,
+    {
+        let pg = pos / 4096;
+        let pgoff = pos % 4096;
+        if pg >= frames.len() {
+            break;
+        }
+        let chunk = min_usize(len - idx, 4096 - pgoff);
+        proof {
+            assert(pgoff < 4096usize);
+            assert(chunk >= 1usize);
+        }
+        if write {
+            frames[pg].get().write_bytes(pgoff, &ro[idx..idx + chunk]);
+        } else {
+            frames[pg].get().read_bytes(pgoff, &mut rw[idx..idx + chunk]);
+        }
+        idx += chunk;
+        pos = pos.saturating_add(chunk);
+    }
 }
 
 impl BpfMap {
@@ -1358,7 +1409,11 @@ impl BpfMap {
         let ncpus = max_usize(p_cpus, 1);
         let stride = percpu_stride(self.value_size);
         let vsz = self.value_size as usize;
-        let max_e = self.max_entries as usize;
+        let max_e = if self.map_type == BPF_MAP_TYPE_SK_STORAGE && self.max_entries == 0 {
+            4096usize
+        } else {
+            self.max_entries as usize
+        };
 
         if kind == 0 {
             if let Some(ref cells) = self.fast_array_u64 {
@@ -1441,11 +1496,17 @@ impl BpfMap {
             }
         }
 
-        if kind == 1 {
-            if flags > BPF_EXIST {
+        if kind == 0 && flags != 0 && flags != 4 {
+            return Err(EINVAL);
+        }
+        let base_flags = if kind == 1 {
+            if (flags & !4u64) > BPF_EXIST || (flags & !7u64) != 0 {
                 return Err(EINVAL);
             }
-        }
+            flags & !4u64
+        } else {
+            0
+        };
         let mut special_val: Option<Vec<u8>> = None;
         let mut sock_cookie_opt: Option<u64> = None;
         if kind == 1 {
@@ -1516,7 +1577,15 @@ impl BpfMap {
             }
             (0, MapStorage::Array(a)) => {
                 let idx = g32(key, 0) as usize;
-                if idx < a.len() { Ok(vec_from_slice(a[idx].as_slice())) } else { Err(ENOENT) }
+                if idx >= a.len() { return Err(ENOENT); }
+                if let Some(ref mf) = self.mmap_frames {
+                    let mut out = vec_zeroed(vsz);
+                    let elem_sz = align8_usize(vsz);
+                    mmap_frames_rw(mf.as_slice(), idx.saturating_mul(elem_sz), false, &[], &mut out);
+                    Ok(out)
+                } else {
+                    Ok(vec_from_slice(a[idx].as_slice()))
+                }
             }
             (0, MapStorage::PerCpuArray(a)) => {
                 let idx = g32(key, 0) as usize;
@@ -1584,7 +1653,7 @@ impl BpfMap {
             (1, MapStorage::Hash(m)) => {
                 if val.len() < vsz { return Err(EINVAL); }
                 let ex = kv_find(m.as_slice(), key);
-                if (flags == BPF_NOEXIST && ex.is_some()) || (flags == BPF_EXIST && ex.is_none()) {
+                if (base_flags == BPF_NOEXIST && ex.is_some()) || (base_flags == BPF_EXIST && ex.is_none()) {
                     return Err(if ex.is_some() { EEXIST } else { ENOENT });
                 }
                 match ex {
@@ -1592,7 +1661,12 @@ impl BpfMap {
                         m[i].1 = vec_from_slice(&val[..vsz]);
                     }
                     None => {
-                        if m.len() >= max_e { return Err(E2BIG); }
+                        let eff_max = if self.map_type == BPF_MAP_TYPE_SK_STORAGE && max_e == 0 {
+                            MAX_BPF_ENTRIES as usize
+                        } else {
+                            max_e
+                        };
+                        if m.len() >= eff_max { return Err(E2BIG); }
                         m.push((vec_from_slice(key), vec_from_slice(&val[..vsz])));
                         #[verifier::truncate]
                         let ec = m.len() as u32;
@@ -1605,7 +1679,7 @@ impl BpfMap {
                 if val.len() < vsz { return Err(EINVAL); }
                 *seq = seq.wrapping_add(1);
                 let ex = kv_find(map.as_slice(), key);
-                if (flags == BPF_NOEXIST && ex.is_some()) || (flags == BPF_EXIST && ex.is_none()) {
+                if (base_flags == BPF_NOEXIST && ex.is_some()) || (base_flags == BPF_EXIST && ex.is_none()) {
                     return Err(if ex.is_some() { EEXIST } else { ENOENT });
                 }
                 match ex {
@@ -1626,7 +1700,7 @@ impl BpfMap {
             }
             (1, MapStorage::PerCpuHash(m)) => {
                 let ex = kv_find(m.as_slice(), key);
-                if (flags == BPF_NOEXIST && ex.is_some()) || (flags == BPF_EXIST && ex.is_none()) {
+                if (base_flags == BPF_NOEXIST && ex.is_some()) || (base_flags == BPF_EXIST && ex.is_none()) {
                     return Err(if ex.is_some() { EEXIST } else { ENOENT });
                 }
                 if let Some(c) = cpu_opt {
@@ -1661,7 +1735,7 @@ impl BpfMap {
             (1, MapStorage::LruPerCpuHash { map, seq }) => {
                 *seq = seq.wrapping_add(1);
                 let ex = kv_find(map.as_slice(), key);
-                if (flags == BPF_NOEXIST && ex.is_some()) || (flags == BPF_EXIST && ex.is_none()) {
+                if (base_flags == BPF_NOEXIST && ex.is_some()) || (base_flags == BPF_EXIST && ex.is_none()) {
                     return Err(if ex.is_some() { EEXIST } else { ENOENT });
                 }
                 if ex.is_none() && map.len() >= max_e {
@@ -1695,7 +1769,7 @@ impl BpfMap {
                 Ok(Vec::new())
             }
             (1, MapStorage::Array(a)) => {
-                if flags == BPF_NOEXIST { return Err(EEXIST); }
+                if base_flags == BPF_NOEXIST { return Err(EEXIST); }
                 let idx = g32(key, 0) as usize;
                 if idx >= a.len() { return Err(E2BIG); }
                 let src = match special_val {
@@ -1704,6 +1778,10 @@ impl BpfMap {
                 };
                 if src.len() < vsz || a[idx].len() < vsz { return Err(EINVAL); }
                 slice_copy(&mut a[idx], 0, src, 0, vsz);
+                if let Some(ref mf) = self.mmap_frames {
+                    let elem_sz = align8_usize(vsz);
+                    mmap_frames_rw(mf.as_slice(), idx.saturating_mul(elem_sz), true, &src[..vsz], &mut []);
+                }
                 if let Some(ref cells) = self.fast_array_u64 {
                     if vsz >= 8 && (vsz % 8) == 0 {
                         let words = vsz / 8;
@@ -1723,7 +1801,7 @@ impl BpfMap {
                 Ok(Vec::new())
             }
             (1, MapStorage::PerCpuArray(a)) => {
-                if flags == BPF_NOEXIST { return Err(EEXIST); }
+                if base_flags == BPF_NOEXIST { return Err(EEXIST); }
                 let idx = g32(key, 0) as usize;
                 if idx >= a.len() { return Err(E2BIG); }
                 if let Some(c) = cpu_opt {
@@ -1796,11 +1874,11 @@ impl BpfMap {
                 }
                 match found {
                     Some(fi) => {
-                        if flags == BPF_NOEXIST { return Err(EEXIST); }
+                        if base_flags == BPF_NOEXIST { return Err(EEXIST); }
                         entries[fi].2 = vec_from_slice(&val[..vsz]);
                     }
                     None => {
-                        if flags == BPF_EXIST { return Err(ENOENT); }
+                        if base_flags == BPF_EXIST { return Err(ENOENT); }
                         if entries.len() >= max_e { return Err(E2BIG); }
                         entries.push((plen, vec_from_slice(key), vec_from_slice(&val[..vsz])));
                         #[verifier::truncate]
@@ -1814,7 +1892,7 @@ impl BpfMap {
                 let idx = g32(key, 0) as usize;
                 if idx >= a.len() { return Err(E2BIG); }
                 let occ = a[idx].is_some();
-                if (flags == BPF_NOEXIST && occ) || (flags == BPF_EXIST && !occ) {
+                if (base_flags == BPF_NOEXIST && occ) || (base_flags == BPF_EXIST && !occ) {
                     return Err(if occ { EEXIST } else { ENOENT });
                 }
                 let Some(cookie) = sock_cookie_opt else { return Err(EBADF); };
@@ -1823,7 +1901,7 @@ impl BpfMap {
             }
             (1, MapStorage::SockHash(m)) => {
                 let ex = kv_find(m.as_slice(), key);
-                if (flags == BPF_NOEXIST && ex.is_some()) || (flags == BPF_EXIST && ex.is_none()) {
+                if (base_flags == BPF_NOEXIST && ex.is_some()) || (base_flags == BPF_EXIST && ex.is_none()) {
                     return Err(if ex.is_some() { EEXIST } else { ENOENT });
                 }
                 let Some(cookie) = sock_cookie_opt else { return Err(EBADF); };
@@ -1917,11 +1995,18 @@ pub fn mmap_ringbuf(map: &BpfMap, off: u64, len: u64) -> Result<(&'static str, A
     if (off % 4096) != 0 || len == 0 || (len % 4096) != 0 {
         return Err(EINVAL);
     }
+    let start_pg = (off / 4096) as usize;
+    let nr_pg = (len / 4096) as usize;
+    if let Some(ref mf) = map.mmap_frames {
+        let total = mf.len();
+        if start_pg > total || nr_pg > total - start_pg {
+            return Err(EINVAL);
+        }
+        return Ok(("[bpf-array]", Arc::clone(mf), start_pg));
+    }
     let g = map.storage.lock_irqsave();
     let st: &MapStorage = &*g;
     let MapStorage::Ringbuf(rb) = st else { return Err(ENODEV); };
-    let start_pg = (off / 4096) as usize;
-    let nr_pg = (len / 4096) as usize;
     let total = rb.frames.len();
     if start_pg > total || nr_pg > total - start_pg {
         return Err(EINVAL);
@@ -2487,6 +2572,7 @@ fn bpf_neg_err(e: i32) -> u64 {
 }
 
 struct JitRtState {
+    prog_id: u32,
     prog_maps: Vec<(usize, Arc<BpfMap>)>,
     stack_base: u64,
     stack_top: u64,
@@ -2494,8 +2580,13 @@ struct JitRtState {
     ctx_end: u64,
     pkt_base: u64,
     pkt_end: u64,
+    sk_cookie: u64,
+    sk_uid: u32,
+    retval: i32,
+    retval_set: bool,
     map_bufs: Vec<(Arc<BpfMap>, Vec<u8>, Vec<u8>, u64)>,
     rb_resvs: Vec<(Arc<BpfMap>, Vec<u8>, u64)>,
+    cb_bufs: Vec<(Vec<u8>, u64)>,
     decision: SockMapDecision,
 }
 
@@ -2652,6 +2743,19 @@ fn rt_entry_addr_in_bounds(rt: &JitRtState, addr: u64, sz: usize) -> bool {
             return true;
         }
         k += 1;
+    }
+    let mut cbi: usize = 0;
+    while cbi < rt.cb_bufs.len()
+        invariant
+            0 <= cbi <= rt.cb_bufs@.len(),
+        decreases rt.cb_bufs@.len() - cbi,
+    {
+        let s = rt.cb_bufs[cbi].1;
+        let e = sat_add_u64(s, rt.cb_bufs[cbi].0.len() as u64);
+        if in_mem_region(addr, sz, s, e) {
+            return true;
+        }
+        cbi += 1;
     }
     false
 }
@@ -2816,6 +2920,92 @@ fn ringbuf_emit(m: &BpfMap, data: &[u8], discard: bool) -> Result<(), i32> {
     Ok(())
 }
 
+fn bpf_collect_map_entries(m: &BpfMap) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let g = m.storage.lock_irqsave();
+    match &*g {
+        MapStorage::Array(a) => {
+            let mut ai: usize = 0;
+            while ai < a.len() && entries.len() < 1024
+                invariant 0 <= ai <= a@.len(),
+                decreases a@.len() - ai,
+            {
+                #[verifier::truncate]
+                let k32 = ai as u32;
+                entries.push((vec_from_slice(&u32_to_le(k32)), a[ai].clone()));
+                ai += 1;
+            }
+        }
+        MapStorage::Hash(h) => {
+            let mut hi: usize = 0;
+            while hi < h.len() && entries.len() < 1024
+                invariant 0 <= hi <= h@.len(),
+                decreases h@.len() - hi,
+            {
+                entries.push((h[hi].0.clone(), h[hi].1.clone()));
+                hi += 1;
+            }
+        }
+        MapStorage::LruHash { map, .. } => {
+            let mut hi: usize = 0;
+            while hi < map.len() && entries.len() < 1024
+                invariant 0 <= hi <= map@.len(),
+                decreases map@.len() - hi,
+            {
+                entries.push((map[hi].0.clone(), map[hi].1.1.clone()));
+                hi += 1;
+            }
+        }
+        _ => {}
+    }
+    entries
+}
+
+fn bpf_stage_foreach_kv(rt_id: u64, m: &Arc<BpfMap>, k_bytes: Vec<u8>, v_bytes: Vec<u8>) -> (u64, u64) {
+    let mut k_keep = k_bytes.clone();
+    let k_map = k_bytes;
+    let mut v_keep = v_bytes;
+    let (kptr, _) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut [], &k_keep);
+    let mut hit_vptr: Option<u64> = None;
+    let bucket = bpf_rt_bucket(rt_id);
+    {
+        let mut g_lock = BPF_RTS[bucket].lock_irqsave();
+        let g = &mut *g_lock;
+        let mut i: usize = 0;
+        while i < g.len()
+            invariant 0 <= i <= g@.len(),
+            decreases g@.len() - i,
+        {
+            if g[i].0 == rt_id {
+                let mbufs = &g[i].1.map_bufs;
+                let mut j: usize = 0;
+                while j < mbufs.len()
+                    invariant i < g@.len(), 0 <= j <= mbufs@.len(),
+                    decreases mbufs@.len() - j,
+                {
+                    if mbufs[j].0.id == m.id && bytes_eq(mbufs[j].1.as_slice(), k_keep.as_slice()) {
+                        hit_vptr = Some(mbufs[j].3);
+                        break;
+                    }
+                    j += 1;
+                }
+                g[i].1.cb_bufs.push((k_keep, kptr));
+                if let Some(vp) = hit_vptr {
+                    return (kptr, vp);
+                }
+                let (vp, _) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut [], &v_keep);
+                let _ = &k_map;
+                g[i].1.map_bufs.push((Arc::clone(m), k_map, v_keep, vp));
+                return (kptr, vp);
+            }
+            i += 1;
+        }
+    }
+    let _ = &mut k_keep;
+    let _ = &mut v_keep;
+    (0, 0)
+}
+
 #[verifier::exec_allows_no_decreases_clause]
 pub(crate) extern "C" fn jit_helper_trampoline(
     id: u64,
@@ -2827,6 +3017,32 @@ pub(crate) extern "C" fn jit_helper_trampoline(
     rt_id: u64,
 ) -> u64 {
     let _ = r5;
+    if (id & 0xffff_ff00u64) == 0x9000_0000u64 {
+        #[verifier::truncate]
+        let sz = (id & 0x0fu64) as usize;
+        let is_ind = (id & 0x10u64) != 0u64;
+        let off = if is_ind {
+            (r1 as i64).wrapping_add(r2 as i64) as u64
+        } else {
+            r2
+        };
+        let pbase = rt_pkt_base(rt_id);
+        if pbase == 0 || (sz != 1 && sz != 2 && sz != 4) {
+            return 0;
+        }
+        let Ok(bytes) = verified_mem_rw(sat_add_u64(pbase, off), sz, rt_id, None, None) else {
+            return 0;
+        };
+        if bytes.len() < sz {
+            return 0;
+        }
+        return match sz {
+            1 => bytes[0] as u64,
+            2 => u16_from_be([bytes[0], bytes[1]]) as u64,
+            4 => u32_from_be([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64,
+            _ => 0,
+        };
+    }
     if id >= 0x8000_0000 {
         let pc = (id & 0x7fff_ffff) as usize;
         return match rt_map_by_pc(rt_id, pc) {
@@ -3332,6 +3548,271 @@ pub(crate) extern "C" fn jit_helper_trampoline(
                 i += 1;
             }
             0
+        }
+        BPF_FUNC_SK_STORAGE_GET => {
+            if r2 == 0 {
+                return 0;
+            }
+            let Some(m) = rt_find_map(rt_id, r1) else { return 0; };
+            let bucket = bpf_rt_bucket(rt_id);
+            let mut sk_cookie: u64 = 0;
+            {
+                let g_lock = BPF_RTS[bucket].lock_irqsave();
+                let g = &*g_lock;
+                let mut i: usize = 0;
+                while i < g.len()
+                    invariant 0 <= i <= g@.len(),
+                    decreases g@.len() - i,
+                {
+                    if g[i].0 == rt_id {
+                        sk_cookie = g[i].1.sk_cookie;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            let key = if sk_cookie != 0 {
+                if m.key_size == 8 {
+                    vec_from_slice(&u64_to_le(sk_cookie))
+                } else {
+                    #[verifier::truncate]
+                    let k32 = sk_cookie as u32;
+                    vec_from_slice(&u32_to_le(k32))
+                }
+            } else {
+                #[verifier::truncate]
+                let sk_k = r2 as u32;
+                vec_from_slice(&u32_to_le(sk_k))
+            };
+            let mut hit_ptr: Option<u64> = None;
+            {
+                let g_lock = BPF_RTS[bucket].lock_irqsave();
+                let g = &*g_lock;
+                let mut i: usize = 0;
+                while i < g.len()
+                    invariant 0 <= i <= g@.len(),
+                    decreases g@.len() - i,
+                {
+                    if g[i].0 == rt_id {
+                        let mbufs = &g[i].1.map_bufs;
+                        let mut j: usize = 0;
+                        while j < mbufs.len()
+                            invariant i < g@.len(), 0 <= j <= mbufs@.len(),
+                            decreases mbufs@.len() - j,
+                        {
+                            if mbufs[j].0.id == m.id && bytes_eq(mbufs[j].1.as_slice(), key.as_slice()) {
+                                hit_ptr = Some(mbufs[j].3);
+                                break;
+                            }
+                            j += 1;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            if let Some(hp) = hit_ptr {
+                return hp;
+            }
+            let val_vec = match m.op(0, &key, &[], 0, None) {
+                Ok(v) if !v.is_empty() => v,
+                _ => {
+                    if (r4 & 1) == 0 {
+                        return 0;
+                    }
+                    let vsz = m.value_size as usize;
+                    let init_val = if r3 != 0 {
+                        match verified_mem_rw(r3, vsz, rt_id, None, None) {
+                            Ok(iv) => iv,
+                            Err(_) => return 0,
+                        }
+                    } else {
+                        vec_zeroed(vsz)
+                    };
+                    if m.op(1, &key, &init_val, BPF_ANY, None).is_err() {
+                        return 0;
+                    }
+                    match m.op(0, &key, &[], 0, None) {
+                        Ok(v) if !v.is_empty() => v,
+                        _ => return 0,
+                    }
+                }
+            };
+            let (ptr, _) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut [], &val_vec);
+            {
+                let mut g_lock = BPF_RTS[bucket].lock_irqsave();
+                let g = &mut *g_lock;
+                let mut i: usize = 0;
+                while i < g.len()
+                    invariant 0 <= i <= g@.len(),
+                    decreases g@.len() - i,
+                {
+                    if g[i].0 == rt_id {
+                        g[i].1.map_bufs.push((m, key, val_vec, ptr));
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            ptr
+        }
+        BPF_FUNC_SK_FULLSOCK => r1,
+        BPF_FUNC_GET_SOCKET_COOKIE => {
+            let mut c: u64 = 0;
+            let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+            let g = &*g_lock;
+            let mut i: usize = 0;
+            while i < g.len()
+                invariant 0 <= i <= g@.len(),
+                decreases g@.len() - i,
+            {
+                if g[i].0 == rt_id {
+                    c = g[i].1.sk_cookie;
+                    break;
+                }
+                i += 1;
+            }
+            if c != 0 { c } else { 1 }
+        }
+        BPF_FUNC_GET_SOCKET_UID => {
+            let mut u: u32 = 0;
+            let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+            let g = &*g_lock;
+            let mut i: usize = 0;
+            while i < g.len()
+                invariant 0 <= i <= g@.len(),
+                decreases g@.len() - i,
+            {
+                if g[i].0 == rt_id {
+                    u = g[i].1.sk_uid;
+                    break;
+                }
+                i += 1;
+            }
+            u as u64
+        }
+        BPF_FUNC_GET_RETVAL => {
+            let mut rv: i32 = 0;
+            let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+            let g = &*g_lock;
+            let mut i: usize = 0;
+            while i < g.len()
+                invariant 0 <= i <= g@.len(),
+                decreases g@.len() - i,
+            {
+                if g[i].0 == rt_id {
+                    rv = g[i].1.retval;
+                    break;
+                }
+                i += 1;
+            }
+            (rv as i64) as u64
+        }
+        BPF_FUNC_SET_RETVAL => {
+            #[verifier::truncate]
+            let v = r1 as i32;
+            if v > 0 {
+                return bpf_neg_err(EINVAL);
+            }
+            let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+            let g = &mut *g_lock;
+            let mut i: usize = 0;
+            while i < g.len()
+                invariant 0 <= i <= g@.len(),
+                decreases g@.len() - i,
+            {
+                if g[i].0 == rt_id {
+                    g[i].1.retval = v;
+                    g[i].1.retval_set = true;
+                    break;
+                }
+                i += 1;
+            }
+            0
+        }
+        BPF_FUNC_FOR_EACH_MAP_ELEM => {
+            if r4 != 0 || (r2 >> 32) != 0x5000_0000u64 {
+                return bpf_neg_err(EINVAL);
+            }
+            let cb_pc = (r2 & 0xffff_ffffu64) as usize;
+            let Some(m) = rt_find_map(rt_id, r1) else { return bpf_neg_err(EINVAL); };
+            let mut rt_prog_id: u32 = 0;
+            let mut pkt_base: u64 = 0;
+            {
+                let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+                let g = &*g_lock;
+                let mut i: usize = 0;
+                while i < g.len()
+                    invariant 0 <= i <= g@.len(),
+                    decreases g@.len() - i,
+                {
+                    if g[i].0 == rt_id {
+                        rt_prog_id = g[i].1.prog_id;
+                        pkt_base = g[i].1.pkt_base;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            if rt_prog_id == 0 {
+                return bpf_neg_err(EINVAL);
+            }
+            let prog_opt = {
+                let gp = BPF_PROGS.lock_irqsave();
+                reg_get_arc(&gp, rt_prog_id)
+            };
+            let Some(prog) = prog_opt else { return bpf_neg_err(EINVAL); };
+            if cb_pc >= prog.insns.len() {
+                return bpf_neg_err(EINVAL);
+            }
+            let entries = bpf_collect_map_entries(&m);
+            if entries.is_empty() {
+                return 0;
+            }
+            let mut cb_stk = vec_zeroed(4096);
+            let (_, cb_stk_base) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut cb_stk, &[]);
+            {
+                let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+                let g = &mut *g_lock;
+                let mut i: usize = 0;
+                while i < g.len()
+                    invariant 0 <= i <= g@.len(),
+                    decreases g@.len() - i,
+                {
+                    if g[i].0 == rt_id {
+                        g[i].1.cb_bufs.push((cb_stk, cb_stk_base));
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            let mut iters: u64 = 0;
+            let mut ei: usize = 0;
+            while ei < entries.len()
+                invariant 0 <= ei <= entries@.len(),
+                decreases entries@.len() - ei,
+            {
+                let k_cur = entries[ei].0.clone();
+                let v_cur = entries[ei].1.clone();
+                let (kptr, vptr) = bpf_stage_foreach_kv(rt_id, &m, k_cur, v_cur);
+                if kptr == 0 || vptr == 0 {
+                    break;
+                }
+                let mut cb_regs = [0u64; 11];
+                cb_regs[1] = r1;
+                cb_regs[2] = kptr;
+                cb_regs[3] = vptr;
+                cb_regs[4] = r3;
+                cb_regs[10] = sat_add_u64(cb_stk_base, 512);
+                let cb_res = eval_bpf_interp_at(&prog, cb_regs, cb_pc, pkt_base, rt_id, 33, 100_000, false);
+                iters = sat_add_u64(iters, 1);
+                match cb_res {
+                    Ok(v) if v == 0 => {}
+                    _ => break,
+                }
+                ei += 1;
+            }
+            iters
         }
         BPF_FUNC_SEND_SIGNAL => {
             if let Some(p) = crate::process::current_process() {
@@ -4784,12 +5265,537 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
 }
 
 #[verifier::exec_allows_no_decreases_clause]
+fn eval_bpf_interp_at(
+    prog: &BpfProg,
+    init_regs: [u64; 11],
+    start_pc: usize,
+    pkt_base: u64,
+    rt_id: u64,
+    tail_depth: u32,
+    max_budget: usize,
+    allow_foreach: bool,
+) -> Result<u64, i32> {
+    let mut regs = init_regs;
+    let mut call_frames: Vec<(usize, [u64; 5])> = Vec::new();
+    let mut foreach_iter: Vec<(usize, usize, u64, u64, u64, Arc<BpfMap>, Vec<(Vec<u8>, Vec<u8>)>, usize)> = Vec::new();
+    let mut pc: usize = start_pc;
+    let mut budget: usize = max_budget;
+    let mut ires: Result<u64, i32> = Ok(0);
+
+    if prog.insns.len() > MAX_BPF_INSNS || pc >= prog.insns.len() {
+        return Err(EINVAL);
+    }
+    'vm: while pc < prog.insns.len() && budget > 0
+        invariant
+            0 <= budget <= max_budget,
+            prog.insns@.len() <= MAX_BPF_INSNS,
+            call_frames@.len() <= 7,
+        decreases budget,
+    {
+        budget -= 1;
+        let ins = prog.insns[pc];
+        if !ins.regs_valid() {
+            ires = Err(EINVAL);
+            break 'vm;
+        }
+        if ins.code == 0x18 {
+            if pc + 1 >= prog.insns.len() {
+                ires = Err(EINVAL);
+                break 'vm;
+            }
+            #[verifier::truncate]
+            let lo32 = ins.imm as u32;
+            let lo = lo32 as u64;
+            #[verifier::truncate]
+            let hi32 = prog.insns[pc + 1].imm as u32;
+            let hi = hi32 as u64;
+            if ins.src() == BPF_PSEUDO_MAP_FD {
+                let mut found_tok: Option<u64> = None;
+                let mut fi: usize = 0;
+                while fi < prog.maps.len()
+                    invariant
+                        0 <= fi <= prog.maps@.len(),
+                    decreases prog.maps@.len() - fi,
+                {
+                    if prog.maps[fi].0 == pc {
+                        found_tok = Some(encode_map_token(prog.maps[fi].1.id));
+                        break;
+                    }
+                    fi += 1;
+                }
+                let Some(tok) = found_tok else { ires = Err(EINVAL); break 'vm; };
+                regs[ins.dst()] = tok;
+            } else if ins.src() == BPF_PSEUDO_FUNC {
+                let tgt = (pc as i64) + 1 + (ins.imm as i64);
+                if tgt < 0 || (tgt as usize) >= prog.insns.len() {
+                    ires = Err(EINVAL);
+                    break 'vm;
+                }
+                regs[ins.dst()] = 0x5000_0000_0000_0000u64 | (tgt as u64);
+            } else {
+                regs[ins.dst()] = lo | (hi << 32);
+            }
+            pc += 2;
+            continue;
+        }
+        match ins.class() {
+            BPF_ALU64 | BPF_ALU => {
+                let is64 = ins.class() == BPF_ALU64;
+                if ins.op() == BPF_END {
+                    let v = regs[ins.dst()];
+                    regs[ins.dst()] = match (ins.is_src_reg(), ins.imm) {
+                        (false, 16) => {
+                            #[verifier::truncate]
+                            let v16 = v as u16;
+                            v16 as u64
+                        }
+                        (false, 32) => {
+                            #[verifier::truncate]
+                            let v32 = v as u32;
+                            v32 as u64
+                        }
+                        (false, 64) => v,
+                        (true, 16) => {
+                            #[verifier::truncate]
+                            let v16 = v as u16;
+                            swap_u16(v16) as u64
+                        }
+                        (true, 32) => {
+                            #[verifier::truncate]
+                            let v32 = v as u32;
+                            swap_u32(v32) as u64
+                        }
+                        (true, 64) => swap_u64(v),
+                        _ => {
+                            ires = Err(EINVAL);
+                            break 'vm;
+                        }
+                    };
+                } else if ins.op() == BPF_MOV && ins.off != 0 {
+                    let v = regs[ins.src()];
+                    regs[ins.dst()] = match ins.off {
+                        8 => {
+                            #[verifier::truncate]
+                            let s8 = v as i8;
+                            (s8 as i64) as u64
+                        }
+                        16 => {
+                            #[verifier::truncate]
+                            let s16 = v as i16;
+                            (s16 as i64) as u64
+                        }
+                        32 => {
+                            #[verifier::truncate]
+                            let s32 = v as i32;
+                            (s32 as i64) as u64
+                        }
+                        _ => {
+                            ires = Err(EINVAL);
+                            break 'vm;
+                        }
+                    };
+                    if !is64 {
+                        #[verifier::truncate]
+                        let d32 = regs[ins.dst()] as u32;
+                        regs[ins.dst()] = d32 as u64;
+                    }
+                } else if is64 {
+                    let a = regs[ins.dst()];
+                    let b = if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 };
+                    match eval_alu64_word(ins.op(), a, b) {
+                        Ok(v) => regs[ins.dst()] = v,
+                        Err(e) => {
+                            ires = Err(e);
+                            break 'vm;
+                        }
+                    }
+                } else {
+                    #[verifier::truncate]
+                    let a = regs[ins.dst()] as u32;
+                    #[verifier::truncate]
+                    let b = (if ins.is_src_reg() { regs[ins.src()] } else { ins.imm as u64 }) as u32;
+                    match eval_alu32_word(ins.op(), a, b) {
+                        Ok(v) => regs[ins.dst()] = v as u64,
+                        Err(e) => {
+                            ires = Err(e);
+                            break 'vm;
+                        }
+                    }
+                }
+            }
+            BPF_LDX => {
+                let sz = match insn_mem_bytes(ins.size()) {
+                    Ok(s) => s as usize,
+                    Err(e) => {
+                        ires = Err(e);
+                        break 'vm;
+                    }
+                };
+                let addr = (regs[ins.src()] as i64).wrapping_add(ins.off as i64) as u64;
+                let bytes = match verified_mem_rw(addr, sz, rt_id, None, None) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        ires = Err(e);
+                        break 'vm;
+                    }
+                };
+                if bytes.len() < sz {
+                    ires = Err(EFAULT);
+                    break 'vm;
+                }
+                let raw = match sz {
+                    1 => bytes[0] as u64,
+                    2 => u16_from_le([bytes[0], bytes[1]]) as u64,
+                    4 => u32_from_le([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64,
+                    8 => u64_from_le([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]),
+                    _ => 0,
+                };
+                regs[ins.dst()] = if ins.mode() == BPF_MEMSX {
+                    match sz {
+                        1 => {
+                            #[verifier::truncate]
+                            let s8 = raw as u8 as i8;
+                            (s8 as i64) as u64
+                        }
+                        2 => {
+                            #[verifier::truncate]
+                            let s16 = raw as u16 as i16;
+                            (s16 as i64) as u64
+                        }
+                        4 => {
+                            #[verifier::truncate]
+                            let s32 = raw as u32 as i32;
+                            (s32 as i64) as u64
+                        }
+                        _ => raw,
+                    }
+                } else {
+                    raw
+                };
+            }
+            BPF_ST | BPF_STX => {
+                let sz = match insn_mem_bytes(ins.size()) {
+                    Ok(s) => s as usize,
+                    Err(e) => {
+                        ires = Err(e);
+                        break 'vm;
+                    }
+                };
+                let addr = (regs[ins.dst()] as i64).wrapping_add(ins.off as i64) as u64;
+                if ins.mode() == BPF_ATOMIC {
+                    if sz != 4 && sz != 8 {
+                        ires = Err(EINVAL);
+                        break 'vm;
+                    }
+                    let old_b = match verified_mem_rw(addr, sz, rt_id, None, None) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            ires = Err(e);
+                            break 'vm;
+                        }
+                    };
+                    let cur = if sz == 4 { g32(&old_b, 0) as u64 } else { g64(&old_b, 0) };
+                    let val = regs[ins.src()];
+                    let base_op = ins.imm & !BPF_ATOMIC_FETCH;
+                    let next = if ins.imm == BPF_ATOMIC_XCHG {
+                        val
+                    } else if ins.imm == BPF_ATOMIC_CMPXCHG {
+                        if cur == regs[0] { val } else { cur }
+                    } else {
+                        match base_op {
+                            0x00 => cur.wrapping_add(val),
+                            0x40 => cur | val,
+                            0x50 => cur & val,
+                            0xa0 => cur ^ val,
+                            _ => {
+                                ires = Err(EINVAL);
+                                break 'vm;
+                            }
+                        }
+                    };
+                    if let Err(e) = verified_mem_rw(addr, sz, rt_id, Some(next), None) {
+                        ires = Err(e);
+                        break 'vm;
+                    }
+                    #[verifier::truncate]
+                    let cur32 = cur as u32;
+                    if ins.imm == BPF_ATOMIC_CMPXCHG {
+                        regs[0] = if sz == 4 { cur32 as u64 } else { cur };
+                    } else if (ins.imm & BPF_ATOMIC_FETCH) != 0 || ins.imm == BPF_ATOMIC_XCHG {
+                        regs[ins.src()] = if sz == 4 { cur32 as u64 } else { cur };
+                    }
+                } else {
+                    let val = if ins.class() == BPF_STX { regs[ins.src()] } else { (ins.imm as i64) as u64 };
+                    if let Err(e) = verified_mem_rw(addr, sz, rt_id, Some(val), None) {
+                        ires = Err(e);
+                        break 'vm;
+                    }
+                }
+            }
+            BPF_LD => {
+                let sz = match insn_mem_bytes(ins.size()) {
+                    Ok(s) => s as usize,
+                    Err(e) => {
+                        ires = Err(e);
+                        break 'vm;
+                    }
+                };
+                let off = if ins.mode() == BPF_IND {
+                    (regs[ins.src()] as i64).wrapping_add(ins.imm as i64) as u64
+                } else {
+                    #[verifier::truncate]
+                    let uimm = ins.imm as u32;
+                    uimm as u64
+                };
+                if pkt_base == 0 {
+                    ires = Err(EFAULT);
+                    break 'vm;
+                }
+                let bytes = match verified_mem_rw(sat_add_u64(pkt_base, off), sz, rt_id, None, None) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        ires = Err(e);
+                        break 'vm;
+                    }
+                };
+                if bytes.len() < sz {
+                    ires = Err(EFAULT);
+                    break 'vm;
+                }
+                regs[0] = match sz {
+                    1 => bytes[0] as u64,
+                    2 => u16_from_be([bytes[0], bytes[1]]) as u64,
+                    4 => u32_from_be([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64,
+                    _ => {
+                        ires = Err(EINVAL);
+                        break 'vm;
+                    }
+                };
+            }
+            BPF_JMP | BPF_JMP32 => {
+                let op = ins.op();
+                if op == BPF_EXIT {
+                    let fdepth = call_frames.len();
+                    let cont_fe = if let Some(fe) = foreach_iter.last() {
+                        fe.0 == fdepth
+                    } else {
+                        false
+                    };
+                    if cont_fe {
+                        if let Some(mut fe) = foreach_iter.pop() {
+                            if regs[0] == 0 && fe.7 < fe.6.len() {
+                                let idx = fe.7;
+                                fe.7 = idx + 1;
+                                fe.4 = sat_add_u64(fe.4, 1);
+                                let cb_pc = fe.1;
+                                let map_tok = fe.2;
+                                let cb_ctx = fe.3;
+                                let m_arc = Arc::clone(&fe.5);
+                                let k_next = fe.6[idx].0.clone();
+                                let v_next = fe.6[idx].1.clone();
+                                foreach_iter.push(fe);
+                                let (kptr, vptr) = bpf_stage_foreach_kv(rt_id, &m_arc, k_next, v_next);
+                                regs[1] = map_tok;
+                                regs[2] = kptr;
+                                regs[3] = vptr;
+                                regs[4] = cb_ctx;
+                                regs[5] = 0;
+                                pc = cb_pc;
+                                continue;
+                            } else {
+                                let ret_cnt = fe.4;
+                                if let Some((ret_pc, saved)) = call_frames.pop() {
+                                    regs[6] = saved[0];
+                                    regs[7] = saved[1];
+                                    regs[8] = saved[2];
+                                    regs[9] = saved[3];
+                                    regs[10] = saved[4];
+                                    regs[0] = ret_cnt;
+                                    pc = ret_pc;
+                                    continue;
+                                }
+                                ires = Ok(ret_cnt);
+                                break 'vm;
+                            }
+                        }
+                    }
+                    if let Some((ret_pc, saved)) = call_frames.pop() {
+                        regs[6] = saved[0];
+                        regs[7] = saved[1];
+                        regs[8] = saved[2];
+                        regs[9] = saved[3];
+                        regs[10] = saved[4];
+                        pc = ret_pc;
+                        continue;
+                    }
+                    ires = Ok(regs[0]);
+                    break 'vm;
+                } else if op == BPF_CALL {
+                    if ins.src() == BPF_PSEUDO_CALL {
+                        if call_frames.len() >= 7 {
+                            ires = Err(E2BIG);
+                            break 'vm;
+                        }
+                        let tgt = (pc as i64) + 1 + (ins.imm as i64);
+                        if tgt < 0 || (tgt as usize) >= prog.insns.len() {
+                            ires = Err(EINVAL);
+                            break 'vm;
+                        }
+                        call_frames.push((pc + 1, [regs[6], regs[7], regs[8], regs[9], regs[10]]));
+                        regs[10] = sat_add_u64(regs[10], 512);
+                        pc = tgt as usize;
+                        continue;
+                    } else if ins.imm == BPF_FUNC_FOR_EACH_MAP_ELEM {
+                        if !allow_foreach || regs[4] != 0 || call_frames.len() >= 7 || (regs[2] >> 32) != 0x5000_0000u64 {
+                            regs[0] = bpf_neg_err(if call_frames.len() >= 7 { E2BIG } else { EINVAL });
+                        } else if let Some(m) = rt_find_map(rt_id, regs[1]) {
+                            let cb_pc = (regs[2] & 0xffff_ffffu64) as usize;
+                            if cb_pc < prog.insns.len() {
+                                let entries = bpf_collect_map_entries(&m);
+                                if entries.is_empty() {
+                                    regs[0] = 0;
+                                } else {
+                                    let k0 = entries[0].0.clone();
+                                    let v0 = entries[0].1.clone();
+                                    let (kptr, vptr) = bpf_stage_foreach_kv(rt_id, &m, k0, v0);
+                                    call_frames.push((pc + 1, [regs[6], regs[7], regs[8], regs[9], regs[10]]));
+                                    let fdepth = call_frames.len();
+                                    foreach_iter.push((fdepth, cb_pc, regs[1], regs[3], 1, m, entries, 1));
+                                    regs[2] = kptr;
+                                    regs[4] = regs[3];
+                                    regs[3] = vptr;
+                                    regs[5] = 0;
+                                    regs[10] = sat_add_u64(regs[10], 512);
+                                    pc = cb_pc;
+                                    continue;
+                                }
+                            } else {
+                                regs[0] = bpf_neg_err(EINVAL);
+                            }
+                        } else {
+                            regs[0] = bpf_neg_err(EINVAL);
+                        }
+                    } else if ins.imm == BPF_FUNC_TAIL_CALL {
+                        let mut tailed = false;
+                        if tail_depth < 33 {
+                            if let Some(m) = rt_find_map(rt_id, regs[2]) {
+                                #[verifier::truncate]
+                                let key32 = regs[3] as u32;
+                                let key = u32_to_le(key32);
+                                if let Ok(v) = m.op(0, &key, &[], 0, None) {
+                                    let tid = g32(&v, 0);
+                                    let tp_opt = {
+                                        let gp = BPF_PROGS.lock_irqsave();
+                                        reg_get_arc(&gp, tid)
+                                    };
+                                    if let Some(tp) = tp_opt {
+                                        let (cbase, cend) = rt_ctx_bounds(rt_id);
+                                        let clen = sat_sub_u64(cend, cbase) as usize;
+                                        if let Ok(mut ccopy) = verified_mem_rw(cbase, clen, rt_id, None, None) {
+                                            let mut empty_pkt: [u8; 0] = [];
+                                            let (tr, _, _, _) = eval_prog_with_sock(&tp, &mut ccopy, &mut empty_pkt, tail_depth + 1, 0, 0, 0);
+                                            ires = tr;
+                                            tailed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if tailed {
+                            break 'vm;
+                        }
+                        regs[0] = bpf_neg_err(ENOENT);
+                    } else {
+                        #[verifier::truncate]
+                        let fid32 = ins.imm as u32;
+                        regs[0] = jit_helper_trampoline(
+                            fid32 as u64,
+                            regs[1],
+                            regs[2],
+                            regs[3],
+                            regs[4],
+                            regs[5],
+                            rt_id,
+                        );
+                    }
+                } else if op == BPF_JA {
+                    let tgt_opt = if ins.class() == BPF_JMP {
+                        branch_target(pc, ins.off, prog.insns.len())
+                    } else {
+                        let t = (pc as i64) + 1 + (ins.imm as i64);
+                        if t >= 0 && (t as usize) < prog.insns.len() {
+                            Some(t as usize)
+                        } else {
+                            None
+                        }
+                    };
+                    let Some(tgt) = tgt_opt else { ires = Err(EINVAL); break 'vm; };
+                    pc = tgt;
+                    continue;
+                } else {
+                    let is32 = ins.class() == BPF_JMP32;
+                    let (a, b) = if is32 {
+                        #[verifier::truncate]
+                        let a32 = regs[ins.dst()] as u32;
+                        #[verifier::truncate]
+                        let b32 = (if ins.is_src_reg() { regs[ins.src()] } else { ins.imm as u64 }) as u32;
+                        (a32 as u64, b32 as u64)
+                    } else {
+                        (
+                            regs[ins.dst()],
+                            if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 },
+                        )
+                    };
+                    match eval_jmp_cond_word(is32, op, a, b) {
+                        Ok(true) => {
+                            let Some(tgt) = branch_target(pc, ins.off, prog.insns.len()) else {
+                                ires = Err(EINVAL);
+                                break 'vm;
+                            };
+                            pc = tgt;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            ires = Err(e);
+                            break 'vm;
+                        }
+                    }
+                }
+            }
+            _ => {
+                ires = Err(EINVAL);
+                break 'vm;
+            }
+        }
+        pc += 1;
+        if pc == prog.insns.len() {
+            ires = Ok(regs[0]);
+        }
+    }
+    ires
+}
+
 fn eval_prog_with_pkt(
     prog: &BpfProg,
     ctx: &mut [u8],
     pkt: &mut [u8],
     tail_depth: u32,
 ) -> (Result<u64, i32>, SockMapDecision) {
+    let (r, d, _, _) = eval_prog_with_sock(prog, ctx, pkt, tail_depth, 0, 0, 0);
+    (r, d)
+}
+
+#[verifier::exec_allows_no_decreases_clause]
+fn eval_prog_with_sock(
+    prog: &BpfProg,
+    ctx: &mut [u8],
+    pkt: &mut [u8],
+    tail_depth: u32,
+    sk_cookie: u64,
+    sk_uid: u32,
+    init_retval: i32,
+) -> (Result<u64, i32>, SockMapDecision, i32, bool) {
     let t0 = if BPF_STATS_REFCNT.load() > 0 {
         Some(crate::time::now_ns())
     } else {
@@ -4809,7 +5815,7 @@ fn eval_prog_with_pkt(
                 let _ = prog.run_cnt.fetch_add(1);
                 let _ = prog.run_time_ns.fetch_add(dt);
             }
-            return (Ok(ret), d);
+            return (Ok(ret), d, init_retval, false);
         }
     }
     if prog.fast_interp_ok {
@@ -4829,7 +5835,7 @@ fn eval_prog_with_pkt(
                 let _ = prog.run_cnt.fetch_add(1);
                 let _ = prog.run_time_ns.fetch_add(dt);
             }
-            return (res, d);
+            return (res, d, init_retval, false);
         }
     }
 
@@ -4873,6 +5879,7 @@ fn eval_prog_with_pkt(
         g.push((
             rt_id,
             JitRtState {
+                prog_id: prog.id,
                 prog_maps: rt_maps,
                 stack_base,
                 stack_top,
@@ -4880,8 +5887,13 @@ fn eval_prog_with_pkt(
                 ctx_end,
                 pkt_base,
                 pkt_end,
+                sk_cookie,
+                sk_uid,
+                retval: init_retval,
+                retval_set: false,
                 map_bufs: Vec::new(),
                 rb_resvs: Vec::new(),
+                cb_bufs: Vec::new(),
                 decision: SOCKMAP_PASS,
             },
         ));
@@ -4896,430 +5908,17 @@ fn eval_prog_with_pkt(
         let mut regs = [0u64; 11];
         regs[1] = ctx_base;
         regs[10] = sat_add_u64(stack_base, 512);
-        let mut call_frames: Vec<(usize, [u64; 5])> = Vec::new();
-        let mut pc: usize = 0;
-        let mut budget: usize = 1_000_000;
-        let mut ires: Result<u64, i32> = Ok(0);
-
-        if prog.insns.len() > MAX_BPF_INSNS {
-            ires = Err(EINVAL);
-        } else {
-            'vm: while pc < prog.insns.len() && budget > 0
-                invariant
-                    0 <= budget <= 1_000_000,
-                    prog.insns@.len() <= MAX_BPF_INSNS,
-                    call_frames@.len() <= 7,
-                decreases budget,
-            {
-                budget -= 1;
-                let ins = prog.insns[pc];
-                if !ins.regs_valid() {
-                    ires = Err(EINVAL);
-                    break 'vm;
-                }
-                if ins.code == 0x18 {
-                    if pc + 1 >= prog.insns.len() {
-                        ires = Err(EINVAL);
-                        break 'vm;
-                    }
-                    #[verifier::truncate]
-                    let lo32 = ins.imm as u32;
-                    let lo = lo32 as u64;
-                    #[verifier::truncate]
-                    let hi32 = prog.insns[pc + 1].imm as u32;
-                    let hi = hi32 as u64;
-                    if ins.src() == BPF_PSEUDO_MAP_FD {
-                        let mut found_tok: Option<u64> = None;
-                        let mut fi: usize = 0;
-                        while fi < prog.maps.len()
-                            invariant
-                                0 <= fi <= prog.maps@.len(),
-                            decreases prog.maps@.len() - fi,
-                        {
-                            if prog.maps[fi].0 == pc {
-                                found_tok = Some(encode_map_token(prog.maps[fi].1.id));
-                                break;
-                            }
-                            fi += 1;
-                        }
-                        let Some(tok) = found_tok else { ires = Err(EINVAL); break 'vm; };
-                        regs[ins.dst()] = tok;
-                    } else {
-                        regs[ins.dst()] = lo | (hi << 32);
-                    }
-                    pc += 2;
-                    continue;
-                }
-                match ins.class() {
-                    BPF_ALU64 | BPF_ALU => {
-                        let is64 = ins.class() == BPF_ALU64;
-                        if ins.op() == BPF_END {
-                            let v = regs[ins.dst()];
-                            regs[ins.dst()] = match (ins.is_src_reg(), ins.imm) {
-                                (false, 16) => {
-                                    #[verifier::truncate]
-                                    let v16 = v as u16;
-                                    v16 as u64
-                                }
-                                (false, 32) => {
-                                    #[verifier::truncate]
-                                    let v32 = v as u32;
-                                    v32 as u64
-                                }
-                                (false, 64) => v,
-                                (true, 16) => {
-                                    #[verifier::truncate]
-                                    let v16 = v as u16;
-                                    swap_u16(v16) as u64
-                                }
-                                (true, 32) => {
-                                    #[verifier::truncate]
-                                    let v32 = v as u32;
-                                    swap_u32(v32) as u64
-                                }
-                                (true, 64) => swap_u64(v),
-                                _ => {
-                                    ires = Err(EINVAL);
-                                    break 'vm;
-                                }
-                            };
-                        } else if ins.op() == BPF_MOV && ins.off != 0 {
-                            let v = regs[ins.src()];
-                            regs[ins.dst()] = match ins.off {
-                                8 => {
-                                    #[verifier::truncate]
-                                    let s8 = v as i8;
-                                    (s8 as i64) as u64
-                                }
-                                16 => {
-                                    #[verifier::truncate]
-                                    let s16 = v as i16;
-                                    (s16 as i64) as u64
-                                }
-                                32 => {
-                                    #[verifier::truncate]
-                                    let s32 = v as i32;
-                                    (s32 as i64) as u64
-                                }
-                                _ => {
-                                    ires = Err(EINVAL);
-                                    break 'vm;
-                                }
-                            };
-                            if !is64 {
-                                #[verifier::truncate]
-                                let d32 = regs[ins.dst()] as u32;
-                                regs[ins.dst()] = d32 as u64;
-                            }
-                        } else if is64 {
-                            let a = regs[ins.dst()];
-                            let b = if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 };
-                            match eval_alu64_word(ins.op(), a, b) {
-                                Ok(v) => regs[ins.dst()] = v,
-                                Err(e) => {
-                                    ires = Err(e);
-                                    break 'vm;
-                                }
-                            }
-                        } else {
-                            #[verifier::truncate]
-                            let a = regs[ins.dst()] as u32;
-                            #[verifier::truncate]
-                            let b = (if ins.is_src_reg() { regs[ins.src()] } else { ins.imm as u64 }) as u32;
-                            match eval_alu32_word(ins.op(), a, b) {
-                                Ok(v) => regs[ins.dst()] = v as u64,
-                                Err(e) => {
-                                    ires = Err(e);
-                                    break 'vm;
-                                }
-                            }
-                        }
-                    }
-                    BPF_LDX => {
-                        let sz = match insn_mem_bytes(ins.size()) {
-                            Ok(s) => s as usize,
-                            Err(e) => {
-                                ires = Err(e);
-                                break 'vm;
-                            }
-                        };
-                        let addr = (regs[ins.src()] as i64).wrapping_add(ins.off as i64) as u64;
-                        let bytes = match verified_mem_rw(addr, sz, rt_id, None, None) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                ires = Err(e);
-                                break 'vm;
-                            }
-                        };
-                        if bytes.len() < sz {
-                            ires = Err(EFAULT);
-                            break 'vm;
-                        }
-                        let raw = match sz {
-                            1 => bytes[0] as u64,
-                            2 => u16_from_le([bytes[0], bytes[1]]) as u64,
-                            4 => u32_from_le([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64,
-                            8 => u64_from_le([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]]),
-                            _ => 0,
-                        };
-                        regs[ins.dst()] = if ins.mode() == BPF_MEMSX {
-                            match sz {
-                                1 => {
-                                    #[verifier::truncate]
-                                    let s8 = raw as u8 as i8;
-                                    (s8 as i64) as u64
-                                }
-                                2 => {
-                                    #[verifier::truncate]
-                                    let s16 = raw as u16 as i16;
-                                    (s16 as i64) as u64
-                                }
-                                4 => {
-                                    #[verifier::truncate]
-                                    let s32 = raw as u32 as i32;
-                                    (s32 as i64) as u64
-                                }
-                                _ => raw,
-                            }
-                        } else {
-                            raw
-                        };
-                    }
-                    BPF_ST | BPF_STX => {
-                        let sz = match insn_mem_bytes(ins.size()) {
-                            Ok(s) => s as usize,
-                            Err(e) => {
-                                ires = Err(e);
-                                break 'vm;
-                            }
-                        };
-                        let addr = (regs[ins.dst()] as i64).wrapping_add(ins.off as i64) as u64;
-                        if ins.mode() == BPF_ATOMIC {
-                            if sz != 4 && sz != 8 {
-                                ires = Err(EINVAL);
-                                break 'vm;
-                            }
-                            let old_b = match verified_mem_rw(addr, sz, rt_id, None, None) {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    ires = Err(e);
-                                    break 'vm;
-                                }
-                            };
-                            let cur = if sz == 4 { g32(&old_b, 0) as u64 } else { g64(&old_b, 0) };
-                            let val = regs[ins.src()];
-                            let base_op = ins.imm & !BPF_ATOMIC_FETCH;
-                            let next = if ins.imm == BPF_ATOMIC_XCHG {
-                                val
-                            } else if ins.imm == BPF_ATOMIC_CMPXCHG {
-                                if cur == regs[0] { val } else { cur }
-                            } else {
-                                match base_op {
-                                    0x00 => cur.wrapping_add(val),
-                                    0x40 => cur | val,
-                                    0x50 => cur & val,
-                                    0xa0 => cur ^ val,
-                                    _ => {
-                                        ires = Err(EINVAL);
-                                        break 'vm;
-                                    }
-                                }
-                            };
-                            if let Err(e) = verified_mem_rw(addr, sz, rt_id, Some(next), None) {
-                                ires = Err(e);
-                                break 'vm;
-                            }
-                            #[verifier::truncate]
-                            let cur32 = cur as u32;
-                            if ins.imm == BPF_ATOMIC_CMPXCHG {
-                                regs[0] = if sz == 4 { cur32 as u64 } else { cur };
-                            } else if (ins.imm & BPF_ATOMIC_FETCH) != 0 || ins.imm == BPF_ATOMIC_XCHG {
-                                regs[ins.src()] = if sz == 4 { cur32 as u64 } else { cur };
-                            }
-                        } else {
-                            let val = if ins.class() == BPF_STX { regs[ins.src()] } else { (ins.imm as i64) as u64 };
-                            if let Err(e) = verified_mem_rw(addr, sz, rt_id, Some(val), None) {
-                                ires = Err(e);
-                                break 'vm;
-                            }
-                        }
-                    }
-                    BPF_LD => {
-                        let sz = match insn_mem_bytes(ins.size()) {
-                            Ok(s) => s as usize,
-                            Err(e) => {
-                                ires = Err(e);
-                                break 'vm;
-                            }
-                        };
-                        let off = if ins.mode() == BPF_IND {
-                            (regs[ins.src()] as i64).wrapping_add(ins.imm as i64) as u64
-                        } else {
-                            #[verifier::truncate]
-                            let uimm = ins.imm as u32;
-                            uimm as u64
-                        };
-                        if pkt_base == 0 {
-                            ires = Err(EFAULT);
-                            break 'vm;
-                        }
-                        let bytes = match verified_mem_rw(sat_add_u64(pkt_base, off), sz, rt_id, None, None) {
-                            Ok(b) => b,
-                            Err(e) => {
-                                ires = Err(e);
-                                break 'vm;
-                            }
-                        };
-                        if bytes.len() < sz {
-                            ires = Err(EFAULT);
-                            break 'vm;
-                        }
-                        regs[0] = match sz {
-                            1 => bytes[0] as u64,
-                            2 => u16_from_be([bytes[0], bytes[1]]) as u64,
-                            4 => u32_from_be([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64,
-                            _ => {
-                                ires = Err(EINVAL);
-                                break 'vm;
-                            }
-                        };
-                    }
-                    BPF_JMP | BPF_JMP32 => {
-                        let op = ins.op();
-                        if op == BPF_EXIT {
-                            if let Some((ret_pc, saved)) = call_frames.pop() {
-                                regs[6] = saved[0];
-                                regs[7] = saved[1];
-                                regs[8] = saved[2];
-                                regs[9] = saved[3];
-                                regs[10] = saved[4];
-                                pc = ret_pc;
-                                continue;
-                            }
-                            ires = Ok(regs[0]);
-                            break 'vm;
-                        } else if op == BPF_CALL {
-                            if ins.src() == BPF_PSEUDO_CALL {
-                                if call_frames.len() >= 7 {
-                                    ires = Err(E2BIG);
-                                    break 'vm;
-                                }
-                                let tgt = (pc as i64) + 1 + (ins.imm as i64);
-                                if tgt < 0 || (tgt as usize) >= prog.insns.len() {
-                                    ires = Err(EINVAL);
-                                    break 'vm;
-                                }
-                                call_frames.push((pc + 1, [regs[6], regs[7], regs[8], regs[9], regs[10]]));
-                                regs[10] = sat_add_u64(regs[10], 512);
-                                pc = tgt as usize;
-                                continue;
-                            } else if ins.imm == BPF_FUNC_TAIL_CALL {
-                                let mut tailed = false;
-                                if tail_depth < 33 {
-                                    if let Some(m) = rt_find_map(rt_id, regs[2]) {
-                                        #[verifier::truncate]
-                                        let key32 = regs[3] as u32;
-                                        let key = u32_to_le(key32);
-                                        if let Ok(v) = m.op(0, &key, &[], 0, None) {
-                                            let tid = g32(&v, 0);
-                                            let tp_opt = {
-                                                let gp = BPF_PROGS.lock_irqsave();
-                                                reg_get_arc(&gp, tid)
-                                            };
-                                            if let Some(tp) = tp_opt {
-                                                let (cbase, cend) = rt_ctx_bounds(rt_id);
-                                                let clen = sat_sub_u64(cend, cbase) as usize;
-                                                if let Ok(mut ccopy) = verified_mem_rw(cbase, clen, rt_id, None, None) {
-                                                    let mut empty_pkt: [u8; 0] = [];
-                                                    let (tr, _) = eval_prog_with_pkt(&tp, &mut ccopy, &mut empty_pkt, tail_depth + 1);
-                                                    ires = tr;
-                                                    tailed = true;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                if tailed {
-                                    break 'vm;
-                                }
-                                regs[0] = bpf_neg_err(ENOENT);
-                            } else {
-                                #[verifier::truncate]
-                                let fid32 = ins.imm as u32;
-                                regs[0] = jit_helper_trampoline(
-                                    fid32 as u64,
-                                    regs[1],
-                                    regs[2],
-                                    regs[3],
-                                    regs[4],
-                                    regs[5],
-                                    rt_id,
-                                );
-                            }
-                        } else if op == BPF_JA {
-                            let tgt_opt = if ins.class() == BPF_JMP {
-                                branch_target(pc, ins.off, prog.insns.len())
-                            } else {
-                                let t = (pc as i64) + 1 + (ins.imm as i64);
-                                if t >= 0 && (t as usize) < prog.insns.len() {
-                                    Some(t as usize)
-                                } else {
-                                    None
-                                }
-                            };
-                            let Some(tgt) = tgt_opt else { ires = Err(EINVAL); break 'vm; };
-                            pc = tgt;
-                            continue;
-                        } else {
-                            let is32 = ins.class() == BPF_JMP32;
-                            let (a, b) = if is32 {
-                                #[verifier::truncate]
-                                let a32 = regs[ins.dst()] as u32;
-                                #[verifier::truncate]
-                                let b32 = (if ins.is_src_reg() { regs[ins.src()] } else { ins.imm as u64 }) as u32;
-                                (a32 as u64, b32 as u64)
-                            } else {
-                                (
-                                    regs[ins.dst()],
-                                    if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 },
-                                )
-                            };
-                            match eval_jmp_cond_word(is32, op, a, b) {
-                                Ok(true) => {
-                                    let Some(tgt) = branch_target(pc, ins.off, prog.insns.len()) else {
-                                        ires = Err(EINVAL);
-                                        break 'vm;
-                                    };
-                                    pc = tgt;
-                                    continue;
-                                }
-                                Ok(false) => {}
-                                Err(e) => {
-                                    ires = Err(e);
-                                    break 'vm;
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        ires = Err(EINVAL);
-                        break 'vm;
-                    }
-                }
-                pc += 1;
-                if pc == prog.insns.len() {
-                    ires = Ok(regs[0]);
-                }
-            }
-        }
+        let ires = eval_bpf_interp_at(prog, regs, 0, pkt_base, rt_id, tail_depth, 1_000_000, true);
         let _ = interp_stack.len();
         ires
     };
 
-    let (mut d, drained_bufs) = {
+    let (mut d, drained_bufs, out_retval, out_retval_set) = {
         let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
         let g = &mut *g_lock;
         let mut dec = SOCKMAP_PASS;
+        let mut rv = init_retval;
+        let mut rv_set = false;
         let mut bufs: Vec<(Arc<BpfMap>, Vec<u8>, Vec<u8>)> = Vec::new();
         let mut i: usize = 0;
         while i < g.len()
@@ -5329,6 +5928,8 @@ fn eval_prog_with_pkt(
         {
             if g[i].0 == rt_id {
                 dec = g[i].1.decision;
+                rv = g[i].1.retval;
+                rv_set = g[i].1.retval_set;
                 while !g[i].1.map_bufs.is_empty()
                     invariant
                         i < g@.len(),
@@ -5342,7 +5943,7 @@ fn eval_prog_with_pkt(
             }
             i += 1;
         }
-        (dec, bufs)
+        (dec, bufs, rv, rv_set)
     };
     rt_guard.rt_id = 0;
     let _ = &rt_guard;
@@ -5374,7 +5975,7 @@ fn eval_prog_with_pkt(
         let _ = prog.run_cnt.fetch_add(1);
         let _ = prog.run_time_ns.fetch_add(dt);
     }
-    (res, d)
+    (res, d, out_retval, out_retval_set)
 }
 
 // ---- Live BPF Hook Entrypoints (Cgroup, Sockmap, Trace/Kprobe/Uprobe) ------------------
@@ -5391,7 +5992,73 @@ fn ensure_bpffs_root_fn(g: &mut BpfFsTree) {
         }
         i += 1;
     }
-    g.nodes.push((1, BpfFsNode::Dir { parent: 1, children: Vec::new() }));
+    g.nodes.push((1, BpfFsNode::Dir { parent: 1, children: Vec::new(), mode: 0o1777, uid: 0, gid: 0 }));
+}
+
+pub fn bpffs_rel_path(ino: Ino) -> Option<String> {
+    let mut g_guard = BPFFS.lock_irqsave();
+    let g: &mut BpfFsTree = &mut *g_guard;
+    ensure_bpffs_root_fn(g);
+    if ino == 1 {
+        return Some(String::from("/"));
+    }
+    if bpffs_find_node(g.nodes.as_slice(), ino).is_none() {
+        return None;
+    }
+    let mut rev_parts: Vec<String> = Vec::new();
+    let mut cur: Ino = ino;
+    let mut step: usize = 0;
+    while cur != 1 && step < 32usize
+        invariant 0usize <= step <= 32usize,
+        decreases 32usize - step,
+    {
+        let mut found_parent: Option<(Ino, String)> = None;
+        let mut ni: usize = 0;
+        while ni < g.nodes.len()
+            invariant 0usize <= ni <= g.nodes@.len(),
+            decreases g.nodes@.len() - ni,
+        {
+            let node_ino = g.nodes[ni].0;
+            if let BpfFsNode::Dir { ref children, .. } = g.nodes[ni].1 {
+                let mut ci: usize = 0;
+                while ci < children.len()
+                    invariant 0usize <= ci <= children@.len(),
+                    decreases children@.len() - ci,
+                {
+                    if children[ci].1 == cur {
+                        found_parent = Some((node_ino, children[ci].0.clone()));
+                        break;
+                    }
+                    ci += 1;
+                }
+            }
+            if found_parent.is_some() {
+                break;
+            }
+            ni += 1;
+        }
+        let Some((p_ino, nm)) = found_parent else { return None; };
+        if p_ino == cur {
+            return None;
+        }
+        rev_parts.push(nm);
+        cur = p_ino;
+        step += 1;
+    }
+    if cur != 1 || rev_parts.is_empty() {
+        return Some(String::from("/"));
+    }
+    let mut out = String::new();
+    let mut ri = rev_parts.len();
+    while ri > 0
+        invariant 0usize <= ri <= rev_parts@.len(),
+        decreases ri,
+    {
+        ri -= 1;
+        out.push('/');
+        out.push_str(rev_parts[ri].as_str());
+    }
+    Some(out)
 }
 
 fn recompute_cgroup_bpf_mask(cg: &Vec<(u64, u32, Vec<(u32, u32)>)>) -> Vec<(u64, u32)> {
@@ -5428,6 +6095,9 @@ fn is_cgroup_attach_type(at: u32) -> bool {
         || at == BPF_CGROUP_UDP6_SENDMSG
         || at == BPF_CGROUP_UDP4_RECVMSG
         || at == BPF_CGROUP_UDP6_RECVMSG
+        || at == BPF_CGROUP_GETSOCKOPT
+        || at == BPF_CGROUP_SETSOCKOPT
+        || at == BPF_CGROUP_INET_SOCK_RELEASE
 }
 
 fn bpf_set_attach(
@@ -5496,10 +6166,7 @@ fn bpf_set_attach(
     }
 }
 
-pub fn run_cgroup_bpf_hook(cgroup_id: u64, attach_type: u32, ctx: &mut [u8]) -> Result<u32, i32> {
-    if attach_type < 64 && (CGROUP_BPF_MASK.load_relaxed() & (1u64 << (attach_type as u64))) == 0 {
-        return Ok(1);
-    }
+fn resolve_cgroup_progs(cgroup_id: u64, attach_type: u32) -> Arc<Vec<Arc<BpfProg>>> {
     let cur_gen = CGROUP_BPF_GEN.load_relaxed();
     let cached: Option<Arc<Vec<Arc<BpfProg>>>> = {
         let g = CGROUP_BPF_CACHE.this().lock_irqsave();
@@ -5518,7 +6185,7 @@ pub fn run_cgroup_bpf_hook(cgroup_id: u64, attach_type: u32, ctx: &mut [u8]) -> 
         }
         found
     };
-    let progs: Arc<Vec<Arc<BpfProg>>> = match cached {
+    match cached {
         Some(p) => p,
         None => {
             let anc = crate::cgroup::v2_ancestor_ids(cgroup_id);
@@ -5600,7 +6267,24 @@ pub fn run_cgroup_bpf_hook(cgroup_id: u64, attach_type: u32, ctx: &mut [u8]) -> 
             }
             arc_progs
         }
-    };
+    }
+}
+
+pub fn run_cgroup_bpf_hook(cgroup_id: u64, attach_type: u32, ctx: &mut [u8]) -> Result<u32, i32> {
+    run_cgroup_bpf_sock_hook(cgroup_id, attach_type, ctx, 0, 0)
+}
+
+pub fn run_cgroup_bpf_sock_hook(
+    cgroup_id: u64,
+    attach_type: u32,
+    ctx: &mut [u8],
+    sk_cookie: u64,
+    sk_uid: u32,
+) -> Result<u32, i32> {
+    if attach_type < 64 && (CGROUP_BPF_MASK.load_relaxed() & (1u64 << (attach_type as u64))) == 0 {
+        return Ok(1);
+    }
+    let progs = resolve_cgroup_progs(cgroup_id, attach_type);
     if progs.is_empty() {
         return Ok(1);
     }
@@ -5612,7 +6296,7 @@ pub fn run_cgroup_bpf_hook(cgroup_id: u64, attach_type: u32, ctx: &mut [u8]) -> 
         decreases progs@.len() - i,
     {
         let mut empty_pkt: [u8; 0] = [];
-        let (r, _) = eval_prog_with_pkt(&progs[i], ctx, &mut empty_pkt, 0);
+        let (r, _, _, _) = eval_prog_with_sock(&progs[i], ctx, &mut empty_pkt, 0, sk_cookie, sk_uid, 0);
         let raw_v = r?;
         #[verifier::truncate]
         let v = raw_v as u32;
@@ -5623,6 +6307,236 @@ pub fn run_cgroup_bpf_hook(cgroup_id: u64, attach_type: u32, ctx: &mut [u8]) -> 
         i += 1;
     }
     Ok(final_allow)
+}
+
+pub fn run_cgroup_getsockopt(
+    cgroup_id: u64,
+    family: u32,
+    sock_type: u32,
+    proto: u32,
+    sk_cookie: u64,
+    sk_uid: u32,
+    level: u32,
+    optname: u32,
+    user_optlen: usize,
+    kernel_res: Result<Vec<u8>, i32>,
+) -> Result<Vec<u8>, i32> {
+    if (CGROUP_BPF_MASK.load_relaxed() & (1u64 << (BPF_CGROUP_GETSOCKOPT as u64))) == 0 {
+        return kernel_res;
+    }
+    let progs = resolve_cgroup_progs(cgroup_id, BPF_CGROUP_GETSOCKOPT);
+    if progs.is_empty() {
+        return kernel_res;
+    }
+    let k_len = match &kernel_res {
+        Ok(v) => v.len(),
+        Err(_) => 0usize,
+    };
+    let max_optlen = min_usize(max_usize(user_optlen, k_len), 4096);
+    let mut opt_buf = vec_zeroed(max_optlen);
+    if let Ok(ref kv) = kernel_res {
+        let cp = min_usize(kv.len(), max_optlen);
+        if cp > 0 {
+            slice_copy(&mut opt_buf, 0, kv.as_slice(), 0, cp);
+        }
+    }
+    let mut ctx = [0u8; 128];
+    p32(&mut ctx, 52, family);
+    p32(&mut ctx, 56, sock_type);
+    p32(&mut ctx, 60, proto);
+    let (_, ctx_base) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut ctx, &[]);
+    let (opt_base, opt_end) = if !opt_buf.is_empty() {
+        let (_, b) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut opt_buf, &[]);
+        (b, sat_add_u64(b, max_optlen as u64))
+    } else {
+        (ctx_base, ctx_base)
+    };
+    p64(&mut ctx, 0, sat_add_u64(ctx_base, 48));
+    p64(&mut ctx, 8, opt_base);
+    p64(&mut ctx, 16, opt_end);
+    p32(&mut ctx, 24, level);
+    p32(&mut ctx, 28, optname);
+    #[verifier::truncate]
+    let init_optlen = if kernel_res.is_ok() {
+        min_usize(k_len, max_optlen) as u32
+    } else {
+        min_usize(user_optlen, max_optlen) as u32
+    };
+    p32(&mut ctx, 32, init_optlen);
+    let mut cur_retval: i32 = match &kernel_res {
+        Ok(_) => 0i32,
+        Err(e) => {
+            if *e > i32::MIN { -(*e) } else { -EINVAL }
+        }
+    };
+    #[verifier::truncate]
+    let cur_rv_u32 = cur_retval as u32;
+    p32(&mut ctx, 36, cur_rv_u32);
+
+    let mut i: usize = 0;
+    while i < progs.len()
+        invariant
+            0 <= i <= progs@.len(),
+        decreases progs@.len() - i,
+    {
+        let (r, _, rt_rv, rv_set) = eval_prog_with_sock(&progs[i], &mut ctx, &mut opt_buf, 0, sk_cookie, sk_uid, cur_retval);
+        let raw_v = r?;
+        if rv_set {
+            cur_retval = rt_rv;
+            #[verifier::truncate]
+            let rvu = cur_retval as u32;
+            p32(&mut ctx, 36, rvu);
+        } else {
+            #[verifier::truncate]
+            let rvi = g32(&ctx, 36) as i32;
+            cur_retval = rvi;
+        }
+        #[verifier::truncate]
+        let v = raw_v as u32;
+        if (v & 1) == 0 {
+            let err = if cur_retval < 0 && cur_retval > i32::MIN { -cur_retval } else { EPERM };
+            return Err(err);
+        }
+        i += 1;
+    }
+    #[verifier::truncate]
+    let final_optlen = g32(&ctx, 32) as i32;
+    #[verifier::truncate]
+    let final_retval = g32(&ctx, 36) as i32;
+    if final_retval < 0 {
+        let err = if final_retval > i32::MIN { -final_retval } else { EPERM };
+        return Err(err);
+    }
+    if final_optlen == 0 {
+        return match kernel_res {
+            Ok(v) => Ok(v),
+            Err(_) => Ok(Vec::new()),
+        };
+    }
+    if final_optlen < 0 || (final_optlen as usize) > max_optlen {
+        return Err(EFAULT);
+    }
+    opt_buf.truncate(final_optlen as usize);
+    Ok(opt_buf)
+}
+
+pub fn run_cgroup_setsockopt(
+    cgroup_id: u64,
+    family: u32,
+    sock_type: u32,
+    proto: u32,
+    sk_cookie: u64,
+    sk_uid: u32,
+    level: u32,
+    optname: u32,
+    val: Vec<u8>,
+) -> Result<Option<(u32, u32, Vec<u8>)>, i32> {
+    if (CGROUP_BPF_MASK.load_relaxed() & (1u64 << (BPF_CGROUP_SETSOCKOPT as u64))) == 0 {
+        return Ok(Some((level, optname, val)));
+    }
+    let progs = resolve_cgroup_progs(cgroup_id, BPF_CGROUP_SETSOCKOPT);
+    if progs.is_empty() {
+        return Ok(Some((level, optname, val)));
+    }
+    let mut opt_buf = val.clone();
+    let max_optlen = opt_buf.len();
+    let mut ctx = [0u8; 128];
+    p32(&mut ctx, 52, family);
+    p32(&mut ctx, 56, sock_type);
+    p32(&mut ctx, 60, proto);
+    let (_, ctx_base) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut ctx, &[]);
+    let (opt_base, opt_end) = if !opt_buf.is_empty() {
+        let (_, b) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut opt_buf, &[]);
+        (b, sat_add_u64(b, max_optlen as u64))
+    } else {
+        (ctx_base, ctx_base)
+    };
+    p64(&mut ctx, 0, sat_add_u64(ctx_base, 48));
+    p64(&mut ctx, 8, opt_base);
+    p64(&mut ctx, 16, opt_end);
+    p32(&mut ctx, 24, level);
+    p32(&mut ctx, 28, optname);
+    #[verifier::truncate]
+    let init_len32 = max_optlen as u32;
+    p32(&mut ctx, 32, init_len32);
+    p32(&mut ctx, 36, 0);
+
+    let mut cur_retval: i32 = 0;
+    let mut i: usize = 0;
+    while i < progs.len()
+        invariant
+            0 <= i <= progs@.len(),
+        decreases progs@.len() - i,
+    {
+        let (r, _, rt_rv, rv_set) = eval_prog_with_sock(&progs[i], &mut ctx, &mut opt_buf, 0, sk_cookie, sk_uid, cur_retval);
+        let raw_v = r?;
+        if rv_set {
+            cur_retval = rt_rv;
+            #[verifier::truncate]
+            let rvu = cur_retval as u32;
+            p32(&mut ctx, 36, rvu);
+        }
+        #[verifier::truncate]
+        let v = raw_v as u32;
+        if (v & 1) == 0 {
+            let err = if cur_retval < 0 && cur_retval > i32::MIN { -cur_retval } else { EPERM };
+            return Err(err);
+        }
+        i += 1;
+    }
+    #[verifier::truncate]
+    let final_optlen = g32(&ctx, 32) as i32;
+    let final_level = g32(&ctx, 24);
+    let final_name = g32(&ctx, 28);
+    if final_optlen == -1 {
+        return Ok(None);
+    }
+    if final_optlen == 0 {
+        return Ok(Some((final_level, final_name, val)));
+    }
+    if final_optlen < -1 || (final_optlen as usize) > max_optlen {
+        return Err(EFAULT);
+    }
+    opt_buf.truncate(final_optlen as usize);
+    Ok(Some((final_level, final_name, opt_buf)))
+}
+
+pub fn on_sock_release(cookie: u64) {
+    if cookie == 0 || !SK_STORAGE_ACTIVE.load_relaxed() {
+        return;
+    }
+    let sk_maps: Vec<Arc<BpfMap>> = {
+        let gm = BPF_MAPS.lock_irqsave();
+        let gv = &*gm;
+        let mut out = Vec::new();
+        let mut i: usize = 0;
+        while i < gv.len()
+            invariant 0 <= i <= gv@.len(),
+            decreases gv@.len() - i,
+        {
+            if gv[i].1.map_type == BPF_MAP_TYPE_SK_STORAGE {
+                out.push(Arc::clone(&gv[i].1));
+            }
+            i += 1;
+        }
+        out
+    };
+    let mut mi: usize = 0;
+    while mi < sk_maps.len()
+        invariant 0 <= mi <= sk_maps@.len(),
+        decreases sk_maps@.len() - mi,
+    {
+        let m = &sk_maps[mi];
+        let key = if m.key_size == 8 {
+            vec_from_slice(&u64_to_le(cookie))
+        } else {
+            #[verifier::truncate]
+            let c32 = cookie as u32;
+            vec_from_slice(&u32_to_le(c32))
+        };
+        let _ = m.op(2, &key, &[], 0, None);
+        mi += 1;
+    }
 }
 
 pub fn run_cgroup_skb_fast(cgroup_id: u64, attach_type: u32, payload_len: u32, family: u32) -> Result<u32, i32> {
@@ -6223,7 +7137,10 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             let key_size = g32(&attr, 4);
             let value_size = g32(&attr, 8);
             let max_entries = g32(&attr, 12);
-            let map_flags = g32(&attr, 16);
+            let mut map_flags = g32(&attr, 16);
+            if map_type == BPF_MAP_TYPE_DEVMAP || map_type == BPF_MAP_TYPE_DEVMAP_HASH {
+                map_flags |= 0x80u32; // BPF_F_RDONLY_PROG
+            }
             #[verifier::truncate]
             let btf_fd = g32(&attr, 48) as i32;
             let btf_id = btf_id_from_fd(btf_fd);
@@ -6237,22 +7154,27 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             let ncpus = max_usize(p_cpus, 1);
             let mut rb_hub: Option<PollHub> = None;
             let storage = match map_type {
-                BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH | BPF_MAP_TYPE_PERCPU_HASH | BPF_MAP_TYPE_LRU_PERCPU_HASH => {
+                BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_LRU_HASH | BPF_MAP_TYPE_PERCPU_HASH | BPF_MAP_TYPE_LRU_PERCPU_HASH
+                | BPF_MAP_TYPE_DEVMAP_HASH | BPF_MAP_TYPE_SK_STORAGE => {
                     if key_size == 0 || key_size > MAX_BPF_KEY_SIZE || value_size == 0 || value_size > MAX_BPF_VALUE_SIZE {
                         return Err(EINVAL);
                     }
                     match map_type {
-                        BPF_MAP_TYPE_HASH => MapStorage::Hash(Vec::new()),
+                        BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_DEVMAP_HASH | BPF_MAP_TYPE_SK_STORAGE => MapStorage::Hash(Vec::new()),
                         BPF_MAP_TYPE_LRU_HASH => MapStorage::LruHash { map: Vec::new(), seq: 0 },
                         BPF_MAP_TYPE_PERCPU_HASH => MapStorage::PerCpuHash(Vec::new()),
                         _ => MapStorage::LruPerCpuHash { map: Vec::new(), seq: 0 },
                     }
                 }
-                BPF_MAP_TYPE_ARRAY | BPF_MAP_TYPE_PERCPU_ARRAY | BPF_MAP_TYPE_PROG_ARRAY | BPF_MAP_TYPE_PERF_EVENT_ARRAY => {
+                BPF_MAP_TYPE_ARRAY | BPF_MAP_TYPE_PERCPU_ARRAY | BPF_MAP_TYPE_PROG_ARRAY | BPF_MAP_TYPE_PERF_EVENT_ARRAY
+                | BPF_MAP_TYPE_DEVMAP => {
                     if key_size != 4 || value_size == 0 || value_size > MAX_BPF_VALUE_SIZE {
                         return Err(EINVAL);
                     }
                     if (map_type == BPF_MAP_TYPE_PROG_ARRAY || map_type == BPF_MAP_TYPE_PERF_EVENT_ARRAY) && value_size != 4 {
+                        return Err(EINVAL);
+                    }
+                    if map_type == BPF_MAP_TYPE_DEVMAP && value_size != 4 && value_size != 8 {
                         return Err(EINVAL);
                     }
                     if mul_u32_to_u64(max_entries, value_size) > (MAX_BPF_ARRAY_BYTES as u64) {
@@ -6367,7 +7289,28 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                 _ => return Err(EINVAL),
             };
 
-            let fast_array_u64 = if (map_type == BPF_MAP_TYPE_ARRAY || map_type == BPF_MAP_TYPE_PERCPU_ARRAY)
+            let mut mmap_frames: Option<Arc<Vec<Shared<Frame>>>> = None;
+            if map_type == BPF_MAP_TYPE_ARRAY && (map_flags & 0x400u32) != 0 {
+                let vsz = value_size as usize;
+                let me = max_entries as usize;
+                let elem_sz = align8_usize(vsz);
+                let Some(tot_bytes) = mul_checked_usize(me, elem_sz) else { return Err(E2BIG); };
+                if tot_bytes > (MAX_BPF_ARRAY_BYTES as usize) { return Err(E2BIG); }
+                let npg = max_usize((tot_bytes.saturating_add(4095)) / 4096, 1);
+                let mut frames: Vec<Shared<Frame>> = Vec::with_capacity(npg);
+                let mut fi: usize = 0;
+                while fi < npg
+                    invariant 0 <= fi <= npg, frames@.len() == fi,
+                    decreases npg - fi,
+                {
+                    let Some(df) = Frame::new_zeroed() else { return Err(ENOMEM); };
+                    frames.push(Shared::new(df));
+                    fi += 1;
+                }
+                mmap_frames = Some(Arc::new(frames));
+            }
+            let fast_array_u64 = if mmap_frames.is_none()
+                && (map_type == BPF_MAP_TYPE_ARRAY || map_type == BPF_MAP_TYPE_PERCPU_ARRAY)
                 && value_size >= 8
                 && value_size <= 64
                 && (value_size % 8) == 0
@@ -6405,12 +7348,17 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                 map_flags,
                 name,
                 btf_id: AtomicU32Cell::new(btf_id),
+                frozen: AtomicBoolCell::new(false),
                 entry_count: AtomicU32Cell::new(0),
                 fast_array_u64,
+                mmap_frames,
                 rb_hub,
                 sock_progs: SpinLock::new(&MAP_DATA_CLASS, [None, None, None]),
                 storage: SpinLock::new(&MAP_DATA_CLASS, storage),
             });
+            if map_type == BPF_MAP_TYPE_SK_STORAGE {
+                SK_STORAGE_ACTIVE.store(true);
+            }
             {
                 let mut gm = BPF_MAPS.lock_irqsave();
                 reg_insert_u32(&mut gm, id, Arc::clone(&map));
@@ -6420,12 +7368,15 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
         BPF_MAP_LOOKUP_ELEM | BPF_MAP_UPDATE_ELEM | BPF_MAP_DELETE_ELEM | BPF_MAP_GET_NEXT_KEY => {
             #[verifier::truncate]
             let fd = g32(&attr, 0) as i32;
-            let (m_id, m_type, m_ksz, m_vsz, m_max) = {
+            let (m_id, m_type, m_ksz, m_vsz, m_max, m_frozen) = {
                 let f = file(fd)?;
                 let process::Kind::Anon(a) = &f.kind else { return Err(EBADF); };
                 let Some(m) = a.as_bpf_map() else { return Err(EBADF); };
-                (m.id, m.map_type, m.key_size, m.value_size, m.max_entries)
+                (m.id, m.map_type, m.key_size, m.value_size, m.max_entries, m.frozen.load_relaxed())
             };
+            if (cmd == BPF_MAP_UPDATE_ELEM || cmd == BPF_MAP_DELETE_ELEM) && m_frozen {
+                return Err(EPERM);
+            }
             let m_arc_opt = {
                 let gm = BPF_MAPS.lock_irqsave();
                 reg_get_arc(&gm, m_id)
@@ -6440,9 +7391,21 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                     return Err(EFAULT);
                 }
             }
+            if cmd != BPF_MAP_GET_NEXT_KEY && m_type == BPF_MAP_TYPE_SK_STORAGE && key.len() == 4 {
+                #[verifier::truncate]
+                let sfd = g32(&key, 0) as i32;
+                let sf = file(sfd)?;
+                if sf.is_path() {
+                    return Err(EBADF);
+                }
+                let process::Kind::Socket(sk) = &sf.kind else { return Err(EBADF); };
+                #[verifier::truncate]
+                let c32 = sk.0.common().cookie as u32;
+                key = vec_from_slice(&u32_to_le(c32));
+            }
             match cmd {
                 BPF_MAP_LOOKUP_ELEM => {
-                    let v = m_arc.op(0, &key, &[], 0, None)?;
+                    let v = m_arc.op(0, &key, &[], flags, None)?;
                     if copy_to_user(val_ptr, &v).is_err() {
                         return Err(EFAULT);
                     }
@@ -6650,6 +7613,8 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                         let Some(arc) = arc_opt else { return Err(EBADF); };
                         let meta_me = if arc.map_type == BPF_MAP_TYPE_RINGBUF && arc.max_entries > MAX_BPF_ENTRIES {
                             MAX_BPF_ENTRIES
+                        } else if arc.map_type == BPF_MAP_TYPE_SK_STORAGE && arc.max_entries == 0 {
+                            1
                         } else {
                             arc.max_entries
                         };
@@ -6672,6 +7637,11 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                         }
                         maps.push((idx_i, arc));
                         pc_to_map[idx_i] = idx;
+                    } else if ins.src() == BPF_PSEUDO_FUNC {
+                        let cb_tgt = (idx_i as i64) + 1 + (ins.imm as i64);
+                        if cb_tgt < 0 || (cb_tgt as usize) >= insns.len() {
+                            return Err(EINVAL);
+                        }
                     } else if ins.src() != 0 {
                         return Err(EINVAL);
                     }
@@ -6889,7 +7859,7 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                     }
                     let ino = g.next_ino;
                     g.next_ino += 1;
-                    g.nodes.push((ino, BpfFsNode::Pin { obj }));
+                    g.nodes.push((ino, BpfFsNode::Pin { obj, mode: 0o600, uid: 0, gid: 0 }));
                     if let Some(parent_ni) = bpffs_find_node(g.nodes.as_slice(), cur) {
                         if let BpfFsNode::Dir { children, .. } = &mut g.nodes[parent_ni].1 {
                             children.push((leaf, ino));
@@ -7308,6 +8278,15 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             bpf_set_attach(true, lt, tid, false, at, new_prog.id, 0)?;
             Ok(0)
         }
+        BPF_MAP_FREEZE => {
+            #[verifier::truncate]
+            let fd = g32(&attr, 0) as i32;
+            let f = file(fd)?;
+            let process::Kind::Anon(a) = &f.kind else { return Err(EBADF); };
+            let Some(m) = a.as_bpf_map() else { return Err(EBADF); };
+            m.frozen.store(true);
+            Ok(0)
+        }
         BPF_ENABLE_STATS => {
             let _ = BPF_STATS_REFCNT.fetch_add(1);
             install_anon(AnonHandle::Bpf(Arc::new(BpfAnon::Stats)), process::O_CLOEXEC)
@@ -7336,7 +8315,7 @@ impl FileSystem for BpfFs {
         let g: &mut BpfFsTree = &mut *g_guard;
         ensure_bpffs_root_fn(g);
         let Some(ni) = bpffs_find_node(g.nodes.as_slice(), dir) else { return Err(ENOTDIR); };
-        let BpfFsNode::Dir { parent, children } = &g.nodes[ni].1 else { return Err(ENOTDIR); };
+        let BpfFsNode::Dir { parent, children, .. } = &g.nodes[ni].1 else { return Err(ENOTDIR); };
         if str_eq(name, ".") {
             return Ok(dir);
         }
@@ -7355,15 +8334,15 @@ impl FileSystem for BpfFs {
         ensure_bpffs_root_fn(g);
         let Some(ni) = bpffs_find_node(g.nodes.as_slice(), ino) else { return Err(ENOENT); };
         match &g.nodes[ni].1 {
-            BpfFsNode::Dir { children, .. } => {
+            BpfFsNode::Dir { children, mode, uid, gid, .. } => {
                 #[verifier::truncate]
                 let nl = (2usize.saturating_add(children.len())) as u32;
                 Ok(Attr {
                     ino,
-                    mode: S_IFDIR | 0o755,
+                    mode: S_IFDIR | (*mode & 0o7777),
                     nlink: nl,
-                    uid: 0,
-                    gid: 0,
+                    uid: *uid,
+                    gid: *gid,
                     rdev: 0,
                     size: 0,
                     blocks: 0,
@@ -7373,12 +8352,12 @@ impl FileSystem for BpfFs {
                     ctime: 0,
                 })
             }
-            BpfFsNode::Pin { .. } => Ok(Attr {
+            BpfFsNode::Pin { mode, uid, gid, .. } => Ok(Attr {
                 ino,
-                mode: S_IFREG | 0o600,
+                mode: S_IFREG | (*mode & 0o7777),
                 nlink: 1,
-                uid: 0,
-                gid: 0,
+                uid: *uid,
+                gid: *gid,
                 rdev: 0,
                 size: 0,
                 blocks: 0,
@@ -7398,7 +8377,7 @@ impl FileSystem for BpfFs {
         let g: &mut BpfFsTree = &mut *g_guard;
         ensure_bpffs_root_fn(g);
         let Some(ni) = bpffs_find_node(g.nodes.as_slice(), dir) else { return Err(ENOTDIR); };
-        let BpfFsNode::Dir { parent, children } = &g.nodes[ni].1 else { return Err(ENOTDIR); };
+        let BpfFsNode::Dir { parent, children, .. } = &g.nodes[ni].1 else { return Err(ENOTDIR); };
         let mut v: Vec<DirEntry> = Vec::with_capacity(2usize.saturating_add(children.len()));
         v.push(DirEntry { ino: dir, name: String::from("."), dtype: 4 });
         v.push(DirEntry { ino: *parent, name: String::from(".."), dtype: 4 });
@@ -7425,7 +8404,7 @@ impl FileSystem for BpfFs {
 
     fn create(&self, _: Ino, _: &str, _: u32, _: u32) -> vfs::Result<Ino> { Err(EACCES) }
 
-    fn mkdir(&self, dir: Ino, name: &str, _mode: u32) -> vfs::Result<Ino> {
+    fn mkdir(&self, dir: Ino, name: &str, mode: u32) -> vfs::Result<Ino> {
         if name.is_empty() || str_eq(name, ".") || str_eq(name, "..") || str_contains_slash(name) {
             return Err(EINVAL);
         }
@@ -7444,7 +8423,7 @@ impl FileSystem for BpfFs {
         }
         let ino = g.next_ino;
         g.next_ino += 1;
-        g.nodes.push((ino, BpfFsNode::Dir { parent: dir, children: Vec::new() }));
+        g.nodes.push((ino, BpfFsNode::Dir { parent: dir, children: Vec::new(), mode: mode & 0o7777, uid: 0, gid: 0 }));
         if let Some(pni) = bpffs_find_node(g.nodes.as_slice(), dir) {
             if let BpfFsNode::Dir { children, .. } = &mut g.nodes[pni].1 {
                 children.push((String::from(name), ino));
@@ -7510,11 +8489,131 @@ impl FileSystem for BpfFs {
         Ok(())
     }
 
-    fn rename(&self, _: Ino, _: &str, _: Ino, _: &str) -> vfs::Result<()> { Err(EACCES) }
+    fn rename(&self, old_dir: Ino, old_name: &str, new_dir: Ino, new_name: &str) -> vfs::Result<()> {
+        if old_name.is_empty()
+            || str_eq(old_name, ".")
+            || str_eq(old_name, "..")
+            || str_contains_slash(old_name)
+            || new_name.is_empty()
+            || str_eq(new_name, ".")
+            || str_eq(new_name, "..")
+            || str_contains_slash(new_name)
+        {
+            return Err(EINVAL);
+        }
+        let mut g_guard = BPFFS.lock_irqsave();
+        let g: &mut BpfFsTree = &mut *g_guard;
+        ensure_bpffs_root_fn(g);
+        let src_ino = {
+            let Some(oni) = bpffs_find_node(g.nodes.as_slice(), old_dir) else { return Err(ENOTDIR); };
+            let BpfFsNode::Dir { children, .. } = &g.nodes[oni].1 else { return Err(ENOTDIR); };
+            let Some(id) = bpffs_find_child(children.as_slice(), old_name) else { return Err(ENOENT); };
+            id
+        };
+        let dst_ino_opt = {
+            let Some(nni) = bpffs_find_node(g.nodes.as_slice(), new_dir) else { return Err(ENOTDIR); };
+            let BpfFsNode::Dir { children, .. } = &g.nodes[nni].1 else { return Err(ENOTDIR); };
+            bpffs_find_child(children.as_slice(), new_name)
+        };
+        if old_dir == new_dir && str_eq(old_name, new_name) {
+            return Ok(());
+        }
+        let src_is_dir = match bpffs_find_node(g.nodes.as_slice(), src_ino) {
+            Some(sni) => matches!(&g.nodes[sni].1, BpfFsNode::Dir { .. }),
+            None => return Err(ENOENT),
+        };
+        if src_is_dir {
+            let mut cur = new_dir;
+            let mut steps: usize = 0;
+            let limit = g.nodes.len();
+            while cur != 1 && steps < limit
+                invariant
+                    0 <= steps <= limit,
+                    limit <= g.nodes@.len(),
+                decreases limit - steps,
+            {
+                if cur == src_ino {
+                    return Err(EINVAL);
+                }
+                let Some(cni) = bpffs_find_node(g.nodes.as_slice(), cur) else { break; };
+                let BpfFsNode::Dir { parent, .. } = &g.nodes[cni].1 else { break; };
+                cur = *parent;
+                steps += 1;
+            }
+            if cur == src_ino {
+                return Err(EINVAL);
+            }
+        }
+        if let Some(dst_ino) = dst_ino_opt {
+            if dst_ino == src_ino {
+                return Ok(());
+            }
+            match bpffs_find_node(g.nodes.as_slice(), dst_ino) {
+                Some(dni) => match &g.nodes[dni].1 {
+                    BpfFsNode::Dir { children, .. } => {
+                        if !src_is_dir {
+                            return Err(EISDIR);
+                        }
+                        if !children.is_empty() {
+                            return Err(ENOTEMPTY);
+                        }
+                    }
+                    BpfFsNode::Pin { .. } => {
+                        if src_is_dir {
+                            return Err(ENOTDIR);
+                        }
+                    }
+                },
+                None => return Err(ENOENT),
+            }
+            if let Some(nni) = bpffs_find_node(g.nodes.as_slice(), new_dir) {
+                if let BpfFsNode::Dir { children, .. } = &mut g.nodes[nni].1 {
+                    bpffs_remove_child(children, new_name);
+                }
+            }
+            bpffs_remove_node(&mut g.nodes, dst_ino);
+        }
+        if let Some(oni) = bpffs_find_node(g.nodes.as_slice(), old_dir) {
+            if let BpfFsNode::Dir { children, .. } = &mut g.nodes[oni].1 {
+                bpffs_remove_child(children, old_name);
+            }
+        }
+        if let Some(nni) = bpffs_find_node(g.nodes.as_slice(), new_dir) {
+            if let BpfFsNode::Dir { children, .. } = &mut g.nodes[nni].1 {
+                children.push((String::from(new_name), src_ino));
+            }
+        }
+        if src_is_dir {
+            if let Some(sni) = bpffs_find_node(g.nodes.as_slice(), src_ino) {
+                if let BpfFsNode::Dir { parent, .. } = &mut g.nodes[sni].1 {
+                    *parent = new_dir;
+                }
+            }
+        }
+        Ok(())
+    }
     fn symlink(&self, _: Ino, _: &str, _: &str) -> vfs::Result<Ino> { Err(EACCES) }
     fn readlink(&self, _: Ino) -> vfs::Result<String> { Err(EINVAL) }
     fn link(&self, _: Ino, _: Ino, _: &str) -> vfs::Result<()> { Err(EACCES) }
-    fn setattr(&self, _: Ino, _: &SetAttr) -> vfs::Result<()> { Err(EACCES) }
+    fn setattr(&self, ino: Ino, a: &SetAttr) -> vfs::Result<()> {
+        let mut g_guard = BPFFS.lock_irqsave();
+        let g: &mut BpfFsTree = &mut *g_guard;
+        ensure_bpffs_root_fn(g);
+        let Some(ni) = bpffs_find_node(g.nodes.as_slice(), ino) else { return Err(ENOENT); };
+        match &mut g.nodes[ni].1 {
+            BpfFsNode::Dir { mode, uid, gid, .. } => {
+                if let Some(m) = a.mode { *mode = m & 0o7777; }
+                if let Some(u) = a.uid { *uid = u; }
+                if let Some(gr) = a.gid { *gid = gr; }
+            }
+            BpfFsNode::Pin { mode, uid, gid, .. } => {
+                if let Some(m) = a.mode { *mode = m & 0o7777; }
+                if let Some(u) = a.uid { *uid = u; }
+                if let Some(gr) = a.gid { *gid = gr; }
+            }
+        }
+        Ok(())
+    }
     fn statfs(&self) -> StatFs {
         StatFs {
             fs_type: BPF_FS_MAGIC,

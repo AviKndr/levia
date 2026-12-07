@@ -1500,6 +1500,7 @@ pub struct NetNs {
     pub sysctl: NetSysctl,
     pub(crate) fib_rules: SpinLock<Vec<FibRule>>,
     pub(crate) has_custom_rules: AtomicBoolCell,
+    pub(crate) xtables: SpinLock<Option<super::xtables::XtNsTables>>,
     pub tw_count: AtomicUsizeCell,
 }
 
@@ -1530,6 +1531,7 @@ exec static ARP_CLASS: LockClass = LockClass::new("net_arp");
 exec static ND_CLASS: LockClass = LockClass::new("net_nd");
 exec static NSID_CLASS: LockClass = LockClass::new("net_nsid");
 exec static FIB_RULES_CLASS: LockClass = LockClass::new("net_fib_rules");
+exec static XTABLES_CLASS: LockClass = LockClass::new("net_xtables");
 exec static ALL_NETNS_CLASS: LockClass = LockClass::new("net_all_ns");
 
 pub fn make_iface(
@@ -1954,6 +1956,7 @@ impl NetNs {
             sysctl,
             fib_rules: SpinLock::new(&FIB_RULES_CLASS, default_fib_rules()),
             has_custom_rules: AtomicBoolCell::new(false),
+            xtables: SpinLock::new(&XTABLES_CLASS, None),
             tw_count: AtomicUsizeCell::new(0),
         });
         register_netns(&n);
@@ -3580,6 +3583,7 @@ pub fn init_net(owner: Arc<UserNs>) -> Shared<NetNs> {
         sysctl: NetSysctl::default(),
         fib_rules: SpinLock::new(&FIB_RULES_CLASS, default_fib_rules()),
         has_custom_rules: AtomicBoolCell::new(false),
+        xtables: SpinLock::new(&XTABLES_CLASS, None),
         tw_count: AtomicUsizeCell::new(0),
     });
     register_netns(&n);

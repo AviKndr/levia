@@ -477,10 +477,7 @@ impl CharDevice for MemSimple {
         }
     }
     fn seekable(&self) -> bool {
-        match self.0 {
-            MemDevKind::Full => false,
-            _ => true,
-        }
+        true
     }
     fn pollable(&self) -> bool { false }
     fn is_null_dev(&self) -> bool { matches!(self.0, MemDevKind::Null) }
@@ -557,6 +554,9 @@ impl CharDevice for Random {
     fn write(&self, _: u64, b: &[u8]) -> vfs::Result<usize> {
         rnd_mix(b);
         mem_random_rw_len(b.len())
+    }
+    fn seekable(&self) -> bool {
+        true
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> vfs::Result<i64> {
         match cmd {
@@ -900,6 +900,9 @@ fn blk_dev_ioctl_common(
     const BLKBSZGET: u32 = 0x80081270;
     const BLKPBSZGET: u32 = 0x127b;
     const BLKFLSBUF: u32 = 0x1261;
+    const BLKRASET: u32 = 0x1262;
+    const BLKRAGET: u32 = 0x1263;
+    const BLKROGET: u32 = 0x125e;
     const BLKDISCARD: u32 = 0x1277;
     const BLKZEROOUT: u32 = 0x127f;
     const BLKRRPART: u32 = 0x125f;
@@ -909,6 +912,9 @@ fn blk_dev_ioctl_common(
         BLKSSZGET => write_val_zero(arg, &512i32),
         BLKBSZGET => write_val_zero(arg, &4096u64),
         BLKPBSZGET => write_val_zero(arg, &512u32),
+        BLKROGET => write_val_zero(arg, &0i32),
+        BLKRASET => Ok(0),
+        BLKRAGET => write_val_zero(arg, &256u64),
         BLKFLSBUF => blk_res_zero(ext4::Disk::flush(&crate::virtio_blk::BlkDisk(disk.clone()))),
         BLKDISCARD => {
             if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) { return Err(EPERM); }
@@ -1659,7 +1665,7 @@ pub fn register(ns: &Vfs) {
 }
 
 /// The nodes devtmpfs creates.
-pub const NODES: [(&str, u32, u32, u32); 68] = [
+pub const NODES: [(&str, u32, u32, u32); 69] = [
     ("console", S_IFCHR, 5, 1), ("tty", S_IFCHR, 5, 0), ("ttyAMA0", S_IFCHR, 204, 64),
     ("tty0", S_IFCHR, 4, 0), ("tty1", S_IFCHR, 4, 1), ("tty2", S_IFCHR, 4, 2),
     ("tty3", S_IFCHR, 4, 3), ("tty4", S_IFCHR, 4, 4), ("tty5", S_IFCHR, 4, 5), ("tty6", S_IFCHR, 4, 6),
@@ -1677,6 +1683,7 @@ pub const NODES: [(&str, u32, u32, u32); 68] = [
     ("null", S_IFCHR, 1, 3), ("zero", S_IFCHR, 1, 5), ("full", S_IFCHR, 1, 7),
     ("random", S_IFCHR, 1, 8), ("urandom", S_IFCHR, 1, 9), ("kmsg", S_IFCHR, 1, 11),
     ("vsock", S_IFCHR, 10, 125), ("userfaultfd", S_IFCHR, 10, 126), ("fuse", S_IFCHR, 10, 229), ("snapshot", S_IFCHR, 10, 231), ("ashmem", S_IFCHR, 10, 61), ("pmsg0", S_IFCHR, 10, 62), ("binder", S_IFCHR, 248, 1), ("hwbinder", S_IFCHR, 248, 2), ("vndbinder", S_IFCHR, 248, 3), ("zram0", S_IFBLK, 252, 0),
+    ("device-mapper", S_IFCHR, 10, 236),
     ("loop-control", S_IFCHR, 10, 237),
     ("loop0", S_IFBLK, 7, 0), ("loop1", S_IFBLK, 7, 1), ("loop2", S_IFBLK, 7, 2), ("loop3", S_IFBLK, 7, 3),
     ("loop4", S_IFBLK, 7, 4), ("loop5", S_IFBLK, 7, 5), ("loop6", S_IFBLK, 7, 6), ("loop7", S_IFBLK, 7, 7),

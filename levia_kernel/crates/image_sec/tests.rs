@@ -1100,3 +1100,89 @@ fn test_selinux_policy_context_and_avc() {
     assert_eq!(new_ctx, "u:object_r:shell_tmp_t:s0");
 }
 
+fn push_u32(v: &mut alloc::vec::Vec<u8>, x: u32) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+
+fn push_empty_ebitmap(v: &mut alloc::vec::Vec<u8>) {
+    push_u32(v, 8);
+    push_u32(v, 0);
+    push_u32(v, 0);
+}
+
+#[test]
+fn test_selinux_policydb_genfs_and_lookup() {
+    use selinux::*;
+    // Build a minimal v30 MLS policydb with 2 roles, 3 types, 1 user, 1 level, 1 bpf genfs filesystem (2 entries).
+    let mut b = alloc::vec::Vec::new();
+    push_u32(&mut b, SELINUX_POLICYDB_MAGIC);
+    push_u32(&mut b, 8);
+    b.extend_from_slice(b"SE Linux");
+    push_u32(&mut b, 30); // ver
+    push_u32(&mut b, 1);  // cfg = MLS
+    push_u32(&mut b, 8);  // nsym
+    push_u32(&mut b, 7);  // nocon
+    push_empty_ebitmap(&mut b); // policycaps
+    push_empty_ebitmap(&mut b); // permissive_map
+    // sym 0: commons (0), sym 1: classes (0)
+    push_u32(&mut b, 0); push_u32(&mut b, 0);
+    push_u32(&mut b, 0); push_u32(&mut b, 0);
+    // sym 2: roles (1 entry: 1 -> object_r)
+    push_u32(&mut b, 1); push_u32(&mut b, 1);
+    push_u32(&mut b, 8); push_u32(&mut b, 1); push_u32(&mut b, 0);
+    b.extend_from_slice(b"object_r");
+    push_empty_ebitmap(&mut b); push_empty_ebitmap(&mut b);
+    // sym 3: types (2 entries: 1 -> fs_bpf, 2 -> fs_bpf_net_shared)
+    push_u32(&mut b, 2); push_u32(&mut b, 2);
+    push_u32(&mut b, 6); push_u32(&mut b, 1); push_u32(&mut b, 0); push_u32(&mut b, 0);
+    b.extend_from_slice(b"fs_bpf");
+    push_u32(&mut b, 17); push_u32(&mut b, 2); push_u32(&mut b, 0); push_u32(&mut b, 0);
+    b.extend_from_slice(b"fs_bpf_net_shared");
+    // sym 4: users (1 entry: 1 -> u)
+    push_u32(&mut b, 1); push_u32(&mut b, 1);
+    push_u32(&mut b, 1); push_u32(&mut b, 1); push_u32(&mut b, 0);
+    b.extend_from_slice(b"u");
+    push_empty_ebitmap(&mut b);
+    // mls_range(1 item: sens=1) + mls_level(sens=1)
+    push_u32(&mut b, 1); push_u32(&mut b, 1); push_empty_ebitmap(&mut b);
+    push_u32(&mut b, 1); push_empty_ebitmap(&mut b);
+    // sym 5: bools (0)
+    push_u32(&mut b, 0); push_u32(&mut b, 0);
+    // sym 6: levels (1 entry: s0 -> sens 1)
+    push_u32(&mut b, 1); push_u32(&mut b, 1);
+    push_u32(&mut b, 2); push_u32(&mut b, 0);
+    b.extend_from_slice(b"s0");
+    push_u32(&mut b, 1); push_empty_ebitmap(&mut b);
+    // sym 7: cats (0)
+    push_u32(&mut b, 0); push_u32(&mut b, 0);
+    // avtab (0), cond_list (0), role_trans (0), role_allow (0), filename_trans (0)
+    push_u32(&mut b, 0);
+    push_u32(&mut b, 0);
+    push_u32(&mut b, 0);
+    push_u32(&mut b, 0);
+    push_u32(&mut b, 0);
+    // ocontexts (7 empty)
+    for _ in 0..7 { push_u32(&mut b, 0); }
+    // genfs (1 fs = "bpf", 2 entries)
+    push_u32(&mut b, 1);
+    push_u32(&mut b, 3); b.extend_from_slice(b"bpf");
+    push_u32(&mut b, 2);
+    // "/" -> type 1 (fs_bpf)
+    push_u32(&mut b, 1); b.extend_from_slice(b"/"); push_u32(&mut b, 0);
+    push_u32(&mut b, 1); push_u32(&mut b, 1); push_u32(&mut b, 1);
+    push_u32(&mut b, 1); push_u32(&mut b, 1); push_empty_ebitmap(&mut b);
+    // "/net_shared" -> type 2 (fs_bpf_net_shared)
+    push_u32(&mut b, 11); b.extend_from_slice(b"/net_shared"); push_u32(&mut b, 0);
+    push_u32(&mut b, 1); push_u32(&mut b, 1); push_u32(&mut b, 2);
+    push_u32(&mut b, 1); push_u32(&mut b, 1); push_empty_ebitmap(&mut b);
+
+    let pol = parse_policy_load(&b).expect("parse v30 genfs");
+    assert_eq!(pol.version, 30);
+    assert_eq!(pol.genfs.len(), 2);
+    assert_eq!(lookup_genfs(&pol, "bpf", "/").as_deref(), Some("u:object_r:fs_bpf:s0"));
+    assert_eq!(lookup_genfs(&pol, "bpf", "/net_shared").as_deref(), Some("u:object_r:fs_bpf_net_shared:s0"));
+    assert_eq!(lookup_genfs(&pol, "bpf", "/net_shared/prog_clatd").as_deref(), Some("u:object_r:fs_bpf_net_shared:s0"));
+    assert_eq!(lookup_genfs(&pol, "bpf", "/net_shared2").as_deref(), Some("u:object_r:fs_bpf:s0"));
+    assert_eq!(lookup_genfs(&pol, "proc", "/").as_deref(), None);
+}
+

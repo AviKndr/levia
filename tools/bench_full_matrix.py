@@ -3,8 +3,9 @@
 
 Kernels compared (all on QEMU -M virt,accel=hvf -cpu host):
   1. levia     : bazel-bin/levia_kernel/image/Image (-O2 release)
-  2. stock618  : .build/vm/stock-linux-6.18-arm64.Image (Stock Linux 6.18 arm64)
-  3. android15 : .build/vm/android15-6.6-arm64.Image (2024 Android 15 GKI 6.6 + VirtIO .ko)
+  2. stock73   : .build/vm/stock-linux-7.3-arm64.Image (Stock Linux 7.3.7 LTS arm64)
+  3. android17 : .build/vm/android17-6.18-arm64.Image (Android 17 GKI 6.18.32 + VirtIO .ko)
+  (legacy keys stock618 / android15 retained if passed via --kernels)
 
 Tiers:
   Tier 1 (Bare Metal/Initramfs) : bench_workload, bench_extended, bench_deep,
@@ -36,12 +37,49 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VM_OUT = os.environ.get("LEVIA_OUT_DIR", os.path.join(REPO_ROOT, ".build", "vm"))
 TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
 
+ANDROID15_MOD_ORDER = [
+    "virtio_pci_modern_dev.ko",
+    "virtio_pci_legacy_dev.ko",
+    "virtio_pci.ko",
+    "virtio_blk.ko",
+    "virtio_dma_buf.ko",
+    "virtio-rng.ko",
+]
+
+ANDROID17_MOD_ORDER = [
+    "virtio_pci_modern_dev.ko",
+    "virtio_pci_legacy_dev.ko",
+    "virtio_pci.ko",
+    "virtio_blk.ko",
+    "virtio_dma_buf.ko",
+    "virtio-rng.ko",
+    "failover.ko",
+    "net_failover.ko",
+    "virtio_net.ko",
+    "system_heap.ko",
+    "rust_binder.ko",
+]
+
 KERNELS = {
     "levia": {
         "label": "Levia (-O2)",
         "image": os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image"),
         "append_base": "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init panic=-1 quiet",
         "needs_modules": False,
+    },
+    "stock73": {
+        "label": "Stock Linux 7.3.7",
+        "image": os.path.join(VM_OUT, "stock-linux-7.3-arm64.Image"),
+        "append_base": "console=ttyAMA0 rdinit=/init panic=-1 quiet",
+        "needs_modules": False,
+    },
+    "android17": {
+        "label": "Android 17 GKI 6.18",
+        "image": os.path.join(VM_OUT, "android17-6.18-arm64.Image"),
+        "append_base": "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init panic=-1 quiet",
+        "needs_modules": True,
+        "modules_dir": os.path.join(VM_OUT, "android17-modules"),
+        "mod_order": ANDROID17_MOD_ORDER,
     },
     "stock618": {
         "label": "Stock Linux 6.18",
@@ -54,17 +92,10 @@ KERNELS = {
         "image": os.path.join(VM_OUT, "android15-6.6-arm64.Image"),
         "append_base": "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init panic=-1 quiet",
         "needs_modules": True,
+        "modules_dir": os.path.join(VM_OUT, "android15-modules"),
+        "mod_order": ANDROID15_MOD_ORDER,
     },
 }
-
-ANDROID_MOD_ORDER = [
-    "virtio_pci_modern_dev.ko",
-    "virtio_pci_legacy_dev.ko",
-    "virtio_pci.ko",
-    "virtio_blk.ko",
-    "virtio_dma_buf.ko",
-    "virtio-rng.ko",
-]
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\r")
 MKE2FS = "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs"
@@ -118,7 +149,8 @@ def make_scratch_ext4(path: str, size_mb: int = 256) -> None:
     subprocess.run([find_mke2fs(), "-t", "ext4", "-F", "-q", "-b", "4096", path], check=True)
 
 
-def android_init_preamble(mount_ext4: bool = True) -> str:
+def android_init_preamble(kernel_id: str, mount_ext4: bool = True) -> str:
+    mod_order = KERNELS[kernel_id].get("mod_order", ANDROID17_MOD_ORDER)
     lines = [
         "if [ ! -e /dev/null ]; then",
         "  mount -t tmpfs tmpfs /dev 2>/dev/null || true",
@@ -131,9 +163,10 @@ def android_init_preamble(mount_ext4: bool = True) -> str:
         "  mount -t devpts devpts /dev/pts 2>/dev/null || true",
         "  mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null || true",
         "fi",
-        "for m in " + " ".join(ANDROID_MOD_ORDER) + "; do",
+        "for m in " + " ".join(mod_order) + "; do",
         "  if [ -e /lib/modules/$m ]; then /sbin/insmod /lib/modules/$m 2>/dev/null || insmod /lib/modules/$m 2>/dev/null || true; fi",
         "done",
+        "/sbin/ip link set lo up 2>/dev/null || true",
         "for vd in vda vdb; do",
         "  if [ -r /sys/block/$vd/dev ] && [ ! -e /dev/$vd ]; then",
         "    DEV=$(cat /sys/block/$vd/dev)",
@@ -166,14 +199,14 @@ def build_initrd(
         if KERNELS[kernel_id]["needs_modules"]:
             mod_dst = os.path.join(td, "lib", "modules")
             os.makedirs(mod_dst, exist_ok=True)
-            mod_src = os.path.join(VM_OUT, "android15-modules")
-            for fn in ANDROID_MOD_ORDER:
+            mod_src = KERNELS[kernel_id]["modules_dir"]
+            for fn in KERNELS[kernel_id]["mod_order"]:
                 p = os.path.join(mod_src, fn)
                 if os.path.isfile(p):
                     shutil.copy2(p, os.path.join(mod_dst, fn))
         pre = "#!/bin/sh\n"
         if KERNELS[kernel_id]["needs_modules"]:
-            pre += android_init_preamble(mount_ext4=True)
+            pre += android_init_preamble(kernel_id, mount_ext4=True)
         else:
             pre += "/sbin/ip link set lo up 2>/dev/null || true\n"
         full_script = pre + autorun_body.lstrip()
@@ -559,13 +592,14 @@ class QemuPTY:
             self.log_f.close()
 
 
-def build_android_distro_initrd(out_path: str, try_systemd: bool = True) -> None:
+def build_android_distro_initrd(kernel_id: str, out_path: str, try_systemd: bool = True) -> None:
     base = os.path.join(VM_OUT, "test-initramfs.cpio.gz")
-    mod_src = os.path.join(VM_OUT, "android15-modules")
-    with tempfile.TemporaryDirectory(prefix="levia_a15_dist_") as td:
+    mod_src = KERNELS[kernel_id]["modules_dir"]
+    mod_order = KERNELS[kernel_id]["mod_order"]
+    with tempfile.TemporaryDirectory(prefix=f"levia_{kernel_id}_dist_") as td:
         mod_dst = os.path.join(td, "lib", "modules")
         os.makedirs(mod_dst, exist_ok=True)
-        for fn in ANDROID_MOD_ORDER:
+        for fn in mod_order:
             p = os.path.join(mod_src, fn)
             if os.path.isfile(p):
                 shutil.copy2(p, os.path.join(mod_dst, fn))
@@ -602,7 +636,7 @@ def build_android_distro_initrd(out_path: str, try_systemd: bool = True) -> None
             )
         ap = os.path.join(td, "autorun.sh")
         with open(ap, "w", encoding="utf-8") as f:
-            f.write("#!/bin/sh\n" + android_init_preamble(mount_ext4=False) + switch_block)
+            f.write("#!/bin/sh\n" + android_init_preamble(kernel_id, mount_ext4=False) + switch_block)
         os.chmod(ap, 0o755)
         ovl_gz = os.path.join(td, "ovl.cpio.gz")
         subprocess.run(
@@ -825,7 +859,7 @@ def boot_distro_vm(kernel_id: str, disk_img: str, stage_img: str, tmp_dir: str) 
         "(if [ ! -e /dev/vdb ] && [ -r /sys/block/vdb/dev ]; then DEV=$(cat /sys/block/vdb/dev); mknod -m 660 /dev/vdb b ${DEV%:*} ${DEV#*:}; fi) && "
         "mount -t ext4 -o ro /dev/vdb /mnt/bench"
     )
-    if kernel_id != "android15":
+    if not kinfo["needs_modules"]:
         append = (
             "root=/dev/vda rw rootwait init=/nix/var/nix/profiles/system/init "
             "console=ttyAMA0 earlycon=pl011,0x9000000 loglevel=4"
@@ -835,9 +869,9 @@ def boot_distro_vm(kernel_id: str, disk_img: str, stage_img: str, tmp_dir: str) 
         con.run(mount_bench_cmd, timeout=20.0)
         return con, boot_s, "systemd"
 
-    # Android 15 GKI: first try full systemd via switch_root initrd; fallback to nixos chroot shell if devtmpfs blocks systemd
-    initrd_sysd = os.path.join(tmp_dir, "a15_distro_systemd.cpio.gz")
-    build_android_distro_initrd(initrd_sysd, try_systemd=True)
+    # Android GKI: first try full systemd via switch_root initrd; fallback to nixos chroot shell if devtmpfs blocks systemd
+    initrd_sysd = os.path.join(tmp_dir, f"{kernel_id}_distro_systemd.cpio.gz")
+    build_android_distro_initrd(kernel_id, initrd_sysd, try_systemd=True)
     con = QemuPTY([
         *base_cmd, "-initrd", initrd_sysd,
         "-append", "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init panic=-1",
@@ -847,10 +881,10 @@ def boot_distro_vm(kernel_id: str, disk_img: str, stage_img: str, tmp_dir: str) 
         con.run(mount_bench_cmd, timeout=20.0)
         return con, boot_s, "systemd"
     except Exception as exc:
-        print(f"  [android15] systemd boot did not reach prompt ({exc}); switching to fallback_nixos_root...")
+        print(f"  [{kernel_id}] systemd boot did not reach prompt ({exc}); switching to fallback_nixos_root...")
         con.close()
-        initrd_fb = os.path.join(tmp_dir, "a15_distro_fallback.cpio.gz")
-        build_android_distro_initrd(initrd_fb, try_systemd=False)
+        initrd_fb = os.path.join(tmp_dir, f"{kernel_id}_distro_fallback.cpio.gz")
+        build_android_distro_initrd(kernel_id, initrd_fb, try_systemd=False)
         con = QemuPTY([
             *base_cmd, "-initrd", initrd_fb,
             "-append", "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init panic=-1",
@@ -1114,7 +1148,7 @@ def run_levia_profiling(bins: dict[str, str], sust_secs: int, stage_img: str, tm
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--kernels", default="levia,stock618,android15", help="Comma-separated kernels")
+    ap.add_argument("--kernels", default="levia,stock73,android17", help="Comma-separated kernels")
     ap.add_argument("--tier1-core-runs", type=int, default=3)
     ap.add_argument("--tier1-sub-runs", type=int, default=1)
     ap.add_argument("--sust-secs", type=int, default=15)

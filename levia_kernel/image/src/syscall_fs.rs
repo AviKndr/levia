@@ -34,7 +34,7 @@ pub(crate) exec static INODE_FLAGS_MAP_ACTIVE: AtomicBoolCell = AtomicBoolCell::
 pub(crate) exec static IMMUTABLE_APPEND_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static XATTRS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static DEFAULT_ACL_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
-exec static ZERO_4K: [u8; 4096] = [0u8; 4096];
+pub(crate) exec static ZERO_4K: [u8; 4096] = [0u8; 4096];
 
 fn fs_read_u32_le(s: &[u8], off: usize) -> (v: u32)
     requires off + 4 <= s.len(),
@@ -575,14 +575,14 @@ pub(crate) fn ll_remove_bit(mode: u32) -> u64 {
 
 pub(crate) fn sys_openat(dirfd: i32, path: u64, flags: u32, mode: u32) -> (res: R)
     ensures
-        (path == 0u64 || path >= crate::uaccess::USER_TOP) ==> res.is_err(),
+        (crate::uaccess::spec_untagged_user_va(path) == 0u64 || crate::uaccess::spec_untagged_user_va(path) >= crate::uaccess::USER_TOP) ==> res.is_err(),
 {
     sys_openat_ex(dirfd, path, flags, mode, 0)
 }
 
 pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolve: u64) -> (res: R)
     ensures
-        (path == 0u64 || path >= crate::uaccess::USER_TOP) ==> res.is_err(),
+        (crate::uaccess::spec_untagged_user_va(path) == 0u64 || crate::uaccess::spec_untagged_user_va(path) >= crate::uaccess::USER_TOP) ==> res.is_err(),
 {
     const O_NOATIME_FAST: u32 = 0o1000000;
     if resolve == 0
@@ -1140,7 +1140,9 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
     } else if fmt == vfs::S_IFSOCK && flags & O_PATH == 0 {
         return Err(ENXIO);
     } else {
-        if flags & O_PATH == 0 && vfs::vops::str_eq(fs_arc.name(), "selinuxfs") {
+        if flags & O_PATH == 0 && crate::procfs::is_proc_kmsg(fs_arc.name(), l.ino) {
+            Kind::Chr { dev: crate::procfs::open_proc_kmsg_dev(), ns: v.clone(), loc: l }
+        } else if flags & O_PATH == 0 && vfs::vops::str_eq(fs_arc.name(), "selinuxfs") {
             if let Some(tx) = crate::selinux::open_tx_ino(l.ino) {
                 Kind::Anon(crate::anon::AnonHandle::SelinuxTx(tx))
             } else {
@@ -1664,6 +1666,7 @@ pub(crate) struct RamStatEntry {
     valid: bool,
     mount_gen: u64,
     ram_gen: u64,
+    ext4_gen: u64,
     ns_id: u64,
     follow: bool,
     plen: u8,
@@ -1679,6 +1682,7 @@ const EMPTY_RAM_STAT_ENTRY: RamStatEntry = RamStatEntry {
     valid: false,
     mount_gen: 0,
     ram_gen: 0,
+    ext4_gen: 0,
     ns_id: 0,
     follow: false,
     plen: 0,
@@ -1738,6 +1742,7 @@ pub(crate) fn ram_stat_try_get(
     ns_id: u64,
     mount_gen: u64,
     ram_gen: u64,
+    ext4_gen: u64,
     follow: bool,
     path: &[u8],
 ) -> Option<(u64, vfs::Attr, u32, u32, u32)> {
@@ -1751,6 +1756,7 @@ pub(crate) fn ram_stat_try_get(
     if e.valid
         && e.mount_gen == mount_gen
         && e.ram_gen == ram_gen
+        && e.ext4_gen == ext4_gen
         && e.ns_id == ns_id
         && e.follow == follow
         && (e.plen as usize) == plen
@@ -1765,6 +1771,7 @@ pub(crate) fn ram_stat_put(
     ns_id: u64,
     mount_gen: u64,
     ram_gen: u64,
+    ext4_gen: u64,
     follow: bool,
     path: &[u8],
     st_dev: u64,
@@ -1783,6 +1790,7 @@ pub(crate) fn ram_stat_put(
     e.valid = true;
     e.mount_gen = mount_gen;
     e.ram_gen = ram_gen;
+    e.ext4_gen = ext4_gen;
     e.ns_id = ns_id;
     e.follow = follow;
     e.plen = plen as u8;
@@ -1929,8 +1937,7 @@ pub(crate) fn put_tmpfs_pages_from(pages: &mut [Option<Arc<Vec<u8>>>]) {
 pub(crate) fn sys_read(fd: i32, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
     ensures
         (count > 0usize
-            && (ubuf >= crate::uaccess::USER_TOP
-                || (ubuf as int) + (count as int) > (crate::uaccess::USER_TOP as int)))
+            && !crate::uaccess::spec_access_ok(ubuf, count))
             ==> res.is_err(),
 {
     if count == 1usize && at.is_none() && crate::uaccess::access_ok(ubuf, 1usize) {
@@ -1947,7 +1954,10 @@ pub(crate) fn sys_read(fd: i32, ubuf: u64, count: usize, at: Option<u64>) -> (re
             return Ok(n as i64);
         }
     }
-    let f = file(fd)?;
+    let f = match crate::sched::current_file_fast(fd) {
+        Some(r) => r?,
+        None => file(fd)?,
+    };
     let skip_pos_lock = at.is_some()
         || (sync::shared::Shared::strong_count(&f) <= 2usize
             && (crate::sched::current_syscall_fast_flags() & crate::sched::SFLAG_MULTI_THREADED) == 0u64);
@@ -1957,8 +1967,7 @@ pub(crate) fn sys_read(fd: i32, ubuf: u64, count: usize, at: Option<u64>) -> (re
 pub(crate) fn sys_read_file_pub(f: &File, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
     ensures
         (count > 0usize
-            && (ubuf >= crate::uaccess::USER_TOP
-                || (ubuf as int) + (count as int) > (crate::uaccess::USER_TOP as int)))
+            && !crate::uaccess::spec_access_ok(ubuf, count))
             ==> res.is_err(),
 {
     sys_read_file(f, ubuf, count, at, false)
@@ -2019,7 +2028,6 @@ pub(crate) fn io_uring_fast_read_batch_pages(
         }
     };
     let filled_c = filled.min(run);
-    let zeros = [0u8; 4096];
     let mut total_bytes: u64 = 0;
     let mut k: usize = 0;
     while k < run
@@ -2041,10 +2049,10 @@ pub(crate) fn io_uring_fast_read_batch_pages(
             } else if k < filled_c {
                 match &pages[k] {
                     Some(p) if n <= p.len() => copy_to_user(ubuf, &p.as_slice()[..n]).is_ok(),
-                    _ => copy_to_user(ubuf, &zeros[..n]).is_ok(),
+                    _ => copy_to_user(ubuf, &ZERO_4K[..n]).is_ok(),
                 }
             } else {
-                copy_to_user(ubuf, &zeros[..n]).is_ok()
+                copy_to_user(ubuf, &ZERO_4K[..n]).is_ok()
             };
             if ok {
                 out_res[k] = n as i32;
@@ -2089,8 +2097,7 @@ pub(crate) fn io_uring_fast_read_batch_pages(
 fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, skip_pos_lock: bool) -> (res: R)
     ensures
         (count > 0usize
-            && (ubuf >= crate::uaccess::USER_TOP
-                || (ubuf as int) + (count as int) > (crate::uaccess::USER_TOP as int)))
+            && !crate::uaccess::spec_access_ok(ubuf, count))
             ==> res.is_err(),
 {
     check_rw_at(f, at)?;
@@ -2448,8 +2455,7 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, skip_pos_lo
 pub(crate) fn sys_write(fd: i32, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
     ensures
         (count > 0usize
-            && (ubuf >= crate::uaccess::USER_TOP
-                || (ubuf as int) + (count as int) > (crate::uaccess::USER_TOP as int)))
+            && !crate::uaccess::spec_access_ok(ubuf, count))
             ==> res.is_err(),
 {
     sys_write_opt(fd, ubuf, count, at, false)
@@ -2458,8 +2464,7 @@ pub(crate) fn sys_write(fd: i32, ubuf: u64, count: usize, at: Option<u64>) -> (r
 pub(crate) fn sys_write_opt(fd: i32, ubuf: u64, count: usize, at: Option<u64>, noappend: bool) -> (res: R)
     ensures
         (count > 0usize
-            && (ubuf >= crate::uaccess::USER_TOP
-                || (ubuf as int) + (count as int) > (crate::uaccess::USER_TOP as int)))
+            && !crate::uaccess::spec_access_ok(ubuf, count))
             ==> res.is_err(),
 {
     if count == 1usize && at.is_none() {
@@ -2471,7 +2476,10 @@ pub(crate) fn sys_write_opt(fd: i32, ubuf: u64, count: usize, at: Option<u64>, n
             }
         }
     }
-    let f = file(fd)?;
+    let f = match crate::sched::current_file_fast(fd) {
+        Some(r) => r?,
+        None => file(fd)?,
+    };
     let skip_pos_lock = at.is_some()
         || (sync::shared::Shared::strong_count(&f) <= 2usize
             && (crate::sched::current_syscall_fast_flags() & crate::sched::SFLAG_MULTI_THREADED) == 0u64);
@@ -2481,8 +2489,7 @@ pub(crate) fn sys_write_opt(fd: i32, ubuf: u64, count: usize, at: Option<u64>, n
 fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: bool, skip_pos_lock: bool) -> (res: R)
     ensures
         (count > 0usize
-            && (ubuf >= crate::uaccess::USER_TOP
-                || (ubuf as int) + (count as int) > (crate::uaccess::USER_TOP as int)))
+            && !crate::uaccess::spec_access_ok(ubuf, count))
             ==> res.is_err(),
 {
     check_rw_at(f, at)?;
@@ -3967,7 +3974,10 @@ fn ioctl_ficlone_check_file(kf: &File) -> Result<(), i32> {
 }
 
 pub(crate) fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> R {
-    let f = file(fd)?;
+    let f = match crate::sched::current_file_fast(fd) {
+        Some(r) => r?,
+        None => file(fd)?,
+    };
     if f.is_path() { return Err(EBADF); }
     if cmd == 0x5451 || cmd == 0x5450 {
         let t = files()?;
@@ -4588,7 +4598,7 @@ pub(crate) fn sys_mkdirat(dirfd: i32, path: u64, mode: u32) -> R {
 
 pub(crate) fn sys_mknodat(dirfd: i32, path: u64, mode: u32, dev: u32) -> (res: R)
     ensures
-        (path == 0u64 || path >= crate::uaccess::USER_TOP) ==> res.is_err(),
+        (crate::uaccess::spec_untagged_user_va(path) == 0u64 || crate::uaccess::spec_untagged_user_va(path) >= crate::uaccess::USER_TOP) ==> res.is_err(),
 {
     let p = path_arg(path)?;
     let umask = match current_process() {
@@ -5646,7 +5656,7 @@ pub const fn validate_fchroot_failfs(
 
 pub(crate) fn sys_chroot(path: u64) -> (res: R)
     ensures
-        (path == 0u64 || path >= crate::uaccess::USER_TOP) ==> res.is_err(),
+        (crate::uaccess::spec_untagged_user_va(path) == 0u64 || crate::uaccess::spec_untagged_user_va(path) >= crate::uaccess::USER_TOP) ==> res.is_err(),
 {
     let p = path_arg(path)?;
     let v = ns();
@@ -7317,7 +7327,7 @@ pub(crate) fn mount_busy_by_procs(v: &Arc<Vfs>, mnt: usize, target_fs: &vfs::FsH
 
 pub(crate) fn sys_umount(target: u64, flags: u32) -> (res: R)
     ensures
-        (target == 0u64 || target >= crate::uaccess::USER_TOP) ==> res.is_err(),
+        (crate::uaccess::spec_untagged_user_va(target) == 0u64 || crate::uaccess::spec_untagged_user_va(target) >= crate::uaccess::USER_TOP) ==> res.is_err(),
 {
     require_cap(may_mount_ns())?;
     if flags & !0xf != 0 { return Err(EINVAL); }
@@ -7479,7 +7489,9 @@ pub(crate) fn sys_open_by_handle_at(mount_fd: i32, handle_ptr: u64, flags: i32) 
     } else if fmt == vfs::S_IFSOCK && flags & O_PATH == 0 {
         return Err(ENXIO);
     } else {
-        if flags & O_PATH == 0 && vfs::vops::str_eq(v.fs(l).name(), "selinuxfs") {
+        if flags & O_PATH == 0 && crate::procfs::is_proc_kmsg(v.fs(l).name(), l.ino) {
+            Kind::Chr { dev: crate::procfs::open_proc_kmsg_dev(), ns: v.clone(), loc: l }
+        } else if flags & O_PATH == 0 && vfs::vops::str_eq(v.fs(l).name(), "selinuxfs") {
             if let Some(tx) = crate::selinux::open_tx_ino(l.ino) {
                 Kind::Anon(crate::anon::AnonHandle::SelinuxTx(tx))
             } else {
@@ -7946,10 +7958,14 @@ pub(crate) fn clear_xattrs_key(key: (usize, u64)) {
     }
 }
 
-pub(crate) fn xattr_key(path_arg_info: Option<(u64, bool)>, fd: i32) -> Result<(Arc<Vfs>, Loc, u32), i32> {
+pub(crate) fn xattr_key(path_arg_info: Option<(u64, bool)>, fd: i32) -> Result<(Arc<Vfs>, Loc, u32, Option<String>), i32> {
     if let Some((path, follow)) = path_arg_info {
+        let p_abs = match read_cstr(path, 4096) {
+            Ok(s) if vfs::vops::str_starts_with(s.as_str(), "/") => Some(s),
+            _ => None,
+        };
         let (l, a) = lookup_at(AT_FDCWD, path, if follow { 0 } else { AT_SYMLINK_NOFOLLOW })?;
-        return Ok((ns(), l, a.mode));
+        return Ok((ns(), l, a.mode, p_abs));
     }
     let f = file(fd)?;
     if f.is_path() { return Err(EBADF); }
@@ -7958,7 +7974,52 @@ pub(crate) fn xattr_key(path_arg_info: Option<(u64, bool)>, fd: i32) -> Result<(
         None => return Err(EOPNOTSUPP),
     };
     let a = v.stat(l)?;
-    Ok((v, l, a.mode))
+    Ok((v, l, a.mode, f.path.clone()))
+}
+
+fn opt_str_ref(o: &Option<String>) -> Option<&str> {
+    match o {
+        Some(s) => Some(s.as_str()),
+        None => None,
+    }
+}
+
+fn genfs_rel_path(v: &Arc<Vfs>, l: Loc, abs_path: Option<&str>) -> Option<String> {
+    if vfs::vops::str_eq(v.fs(l).name(), "bpf") {
+        return crate::bpf::bpffs_rel_path(l.ino);
+    }
+    let Some(ap) = abs_path else { return None; };
+    let pfxs = [
+        "/sys/kernel/tracing",
+        "/sys/kernel/debug",
+        "/sys/fs/cgroup",
+        "/sys/fs/selinux",
+        "/sys/fs/pstore",
+        "/dev/pts",
+        "/proc",
+        "/sys",
+    ];
+    let mut pi: usize = 0;
+    while pi < pfxs.len()
+        invariant 0usize <= pi <= pfxs@.len(),
+        decreases pfxs@.len() - pi,
+    {
+        let p = pfxs[pi];
+        if vfs::vops::str_eq(ap, p) {
+            return Some(String::from("/"));
+        }
+        if vfs::vops::str_starts_with(ap, p) {
+            let pb = p.as_bytes();
+            let ab = ap.as_bytes();
+            if ab.len() > pb.len() && ab[pb.len()] == b'/' {
+                if let Ok(rest) = vfs::vops::bytes_slice_to_utf8_string(&ab[pb.len()..]) {
+                    return Some(rest);
+                }
+            }
+        }
+        pi += 1;
+    }
+    None
 }
 
 pub(crate) fn read_xattr_name(name_ptr: u64) -> Result<String, i32> {
@@ -8030,7 +8091,8 @@ fn selinux_inode_ctx(v: &Arc<Vfs>, l: Loc) -> String {
             }
         }
     }
-    String::from(crate::selinux::default_fs_ctx(v.fs(l).name()))
+    let rp = genfs_rel_path(v, l, None);
+    crate::selinux::genfs_ctx(v.fs(l).name(), opt_str_ref(&rp))
 }
 
 fn apply_fscreate_xattr(v: &Arc<Vfs>, l: Loc) {
@@ -8053,7 +8115,7 @@ fn apply_fscreate_xattr(v: &Arc<Vfs>, l: Loc) {
     }
 }
 
-pub(crate) fn do_setxattr((v, l, mode): (Arc<Vfs>, Loc, u32), name_ptr: u64, val_ptr: u64, size: usize, flags: u32) -> R {
+pub(crate) fn do_setxattr((v, l, mode, _p): (Arc<Vfs>, Loc, u32, Option<String>), name_ptr: u64, val_ptr: u64, size: usize, flags: u32) -> R {
     const XATTR_CREATE: u32 = 1;
     const XATTR_REPLACE: u32 = 2;
     if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0 { return Err(EINVAL); }
@@ -8109,13 +8171,16 @@ pub(crate) fn do_setxattr((v, l, mode): (Arc<Vfs>, Loc, u32), name_ptr: u64, val
     Ok(0)
 }
 
-pub(crate) fn do_getxattr((v, l, mode): (Arc<Vfs>, Loc, u32), name_ptr: u64, val_ptr: u64, size: usize) -> R {
+pub(crate) fn do_getxattr((v, l, mode, abs_p): (Arc<Vfs>, Loc, u32, Option<String>), name_ptr: u64, val_ptr: u64, size: usize) -> R {
     let name = read_xattr_name(name_ptr)?;
     check_xattr_ns(&name, mode, false)?;
     let val = match v.fs(l).fs_ctl(l.ino, vfs::FsOp::GetXattr(&name)) {
         Ok(vfs::FsOpReply::Bytes(b)) => b,
         Err(e) => {
-            if e != EOPNOTSUPP && e != ENOTTY {
+            if e != EOPNOTSUPP
+                && e != ENOTTY
+                && !(e == ENODATA && vfs::vops::str_eq(&name, "security.selinux"))
+            {
                 return Err(e);
             }
             let key = (v.fs_id(l), l.ino);
@@ -8132,8 +8197,9 @@ pub(crate) fn do_getxattr((v, l, mode): (Arc<Vfs>, Loc, u32), name_ptr: u64, val
             match stored {
                 Some(b) => b,
                 None if vfs::vops::str_eq(&name, "security.selinux") => {
-                    let def = crate::selinux::default_fs_ctx(v.fs(l).name());
-                    let mut dv = vfs::vops::vec_from_slice(def.as_bytes());
+                    let rp = genfs_rel_path(&v, l, opt_str_ref(&abs_p));
+                    let def = crate::selinux::genfs_ctx(v.fs(l).name(), opt_str_ref(&rp));
+                    let mut dv = vfs::vops::vec_from_slice(def.as_str().as_bytes());
                     dv.push(0);
                     dv
                 }
@@ -8155,8 +8221,9 @@ pub(crate) fn do_getxattr((v, l, mode): (Arc<Vfs>, Loc, u32), name_ptr: u64, val
             match stored {
                 Some(b) => b,
                 None if vfs::vops::str_eq(&name, "security.selinux") => {
-                    let def = crate::selinux::default_fs_ctx(v.fs(l).name());
-                    let mut dv = vfs::vops::vec_from_slice(def.as_bytes());
+                    let rp = genfs_rel_path(&v, l, opt_str_ref(&abs_p));
+                    let def = crate::selinux::genfs_ctx(v.fs(l).name(), opt_str_ref(&rp));
+                    let mut dv = vfs::vops::vec_from_slice(def.as_str().as_bytes());
                     dv.push(0);
                     dv
                 }
@@ -8172,7 +8239,7 @@ pub(crate) fn do_getxattr((v, l, mode): (Arc<Vfs>, Loc, u32), name_ptr: u64, val
     }
 }
 
-pub(crate) fn do_listxattr((v, l, _mode): (Arc<Vfs>, Loc, u32), list_ptr: u64, size: usize) -> R {
+pub(crate) fn do_listxattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String>), list_ptr: u64, size: usize) -> R {
     let has_admin = crate::perm::has(crate::perm::CAP_SYS_ADMIN);
     let buf = match v.fs(l).fs_ctl(l.ino, vfs::FsOp::ListXattr) {
         Ok(vfs::FsOpReply::Names(names)) => {
@@ -8247,7 +8314,7 @@ pub(crate) fn do_listxattr((v, l, _mode): (Arc<Vfs>, Loc, u32), list_ptr: u64, s
     Ok(buf.len() as i64)
 }
 
-pub(crate) fn do_removexattr((v, l, mode): (Arc<Vfs>, Loc, u32), name_ptr: u64) -> R {
+pub(crate) fn do_removexattr((v, l, mode, _p): (Arc<Vfs>, Loc, u32, Option<String>), name_ptr: u64) -> R {
     let name = read_xattr_name(name_ptr)?;
     check_xattr_ns(&name, mode, true)?;
     if v.is_ro(l) { return Err(EROFS); }

@@ -163,6 +163,32 @@ pub fn current_proc_ctx_nul() -> Vec<u8> {
     v
 }
 
+pub fn copy_current_proc_ctx_nul(dst: &mut [u8]) -> (res: Option<usize>)
+    ensures
+        res.is_some() ==> res.unwrap() <= old(dst)@.len(),
+{
+    if let Some(p) = current_process() {
+        let se = p.selinux.lock_irqsave();
+        if !se.current.is_empty() {
+            let b = se.current.as_str().as_bytes();
+            let blen = b.len();
+            if blen >= dst.len() {
+                return None;
+            }
+            vfs::vops::slice_copy(&mut dst[..blen], b);
+            dst[blen] = 0u8;
+            return Some(blen + 1usize);
+        }
+    }
+    let fb = b"u:r:kernel:s0";
+    if fb.len() >= dst.len() {
+        return None;
+    }
+    vfs::vops::slice_copy(&mut dst[..fb.len()], fb);
+    dst[fb.len()] = 0u8;
+    Some(fb.len() + 1usize)
+}
+
 pub fn current_sock_ctx() -> String {
     match current_process() {
         Some(p) => {
@@ -190,6 +216,22 @@ pub fn current_fscreate() -> Option<String> {
     if fc.is_empty() { None } else { Some(fc) }
 }
 
+exec static GENFS_ACTIVE: sync::hooks::AtomicBoolCell = sync::hooks::AtomicBoolCell::new(false);
+
+pub fn genfs_ctx(fs_name: &str, rel_path: Option<&str>) -> String {
+    if GENFS_ACTIVE.load_relaxed() {
+        if let Some(rp) = rel_path {
+            let g = SE_POLICY.lock();
+            if let Some(ref pol) = *g {
+                if let Some(ctx) = image_sec::selinux::lookup_genfs(pol, fs_name, rp) {
+                    return ctx;
+                }
+            }
+        }
+    }
+    String::from(default_fs_ctx(fs_name))
+}
+
 pub fn default_fs_ctx(fs_name: &str) -> &'static str {
     if vfs::vops::str_eq(fs_name, "proc") {
         "u:object_r:proc:s0"
@@ -205,6 +247,8 @@ pub fn default_fs_ctx(fs_name: &str) -> &'static str {
         "u:object_r:selinuxfs:s0"
     } else if vfs::vops::str_eq(fs_name, "binder") {
         "u:object_r:binder_device:s0"
+    } else if vfs::vops::str_eq(fs_name, "bpf") {
+        "u:object_r:fs_bpf:s0"
     } else {
         "u:object_r:unlabeled:s0"
     }
@@ -784,6 +828,7 @@ impl FileSystem for SelinuxFs {
                 return Err(EACCES);
             }
             let pol = parse_policy_load(buf)?;
+            GENFS_ACTIVE.store(!pol.genfs.is_empty());
             *SE_POLICY.lock() = Some(pol);
             let _ = POLICYLOAD.fetch_add(1);
             bump_status_page();

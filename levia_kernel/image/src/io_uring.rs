@@ -649,6 +649,7 @@ impl IoUringCore {
     }
 
     fn io_mm_cstr(ctx: &ProcCtx, ptr: u64) -> Result<String, i32> {
+        let ptr = crate::uaccess::untagged_user_va(ptr);
         if ptr == 0 || ptr >= crate::uaccess::USER_TOP { return Err(EFAULT); }
         let mut out = Vec::new();
         let mut chunk = [0u8; 64];

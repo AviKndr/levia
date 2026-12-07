@@ -167,7 +167,9 @@ def run_two_guest(srv_img, cli_img, srv_initrd, cli_initrd, timeout_s, log_dir, 
 
 def main():
     ap = argparse.ArgumentParser(description="Differential networking runner (stock vs levia)")
-    ap.add_argument("--stock-image", default=os.path.join(VM_OUT, "stock-linux-6.18-arm64.Image"))
+    _def_73 = os.path.join(VM_OUT, "stock-linux-7.3-arm64.Image")
+    _def_618 = os.path.join(VM_OUT, "stock-linux-6.18-arm64.Image")
+    ap.add_argument("--stock-image", default=_def_73 if os.path.exists(_def_73) else _def_618)
     ap.add_argument("--rust-image", default=os.path.join(REPO_ROOT, "bazel-bin/levia_kernel/image/Image"))
     ap.add_argument("--initrd", default=os.path.join(VM_OUT, "test-initramfs.cpio.gz"))
     ap.add_argument("--out-dir", default=os.path.join(VM_OUT, "netdiff"))
@@ -193,7 +195,7 @@ def main():
         single_initrd,
     )
 
-    print("[netdiff] Running single-guest suite on stock-linux-6.18...")
+    print(f"[netdiff] Running single-guest suite on {os.path.basename(args.stock_image)}...")
     s_rc, s_panic, s_cases = run_single_guest(
         args.stock_image, single_initrd, args.timeout, os.path.join(args.out_dir, "single_stock.log")
     )

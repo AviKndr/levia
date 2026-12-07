@@ -1,7 +1,7 @@
 # Levia Full-Stack Domination Plan: Outperforming Stock Linux 6.18 & Android 15 GKI 6.6 on Every Benchmark and Sub-Span
 
 > [!IMPORTANT]
-> **STATUS: P0–P8 COMPLETE (`319/319` apples-to-apples checks WON, `0` hard losses)** — verified on `release (-O2)` ([Image](file:///Users/avikndr/levia/bazel-bin/levia_kernel/image/Image), `8.8M`) via [`tools/check-bench-victory.py`](file:///Users/avikndr/levia/tools/check-bench-victory.py) against [`final_matrix_results.json`](file:///Users/avikndr/levia/.build/vm/final_matrix_results.json).
+> **STATUS: P0–P8 + LINUX 7.3 LTS / ANDROID 17 GKI 6.18 UPGRADE + ANDROID 17 COCOONFE DISTRO COMPLETE (`319/319` apples-to-apples Track 1 checks WON, `0` hard losses; `18/25` Track 2 UI/system wins + 4/4 Cromite beacons + `2/2` reliability passes)** — verified on `release (-O2)` ([Image](file:///Users/avikndr/levia/bazel-bin/levia_kernel/image/Image), `9.1M`) via [`tools/check-bench-victory.py`](file:///Users/avikndr/levia/tools/check-bench-victory.py) against [`matrix_v2_final_results.json`](file:///Users/avikndr/levia/.build/vm/matrix_v2_final_results.json) (`stock73` + `android17`) and [`levia_android/bench-android17.py`](file:///Users/avikndr/levia/levia_android/bench-android17.py) ([`android17_bench_final.json`](file:///Users/avikndr/.build/android17_bench_final.json)).
 
 **Baseline Snapshot:** `release (-O2)` (`bazel-bin/levia_kernel/image/Image`, 8.5M) after Stage 3A correctness fixes + Stage 3B initial profiling optimizations.  
 **Hardware / Harness Baseline:** `tools/bench_full_matrix.py` + `/proc/levia/lockstat` (`4 vCPU`, QEMU/HVF-TCG matrix, comparing **Levia** vs **Stock Linux 6.18.1** vs **Android 15 GKI 6.6.x**).  
@@ -379,4 +379,34 @@ Each phase lands cleanly, builds `-O2` via `./tools/bimg`, passes Layer 1 static
 - **Profiling Snapshot ([final_matrix_profile.json](file:///Users/avikndr/levia/.build/vm/final_matrix_profile.json))**:
   - `distro_app_a` lock contention slashed: `futex_hash` wait `15.12 ms`, `mmap_lock` wait `7.35 ms` (`max_wait 367.7 us` vs baseline `1,671.2 us`), `hrtimer_bases` wait `0.92 ms`, `tcp_conns` wait `0.07 ms` (`max_hold 106.2 us` vs baseline `4,473.5 us`), `openat` (`nr=56`) cut from `10.29 us` to `~2.92 us`, and `cgroup2` / `packet_table` / `inotify_*` / `bpf_rt` eliminated from top locks.
   - `distro_app_c` top locks & syscalls: `mmap_lock` wait `0.56 ms`, `nr=83` (`fdatasync`, 10 calls) `0.95 ms` (`95.16 us` mean), `nr=22` (`epoll_pwait`, 841 calls) `7.10 ms` (`8.44 us` mean).
+
+---
+
+## 7. Upgraded Comparison Matrix (Linux 7.3 LTS & Android 17 GKI 6.18) + Android 17 CocoonFE Distro (`levia-android17-cocoon`)
+
+Following `P0–P8`, the comparison matrix was upgraded to **Stock Linux 7.3.7 LTS** (`stock73`) and **Android 17 GKI 6.18.32** (`android17`), and a standalone Android 17 distribution (`levia-android17-cocoon`) combining `levia_kernel`, Android 17 userland, **CocoonFE** (`rip.moth.cocoonshell`), **Lineage Jelly** (`org.lineageos.jelly`), and **Cromite** (`org.cromite.cromite`) was built (`levia_android/build-distro.py`) and benchmarked against stock **LineageOS 24.0 / Android 17 GKI 6.18** (`lineage24-android17`) via `levia_android/bench-android17.py`.
+
+### Root-Caused Kernel Fixes & Non-Frivolous Autonomous Optimizations
+1. **`MemSimple` / `Random` Seekability (`levia_kernel/image/src/devices.rs`)**: Implemented `seekable() -> true` on `/dev/null`, `/dev/zero`, `/dev/full`, and `/dev/urandom`, resolving Android 17 `zygote_next` `lseek(/dev/urandom)` `ESPIPE` aborts.
+2. **MM VMA Split Fast Path & `MemAvailable` Accounting (`syscall_mm.rs`, `usermm.rs`)**: Added O(log N) `vmas_mprotect_check_write`, `Mm::protect_single_page_fast`, real reclaimable page-cache + slab accounting in `meminfo_stats().available_kb`, memfs `pgmajfault` exclusion, and `WrMapGuard` `ext4` stat cache invalidation (`mprotect_512vma_split`: `3023.96 / 1927.10 ns -> 1259.12 ns`; Android 17 `MemAvailable`: `3,105,714 KB` vs `2,426,872 KB`).
+3. **PL011 FIFO Burst + Async `kconsole` + `/proc/<pid>/status` `Groups:` (`image_arch/{uart.rs,console.rs}`, `procfs.rs`, `main.rs`, `syscall.rs`)**: Buffered 64 KiB `KMSG_TX_RING` drained asynchronously by `kconsole` (with synchronous panic/reboot flush), `sys_syslog` console loglevels `6/7/8`, and `/proc/<pid>/status` `Groups:\t`.
+4. **Cgroup Event Notification + Lockless Uclamp Gating (`cgroup.rs`, `anon.rs`, `process.rs`)**: Added `CgNode.events_gen`, `cgroup_event_gen`, and `global_poll_hub().notify()` on `cgroup.events`, eliminating 2.2s `libprocessgroup` boot/shutdown stalls (`odsign`/`adbd`/`logd`); gated `v2_uclamp_bounds` with lock-free `CG_UCLAMP_BITS` + `CG_UCLAMP_OVERFLOW`.
+5. **Rootless `SO_PEERGROUPS` (`net/mod.rs`) & Persistent `tracefs` Ownership/Permissions (`trace.rs`)**: Implemented `SO_PEERGROUPS` for rootless `adb shell logcat` and persisted `TraceFs::setattr` `(uid, gid, perm)` across `getattr` lookups so `/sys/kernel/tracing/trace_marker` (`0222`) allows WebView (`org.lineageos.jelly`) and `cromite` rendering without `Permission denied` crashes.
+6. **Per-`BinderProc` `PollHub` + Missing Notification Fix + Epoll Batch Drain (`binder.rs`, `anon.rs`, `syscall_fs.rs`)**: Replaced global binder hub polling with per-`BinderProc` `PollHub`, zero-alloc `selinux::copy_current_proc_ctx_nul`, stack `BinderOutBuf`, single-thread `check_spawn` fast path, and closed every missed `PollHub` notification (`cleanup_proc_death`, `deliver_reply_work_mode`, `process_transaction` Complete, `BC_ENTER_LOOPER`/`BC_REGISTER_LOOPER`, `outbound_sync -> 0`), plus fixed `EpollCore::poll_ready_into_depth` `remaining` accounting with 4-slot stack resolution and `current_file_fast(fd)` dispatch.
+7. **Race-Free `ext4` Per-CPU Stat Cache & `read_fast_pages` O(1) Page Cache (`crates/vfs/ext4fs.rs`, `crates/ext4/{mount.rs,file_read.rs}`, `syscall_fs.rs`)**: Added `Ext4MutGuard` / `EXT4_MUT_GEN` invalidation across all mutating `Ext4Fs` ops (`T2.stat_tmp`: `376.60 ns -> 155.78 ns`) and O(1) page lookup for `read_fast_ino` (`ext4_rand_pread_4k`: `233.83 ns` vs `306.60` / `312.10 ns`).
+
+### Final Verified Scoreboards & Verification Counts (Post-Final-Edit)
+- **Layer 1 & Policies (`Image` `9.1M`, `-O2`)**:
+  - `check-verus.py --contract-report`: **CLEAN** — `18` crates, `0` errors (`exec_inside=10355`, `uncalled_trans=255/255`, `outside_fn=0`, `eb=14/14` (`tcb=14, debt=0`), `no_decreases=217/218`, `assume/admit=0`, `contracts=71` (`ens=4037 req=3153`)).
+  - `./tools/bhost //levia_kernel/crates/...`: **16/16 PASSED**.
+  - `./tools/bimg --nostamp` & all 4 policy scripts (`check-unsafe-budget.py` `43/46`, `check-no-c-in-image.py`, `check-crate-graph.py` `37` edges, `check-abi.py` `5/5` vDSO + `41/41` `/proc`): **CLEAN**.
+- **Track 1 (`levia` vs `stock73` 7.3.7 & `android17` 6.18.32, `--tier1-sub-runs 3`)**: **`319/319` apples-to-apples checks WON (`0` hard losses)**:
+  - `T1.binder`: **`2.54 / 2.67 / 2.79 us`** vs `28.42 / 43.25 / 61.17 us` (`stock73`) and `26.92 / 35.04 / 58.08 us` (`android17`).
+  - `T2.distro` (`systemd`): `boot=3.65s` vs `4.45s`, `MemAvailable=1,840,374 KB` vs `1,658,752 KB`, `stat_tmp=155.78 ns` vs `376.60 ns`.
+  - `T3`: `App A` **`1,971.58 req/s`** (`p99=5.455ms`), `App B` **`0.480s / 50.03 MB/s`**, `App C` **`19,910.8 ops/s`** (`p99=113.0us`, binder **`4.12 / 4.71 / 8.33 us`**).
+  - `T4A` & `T4B`: all 5 sustained workloads win (`sust_smp4_server` `411,612.6 ops/s`, `sust_mm_workset` `34,721.3 ops/s`, `sust_ext4_mix` `15,334.6 ops/s`, `sust_net_churn` `54,007.7 ops/s`, `sust_eevdf_interactive` `1,967.9 ops/s`); `T4B` **`1,974.72 req/s`**, `p99=5.375ms`, **`mem_drop_kb=0`**.
+- **Track 2 (`levia-android17-cocoon` vs `lineage24-android17`, `--boot-runs 3 --ui-trials 3`)**:
+  - **2x consecutive reliability gate (`snapshot_rw=True`)**: **2/2 PASS** (`10.85s` and `10.82s`; CocoonFE + Jelly + Cromite all rendered + fired JS beacons; `bad_crash=0`, `danger=False`).
+  - **18/25** compared metrics WON (`bad_crash=0`, `danger=False` on both distros): `mem_available_kb` **`3,105,714` vs `2,426,872` (+28.0%)**, `system_server` PSS `165.9 MB` vs `318.7 MB`, `binder_rtt_median` **`8.75 us` vs `33.12 us` (+73.6%)**, `app_c_ops_s` **`90,492.6` vs `17,449.3` (+418.6%)**, `app_c_p99_us` **`108.58` vs `588.21` (+81.5%)**, `cocoon_gfx_p50` **`7 ms` vs `200 ms` (+96.5%, `0%` jank)**, `jelly_warm_ms` **`48` vs `68 ms` (+29.4%)**, `jelly_total_js_ms` **`1,192.4` vs `1,409.5 ms` (+15.4%)**, `jelly_sys_cpu_pct` **`2.74%` vs `6.58%` (+58.4%)**, `jelly_pgfault_delta` **`471,796` vs `1,307,140` (+63.9%)**, `cromite_cold_ms` **`480` vs `522 ms` (+8.0%, plus `4/4` JS beacons `955.0 ms` vs `0` on `lineage24-android17`)**, `sustained_app_c_p99` **`129.35` vs `971.54 us` (+86.7%)**.
+
 

@@ -1166,6 +1166,22 @@ pub extern "C" fn rust_start(dtb: *const u8) -> ! {
         Some(a) => parse_ws_tokens(a),
         None => Vec::new(),
     };
+    let mut lli: usize = 0;
+    while lli < tokens.len()
+        invariant 0 <= lli <= tokens@.len(),
+        decreases tokens@.len() - lli,
+    {
+        let s = tokens[lli].as_str();
+        let b = s.as_bytes();
+        if vops::str_eq(s, "quiet") {
+            procfs::CONSOLE_LOGLEVEL.store(4);
+        } else if vops::str_eq(s, "debug") {
+            procfs::CONSOLE_LOGLEVEL.store(8);
+        } else if b.len() == 10 && vops::str_starts_with(s, "loglevel=") && b[9] >= b'0' && b[9] <= b'8' {
+            procfs::CONSOLE_LOGLEVEL.store((b[9] - b'0') as u32);
+        }
+        lli += 1;
+    }
     let rdinit = find_arg_val(tokens.as_slice(), "rdinit=");
     let root_dev = if rdinit.is_some() {
         None
@@ -1265,6 +1281,7 @@ fn init_thread_main(
         }
     }
     if rdinit.is_some() || root_dev.is_some() {
+        procfs::start_kmsg_console_thread();
         let mut envp_refs: Vec<&str> = Vec::new();
         let mut ei: usize = 0;
         while ei < envp.len()
@@ -1347,6 +1364,7 @@ fn init_thread_main(
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     sysreg::disable_irqs();
+    crate::procfs::flush_kmsg_console_panic();
     crate::console::println!("avos-rust: PANIC on CPU{}: {}", percpu::this_cpu(), info);
     psci::system_off(true)
 }

@@ -7,7 +7,8 @@ KTREE="$(cd "$HERE/.." && pwd)"
 VM_DIR="${LEVIA_OUT_DIR:-$KTREE/.build/vm}"
 
 RUNS=3
-C_IMAGE="$VM_DIR/stock-linux-6.18-arm64.Image"
+C_IMAGE="$VM_DIR/stock-linux-7.3-arm64.Image"
+[[ -f "$C_IMAGE" ]] || C_IMAGE="$VM_DIR/stock-linux-6.18-arm64.Image"
 RUST_IMAGE="$KTREE/bazel-bin/levia_kernel/image/Image"
 JSON_OUT=""
 

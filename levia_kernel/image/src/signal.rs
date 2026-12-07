@@ -248,6 +248,31 @@ pub fn send_current_thread(sig: u32) {
 }
 
 /// A process-directed signal (kill(2)).
+pub fn wake_process_threads(p: &Arc<Process>) {
+    let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
+    let ths = p.threads.lock_irqsave();
+    let thv = &*ths;
+    let tn = thv.len();
+    let mut ti: usize = 0;
+    while ti < tn
+        invariant
+            0 <= ti <= tn,
+            tn == thv@.len(),
+        decreases tn - ti,
+    {
+        if let Some(task) = thv[ti].task_get() {
+            crate::sched::wake_up(&task);
+            if task.on_cpu.load_relaxed() {
+                let tcpu = task.cpu.load_relaxed();
+                if tcpu < crate::percpu::MAX_CPUS {
+                    crate::sched::resched_cpu(tcpu);
+                }
+            }
+        }
+        ti += 1;
+    }
+}
+
 pub fn send_process(p: &Arc<Process>, sig: u32) { send_process_info(p, sig, info(sig, SI_KERNEL)) }
 
 pub fn send_process_info(p: &Arc<Process>, sig: u32, i: Info) {
@@ -442,14 +467,17 @@ pub fn exit_work_pending() -> bool {
     }
 }
 
-/// Any unblocked signal pending for the calling thread?
+/// Any unblocked signal or ptrace interrupt pending for the calling thread?
 pub fn pending_for_current() -> bool {
     match current_thread() {
-        Some(t) => deliverable_nonzero(
-            t.pending.load(),
-            t.process.pending.load(),
-            t.sigmask.load(),
-        ),
+        Some(t) => {
+            t.process.ptrace_interrupt.load_relaxed()
+                || deliverable_nonzero(
+                    t.pending.load(),
+                    t.process.pending.load(),
+                    t.sigmask.load(),
+                )
+        }
         None => false,
     }
 }
@@ -707,6 +735,49 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
         }
     }
     loop {
+        if p.ptrace_interrupt.swap(false) && p.ptracer_pid.load_relaxed() != 0 {
+            let stop_sig: u32 = SIGTRAP | (128u32 << 8);
+            let si = info(SIGTRAP, ((stop_sig as i32) << 8) | 0x7f);
+            *p.ptrace_siginfo.lock_irqsave() = si;
+            p.ptrace_stop_sig.store(stop_sig);
+            p.ptrace_stop_reported.store(false);
+            p.ptrace_resume_sig.store(0);
+            p.ptrace_stopped.store(true);
+            let tpid = p.ptracer_pid.load();
+            if let Some(tracer) = process::find_process(tpid) {
+                let (sa_handler, sa_flags) = {
+                    let sh = tracer.sighand.lock_irqsave().clone();
+                    let act = sh.lock_irqsave()[SIGCHLD as usize];
+                    (act.sa_handler, act.sa_flags)
+                };
+                if should_send_chld_sig(sa_handler, sa_flags) {
+                    let vpid = tracer.ns.lock_irqsave().pid.vpid_of(p.pid);
+                    let cinfo = chld_trapped_info(vpid, p.cred().uid, stop_sig, p.utime_ns.load());
+                    send_process_info(&tracer, SIGCHLD, cinfo);
+                }
+                tracer.child_wq.wake_all();
+            }
+            while p.ptrace_stopped.load()
+                && (p.pending.load() & bit(SIGKILL)) == 0
+            {
+                p.ptrace_wq.wait_until(|| {
+                    !p.ptrace_stopped.load()
+                        || (p.pending.load() & bit(SIGKILL)) != 0
+                });
+            }
+            if (p.pending.load() & bit(SIGKILL)) != 0 {
+                return Some(SIGKILL as i32);
+            }
+            if pre_restarted && regs.user_regs.pc != continue_addr.wrapping_sub(4) {
+                handled_ret = None;
+                pre_restarted = false;
+            }
+            let rsig = p.ptrace_resume_sig.swap(0);
+            if valid_sig(rsig) {
+                send_thread(&t, rsig);
+            }
+            continue;
+        }
         let blocked = t.sigmask.load_relaxed();
         let own = t.pending.load_relaxed();
         let shared = p.pending.load_relaxed();

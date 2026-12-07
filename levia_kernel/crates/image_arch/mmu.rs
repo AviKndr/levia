@@ -94,6 +94,7 @@ pub const TCR_IPS_48BIT: u64 = 5;
 pub const TCR_AS_16BIT: u64 = 1u64 << 36;
 pub const TCR_HA: u64 = 1u64 << 39;
 pub const TCR_HD: u64 = 1u64 << 40;
+pub const TCR_TBI0: u64 = 1u64 << 37;
 pub const TTBR_CNP: u64 = 1u64 << 0;
 
 /// Boot TCR_EL1 (`boot.rs`): 48-bit VA on both halves, 4 KiB granules, WB
@@ -760,25 +761,29 @@ pub const fn clamp_ips_from_parange(parange: u64) -> (ips: u64)
     if r >= TCR_IPS_48BIT { TCR_IPS_48BIT } else { r }
 }
 
-/// Compute upgraded `TCR_EL1` enabling 16-bit ASID (`AS`), hardware AF/DBM (`HA`/`HD`), and dynamic `IPS`.
+/// Compute upgraded `TCR_EL1` enabling Top Byte Ignore (`TBI0`), 16-bit ASID (`AS`), hardware AF/DBM (`HA`/`HD`), and dynamic `IPS`.
 pub const fn upgrade_tcr_el1(tcr: u64, asid16: bool, hafdbs: u8, parange: u64) -> (out: u64)
     ensures
+        (out & TCR_TBI0) != 0u64,
         asid16 ==> (out & TCR_AS_16BIT) != 0u64,
         hafdbs >= 1u8 ==> (out & TCR_HA) != 0u64,
         hafdbs >= 2u8 ==> (out & TCR_HD) != 0u64,
 {
     let ips = clamp_ips_from_parange(parange);
-    let base = (tcr & !TCR_IPS_MASK) | (ips << TCR_IPS_SHIFT);
+    let masked_or_ips = (tcr & !TCR_IPS_MASK) | (ips << TCR_IPS_SHIFT);
+    let base = masked_or_ips | TCR_TBI0;
     let with_as = if asid16 { base | TCR_AS_16BIT } else { base };
     let with_ha = if hafdbs >= 1u8 { with_as | TCR_HA } else { with_as };
     let out = if hafdbs >= 2u8 { with_ha | TCR_HD } else { with_ha };
     proof {
         assert(
-            (asid16 ==> (out & TCR_AS_16BIT) != 0u64)
+            ((out & TCR_TBI0) != 0u64)
+                && (asid16 ==> (out & TCR_AS_16BIT) != 0u64)
                 && (hafdbs >= 1u8 ==> (out & TCR_HA) != 0u64)
                 && (hafdbs >= 2u8 ==> (out & TCR_HD) != 0u64)
         ) by (bit_vector)
             requires
+                base == (masked_or_ips | TCR_TBI0),
                 with_as == (if asid16 { base | TCR_AS_16BIT } else { base }),
                 with_ha == (if hafdbs >= 1u8 { with_as | TCR_HA } else { with_as }),
                 out == (if hafdbs >= 2u8 { with_ha | TCR_HD } else { with_ha });

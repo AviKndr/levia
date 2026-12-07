@@ -361,6 +361,7 @@ primary_entry:
     mov     x6, #5
     csel    x5, x6, x5, hi
     ldr     x3, =0xb5103510
+    orr     x3, x3, #(1 << 37)      // TCR_EL1.TBI0 = 1 (Top Byte Ignore for EL0 TTBR0 pointers)
     orr     x3, x3, x5, lsl #32
     msr     tcr_el1, x3
     msr     ttbr0_el1, x1

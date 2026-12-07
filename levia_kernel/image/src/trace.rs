@@ -6,10 +6,11 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::{AtomicU32Cell, AtomicU64Cell};
+use sync::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicU64Cell};
 use sync::lockdep::LockClass;
 use sync::spin::SpinLock;
 use vfs::errno::*;
@@ -2597,6 +2598,26 @@ exec static EXTRA_ROOT_FILES: [(&str, u16, bool); 3] = [
     ("tracing_max_latency", 27, false), ("function_profile_enabled", 28, false), ("README", 29, true),
 ];
 
+exec static TFS_HAS_ATTRS: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static TFS_ATTRS_CLASS: LockClass = LockClass::new("trace_attrs");
+exec static TFS_ATTRS: SpinLock<Option<BTreeMap<Ino, (u32, u32, u32)>>> =
+    SpinLock::new(&TFS_ATTRS_CLASS, None);
+
+fn tfs_apply_attr(mut a: Attr) -> (res: Attr) {
+    if !TFS_HAS_ATTRS.load_relaxed() {
+        return a;
+    }
+    let g = TFS_ATTRS.lock_irqsave();
+    if let Some(ref map) = *g {
+        if let Some(&(uid, gid, perm)) = map.get(&a.ino) {
+            a.uid = uid;
+            a.gid = gid;
+            a.mode = (a.mode & 0o170000u32) | (perm & 0o7777u32);
+        }
+    }
+    a
+}
+
 fn tfs_attr(ino: Ino, is_dir: bool, ro: bool) -> (res: Attr) {
     Attr {
         ino,
@@ -3262,15 +3283,20 @@ impl FileSystem for TraceFs {
 
     fn getattr(&self, ino: Ino) -> (res: vfs::Result<Attr>) {
         if ino == INO_DEBUG_ROOT {
-            return Ok(tfs_attr(ino, true, true));
+            return Ok(tfs_apply_attr(tfs_attr(ino, true, true)));
         }
         if let Some((is_kp, idx, sub)) = decode_probe_ino(ino) {
-            let cfg = CFG.lock_irqsave();
-            let list = if is_kp { &cfg.kprobes } else { &cfg.uprobes };
-            if idx >= list.len() || sub > 3 { return Err(ENOENT); }
-            if sub == 0 { return Ok(tfs_attr(ino, true, true)); }
-            let ro = sub == 2 || sub == 3;
-            return Ok(tfs_attr(ino, false, ro));
+            let (is_dir, ro) = {
+                let cfg = CFG.lock_irqsave();
+                let list = if is_kp { &cfg.kprobes } else { &cfg.uprobes };
+                if idx >= list.len() || sub > 3 { return Err(ENOENT); }
+                if sub == 0 {
+                    (true, true)
+                } else {
+                    (false, sub == 2 || sub == 3)
+                }
+            };
+            return Ok(tfs_apply_attr(tfs_attr(ino, is_dir, ro)));
         }
         let (inst, kind, a, b) = match unpack_tfs_ino(ino) {
             Some(v) => v,
@@ -3284,7 +3310,7 @@ impl FileSystem for TraceFs {
             || kind == KIND_OPTIONS || kind == KIND_PER_CPU || kind == KIND_CPU_DIR
             || kind == KIND_TRACE_STAT || kind == KIND_DEBUG_CLK_DIR
         {
-            return Ok(tfs_attr(ino, true, true));
+            return Ok(tfs_apply_attr(tfs_attr(ino, true, true)));
         }
         let ro = if kind == KIND_FILE {
             match root_file_ro_by_id(a) {
@@ -3300,7 +3326,7 @@ impl FileSystem for TraceFs {
         } else {
             return Err(ENOENT);
         };
-        Ok(tfs_attr(ino, false, ro))
+        Ok(tfs_apply_attr(tfs_attr(ino, false, ro)))
     }
 
     fn read(&self, ino: Ino, off: u64, buf: &mut [u8]) -> (res: vfs::Result<usize>) {
@@ -4951,8 +4977,23 @@ impl FileSystem for TraceFs {
     fn link(&self, _: Ino, _: Ino, _: &str) -> (res: vfs::Result<()>) { Err(EACCES) }
 
     fn setattr(&self, ino: Ino, a: &SetAttr) -> (res: vfs::Result<()>) {
-        if a.mode.is_none() && a.uid.is_none() && a.gid.is_none() {
-            if a.size == Some(0) {
+        let cur = self.getattr(ino)?;
+        if a.mode.is_some() || a.uid.is_some() || a.gid.is_some() {
+            let uid = match a.uid { Some(u) => u, None => cur.uid };
+            let gid = match a.gid { Some(g) => g, None => cur.gid };
+            let perm = match a.mode { Some(m) => m & 0o7777u32, None => cur.mode & 0o7777u32 };
+            {
+                let mut g = TFS_ATTRS.lock_irqsave();
+                if g.is_none() {
+                    *g = Some(BTreeMap::new());
+                }
+                if let Some(ref mut map) = *g {
+                    map.insert(ino, (uid, gid, perm));
+                }
+                TFS_HAS_ATTRS.store(true);
+            }
+        }
+        if a.size == Some(0) {
                 if let Some((inst, KIND_FILE, file_id, _)) = unpack_tfs_ino(ino) {
                     if file_id == 5 {
                         inst_clear_rings(inst);
@@ -4998,10 +5039,8 @@ impl FileSystem for TraceFs {
                         trace_recompute_mask();
                     }
                 }
-            }
-            return Ok(());
         }
-        Err(EACCES)
+        Ok(())
     }
 
     fn statfs(&self) -> (res: StatFs) {

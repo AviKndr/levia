@@ -568,12 +568,13 @@ pub extern "C" fn el0_exception(regs: &mut PtRegs, kind: u64) {
         8 => {
             let esr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadEsrEl1, 0);
             let act = classify_el0_sync(esr);
-            let far = match act {
+            let raw_far = match act {
                 El0SyncAction::UserFault | El0SyncAction::AlignmentBus => {
                     crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadFarEl1, 0)
                 }
                 _ => 0u64,
             };
+            let far = crate::uaccess::untagged_user_va(raw_far);
             crate::sysreg::enable_irqs();
             match act {
                 El0SyncAction::Syscall => crate::syscall::dispatch(regs),
@@ -609,7 +610,8 @@ pub extern "C" fn exception_entry(regs: &mut PtRegs, kind: u64) {
     if kind == 4 {
         let esr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadEsrEl1, 0);
         if is_el1_data_abort(kind, esr) {
-            let far = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadFarEl1, 0);
+            let raw_far = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadFarEl1, 0);
+            let far = crate::uaccess::untagged_user_va(raw_far);
             if crate::uaccess::kernel_fault(regs, far, esr) {
                 return;
             }

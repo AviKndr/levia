@@ -13,13 +13,13 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::AtomicU64Cell;
+use sync::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicU64Cell, AtomicUsizeCell};
 use sync::lockdep::LockClass;
 use sync::spin::SpinLock;
 use vfs::errno::*;
 use vfs::synthfs::SynthFs;
 use vfs::vops::bytes_eq;
-use vfs::{Attr, DirEntry, FileSystem, Ino, SetAttr, StatFs, Vfs, S_IFDIR, S_IFLNK, S_IFREG};
+use vfs::{Attr, CharDevice, CharDeviceHandle, DirEntry, FileSystem, Ino, SetAttr, StatFs, Vfs, S_IFDIR, S_IFLNK, S_IFREG};
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -881,15 +881,22 @@ exec static VT_ACTIVE_INO: AtomicU64Cell = AtomicU64Cell::new(0);
 
 pub fn host_gen() -> u64 { HOST_GEN.load() }
 
-#[verifier::exec_allows_no_decreases_clause]
 pub fn bump_host_gen() {
     let mut cur = HOST_GEN.load();
-    while cur >= 1 && cur < u64::MAX {
+    let mut tries: usize = 0;
+    while cur >= 1 && cur < u64::MAX && tries < 64
+        invariant 0 <= tries <= 64,
+        decreases 64 - tries,
+    {
         let next = bump_proc_event_gen(cur);
         match HOST_GEN.compare_exchange(cur, next) {
             Ok(_) => break,
             Err(obs) => cur = obs,
         }
+        tries += 1;
+    }
+    if tries == 64 {
+        let _ = HOST_GEN.fetch_add(1);
     }
     crate::anon::global_poll_hub().notify();
 }
@@ -897,15 +904,22 @@ pub fn bump_host_gen() {
 pub fn set_hostname_ino(ino: Ino) { HOSTNAME_INO.store(ino); }
 pub fn vt_active_gen() -> u64 { VT_ACTIVE_GEN.load() }
 
-#[verifier::exec_allows_no_decreases_clause]
 pub fn bump_vt_active_gen() {
     let mut cur = VT_ACTIVE_GEN.load();
-    while cur >= 1 && cur < u64::MAX {
+    let mut tries: usize = 0;
+    while cur >= 1 && cur < u64::MAX && tries < 64
+        invariant 0 <= tries <= 64,
+        decreases 64 - tries,
+    {
         let next = bump_proc_event_gen(cur);
         match VT_ACTIVE_GEN.compare_exchange(cur, next) {
             Ok(_) => break,
             Err(obs) => cur = obs,
         }
+        tries += 1;
+    }
+    if tries == 64 {
+        let _ = VT_ACTIVE_GEN.fetch_add(1);
     }
     crate::anon::global_poll_hub().notify();
 }
@@ -1605,10 +1619,11 @@ impl ProcFs {
 
     fn cpu_ns(p: &Process) -> u64 { p.cpu_ns() }
 
-    fn vm(p: &Process) -> (u64, u64) {
+    fn vm(p: &Process) -> (u64, u64, u64) {
         let mm = p.mm.lock_irqsave().clone();
         let g = mm.lock();
         let mut vsz: u64 = 0;
+        let mut fallback_stack: u64 = 0;
         #[cfg(verus_keep_ghost)]
         {
             let vkeys = vfs::vops::btree_keys(&g.vmas);
@@ -1619,6 +1634,9 @@ impl ProcFs {
             {
                 if let Some(v) = g.vmas.get(&vkeys[vki]) {
                     vsz = vsz.wrapping_add(v.end.wrapping_sub(v.start));
+                    if v.grows_down {
+                        fallback_stack = v.end.saturating_sub(16);
+                    }
                 }
                 vki += 1;
             }
@@ -1627,13 +1645,17 @@ impl ProcFs {
         {
             for v in g.vmas.values() {
                 vsz = vsz.wrapping_add(v.end.wrapping_sub(v.start));
+                if v.grows_down {
+                    fallback_stack = v.end.saturating_sub(16);
+                }
             }
         }
-        (vsz, g.resident_pages() as u64)
+        let start_stack = if g.start_stack != 0 { g.start_stack } else { fallback_stack };
+        (vsz, g.resident_pages() as u64, start_stack)
     }
 
     fn content(&self, pid: u32, e: E, idx: u32) -> Result<Vec<u8>, i32> {
-        let p = self.proc_of(pid)?;
+        let p = self.proc_of_or_tid(pid)?;
         let ppid = match p.parent_proc() {
             Some(x) => x.pid,
             None => 0,
@@ -1650,7 +1672,7 @@ impl ProcFs {
         let nthreads = proc_usize_max(p.threads.lock_irqsave().len(), 1);
         Ok(match e {
             E::Stat => {
-                let (vsz, rss) = if p.zombie.load() { (0, 0) } else { Self::vm(&p) };
+                let (vsz, rss, start_stack) = if p.zombie.load() { (0, 0, 0) } else { Self::vm(&p) };
                 let start = p.start_ns / 10_000_000;
                 let tty_nr = p.ctty.load();
                 let nice = p.nice.load();
@@ -1666,7 +1688,17 @@ impl ProcFs {
                 let mut s = vfs::vops::string_with_capacity(256);
                 vfs::vops::push_dec_u64(&mut s, vpid as u64);
                 s.push_str(" (");
-                s.push_str(comm.as_str());
+                let cb = comm.as_str().as_bytes();
+                let mut nul_end: usize = 0;
+                while nul_end < cb.len() && cb[nul_end] != 0u8
+                    invariant 0 <= nul_end <= cb@.len(),
+                    decreases cb@.len() - nul_end,
+                {
+                    nul_end += 1;
+                }
+                if let Ok(clean_comm) = vfs::vops::bytes_slice_to_utf8_string(&cb[..nul_end]) {
+                    s.push_str(clean_comm.as_str());
+                }
                 s.push_str(") ");
                 s.push(Self::state(&p, idx));
                 s.push(' ');
@@ -1693,7 +1725,9 @@ impl ProcFs {
                 vfs::vops::push_dec_u64(&mut s, vsz);
                 s.push(' ');
                 vfs::vops::push_dec_u64(&mut s, rss);
-                s.push_str(" 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+                s.push_str(" 18446744073709551615 0 0 ");
+                vfs::vops::push_dec_u64(&mut s, start_stack);
+                s.push_str(" 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
                 vfs::vops::string_into_bytes(s)
             }
             E::Status => {
@@ -1786,7 +1820,18 @@ impl ProcFs {
                 s.push('\t'); vfs::vops::push_dec_u64(&mut s, cr.sgid as u64);
                 s.push('\t'); vfs::vops::push_dec_u64(&mut s, cr.fsgid as u64);
                 s.push_str("\nFDSize:\t"); vfs::vops::push_dec_u64(&mut s, proc_usize_max(fds, 64) as u64);
-                s.push_str("\nGroups:\t\nVmPeak:\t"); vfs::vops::push_dec_u64_padded(&mut s, vsz / 1024, 8, ' ');
+                s.push_str("\nGroups:\t");
+                let ng = if cr.ngroups <= cr.groups.len() { cr.ngroups } else { cr.groups.len() };
+                let mut gi: usize = 0;
+                while gi < ng
+                    invariant 0 <= gi <= ng <= cr.groups@.len(),
+                    decreases ng - gi,
+                {
+                    if gi > 0 { s.push(' '); }
+                    vfs::vops::push_dec_u64(&mut s, cr.groups[gi] as u64);
+                    gi += 1;
+                }
+                s.push_str("\nVmPeak:\t"); vfs::vops::push_dec_u64_padded(&mut s, vsz / 1024, 8, ' ');
                 s.push_str(" kB\nVmSize:\t"); vfs::vops::push_dec_u64_padded(&mut s, vsz / 1024, 8, ' ');
                 s.push_str(" kB\nVmLck:\t"); vfs::vops::push_dec_u64_padded(&mut s, lck.saturating_mul(4), 8, ' ');
                 s.push_str(" kB\nVmHWM:\t"); vfs::vops::push_dec_u64_padded(&mut s, hwm, 8, ' ');
@@ -1919,7 +1964,7 @@ impl ProcFs {
                 vfs::vops::vec_from_slice(s.as_str().as_bytes())
             }
             E::Cgroup => {
-                let s = crate::cgroup::proc_cgroup(pid);
+                let s = crate::cgroup::proc_cgroup(pid, idx);
                 vfs::vops::vec_from_slice(s.as_str().as_bytes())
             }
             E::OomScore => {
@@ -2583,7 +2628,7 @@ impl FileSystem for ProcFs {
                 0,
             ));
         }
-        let p = self.proc_of(pid)?;
+        let p = self.proc_of_or_tid(pid)?;
         if e == E::PidDir && idx != 0 && pid_gen(&p) != idx {
             return Err(ENOENT);
         }
@@ -3195,13 +3240,13 @@ impl FileSystem for ProcFs {
             }
             return Ok(v);
         };
-        let p = self.proc_of(pid)?;
+        let p = self.proc_of_or_tid(pid)?;
         let mut v = Vec::new();
         v.push(DirEntry { ino: dir, name: String::from("."), dtype: 4 });
         v.push(DirEntry { ino: self.base.root(), name: String::from(".."), dtype: 4 });
         match e {
             E::PidDir | E::Task => {
-                let tid = if e == E::Task { idx } else { 0 };
+                let tid = if e == E::Task { idx } else if p.pid == pid { 0 } else { pid };
                 let mut fi: usize = 0;
                 while fi < FILES.len()
                     invariant 0 <= fi <= FILES@.len(),
@@ -3209,7 +3254,7 @@ impl FileSystem for ProcFs {
                 {
                     let (n, x) = FILES[fi];
                     if !(e == E::Task && x == E::TaskDir) {
-                        v.push(DirEntry { ino: enc(pid, x, tid), name: String::from(n), dtype: if Self::is_dir(x) { 4 } else if Self::is_link(x) { 10 } else { 8 } });
+                        v.push(DirEntry { ino: enc(p.pid, x, tid), name: String::from(n), dtype: if Self::is_dir(x) { 4 } else if Self::is_link(x) { 10 } else { 8 } });
                     }
                     fi += 1;
                 }
@@ -3392,8 +3437,14 @@ impl FileSystem for ProcFs {
                 crate::nsproxy::write_setgroups(&user, b)
             }
             Some((pid, E::Comm, tid)) => {
-                let p = self.proc_of(pid)?;
-                let mut end = b.len();
+                let p = self.proc_of_or_tid(pid)?;
+                let mut end: usize = 0;
+                while end < b.len() && b[end] != 0u8
+                    invariant 0 <= end <= b@.len(),
+                    decreases b@.len() - end,
+                {
+                    end += 1;
+                }
                 while end > 0 && b[end - 1] == b'\n'
                     invariant 0 <= end <= b@.len(),
                     decreases end,
@@ -3680,6 +3731,156 @@ exec static KMSG_RING: SpinLock<KmsgRing> = SpinLock::new(&KMSG_CLASS, KmsgRing 
     synced_bytes: 0,
 });
 exec static KMSG_WQ: WaitQueue = WaitQueue::with_class(&KMSG_WQ_CLASS);
+pub exec static CONSOLE_LOGLEVEL: AtomicU32Cell = AtomicU32Cell::new(7);
+
+const KMSG_TX_CAP: usize = 65536;
+struct KmsgTxRing {
+    buf: [u8; 65536],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl KmsgTxRing {
+    const fn new() -> Self {
+        KmsgTxRing { buf: [0u8; 65536], head: 0, tail: 0, len: 0 }
+    }
+
+    fn push_slice(&mut self, b: &[u8]) -> bool {
+        if self.head >= KMSG_TX_CAP || self.tail >= KMSG_TX_CAP || self.len > KMSG_TX_CAP {
+            self.head = 0;
+            self.tail = 0;
+            self.len = 0;
+        }
+        let n = b.len();
+        if n == 0 {
+            return true;
+        }
+        if KMSG_TX_CAP - self.len < n {
+            return false;
+        }
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                n == b@.len(),
+                0 <= i <= n,
+                self.tail < KMSG_TX_CAP,
+                self.len <= KMSG_TX_CAP,
+            decreases n - i,
+        {
+            self.buf[self.tail] = b[i];
+            self.tail = if self.tail + 1 >= KMSG_TX_CAP { 0 } else { self.tail + 1 };
+            if self.len < KMSG_TX_CAP {
+                self.len += 1;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    fn pop_into(&mut self, out: &mut [u8; 512]) -> (n: usize)
+        ensures
+            n <= 512usize,
+    {
+        if self.head >= KMSG_TX_CAP || self.tail >= KMSG_TX_CAP || self.len > KMSG_TX_CAP {
+            self.head = 0;
+            self.tail = 0;
+            self.len = 0;
+            return 0;
+        }
+        let mut n: usize = 0;
+        while n < 512 && self.len > 0
+            invariant
+                0 <= n <= 512usize,
+                self.head < KMSG_TX_CAP,
+                self.len <= KMSG_TX_CAP,
+            decreases 512usize - n,
+        {
+            out[n] = self.buf[self.head];
+            self.head = if self.head + 1 >= KMSG_TX_CAP { 0 } else { self.head + 1 };
+            self.len -= 1;
+            n += 1;
+        }
+        n
+    }
+}
+
+exec static KMSG_TX_CLASS: LockClass = LockClass::new("kmsg_tx");
+exec static KMSG_TX_WQ_CLASS: LockClass = LockClass::new("kmsg_tx_wq");
+exec static KMSG_TX_RING: SpinLock<KmsgTxRing> = SpinLock::new(&KMSG_TX_CLASS, KmsgTxRing::new());
+exec static KMSG_TX_WQ: WaitQueue = WaitQueue::with_class(&KMSG_TX_WQ_CLASS);
+exec static KMSG_TX_LEN: AtomicUsizeCell = AtomicUsizeCell::new(0);
+exec static KMSG_TX_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+
+fn kmsg_tx_drain_one() -> usize {
+    let mut chunk = [0u8; 512];
+    let n = {
+        let mut r = KMSG_TX_RING.lock_irqsave();
+        let got = r.pop_into(&mut chunk);
+        KMSG_TX_LEN.store(r.len);
+        got
+    };
+    if n > 0 && n <= 512 {
+        crate::console::write_bytes(&chunk[..n]);
+    }
+    n
+}
+
+#[verifier::exec_allows_no_decreases_clause]
+fn kmsg_console_loop() {
+    while KMSG_TX_ACTIVE.load_relaxed() {
+        KMSG_TX_WQ.wait_until(|| KMSG_TX_LEN.load() > 0 || !KMSG_TX_ACTIVE.load_relaxed());
+        if !KMSG_TX_ACTIVE.load_relaxed() {
+            break;
+        }
+        while KMSG_TX_ACTIVE.load_relaxed() && kmsg_tx_drain_one() > 0 {}
+    }
+}
+
+pub fn start_kmsg_console_thread() {
+    if !KMSG_TX_ACTIVE.swap(true) {
+        let _ = crate::sched::spawn("kconsole", 0, || kmsg_console_loop());
+    }
+}
+
+pub fn flush_kmsg_console_sync() {
+    KMSG_TX_ACTIVE.store(false);
+    KMSG_TX_WQ.wake_all();
+    let mut iters: usize = 0;
+    while iters < 256
+        invariant 0 <= iters <= 256usize,
+        decreases 256usize - iters,
+    {
+        if kmsg_tx_drain_one() == 0 {
+            break;
+        }
+        iters += 1;
+    }
+}
+
+pub fn flush_kmsg_console_panic() {
+    KMSG_TX_ACTIVE.store(false);
+    let mut iters: usize = 0;
+    while iters < 256
+        invariant 0 <= iters <= 256usize,
+        decreases 256usize - iters,
+    {
+        let mut chunk = [0u8; 512];
+        let n = match KMSG_TX_RING.try_lock_irqsave() {
+            Some(mut r) => {
+                let got = r.pop_into(&mut chunk);
+                KMSG_TX_LEN.store(r.len);
+                got
+            }
+            None => 0,
+        };
+        if n == 0 || n > 512 {
+            break;
+        }
+        crate::console::write_bytes(&chunk[..n]);
+        iters += 1;
+    }
+}
 
 pub fn kmsg_write(bytes: &[u8]) -> vfs::Result<usize> {
     if bytes.is_empty() || bytes.len() > 2048 {
@@ -3696,9 +3897,39 @@ pub fn kmsg_write(bytes: &[u8]) -> vfs::Result<usize> {
         }
         let seq = k.next_seq;
         k.next_seq = k.next_seq.saturating_add(1);
-        k.records.push_back(KmsgRecord { seq, ts_us, level: lvl, text: body });
+        k.records.push_back(KmsgRecord { seq, ts_us, level: lvl, text: body.clone() });
     }
     KMSG_WQ.wake_all();
+    crate::anon::global_poll_hub().notify();
+    if (lvl as u32) < CONSOLE_LOGLEVEL.load_relaxed() {
+        let mut con = String::from("[");
+        vfs::vops::push_dec_u64_padded(&mut con, ts_us / 1_000_000, 5, ' ');
+        con.push('.');
+        vfs::vops::push_dec_u64_padded(&mut con, ts_us % 1_000_000, 6, '0');
+        con.push_str("] ");
+        con.push_str(body.as_str());
+        con.push('\n');
+        let cbytes = con.as_str().as_bytes();
+        let queued = if KMSG_TX_ACTIVE.load_relaxed() {
+            let ok = {
+                let mut r = KMSG_TX_RING.lock_irqsave();
+                let pushed = r.push_slice(cbytes);
+                if pushed {
+                    KMSG_TX_LEN.store(r.len);
+                }
+                pushed
+            };
+            if ok {
+                KMSG_TX_WQ.wake_one();
+            }
+            ok
+        } else {
+            false
+        };
+        if !queued {
+            crate::console::write_bytes(cbytes);
+        }
+    }
     Ok(bytes.len())
 }
 
@@ -3728,6 +3959,130 @@ pub fn kmsg_proc_read() -> String {
         ri += 1;
     }
     out
+}
+
+exec static PROC_KMSG_INO: AtomicU64Cell = AtomicU64Cell::new(0);
+exec static PROC_KMSG_FILE_CLASS: LockClass = LockClass::new("proc_kmsg_file");
+
+pub fn set_proc_kmsg_ino(ino: Ino) {
+    PROC_KMSG_INO.store(ino);
+}
+
+pub fn is_proc_kmsg(fs_name: &str, ino: Ino) -> bool {
+    ino != 0 && ino == PROC_KMSG_INO.load_relaxed() && vfs::vops::str_eq(fs_name, "proc")
+}
+
+struct ProcKmsgFile {
+    next_seq: SpinLock<u64>,
+}
+
+pub fn open_proc_kmsg_dev() -> CharDeviceHandle {
+    let first = {
+        let mut kg = KMSG_RING.lock_irqsave();
+        let k = kg.borrow_mut();
+        k.sync_console();
+        match vfs::vops::vecdeque_front(&k.records) {
+            Some(r) => r.seq,
+            None => k.next_seq,
+        }
+    };
+    CharDeviceHandle::new(Arc::new(ProcKmsgFile {
+        next_seq: SpinLock::new(&PROC_KMSG_FILE_CLASS, first),
+    }))
+}
+
+impl CharDevice for ProcKmsgFile {
+    fn poll(&self) -> u16 {
+        let seq = *self.next_seq.lock_irqsave();
+        let mut kg = KMSG_RING.lock_irqsave();
+        let k = kg.borrow_mut();
+        k.sync_console();
+        if seq < k.next_seq { 1u16 } else { 0u16 }
+    }
+
+    #[verifier::exec_allows_no_decreases_clause]
+    fn read(&self, _off: u64, buf: &mut [u8], nb: bool) -> vfs::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let mut sg = self.next_seq.lock_irqsave();
+            let mut kg = KMSG_RING.lock_irqsave();
+            let k = kg.borrow_mut();
+            k.sync_console();
+            let first = match vfs::vops::vecdeque_front(&k.records) {
+                Some(r) => r.seq,
+                None => k.next_seq,
+            };
+            let old_seq = *sg;
+            let cur_seq = if old_seq < first {
+                *sg = first;
+                first
+            } else {
+                old_seq
+            };
+            if cur_seq < k.next_seq {
+                let mut copied: usize = 0;
+                let rlen = k.records.len();
+                let diff = cur_seq - first;
+                let mut idx: usize = if diff <= (rlen as u64) { diff as usize } else { rlen };
+                while idx < rlen
+                    invariant
+                        0usize <= idx <= rlen,
+                        rlen == k.records@.len(),
+                        0usize <= copied <= buf@.len(),
+                    decreases rlen - idx,
+                {
+                    let r = &k.records[idx];
+                    let mut line = String::from("<");
+                    vfs::vops::push_dec_u64(&mut line, r.level as u64);
+                    line.push_str(">[");
+                    vfs::vops::push_dec_u64_padded(&mut line, r.ts_us / 1_000_000, 5, ' ');
+                    line.push('.');
+                    vfs::vops::push_dec_u64_padded(&mut line, r.ts_us % 1_000_000, 6, '0');
+                    line.push_str("] ");
+                    line.push_str(r.text.as_str());
+                    line.push('\n');
+                    let rb = line.as_str().as_bytes();
+                    let rbl = rb.len();
+                    if copied == 0 && rbl > buf.len() {
+                        let take = buf.len();
+                        vfs::vops::slice_copy(&mut buf[..take], &rb[..take]);
+                        copied = take;
+                        *sg = r.seq.saturating_add(1);
+                        break;
+                    } else if rbl <= buf.len() - copied {
+                        vfs::vops::slice_copy(&mut buf[copied..copied + rbl], rb);
+                        copied += rbl;
+                        *sg = r.seq.saturating_add(1);
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                return Ok(copied);
+            }
+            let wait_seq = cur_seq;
+            vfs::vops::drop_val(kg);
+            vfs::vops::drop_val(sg);
+            if nb {
+                return Err(EAGAIN);
+            }
+            if crate::signal::pending_for_current() {
+                return Err(crate::signal::ERESTARTSYS);
+            }
+            KMSG_WQ.wait_until(|| {
+                let mut kg2 = KMSG_RING.lock_irqsave();
+                let k2 = kg2.borrow_mut();
+                k2.sync_console();
+                k2.next_seq > wait_seq || crate::signal::pending_for_current()
+            });
+        }
+    }
+
+    fn write(&self, _: u64, _: &[u8]) -> vfs::Result<usize> {
+        Err(EIO)
+    }
 }
 
 } // verus!

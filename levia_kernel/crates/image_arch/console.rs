@@ -245,21 +245,7 @@ fn uart_write_bytes_unlocked(b: &[u8]) {
     if base == 0 {
         return;
     }
-    let n = b.len();
-    let mut i: usize = 0;
-    while i < n
-        invariant
-            n == b@.len(),
-            0 <= i <= n,
-        decreases n - i,
-    {
-        let ch = b[i];
-        if ch == b'\n' {
-            crate::uart::putc(base, b'\r');
-        }
-        crate::uart::putc(base, ch);
-        i += 1;
-    }
+    crate::uart::put_bytes_crlf(base, b);
 }
 
 fn format_klog_timestamp(ns: u64, stamp: &mut [u8; 32]) -> (n: usize)

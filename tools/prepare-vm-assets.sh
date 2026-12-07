@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Prepare standalone VM oracle assets in .build/vm (or $LEVIA_OUT_DIR) with zero
 # dependency on external sibling repositories:
-#   - stock-linux-6.18-arm64.Image (differential ABI oracle kernel)
+#   - stock-linux-7.3-arm64.Image  (Stock Linux 7.3 LTS differential oracle kernel)
+#   - android17-6.18-arm64.Image   (Android 17 GKI 6.18 kernel + android17-modules/)
 #   - test-initramfs.cpio.gz       (compact arm64 busybox + glibc + iproute2 + e2fsprogs initrd)
 #   - sysroot-lib/                 (matching glibc/libstdc++/libgcc runtime libraries)
 #   - avos-nixos-desktop.ext4      (copied from Nix builder cache if present and not --minimal)
@@ -72,21 +73,52 @@ ensure_builder() {
 BUILDER="$(ensure_builder)"
 echo "[prepare-vm-assets] Using Nix builder container: $BUILDER -> $OUT_DIR"
 
-# 1. Stock Linux 6.18 arm64 kernel Image
-STOCK_OUT="$OUT_DIR/stock-linux-6.18-arm64.Image"
-if [ ! -s "$STOCK_OUT" ]; then
-  STOCK_STORE_PATH="$(docker exec "$BUILDER" sh -c 'ls -1 /nix/store/*-linux-6.18.*/Image 2>/dev/null | head -n 1' || true)"
-  if [ -z "$STOCK_STORE_PATH" ]; then
-    echo "[prepare-vm-assets] Building/fetching nixpkgs#linux_6_18 in $BUILDER..."
-    STOCK_STORE_PATH="$(docker exec "$BUILDER" sh -eu -c '
-      nix --extra-experimental-features "nix-command flakes" build --no-link --print-out-paths nixpkgs#linux_6_18
+# 1. Stock Linux 7.3 arm64 kernel Image (plus optional legacy 6.18 if present)
+STOCK73_OUT="$OUT_DIR/stock-linux-7.3-arm64.Image"
+if [ ! -s "$STOCK73_OUT" ]; then
+  STOCK73_STORE_PATH="$(docker exec "$BUILDER" sh -c 'ls -1 /nix/store/*-linux-7.3.*/Image 2>/dev/null | head -n 1' || true)"
+  if [ -z "$STOCK73_STORE_PATH" ]; then
+    echo "[prepare-vm-assets] Building/fetching nixpkgs#linux_7_3 in $BUILDER..."
+    STOCK73_STORE_PATH="$(docker exec "$BUILDER" sh -eu -c '
+      nix --extra-experimental-features "nix-command flakes" build --no-link --print-out-paths nixpkgs#linux_7_3
     ' | head -n 1)/Image"
   fi
-  echo "[prepare-vm-assets] Copying stock oracle kernel from $STOCK_STORE_PATH"
-  docker cp "$BUILDER:$STOCK_STORE_PATH" "$STOCK_OUT.tmp"
-  chmod 0644 "$STOCK_OUT.tmp"
-  mv -f "$STOCK_OUT.tmp" "$STOCK_OUT"
+  echo "[prepare-vm-assets] Copying stock 7.3 oracle kernel from $STOCK73_STORE_PATH"
+  docker cp "$BUILDER:$STOCK73_STORE_PATH" "$STOCK73_OUT.tmp"
+  chmod 0644 "$STOCK73_OUT.tmp"
+  mv -f "$STOCK73_OUT.tmp" "$STOCK73_OUT"
 fi
+# Ensure linux_7_3 modules are also realized in the Nix builder store for overlay.ko
+docker exec "$BUILDER" sh -c 'ls -d /nix/store/*-linux-7.3.*-modules >/dev/null 2>&1 || nix --extra-experimental-features "nix-command flakes" build --no-link nixpkgs#linux_7_3.modules' >/dev/null 2>&1 || true
+
+# 1b. Android 17 GKI 6.18 arm64 kernel Image + VirtIO/Android .ko modules
+A17_IMG="$OUT_DIR/android17-6.18-arm64.Image"
+A17_MOD_DIR="$OUT_DIR/android17-modules"
+A17_REF="refs/heads/android17-qpr2-release"
+if [ ! -s "$A17_IMG" ]; then
+  echo "[prepare-vm-assets] Fetching Android 17 GKI kernel-6.18-gz ($A17_REF)..."
+  curl -fsSL "https://android.googlesource.com/kernel/prebuilts/6.18/arm64/+/${A17_REF}/kernel-6.18-gz?format=TEXT" \
+    | base64 -d | gzip -dc > "$A17_IMG.tmp"
+  chmod 0644 "$A17_IMG.tmp"
+  mv -f "$A17_IMG.tmp" "$A17_IMG"
+fi
+mkdir -p "$A17_MOD_DIR"
+A17_CORE_MODS="virtio_pci_modern_dev.ko virtio_pci_legacy_dev.ko virtio_pci.ko virtio_blk.ko virtio_console.ko virtio_balloon.ko vmw_vsock_virtio_transport.ko rust_binder.ko zsmalloc.ko zram.ko"
+for m in $A17_CORE_MODS; do
+  if [ ! -s "$A17_MOD_DIR/$m" ]; then
+    curl -fsSL "https://android.googlesource.com/kernel/prebuilts/6.18/arm64/+/${A17_REF}/$m?format=TEXT" \
+      | base64 -d > "$A17_MOD_DIR/$m.tmp"
+    mv -f "$A17_MOD_DIR/$m.tmp" "$A17_MOD_DIR/$m"
+  fi
+done
+A17_VDEV_MODS="virtio_dma_buf.ko virtio-rng.ko virtio_mmio.ko virtio_net.ko virtio-gpu.ko virtio_input.ko virtio_snd.ko nd_virtio.ko failover.ko net_failover.ko drm_dma_helper.ko system_heap.ko goldfish_pipe.ko goldfish_address_space.ko goldfish_sync.ko goldfish_battery.ko"
+for m in $A17_VDEV_MODS; do
+  if [ ! -s "$A17_MOD_DIR/$m" ]; then
+    curl -fsSL "https://android.googlesource.com/kernel/prebuilts/common-modules/virtual-device/6.18/arm64/+/${A17_REF}/$m?format=TEXT" \
+      | base64 -d > "$A17_MOD_DIR/$m.tmp"
+    mv -f "$A17_MOD_DIR/$m.tmp" "$A17_MOD_DIR/$m"
+  fi
+done
 
 # 2. Optional NixOS desktop rootfs (if already built inside builder)
 if [ "$MINIMAL" -eq 0 ] && [ ! -s "$OUT_DIR/avos-nixos-desktop.ext4" ]; then
@@ -212,17 +244,25 @@ if [ -n "$KMOD_BIN" ] && [ -x "$KMOD_BIN" ]; then
   install_bin "$WORK/root/sbin/kmod" "$KMOD_BIN"
   ln -sf kmod "$WORK/root/sbin/insmod"
 fi
-OVL_KO=$(ls -1 /nix/store/*-linux-6.18.*-modules/lib/modules/*/kernel/fs/overlayfs/overlay.ko* 2>/dev/null | head -n 1 || true)
-if [ -n "$OVL_KO" ] && [ -e "$OVL_KO" ]; then
-  mkdir -p "$WORK/root/lib/modules"
-  case "$OVL_KO" in
-    *.xz)
-      nix --extra-experimental-features "nix-command flakes" shell nixpkgs#xz -c xz -dc "$OVL_KO" > "$WORK/root/lib/modules/overlay.ko"
-      ;;
-    *)
-      cp -fL "$OVL_KO" "$WORK/root/lib/modules/overlay.ko"
-      ;;
+OVL73_KO=$(ls -1 /nix/store/*-linux-7.3.*-modules/lib/modules/*/kernel/fs/overlayfs/overlay.ko* 2>/dev/null | head -n 1 || true)
+OVL618_KO=$(ls -1 /nix/store/*-linux-6.18.*-modules/lib/modules/*/kernel/fs/overlayfs/overlay.ko* 2>/dev/null | head -n 1 || true)
+extract_ko() {
+  local src="$1"
+  local dst="$2"
+  [ -n "$src" ] && [ -e "$src" ] || return 0
+  mkdir -p "$(dirname "$dst")"
+  case "$src" in
+    *.xz) nix --extra-experimental-features "nix-command flakes" shell nixpkgs#xz -c xz -dc "$src" > "$dst" ;;
+    *.zst) nix --extra-experimental-features "nix-command flakes" shell nixpkgs#zstd -c zstd -dc "$src" > "$dst" ;;
+    *) cp -fL "$src" "$dst" ;;
   esac
+}
+extract_ko "$OVL73_KO" "$WORK/root/lib/modules/7.3/overlay.ko"
+extract_ko "$OVL618_KO" "$WORK/root/lib/modules/6.18/overlay.ko"
+if [ -s "$WORK/root/lib/modules/7.3/overlay.ko" ]; then
+  cp -f "$WORK/root/lib/modules/7.3/overlay.ko" "$WORK/root/lib/modules/overlay.ko"
+elif [ -s "$WORK/root/lib/modules/6.18/overlay.ko" ]; then
+  cp -f "$WORK/root/lib/modules/6.18/overlay.ko" "$WORK/root/lib/modules/overlay.ko"
 fi
 
 # Tiny native poweroff helper so `poweroff -f` never depends on busybox applets
@@ -307,5 +347,5 @@ EOS
   docker exec "$BUILDER" rm -rf /tmp/levia-initrd-build
 fi
 
-ls -lh "$STOCK_OUT" "$INITRD_OUT"
-ls -ld "$SYSROOT_LIB"
+ls -lh "$STOCK73_OUT" "$A17_IMG" "$INITRD_OUT"
+ls -ld "$SYSROOT_LIB" "$A17_MOD_DIR"

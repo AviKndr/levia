@@ -19,6 +19,7 @@ pub mod tcp;
 pub mod udp;
 pub mod vsock;
 pub mod xfrm;
+pub mod xtables;
 
 use crate::process::{self, Fd, File, Kind};
 use crate::sched::WaitQueue;
@@ -615,6 +616,7 @@ pub enum SocketHandle {
     Udp(Shared<udp::Udp>),
     Vsock(Shared<vsock::VsockSocket>),
     AfAlg(Arc<crate::crypto::AfAlgSock>),
+    PfKey(Arc<PfKeySock>),
 }
 
 impl Clone for SocketHandle {
@@ -629,6 +631,7 @@ impl Clone for SocketHandle {
             SocketHandle::Udp(x) => SocketHandle::Udp(x.clone()),
             SocketHandle::Vsock(x) => SocketHandle::Vsock(x.clone()),
             SocketHandle::AfAlg(x) => SocketHandle::AfAlg(x.clone()),
+            SocketHandle::PfKey(x) => SocketHandle::PfKey(x.clone()),
         }
     }
 }
@@ -645,6 +648,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::common(x.get()),
             SocketHandle::Vsock(x) => Socket::common(x.get()),
             SocketHandle::AfAlg(x) => Socket::common(&**x),
+            SocketHandle::PfKey(x) => Socket::common(&**x),
         }
     }
     pub fn family(&self) -> u16 {
@@ -658,6 +662,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::family(x.get()),
             SocketHandle::Vsock(x) => Socket::family(x.get()),
             SocketHandle::AfAlg(x) => Socket::family(&**x),
+            SocketHandle::PfKey(x) => Socket::family(&**x),
         }
     }
     pub fn sock_type(&self) -> u32 {
@@ -671,6 +676,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::sock_type(x.get()),
             SocketHandle::Vsock(x) => Socket::sock_type(x.get()),
             SocketHandle::AfAlg(x) => Socket::sock_type(&**x),
+            SocketHandle::PfKey(x) => Socket::sock_type(&**x),
         }
     }
     pub fn protocol(&self) -> u32 {
@@ -684,6 +690,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::protocol(x.get()),
             SocketHandle::Vsock(x) => Socket::protocol(x.get()),
             SocketHandle::AfAlg(x) => Socket::protocol(&**x),
+            SocketHandle::PfKey(x) => Socket::protocol(&**x),
         }
     }
     pub fn is_tcp(&self) -> bool {
@@ -697,6 +704,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::is_tcp(x.get()),
             SocketHandle::Vsock(x) => Socket::is_tcp(x.get()),
             SocketHandle::AfAlg(x) => Socket::is_tcp(&**x),
+            SocketHandle::PfKey(x) => Socket::is_tcp(&**x),
         }
     }
     pub fn as_netlink(&self) -> Option<Shared<crate::net::netlink::Netlink>> {
@@ -716,6 +724,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::bind(x.get(), addr),
             SocketHandle::Vsock(x) => Socket::bind(x.get(), addr),
             SocketHandle::AfAlg(x) => Socket::bind(&**x, addr),
+            SocketHandle::PfKey(x) => Socket::bind(&**x, addr),
         }
     }
     pub fn listen(&self, backlog: i32) -> Result<(), i32> {
@@ -729,6 +738,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::listen(x.get(), backlog),
             SocketHandle::Vsock(x) => Socket::listen(x.get(), backlog),
             SocketHandle::AfAlg(x) => Socket::listen(&**x, backlog),
+            SocketHandle::PfKey(x) => Socket::listen(&**x, backlog),
         }
     }
     pub fn accept(&self, nonblock: bool) -> Result<(SocketHandle, Vec<u8>), i32> {
@@ -742,6 +752,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::accept(x.get(), nonblock),
             SocketHandle::Vsock(x) => Socket::accept(x.get(), nonblock),
             SocketHandle::AfAlg(x) => Socket::accept(&**x, nonblock),
+            SocketHandle::PfKey(x) => Socket::accept(&**x, nonblock),
         }
     }
     pub fn connect(&self, addr: &[u8], nonblock: bool) -> Result<(), i32> {
@@ -755,6 +766,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::connect(x.get(), addr, nonblock),
             SocketHandle::Vsock(x) => Socket::connect(x.get(), addr, nonblock),
             SocketHandle::AfAlg(x) => Socket::connect(&**x, addr, nonblock),
+            SocketHandle::PfKey(x) => Socket::connect(&**x, addr, nonblock),
         }
     }
     pub fn send(&self, data: &[u8], to: Option<&[u8]>, flags: u32, nonblock: bool, rights: Vec<Shared<File>>) -> Result<usize, i32> {
@@ -768,6 +780,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::send(x.get(), data, to, flags, nonblock, rights),
             SocketHandle::Vsock(x) => Socket::send(x.get(), data, to, flags, nonblock, rights),
             SocketHandle::AfAlg(x) => Socket::send(&**x, data, to, flags, nonblock, rights),
+            SocketHandle::PfKey(x) => Socket::send(&**x, data, to, flags, nonblock, rights),
         }
     }
     pub fn send_with_meta(&self, data: &[u8], to: Option<&[u8]>, flags: u32, nonblock: bool, rights: Vec<Shared<File>>, meta: &SendMeta) -> Result<usize, i32> {
@@ -781,6 +794,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::send_with_meta(x.get(), data, to, flags, nonblock, rights, meta),
             SocketHandle::Vsock(x) => Socket::send_with_meta(x.get(), data, to, flags, nonblock, rights, meta),
             SocketHandle::AfAlg(x) => Socket::send_with_meta(&**x, data, to, flags, nonblock, rights, meta),
+            SocketHandle::PfKey(x) => Socket::send_with_meta(&**x, data, to, flags, nonblock, rights, meta),
         }
     }
     pub fn recv(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<(usize, usize, Option<Vec<u8>>, Vec<Shared<File>>), i32> {
@@ -794,6 +808,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::recv(x.get(), buf, flags, nonblock),
             SocketHandle::Vsock(x) => Socket::recv(x.get(), buf, flags, nonblock),
             SocketHandle::AfAlg(x) => Socket::recv(&**x, buf, flags, nonblock),
+            SocketHandle::PfKey(x) => Socket::recv(&**x, buf, flags, nonblock),
         }
     }
     pub fn recv_no_from(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<(usize, usize), i32> {
@@ -807,6 +822,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::recv_no_from(x.get(), buf, flags, nonblock),
             SocketHandle::Vsock(x) => Socket::recv_no_from(x.get(), buf, flags, nonblock),
             SocketHandle::AfAlg(x) => Socket::recv_no_from(&**x, buf, flags, nonblock),
+            SocketHandle::PfKey(x) => Socket::recv_no_from(&**x, buf, flags, nonblock),
         }
     }
     pub fn recv_with_cred(&self, buf: &mut [u8], flags: u32, nonblock: bool) -> Result<(usize, usize, Option<Vec<u8>>, Vec<Shared<File>>, Option<(u32, u32, u32)>), i32> {
@@ -820,6 +836,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::recv_with_cred(x.get(), buf, flags, nonblock),
             SocketHandle::Vsock(x) => Socket::recv_with_cred(x.get(), buf, flags, nonblock),
             SocketHandle::AfAlg(x) => Socket::recv_with_cred(&**x, buf, flags, nonblock),
+            SocketHandle::PfKey(x) => Socket::recv_with_cred(&**x, buf, flags, nonblock),
         }
     }
     pub fn recv_with_meta(&self, buf: &mut [u8], flags: u32, nonblock: bool)
@@ -834,6 +851,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::recv_with_meta(x.get(), buf, flags, nonblock),
             SocketHandle::Vsock(x) => Socket::recv_with_meta(x.get(), buf, flags, nonblock),
             SocketHandle::AfAlg(x) => Socket::recv_with_meta(&**x, buf, flags, nonblock),
+            SocketHandle::PfKey(x) => Socket::recv_with_meta(&**x, buf, flags, nonblock),
         }
     }
     pub fn shutdown(&self, how: u32) -> Result<(), i32> {
@@ -847,6 +865,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::shutdown(x.get(), how),
             SocketHandle::Vsock(x) => Socket::shutdown(x.get(), how),
             SocketHandle::AfAlg(x) => Socket::shutdown(&**x, how),
+            SocketHandle::PfKey(x) => Socket::shutdown(&**x, how),
         }
     }
     pub fn sockname(&self) -> Result<Vec<u8>, i32> {
@@ -860,6 +879,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::sockname(x.get()),
             SocketHandle::Vsock(x) => Socket::sockname(x.get()),
             SocketHandle::AfAlg(x) => Socket::sockname(&**x),
+            SocketHandle::PfKey(x) => Socket::sockname(&**x),
         }
     }
     pub fn peername(&self) -> Result<Vec<u8>, i32> {
@@ -873,6 +893,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::peername(x.get()),
             SocketHandle::Vsock(x) => Socket::peername(x.get()),
             SocketHandle::AfAlg(x) => Socket::peername(&**x),
+            SocketHandle::PfKey(x) => Socket::peername(&**x),
         }
     }
     pub fn setopt(&self, level: u32, name: u32, val: &[u8]) -> Result<(), i32> {
@@ -886,6 +907,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::setopt(x.get(), level, name, val),
             SocketHandle::Vsock(x) => Socket::setopt(x.get(), level, name, val),
             SocketHandle::AfAlg(x) => Socket::setopt(&**x, level, name, val),
+            SocketHandle::PfKey(x) => Socket::setopt(&**x, level, name, val),
         }
     }
     pub fn getopt(&self, level: u32, name: u32) -> Result<Vec<u8>, i32> {
@@ -899,6 +921,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::getopt(x.get(), level, name),
             SocketHandle::Vsock(x) => Socket::getopt(x.get(), level, name),
             SocketHandle::AfAlg(x) => Socket::getopt(&**x, level, name),
+            SocketHandle::PfKey(x) => Socket::getopt(&**x, level, name),
         }
     }
     pub fn getopt_in(&self, level: u32, name: u32, input: &[u8]) -> Result<Vec<u8>, i32> {
@@ -912,6 +935,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::getopt_in(x.get(), level, name, input),
             SocketHandle::Vsock(x) => Socket::getopt_in(x.get(), level, name, input),
             SocketHandle::AfAlg(x) => Socket::getopt_in(&**x, level, name, input),
+            SocketHandle::PfKey(x) => Socket::getopt_in(&**x, level, name, input),
         }
     }
     pub fn poll(&self) -> u16 {
@@ -925,6 +949,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::poll(x.get()),
             SocketHandle::Vsock(x) => Socket::poll(x.get()),
             SocketHandle::AfAlg(x) => Socket::poll(&**x),
+            SocketHandle::PfKey(x) => Socket::poll(&**x),
         }
     }
     pub fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, i32> {
@@ -938,6 +963,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::ioctl(x.get(), cmd, arg),
             SocketHandle::Vsock(x) => Socket::ioctl(x.get(), cmd, arg),
             SocketHandle::AfAlg(x) => Socket::ioctl(&**x, cmd, arg),
+            SocketHandle::PfKey(x) => Socket::ioctl(&**x, cmd, arg),
         }
     }
     pub fn peercred(&self) -> Option<(u32, u32, u32)> {
@@ -951,6 +977,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::peercred(x.get()),
             SocketHandle::Vsock(x) => Socket::peercred(x.get()),
             SocketHandle::AfAlg(x) => Socket::peercred(&**x),
+            SocketHandle::PfKey(x) => Socket::peercred(&**x),
         }
     }
     pub fn peersec(&self) -> Option<String> {
@@ -964,6 +991,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::peersec(x.get()),
             SocketHandle::Vsock(x) => Socket::peersec(x.get()),
             SocketHandle::AfAlg(x) => Socket::peersec(&**x),
+            SocketHandle::PfKey(x) => Socket::peersec(&**x),
         }
     }
     pub fn recv_secctx(&self) -> Option<String> {
@@ -977,6 +1005,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::recv_secctx(x.get()),
             SocketHandle::Vsock(x) => Socket::recv_secctx(x.get()),
             SocketHandle::AfAlg(x) => Socket::recv_secctx(&**x),
+            SocketHandle::PfKey(x) => Socket::recv_secctx(&**x),
         }
     }
     pub fn release(&self) {
@@ -990,6 +1019,7 @@ impl SocketHandle {
             SocketHandle::Udp(x) => Socket::release(x.get()),
             SocketHandle::Vsock(x) => Socket::release(x.get()),
             SocketHandle::AfAlg(x) => Socket::release(&**x),
+            SocketHandle::PfKey(x) => Socket::release(&**x),
         }
     }
 }
@@ -999,11 +1029,35 @@ pub struct SockFile(pub SocketHandle);
 
 impl SockFile {
     fn drop_inner(&mut self) {
+        let cookie = self.0.common().cookie;
+        let fam = self.0.family();
+        let sty = self.0.sock_type();
+        let pr = self.0.protocol();
+        if (fam == AF_INET || fam == AF_INET6)
+            && (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & (1u64 << 34u64)) != 0
+        {
+            let raw_cg = crate::sched::current_cg_v2_raw();
+            if crate::cgroup::v2_raw_has_bpf_type(raw_cg, 34) {
+                let mut ctx = [0u8; 80];
+                vfs::vops::slice_copy(&mut ctx[4..8], &vfs::vops::u32_to_le(fam as u32));
+                vfs::vops::slice_copy(&mut ctx[8..12], &vfs::vops::u32_to_le(sty));
+                vfs::vops::slice_copy(&mut ctx[12..16], &vfs::vops::u32_to_le(pr));
+                let cg_id = crate::cgroup::enc_dir_pub(raw_cg);
+                let _ = crate::bpf::run_cgroup_bpf_sock_hook(
+                    cg_id,
+                    34, /* BPF_CGROUP_INET_SOCK_RELEASE */
+                    &mut ctx,
+                    cookie,
+                    crate::perm::current_euid(),
+                );
+            }
+        }
+        crate::bpf::on_sock_release(cookie);
         self.0.release();
         if BPF_SOCKMAP_ACTIVE.load() {
             let hook = *BPF_SOCKMAP_HOOKS.lock_irqsave();
             if let Some(h) = hook {
-                h.on_release(self.0.common().cookie);
+                h.on_release(cookie);
             }
         }
     }
@@ -1051,6 +1105,48 @@ pub fn wake_cookie(cookie: u64) {
     }
 }
 
+pub const AF_KEY: u16 = 15;
+const PF_KEY_V2: u32 = 2;
+
+pub struct PfKeySock {
+    common: Common,
+    proto: u32,
+}
+
+impl Socket for PfKeySock {
+    fn common(&self) -> &Common { &self.common }
+    fn family(&self) -> u16 { AF_KEY }
+    fn sock_type(&self) -> u32 { SOCK_RAW }
+    fn protocol(&self) -> u32 { self.proto }
+    fn send(&self, data: &[u8], _to: Option<&[u8]>, _flags: u32, _nonblock: bool, _rights: Vec<Shared<File>>) -> Result<usize, i32> {
+        if data.len() < 16 { return Err(EINVAL); }
+        Ok(data.len())
+    }
+    fn recv(&self, _buf: &mut [u8], _flags: u32, nonblock: bool) -> Result<(usize, usize, Option<Vec<u8>>, Vec<Shared<File>>), i32> {
+        if nonblock { Err(EAGAIN) } else { Err(EOPNOTSUPP) }
+    }
+    fn sockname(&self) -> Result<Vec<u8>, i32> { Ok(Vec::new()) }
+    fn poll(&self) -> u16 { POLLOUT }
+    fn release(&self) {}
+}
+
+fn pfkey_create(ty: u32, proto: u32) -> Result<SocketHandle, i32> {
+    let net = crate::nsproxy::current().net;
+    if !crate::nsproxy::ns_capable(&net.owner, crate::perm::CAP_NET_ADMIN) {
+        return Err(EPERM);
+    }
+    if ty != SOCK_RAW {
+        return Err(ESOCKTNOSUPPORT);
+    }
+    if proto != 0 && proto != PF_KEY_V2 {
+        return Err(EPROTONOSUPPORT);
+    }
+    Ok(SocketHandle::PfKey(Arc::new(PfKeySock {
+        common: Common::new(),
+        proto,
+    })))
+}
+
 pub fn create(family: u16, ty: u32, proto: u32) -> Result<SocketHandle, i32> {
     const AF_ALG: u16 = 38;
     match family {
@@ -1078,6 +1174,7 @@ pub fn create(family: u16, ty: u32, proto: u32) -> Result<SocketHandle, i32> {
         AF_NETLINK => netlink::create(ty, proto),
         AF_PACKET => packet::create(ty, proto),
         AF_VSOCK => vsock::create(ty, proto),
+        AF_KEY => pfkey_create(ty, proto),
         AF_ALG => crate::crypto::af_alg_create(ty, proto),
         _ => Err(EAFNOSUPPORT_),
     }
@@ -1085,22 +1182,40 @@ pub fn create(family: u16, ty: u32, proto: u32) -> Result<SocketHandle, i32> {
 
 pub fn sys_socket(family: u32, ty: u32, proto: u32) -> R {
     let kind = validate_sock_type(ty)?;
-    if (family as u16 == AF_INET || family as u16 == AF_INET6)
+    let s = create(family as u16, kind, proto)?;
+    let fam = s.family();
+    if (fam == AF_INET || fam == AF_INET6)
         && (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & (1u64 << 2u64)) != 0
     {
         let raw_cg = crate::sched::current_cg_v2_raw();
         if crate::cgroup::v2_raw_has_bpf_type(raw_cg, 2) {
+            let cookie = s.common().cookie;
             let mut ctx = [0u8; 80];
-            vfs::vops::slice_copy(&mut ctx[4..8], &vfs::vops::u32_to_le(family));
-            vfs::vops::slice_copy(&mut ctx[8..12], &vfs::vops::u32_to_le(kind));
-            vfs::vops::slice_copy(&mut ctx[12..16], &vfs::vops::u32_to_le(proto));
+            vfs::vops::slice_copy(&mut ctx[4..8], &vfs::vops::u32_to_le(fam as u32));
+            vfs::vops::slice_copy(&mut ctx[8..12], &vfs::vops::u32_to_le(s.sock_type()));
+            vfs::vops::slice_copy(&mut ctx[12..16], &vfs::vops::u32_to_le(s.protocol()));
             let cg_id = crate::cgroup::enc_dir_pub(raw_cg);
-            if crate::bpf::run_cgroup_bpf_hook(cg_id, 2 /* BPF_CGROUP_INET_SOCK_CREATE */, &mut ctx)? == 0 {
-                return Err(EPERM);
+            match crate::bpf::run_cgroup_bpf_sock_hook(
+                cg_id,
+                2, /* BPF_CGROUP_INET_SOCK_CREATE */
+                &mut ctx,
+                cookie,
+                crate::perm::current_euid(),
+            ) {
+                Ok(0) => {
+                    s.release();
+                    crate::bpf::on_sock_release(cookie);
+                    return Err(EPERM);
+                }
+                Err(e) => {
+                    s.release();
+                    crate::bpf::on_sock_release(cookie);
+                    return Err(e);
+                }
+                Ok(_) => {}
             }
         }
     }
-    let s = create(family as u16, kind, proto)?;
     install(s, ty)
 }
 
@@ -2361,11 +2476,51 @@ fn set_bool_sockopt(x: &AtomicBoolCell, v: &[u8]) -> R {
 
 pub fn sys_setsockopt(fd: i32, level: u32, name: u32, val: u64, len: u32) -> R {
     let (_, s) = sock_fd(fd)?;
+    let fam = s.family();
+    let is_xt = ((level == 0 && fam == AF_INET) || (level == 41 && fam == AF_INET6))
+        && (name == xtables::XT_SO_SET_REPLACE || name == xtables::XT_SO_SET_ADD_COUNTERS);
+    if is_xt {
+        if (len as usize) > xtables::XT_MAX_BLOB { return Err(EINVAL); }
+        let mut v = vfs::vops::vec_zeroed(len as usize);
+        if len > 0 && copy_from_user(&mut v, val).is_err() {
+            return Err(EFAULT);
+        }
+        xtables::setsockopt(&s.common().ns, level == 41, name, &v)?;
+        return Ok(0);
+    }
     if len > 4096 { return Err(EINVAL); }
     let mut v = vfs::vops::vec_zeroed(len as usize);
     if len > 0 {
         if copy_from_user(&mut v, val).is_err() {
             return Err(EFAULT);
+        }
+    }
+    let mut level = level;
+    let mut name = name;
+    if (fam == AF_INET || fam == AF_INET6)
+        && (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & (1u64 << 22u64)) != 0
+    {
+        let raw_cg = crate::sched::current_cg_v2_raw();
+        if crate::cgroup::v2_raw_has_bpf_type(raw_cg, 22) {
+            let cg_id = crate::cgroup::enc_dir_pub(raw_cg);
+            match crate::bpf::run_cgroup_setsockopt(
+                cg_id,
+                fam as u32,
+                s.sock_type(),
+                s.protocol(),
+                s.common().cookie,
+                crate::perm::current_euid(),
+                level,
+                name,
+                v,
+            )? {
+                None => return Ok(0),
+                Some((nl, nn, nv)) => {
+                    level = nl;
+                    name = nn;
+                    v = nv;
+                }
+            }
         }
     }
     if level != SOL_SOCKET {
@@ -2522,6 +2677,117 @@ fn opt_tv(ns: u64) -> Vec<u8> {
     v
 }
 
+fn kernel_getsockopt_val(s: &SocketHandle, level: u32, name: u32, len: i32, val: u64, lenp: u64) -> Result<Vec<u8>, i32> {
+    if level != SOL_SOCKET {
+        let mut input = vfs::vops::vec_zeroed(min_usize(len as usize, 64));
+        if !input.is_empty() && copy_from_user(&mut input, val).is_err() { input.clear(); }
+        return s.getopt_in(level, name, &input);
+    }
+    let c = s.common();
+    match name {
+        SO_TYPE => Ok(opt_i32(s.sock_type() as i32)),
+        SO_PROTOCOL => Ok(opt_i32(s.protocol() as i32)),
+        SO_DOMAIN => Ok(opt_i32(s.family() as i32)),
+        SO_ERROR => Ok(opt_i32(c.err.swap(0))),
+        SO_REUSEADDR => Ok(opt_bool(&c.reuseaddr)),
+        SO_REUSEPORT => Ok(opt_bool(&c.reuseport)),
+        SO_KEEPALIVE => Ok(opt_bool(&c.keepalive)),
+        SO_BROADCAST => Ok(opt_bool(&c.broadcast)),
+        SO_OOBINLINE => Ok(opt_bool(&c.oobinline)),
+        SO_PASSCRED => Ok(opt_bool(&c.passcred)),
+        SO_PASSPIDFD => Ok(opt_bool(&c.passpidfd)),
+        SO_PASSRIGHTS => Ok(opt_bool(&c.passrights)),
+        SO_ZEROCOPY => Ok(opt_bool(&c.zerocopy)),
+        SO_TIMESTAMP => Ok(opt_bool(&c.timestamp)),
+        SO_TIMESTAMPNS => Ok(opt_bool(&c.timestampns)),
+        SO_LOCK_FILTER => Ok(opt_bool(&c.filter_locked)),
+        SO_NO_CHECK => Ok(opt_bool(&c.no_check)),
+        SO_PASSSEC => Ok(opt_bool(&c.passsec)),
+        SO_DEBUG | SO_DONTROUTE => Ok(opt_i32(0)),
+        SO_PEEK_OFF => Ok(opt_i32(c.peek_off.load())),
+        SO_SNDBUF => Ok(opt_i32(c.sndbuf.load() as i32)),
+        SO_RCVBUF => Ok(opt_i32(c.rcvbuf.load() as i32)),
+        SO_PRIORITY => Ok(opt_i32(c.priority.load() as i32)),
+        SO_MARK => Ok(opt_i32(c.mark.load() as i32)),
+        SO_RCVLOWAT => Ok(opt_i32(c.rcvlowat.load() as i32)),
+        SO_SNDLOWAT => Ok(opt_i32(1)),
+        SO_ACCEPTCONN => Ok(opt_i32(if (s.poll() & 0x8000) != 0 { 1 } else { 0 })),
+        SO_LINGER => {
+            let l = c.linger.load();
+            let mut v = opt_i32((l >> 32) as i32);
+            vfs::vops::vec_extend_from_slice(&mut v, &vfs::vops::i32_to_le((l & 0xffff_ffff) as i32));
+            Ok(v)
+        }
+        SO_RCVTIMEO => Ok(opt_tv(c.rcvtimeo.load())),
+        SO_SNDTIMEO => Ok(opt_tv(c.sndtimeo.load())),
+        SO_PEERCRED => {
+            let (p, u, g) = match s.peercred() { Some(x) => x, None => (0, u32::MAX, u32::MAX) };
+            let mut v = vfs::vops::vec_from_slice(&vfs::vops::u32_to_le(p));
+            vfs::vops::vec_extend_from_slice(&mut v, &vfs::vops::u32_to_le(u));
+            vfs::vops::vec_extend_from_slice(&mut v, &vfs::vops::u32_to_le(g));
+            Ok(v)
+        }
+        SO_COOKIE => Ok(vfs::vops::vec_from_slice(&vfs::vops::u64_to_le(c.cookie))),
+        SO_PEERSEC => {
+            let sc = match s.peersec() { Some(x) => x, None => return Err(ENOPROTOOPT) };
+            let mut out_v = vfs::vops::vec_from_slice(sc.as_str().as_bytes());
+            out_v.push(0);
+            if (len as usize) < out_v.len() {
+                let _ = write_val(lenp, &(out_v.len() as u32));
+                return Err(ERANGE);
+            }
+            Ok(out_v)
+        }
+        SO_PEERGROUPS => {
+            let mut out_v = Vec::new();
+            if let Some((pid, _, _)) = s.peercred() {
+                if pid != 0 {
+                    if let Some(p) = crate::process::find_process(pid) {
+                        let cr = p.cred.lock_irqsave().clone();
+                        let ng = if cr.ngroups <= cr.groups.len() { cr.ngroups } else { cr.groups.len() };
+                        let mut gi: usize = 0;
+                        while gi < ng
+                            invariant
+                                0 <= gi <= ng <= cr.groups@.len(),
+                            decreases ng - gi,
+                        {
+                            vfs::vops::vec_extend_from_slice(&mut out_v, &vfs::vops::u32_to_le(cr.groups[gi]));
+                            gi += 1;
+                        }
+                    }
+                }
+            }
+            if (len as usize) < out_v.len() {
+                let _ = write_val(lenp, &(out_v.len() as u32));
+                return Err(ERANGE);
+            }
+            Ok(out_v)
+        }
+        SO_BINDTODEVICE => {
+            let idx = c.bound_dev.load();
+            if idx == 0 {
+                Ok(Vec::new())
+            } else if let Some(dev) = c.ns.by_index(idx) {
+                let dn = dev.name();
+                let mut b = vfs::vops::vec_from_slice(dn.as_str().as_bytes());
+                b.push(0);
+                Ok(b)
+            } else {
+                Ok(Vec::new())
+            }
+        }
+        SO_BUSY_POLL => Ok(opt_i32(c.busy_poll.load() as i32)),
+        SO_BINDTOIFINDEX => Ok(opt_i32(c.bound_dev.load() as i32)),
+        SO_PEERPIDFD => {
+            if len < 4 { return Err(EINVAL); }
+            let (pid, _, _) = match s.peercred() { Some(x) => x, None => return Err(ENODATA) };
+            if pid == 0 { return Err(ENODATA); }
+            Ok(opt_i32(crate::anon::alloc_pidfd_for(pid)? as i32))
+        }
+        _ => s.getopt(level, name),
+    }
+}
+
 pub fn sys_getsockopt(fd: i32, level: u32, name: u32, val: u64, lenp: u64) -> R {
     let (_, s) = sock_fd(fd)?;
     let len: i32 = match read_val(lenp) {
@@ -2529,90 +2795,60 @@ pub fn sys_getsockopt(fd: i32, level: u32, name: u32, val: u64, lenp: u64) -> R 
         Err(_) => return Err(EFAULT),
     };
     if len < 0 { return Err(EINVAL); }
-    let out: Vec<u8> = if level != SOL_SOCKET {
-        let mut input = vfs::vops::vec_zeroed(min_usize(len as usize, 64));
-        if !input.is_empty() && copy_from_user(&mut input, val).is_err() { input.clear(); }
-        s.getopt_in(level, name, &input)?
-    } else {
-        let c = s.common();
-        match name {
-            SO_TYPE => opt_i32(s.sock_type() as i32),
-            SO_PROTOCOL => opt_i32(s.protocol() as i32),
-            SO_DOMAIN => opt_i32(s.family() as i32),
-            SO_ERROR => opt_i32(c.err.swap(0)),
-            SO_REUSEADDR => opt_bool(&c.reuseaddr),
-            SO_REUSEPORT => opt_bool(&c.reuseport),
-            SO_KEEPALIVE => opt_bool(&c.keepalive),
-            SO_BROADCAST => opt_bool(&c.broadcast),
-            SO_OOBINLINE => opt_bool(&c.oobinline),
-            SO_PASSCRED => opt_bool(&c.passcred),
-            SO_PASSPIDFD => opt_bool(&c.passpidfd),
-            SO_PASSRIGHTS => opt_bool(&c.passrights),
-            SO_ZEROCOPY => opt_bool(&c.zerocopy),
-            SO_TIMESTAMP => opt_bool(&c.timestamp),
-            SO_TIMESTAMPNS => opt_bool(&c.timestampns),
-            SO_LOCK_FILTER => opt_bool(&c.filter_locked),
-            SO_NO_CHECK => opt_bool(&c.no_check),
-            SO_PASSSEC => opt_bool(&c.passsec),
-            SO_DEBUG | SO_DONTROUTE => opt_i32(0),
-            SO_PEEK_OFF => opt_i32(c.peek_off.load()),
-            SO_SNDBUF => opt_i32(c.sndbuf.load() as i32),
-            SO_RCVBUF => opt_i32(c.rcvbuf.load() as i32),
-            SO_PRIORITY => opt_i32(c.priority.load() as i32),
-            SO_MARK => opt_i32(c.mark.load() as i32),
-            SO_RCVLOWAT => opt_i32(c.rcvlowat.load() as i32),
-            SO_SNDLOWAT => opt_i32(1),
-            SO_ACCEPTCONN => opt_i32(if (s.poll() & 0x8000) != 0 { 1 } else { 0 }),
-            SO_LINGER => {
-                let l = c.linger.load();
-                let mut v = opt_i32((l >> 32) as i32);
-                vfs::vops::vec_extend_from_slice(&mut v, &vfs::vops::i32_to_le((l & 0xffff_ffff) as i32));
-                v
-            }
-            SO_RCVTIMEO => opt_tv(c.rcvtimeo.load()),
-            SO_SNDTIMEO => opt_tv(c.sndtimeo.load()),
-            SO_PEERCRED => {
-                let (p, u, g) = match s.peercred() { Some(x) => x, None => (0, u32::MAX, u32::MAX) };
-                let mut v = vfs::vops::vec_from_slice(&vfs::vops::u32_to_le(p));
-                vfs::vops::vec_extend_from_slice(&mut v, &vfs::vops::u32_to_le(u));
-                vfs::vops::vec_extend_from_slice(&mut v, &vfs::vops::u32_to_le(g));
-                v
-            }
-            SO_COOKIE => vfs::vops::vec_from_slice(&vfs::vops::u64_to_le(c.cookie)),
-            SO_PEERSEC => {
-                let sc = match s.peersec() { Some(x) => x, None => return Err(ENOPROTOOPT) };
-                let mut out_v = vfs::vops::vec_from_slice(sc.as_str().as_bytes());
-                out_v.push(0);
-                if (len as usize) < out_v.len() {
-                    let _ = write_val(lenp, &(out_v.len() as u32));
-                    return Err(ERANGE);
-                }
-                out_v
-            }
-            SO_PEERGROUPS => Vec::new(),
-            SO_BINDTODEVICE => {
-                let idx = c.bound_dev.load();
-                if idx == 0 {
-                    Vec::new()
-                } else if let Some(dev) = c.ns.by_index(idx) {
-                    let dn = dev.name();
-                    let mut b = vfs::vops::vec_from_slice(dn.as_str().as_bytes());
-                    b.push(0);
-                    b
-                } else {
-                    Vec::new()
-                }
-            }
-            SO_BUSY_POLL => opt_i32(c.busy_poll.load() as i32),
-            SO_BINDTOIFINDEX => opt_i32(c.bound_dev.load() as i32),
-            SO_PEERPIDFD => {
-                if len < 4 { return Err(EINVAL); }
-                let (pid, _, _) = match s.peercred() { Some(x) => x, None => return Err(ENODATA) };
-                if pid == 0 { return Err(ENODATA); }
-                opt_i32(crate::anon::alloc_pidfd_for(pid)? as i32)
-            }
-            _ => s.getopt(level, name)?,
+    let fam = s.family();
+    let is_xt = (level == 0
+        && fam == AF_INET
+        && (name == xtables::XT_SO_GET_INFO
+            || name == xtables::XT_SO_GET_ENTRIES
+            || name == xtables::XT_SO_GET_REVISION_MATCH
+            || name == xtables::XT_SO_GET_REVISION_TARGET))
+        || (level == 41
+            && fam == AF_INET6
+            && (name == xtables::XT_SO_GET_INFO
+                || name == xtables::XT_SO_GET_ENTRIES
+                || name == xtables::XT6_SO_GET_REVISION_MATCH
+                || name == xtables::XT6_SO_GET_REVISION_TARGET));
+    if is_xt {
+        if (len as usize) > xtables::XT_MAX_BLOB { return Err(EINVAL); }
+        let in_len = min_usize(len as usize, 84);
+        let mut input = vfs::vops::vec_zeroed(in_len);
+        if in_len > 0 && copy_from_user(&mut input, val).is_err() {
+            return Err(EFAULT);
         }
+        let out = xtables::getsockopt(&s.common().ns, level == 41, name, &input, len as usize)?;
+        let n = min_usize(len as usize, out.len());
+        if n > 0 && copy_to_user(val, &out[..n]).is_err() {
+            return Err(EFAULT);
+        }
+        if write_val(lenp, &(n as u32)).is_err() {
+            return Err(EFAULT);
+        }
+        return Ok(0);
+    }
+    let kernel_res = kernel_getsockopt_val(&s, level, name, len, val, lenp);
+    let out = if (fam == AF_INET || fam == AF_INET6)
+        && (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & (1u64 << 21u64)) != 0
+    {
+        let raw_cg = crate::sched::current_cg_v2_raw();
+        if crate::cgroup::v2_raw_has_bpf_type(raw_cg, 21) {
+            let cg_id = crate::cgroup::enc_dir_pub(raw_cg);
+            crate::bpf::run_cgroup_getsockopt(
+                cg_id,
+                fam as u32,
+                s.sock_type(),
+                s.protocol(),
+                s.common().cookie,
+                crate::perm::current_euid(),
+                level,
+                name,
+                len as usize,
+                kernel_res,
+            )?
+        } else {
+            kernel_res?
+        }
+    } else {
+        kernel_res?
     };
     let n = min_usize(len as usize, out.len());
     if copy_to_user(val, &out[..n]).is_err() {
@@ -4975,7 +5211,8 @@ fn sysctl_mode_v4(f: &[u8], net_id: u32) -> u16 {
 
 /// Complete `/proc/sys/net/*` metadata and directory listing for `procfs.rs`.
 pub fn sysctl_net_entry(rel: &str, net: &ns::NetNs) -> Option<(bool, u16, Vec<String>)> {
-    const CORE_FILES: [&str; 10] = [
+    const CORE_FILES: [&str; 14] = [
+        "bpf_jit_enable", "bpf_jit_harden", "bpf_jit_kallsyms", "bpf_jit_limit",
         "busy_poll", "busy_read", "dev_weight", "netdev_max_backlog",
         "optmem_max", "rmem_default", "rmem_max", "somaxconn", "wmem_default", "wmem_max",
     ];
@@ -5566,7 +5803,23 @@ fn sysctl_net_write(rel: &str, rb: &[u8], net: &ns::NetNs, mode: u16, b: &[u8]) 
     let Some(x) = parse_i32_ascii(sb) else { return Err(EINVAL); };
     if vfs::vops::bytes_starts_with(rb, b"core/") {
         if x < 0 { return Err(EINVAL); }
-        if vfs::vops::bytes_eq(rb, b"core/busy_read") { crate::net::iface::BUSY_READ.store(x); }
+        if vfs::vops::bytes_eq(rb, b"core/bpf_jit_enable") {
+            if x > 2 { return Err(EINVAL); }
+            crate::bpf::BPF_JIT_ENABLE.store(x as u32);
+        }
+        else if vfs::vops::bytes_eq(rb, b"core/bpf_jit_harden") {
+            if x > 2 { return Err(EINVAL); }
+            crate::bpf::BPF_JIT_HARDEN.store(x as u32);
+        }
+        else if vfs::vops::bytes_eq(rb, b"core/bpf_jit_kallsyms") {
+            if x > 1 { return Err(EINVAL); }
+            crate::bpf::BPF_JIT_KALLSYMS.store(x as u32);
+        }
+        else if vfs::vops::bytes_eq(rb, b"core/bpf_jit_limit") {
+            if x < 4096 { return Err(EINVAL); }
+            crate::bpf::BPF_JIT_LIMIT.store(x as u32);
+        }
+        else if vfs::vops::bytes_eq(rb, b"core/busy_read") { crate::net::iface::BUSY_READ.store(x); }
         else if vfs::vops::bytes_eq(rb, b"core/busy_poll") { crate::net::iface::BUSY_POLL.store(x); }
         else if vfs::vops::bytes_eq(rb, b"core/somaxconn") { net.sysctl.somaxconn.store(max_i32(x, 1)); }
         else if vfs::vops::bytes_eq(rb, b"core/rmem_max") { net.sysctl.rmem_max.store(max_i32(x, 256)); }
@@ -5699,7 +5952,11 @@ fn sysctl_net_read(rel: &str, rb: &[u8], net: &ns::NetNs) -> Result<(String, usi
         let Some(key) = match_key_str(&SYSCTL_NEIGH_KEYS, p_b) else { return Err(ENOENT); };
         return Ok((fmt_i64_ln(net.neigh(is_v6, dev.as_str(), key) as i64), 0));
     }
-    let out = if vfs::vops::bytes_eq(rb, b"core/busy_read") { fmt_i64_ln(crate::net::iface::BUSY_READ.load() as i64) }
+    let out = if vfs::vops::bytes_eq(rb, b"core/bpf_jit_enable") { fmt_i64_ln(crate::bpf::BPF_JIT_ENABLE.load() as i64) }
+    else if vfs::vops::bytes_eq(rb, b"core/bpf_jit_harden") { fmt_i64_ln(crate::bpf::BPF_JIT_HARDEN.load() as i64) }
+    else if vfs::vops::bytes_eq(rb, b"core/bpf_jit_kallsyms") { fmt_i64_ln(crate::bpf::BPF_JIT_KALLSYMS.load() as i64) }
+    else if vfs::vops::bytes_eq(rb, b"core/bpf_jit_limit") { fmt_i64_ln(crate::bpf::BPF_JIT_LIMIT.load() as i64) }
+    else if vfs::vops::bytes_eq(rb, b"core/busy_read") { fmt_i64_ln(crate::net::iface::BUSY_READ.load() as i64) }
     else if vfs::vops::bytes_eq(rb, b"core/busy_poll") { fmt_i64_ln(crate::net::iface::BUSY_POLL.load() as i64) }
     else if vfs::vops::bytes_eq(rb, b"core/somaxconn") { fmt_i64_ln(net.sysctl.somaxconn.load() as i64) }
     else if vfs::vops::bytes_eq(rb, b"core/rmem_max") { fmt_i64_ln(net.sysctl.rmem_max.load() as i64) }

@@ -128,6 +128,8 @@ impl<D: Disk> Ext4<D> {
             read_fast_ext_cnt: 0u8,
             #[cfg(not(verus_keep_ghost))]
             read_fast_exts: [(0u32, 0u32, 0u64); 4],
+            #[cfg(not(verus_keep_ghost))]
+            read_fast_pages: alloc::vec::Vec::new(),
             read_only: opts.read_only
                 || (parsed.incompat & INCOMPAT_EXTENTS == 0)
                 || (parsed.ro_compat & !SUPPORTED_RO_COMPAT != 0),

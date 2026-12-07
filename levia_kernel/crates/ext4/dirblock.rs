@@ -420,6 +420,50 @@ pub fn dirblock_lookup(blk: &[u8], bs: usize, name: &[u8]) -> (res: Option<u32>)
     None
 }
 
+pub fn dirblock_lookup_casefold(blk: &[u8], bs: usize, name: &[u8]) -> (res: Option<u32>)
+    requires
+        bs <= blk@.len(),
+    ensures
+        res.is_some() ==> res.unwrap() != 0,
+{
+    let mut o: usize = 0;
+    while o <= bs && bs - o >= 8
+        invariant
+            bs <= blk@.len(),
+            o <= bs,
+        decreases bs - o,
+    {
+        let Some(e) = parse_dir_entry(blk, o, bs) else {
+            return None;
+        };
+        if e.ino != 0 && e.name_len == name.len() {
+            let mut k: usize = 0;
+            let mut eq = true;
+            while k < e.name_len
+                invariant
+                    0usize <= k <= e.name_len == name@.len(),
+                    o + 8 + e.name_len <= bs <= blk@.len(),
+                decreases e.name_len - k,
+            {
+                let a = blk[o + 8 + k];
+                let b = name[k];
+                let al = if a >= b'A' && a <= b'Z' { a + 32 } else { a };
+                let bl = if b >= b'A' && b <= b'Z' { b + 32 } else { b };
+                if al != bl {
+                    eq = false;
+                    break;
+                }
+                k += 1;
+            }
+            if eq {
+                return Some(e.ino);
+            }
+        }
+        o += e.rec_len;
+    }
+    None
+}
+
 pub fn dirblock_find_child(blk: &[u8], bs: usize, child: u32) -> (res: Option<(usize, usize)>)
     requires
         bs <= blk@.len(),

@@ -847,6 +847,22 @@ fn first_abs_comp(path: &str) -> Option<(&str, usize)> {
     }
 }
 
+enum MountUnderneath {
+    Yes,
+    No,
+    NeedDescendant(FsHandle, Ino, Ino),
+}
+
+enum UnderCacheRetry {
+    Done(Vec<FsHandle>),
+    NeedDesc(FsHandle, Ino, Ino),
+}
+
+enum PivotRetry {
+    Done,
+    NeedDesc(FsHandle, Ino, Ino),
+}
+
 impl Vfs {
     /// A namespace whose root is `rootfs`.
     pub fn new(rootfs: FsHandle) -> Vfs {
@@ -2079,6 +2095,7 @@ impl Vfs {
         let root = fs.root();
         let ro = flags & MNT_RDONLY != 0;
         let fid = fs_id_of(&fs);
+        let anchor_ancestors = self.collect_anchor_ancestors(at, &at_fs, &None);
         let added = {
             let mut tbl = self.table.write();
             let attached_mnt = {
@@ -2116,7 +2133,7 @@ impl Vfs {
             };
             let mut added = Vec::new();
             added.push(fs);
-            let prop = Self::propagate_attached_subtree_locked(&mut *tbl, self.ns_id, at.mnt, at.ino, None, attached_mnt, false);
+            let prop = Self::propagate_attached_subtree_locked(&mut *tbl, self.ns_id, at.mnt, at.ino, None, attached_mnt, false, &anchor_ancestors);
             let mut j: usize = 0;
             while j < prop.len()
                 invariant 0 <= j <= prop@.len(),
@@ -2157,6 +2174,7 @@ impl Vfs {
         let at_mode = at_attr.mode;
         if !is_dir(at_mode) && is_dir(self.stat(src)?.mode) { return Err(ENOTDIR); }
         let on_parent = if is_dir(at_mode) { None } else { HAS_NONDIR_MOUNTS.store(true); at_parent };
+        let anchor_ancestors = self.collect_anchor_ancestors(at, &at_fs, &on_parent);
         let added = {
             let mut tbl = self.table.write();
             let (fs, source, mut flags, sg, mg, unbindable, src_idmap, fid) = {
@@ -2207,7 +2225,7 @@ impl Vfs {
             };
             let mut added = Vec::new();
             added.push(fs);
-            let prop = Self::propagate_attached_subtree_locked(&mut *tbl, self.ns_id, at.mnt, at.ino, on_parent, attached_mnt, false);
+            let prop = Self::propagate_attached_subtree_locked(&mut *tbl, self.ns_id, at.mnt, at.ino, on_parent, attached_mnt, false, &anchor_ancestors);
             let mut j: usize = 0;
             while j < prop.len()
                 invariant 0 <= j <= prop@.len(),
@@ -2230,6 +2248,93 @@ impl Vfs {
         dc.borrow_mut().clear();
         dc.unlock();
         Ok(())
+    }
+
+    fn collect_ancestors(fs: &FsHandle, ino: Ino) -> Vec<Ino> {
+        let fs_root = fs.root();
+        let mut out: Vec<Ino> = Vec::new();
+        let mut cur = ino;
+        let mut step: usize = 0;
+        while step < 512
+            invariant 0 <= step <= 512,
+            decreases 512 - step,
+        {
+            out.push(cur);
+            if cur == fs_root { break; }
+            let p = match fs.lookup(cur, "..") {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            if p == cur { break; }
+            cur = p;
+            step += 1;
+        }
+        out
+    }
+
+    fn collect_anchor_ancestors(&self, at: Loc, at_fs: &FsHandle, on_parent: &Option<(Loc, String)>) -> Vec<Ino> {
+        match on_parent {
+            Some((d, _)) => {
+                if d.mnt == at.mnt {
+                    Self::collect_ancestors(at_fs, d.ino)
+                } else {
+                    let df = match self.try_fs(*d) {
+                        Some(f) => f,
+                        None => at_fs.clone(),
+                    };
+                    Self::collect_ancestors(&df, d.ino)
+                }
+            }
+            None => Self::collect_ancestors(at_fs, at.ino),
+        }
+    }
+
+    fn find_missing_direct_child_anchors(
+        m: &NsMounts,
+        src: Loc,
+        cache: &BTreeMap<Ino, bool>,
+    ) -> Option<(FsHandle, Ino, Vec<Ino>)> {
+        if src.mnt >= m.metas.len() || src.mnt >= m.aux.len() {
+            return None;
+        }
+        let src_root = m.metas[src.mnt].root;
+        if src.ino == src_root {
+            return None;
+        }
+        let cnt = if m.metas.len() < m.aux.len() { m.metas.len() } else { m.aux.len() };
+        let mut missing: Vec<Ino> = Vec::new();
+        let mut idx: usize = 0;
+        while idx < cnt
+            invariant
+                0 <= idx <= cnt,
+                cnt <= m.metas@.len(),
+                cnt <= m.aux@.len(),
+            decreases cnt - idx,
+        {
+            let meta = m.metas[idx];
+            if meta.live {
+                if let Some(o) = meta.on {
+                    if o.mnt == src.mnt {
+                        let op_dir = match &m.aux[idx].on_parent {
+                            Some((d, _)) => Some(d.ino),
+                            None => None,
+                        };
+                        if !(op_dir.is_none() && o.ino == src.ino) {
+                            let anchor = match op_dir { Some(d) => d, None => o.ino };
+                            if !cache.contains_key(&anchor) && !vec_contains_u64(missing.as_slice(), anchor) {
+                                missing.push(anchor);
+                            }
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+        if missing.is_empty() {
+            None
+        } else {
+            Some((m.aux[src.mnt].fs.clone(), src_root, missing))
+        }
     }
 
     fn is_descendant(fs: &FsHandle, fs_root: Ino, anc: Ino, mut ino: Ino) -> bool {
@@ -2315,11 +2420,8 @@ impl Vfs {
         }
     }
 
-    fn mountpoint_visible_in(meta: &MountNodeMeta, aux: &MountAux, dest_fs_id: usize, anchor_ino: Ino) -> bool {
-        if !meta.live || meta.fs_id != dest_fs_id {
-            return false;
-        }
-        anchor_ino == meta.root || Self::is_descendant(&aux.fs, aux.fs.root(), meta.root, anchor_ino)
+    fn mountpoint_visible_in(meta: &MountNodeMeta, dest_fs_id: usize, anchor_ancestors: &[Ino]) -> bool {
+        meta.live && meta.fs_id == dest_fs_id && vec_contains_u64(anchor_ancestors, meta.root)
     }
 
     fn clone_attached_into_target_locked(
@@ -2471,6 +2573,7 @@ impl Vfs {
         on_parent: Option<(Loc, String)>,
         attached_root: usize,
         is_move: bool,
+        anchor_ancestors: &[Ino],
     ) -> Vec<FsHandle> {
         let mut added_fss = Vec::new();
         let (parent_sg, dest_fs_id) = {
@@ -2549,7 +2652,7 @@ impl Vfs {
                     let pm = &ms.metas[idx];
                     if !visited_targets.contains(&(ns_k, idx))
                         && prop_is_direct_peer_candidate(pm, parent_sg)
-                        && Self::mountpoint_visible_in(pm, &ms.aux[idx], dest_fs_id, anchor_ino)
+                        && Self::mountpoint_visible_in(pm, dest_fs_id, anchor_ancestors)
                     {
                         direct_peers.push((ns_k, idx));
                     }
@@ -2557,6 +2660,7 @@ impl Vfs {
                 }
             }
         }
+        let _ = anchor_ino;
         let mut dp_i: usize = 0;
         while dp_i < direct_peers.len() {
             let (t_ns, t_mnt) = direct_peers[dp_i];
@@ -2608,7 +2712,7 @@ impl Vfs {
                 let ok = {
                     let tms = tbl.ns(t_ns);
                     t_mnt < tms.metas.len() && t_mnt < tms.aux.len()
-                        && Self::mountpoint_visible_in(&tms.metas[t_mnt], &tms.aux[t_mnt], dest_fs_id, anchor_ino)
+                        && Self::mountpoint_visible_in(&tms.metas[t_mnt], dest_fs_id, anchor_ancestors)
                 };
                 handled_slaves.insert((t_ns, t_mnt));
                 if ok {
@@ -2656,7 +2760,7 @@ impl Vfs {
                     let ok = {
                         let pms = tbl.ns(p_ns);
                         p_mnt < pms.metas.len() && p_mnt < pms.aux.len()
-                            && Self::mountpoint_visible_in(&pms.metas[p_mnt], &pms.aux[p_mnt], dest_fs_id, anchor_ino)
+                            && Self::mountpoint_visible_in(&pms.metas[p_mnt], dest_fs_id, anchor_ancestors)
                     };
                     handled_slaves.insert((p_ns, p_mnt));
                     if ok {
@@ -2672,7 +2776,6 @@ impl Vfs {
         added_fss
     }
 
-    #[verifier::exec_allows_no_decreases_clause]
     fn clone_subtree_locked(
         m: &mut NsMounts,
         src: Loc,
@@ -2680,6 +2783,7 @@ impl Vfs {
         on_parent: Option<(Loc, String)>,
         ro: bool,
         live: bool,
+        desc_cache: &BTreeMap<Ino, bool>,
         added_fss: &mut Vec<FsHandle>,
     ) -> Loc {
         if src.mnt >= m.metas.len() || src.mnt >= m.aux.len() {
@@ -2716,7 +2820,10 @@ impl Vfs {
         let mut direct_children: Vec<usize> = Vec::new();
         if src.ino != src_root {
             let mut j: usize = 0;
-            while j < snap.len() {
+            while j < snap.len()
+                invariant 0 <= j <= snap@.len(),
+                decreases snap@.len() - j,
+            {
                 let (idx, is_live, on, op_dir) = snap[j];
                 j += 1;
                 if !is_live { continue; }
@@ -2724,7 +2831,11 @@ impl Vfs {
                 if o.mnt != src.mnt { continue; }
                 if op_dir.is_none() && o.ino == src.ino { continue; }
                 let anchor = match op_dir { Some(d) => d.ino, None => o.ino };
-                if Self::is_descendant(&src_fs, src_root, src.ino, anchor) {
+                let is_desc = match desc_cache.get(&anchor) {
+                    Some(&b) => b,
+                    None => false,
+                };
+                if is_desc {
                     direct_children.push(idx);
                 }
             }
@@ -2759,10 +2870,17 @@ impl Vfs {
         );
         let mut map: BTreeMap<usize, usize> = BTreeMap::new();
         map.insert(src.mnt, new_root_id);
-        loop {
+        let mut pass: usize = 0;
+        while pass < orig_len
+            invariant 0 <= pass <= orig_len,
+            decreases orig_len - pass,
+        {
             let prev = map.len();
             let mut old_id: usize = 0;
-            while old_id < orig_len {
+            while old_id < orig_len
+                invariant 0 <= old_id <= orig_len,
+                decreases orig_len - old_id,
+            {
                 if old_id >= m.metas.len() || old_id >= m.aux.len() {
                     old_id += 1;
                     continue;
@@ -2830,6 +2948,7 @@ impl Vfs {
                 old_id += 1;
             }
             if map.len() == prev { break; }
+            pass += 1;
         }
         Loc { mnt: new_root_id, ino: src.ino }
     }
@@ -2844,36 +2963,90 @@ impl Vfs {
         let at_mode = at_attr.mode;
         if !is_dir(at_mode) && is_dir(self.stat(src)?.mode) { return Err(ENOTDIR); }
         let on_parent = if is_dir(at_mode) { None } else { HAS_NONDIR_MOUNTS.store(true); at_parent };
-        let added = {
-            let mut tbl = self.table.write();
+        let anchor_ancestors = self.collect_anchor_ancestors(at, &at_fs, &on_parent);
+        let mut desc_cache: BTreeMap<Ino, bool> = BTreeMap::new();
+        let initial_missing = {
+            let tbl = self.table.read();
+            Self::find_missing_direct_child_anchors(tbl.ns(self.ns_id), src, &desc_cache)
+        };
+        if let Some((dfs, src_root, missing)) = initial_missing {
+            let fs_root = dfs.root();
+            let mut mi: usize = 0;
+            while mi < missing.len()
+                invariant 0 <= mi <= missing@.len(),
+                decreases missing@.len() - mi,
             {
-                let m = tbl.ns(self.ns_id);
-                if src.mnt >= m.len() || (!m.metas[src.mnt].live && !m.metas[src.mnt].fs_active) {
-                    return Err(ENOENT);
+                let anc = missing[mi];
+                let val = Self::is_descendant(&dfs, fs_root, src.ino, anc);
+                desc_cache.insert(anc, val);
+                mi += 1;
+            }
+            let _ = src_root;
+        }
+        let mut added_opt: Option<Vec<FsHandle>> = None;
+        let mut attempt: usize = 0;
+        while attempt < 8
+            invariant 0 <= attempt <= 8,
+            decreases 8 - attempt,
+        {
+            let missing_now: Option<(FsHandle, Ino, Vec<Ino>)>;
+            let mut done_added: Option<Vec<FsHandle>> = None;
+            {
+                let mut tbl = self.table.write();
+                {
+                    let m = tbl.ns(self.ns_id);
+                    if src.mnt >= m.len() || (!m.metas[src.mnt].live && !m.metas[src.mnt].fs_active) {
+                        return Err(ENOENT);
+                    }
+                    if at.mnt >= m.len() || !m.metas[at.mnt].live {
+                        return Err(ENOENT);
+                    }
+                    if m.metas[src.mnt].unbindable {
+                        return Err(EINVAL);
+                    }
+                    missing_now = Self::find_missing_direct_child_anchors(m, src, &desc_cache);
                 }
-                if at.mnt >= m.len() || !m.metas[at.mnt].live {
-                    return Err(ENOENT);
-                }
-                if m.metas[src.mnt].unbindable {
-                    return Err(EINVAL);
+                if missing_now.is_none() {
+                    let mut added = Vec::new();
+                    let cloned_root = Self::clone_subtree_locked(
+                        tbl.ns_mut(self.ns_id), src, Some(at), clone_opt_loc_str(&on_parent), ro, true, &desc_cache, &mut added,
+                    );
+                    let prop = Self::propagate_attached_subtree_locked(
+                        &mut *tbl, self.ns_id, at.mnt, at.ino, clone_opt_loc_str(&on_parent), cloned_root.mnt, false, &anchor_ancestors,
+                    );
+                    let mut j: usize = 0;
+                    while j < prop.len()
+                        invariant 0 <= j <= prop@.len(),
+                        decreases prop@.len() - j,
+                    {
+                        added.push(prop[j].clone());
+                        j += 1;
+                    }
+                    done_added = Some(added);
                 }
             }
-            let mut added = Vec::new();
-            let cloned_root = Self::clone_subtree_locked(
-                tbl.ns_mut(self.ns_id), src, Some(at), clone_opt_loc_str(&on_parent), ro, true, &mut added,
-            );
-            let prop = Self::propagate_attached_subtree_locked(
-                &mut *tbl, self.ns_id, at.mnt, at.ino, on_parent, cloned_root.mnt, false,
-            );
-            let mut j: usize = 0;
-            while j < prop.len()
-                invariant 0 <= j <= prop@.len(),
-                decreases prop@.len() - j,
-            {
-                added.push(prop[j].clone());
-                j += 1;
+            if let Some(a) = done_added {
+                added_opt = Some(a);
+                break;
             }
-            added
+            if let Some((dfs, _src_root, missing)) = missing_now {
+                let fs_root = dfs.root();
+                let mut mi: usize = 0;
+                while mi < missing.len()
+                    invariant 0 <= mi <= missing@.len(),
+                    decreases missing@.len() - mi,
+                {
+                    let anc = missing[mi];
+                    let val = Self::is_descendant(&dfs, fs_root, src.ino, anc);
+                    desc_cache.insert(anc, val);
+                    mi += 1;
+                }
+            }
+            attempt += 1;
+        }
+        let added = match added_opt {
+            Some(v) => v,
+            None => return Err(EBUSY),
         };
         let mut i: usize = 0;
         while i < added.len()
@@ -2948,10 +3121,62 @@ impl Vfs {
 
     pub fn clone_detached_recursive(&self, src: Loc) -> Loc {
         let ro = self.is_ro(src);
+        let mut desc_cache: BTreeMap<Ino, bool> = BTreeMap::new();
+        let initial_missing = {
+            let tbl = self.table.read();
+            Self::find_missing_direct_child_anchors(tbl.ns(self.ns_id), src, &desc_cache)
+        };
+        if let Some((dfs, _src_root, missing)) = initial_missing {
+            let fs_root = dfs.root();
+            let mut mi: usize = 0;
+            while mi < missing.len()
+                invariant 0 <= mi <= missing@.len(),
+                decreases missing@.len() - mi,
+            {
+                let anc = missing[mi];
+                let val = Self::is_descendant(&dfs, fs_root, src.ino, anc);
+                desc_cache.insert(anc, val);
+                mi += 1;
+            }
+        }
         let mut added = Vec::new();
-        let loc = {
-            let mut tbl = self.table.write();
-            Self::clone_subtree_locked(tbl.ns_mut(self.ns_id), src, None, None, ro, false, &mut added)
+        let mut loc_opt: Option<Loc> = None;
+        let mut attempt: usize = 0;
+        while attempt < 8
+            invariant 0 <= attempt <= 8,
+            decreases 8 - attempt,
+        {
+            let missing_now: Option<(FsHandle, Ino, Vec<Ino>)>;
+            {
+                let mut tbl = self.table.write();
+                missing_now = Self::find_missing_direct_child_anchors(tbl.ns(self.ns_id), src, &desc_cache);
+                if missing_now.is_none() || attempt == 7 {
+                    loc_opt = Some(Self::clone_subtree_locked(
+                        tbl.ns_mut(self.ns_id), src, None, None, ro, false, &desc_cache, &mut added,
+                    ));
+                }
+            }
+            if loc_opt.is_some() {
+                break;
+            }
+            if let Some((dfs, _src_root, missing)) = missing_now {
+                let fs_root = dfs.root();
+                let mut mi: usize = 0;
+                while mi < missing.len()
+                    invariant 0 <= mi <= missing@.len(),
+                    decreases missing@.len() - mi,
+                {
+                    let anc = missing[mi];
+                    let val = Self::is_descendant(&dfs, fs_root, src.ino, anc);
+                    desc_cache.insert(anc, val);
+                    mi += 1;
+                }
+            }
+            attempt += 1;
+        }
+        let loc = match loc_opt {
+            Some(l) => l,
+            None => src,
         };
         let mut i: usize = 0;
         while i < added.len()
@@ -2982,19 +3207,28 @@ impl Vfs {
 
     pub fn attach_mount_at(&self, mnt_id: usize, at: Loc, at_parent: Option<(Loc, String)>) -> Result<()> {
         if at.mnt == mnt_id { return Err(EINVAL); }
-        let (fs, root) = {
+        let mut under_cache: Option<(usize, Ino, Ino, bool)> = None;
+        let (fs, root, under_chk) = {
             let tbl = self.table.read();
             let m = tbl.ns(self.ns_id);
             if mnt_id == 0 || mnt_id >= m.metas.len() || mnt_id >= m.aux.len() { return Err(EINVAL); }
             mount_check_no_mount_cycle(&m.metas, mnt_id, at.mnt)?;
-            if Self::is_mount_underneath_locked(m, at, Loc { mnt: mnt_id, ino: m.metas[mnt_id].root }) {
+            let under_chk = Self::check_mount_underneath_locked(m, at, Loc { mnt: mnt_id, ino: m.metas[mnt_id].root });
+            if matches!(under_chk, MountUnderneath::Yes) {
                 return Err(EINVAL);
             }
             if at.mnt < m.metas.len() && m.metas[at.mnt].shared_group != 0 && Self::has_unbindable_in_subtree(m, mnt_id) {
                 return Err(EINVAL);
             }
-            (m.aux[mnt_id].fs.clone(), m.metas[mnt_id].root)
+            (m.aux[mnt_id].fs.clone(), m.metas[mnt_id].root, under_chk)
         };
+        if let MountUnderneath::NeedDescendant(ufs, a, c) = under_chk {
+            let val = Self::is_descendant(&ufs, ufs.root(), a, c);
+            if val {
+                return Err(EINVAL);
+            }
+            under_cache = Some((fs_id_of(&ufs), a, c, val));
+        }
         let at_fs = match self.try_fs(at) {
             Some(f) => f,
             None => return Err(ENOENT),
@@ -3005,24 +3239,74 @@ impl Vfs {
         let src_mode = fs.getattr(root)?.mode;
         if !is_dir(at_mode) && is_dir(src_mode) { return Err(ENOTDIR); }
         let on_parent = if is_dir(at_mode) { None } else { HAS_NONDIR_MOUNTS.store(true); at_parent };
-        let added = {
-            let mut tbl = self.table.write();
-            {
-                let m = tbl.ns_mut(self.ns_id);
-                if mnt_id >= m.metas.len() || mnt_id >= m.aux.len() || at.mnt >= m.metas.len() {
-                    return Err(EINVAL);
+        let anchor_ancestors = self.collect_anchor_ancestors(at, &at_fs, &on_parent);
+        let mut added_opt: Option<Vec<FsHandle>> = None;
+        let mut attempt: usize = 0;
+        while attempt < 8
+            invariant 0 <= attempt <= 8,
+            decreases 8 - attempt,
+        {
+            let step = {
+                let mut tbl = self.table.write();
+                let mut retry: Option<(FsHandle, Ino, Ino)> = None;
+                {
+                    let m = tbl.ns(self.ns_id);
+                    if mnt_id >= m.metas.len() || mnt_id >= m.aux.len() || at.mnt >= m.metas.len() {
+                        return Err(EINVAL);
+                    }
+                    mount_check_no_mount_cycle(&m.metas, mnt_id, at.mnt)?;
+                    match Self::check_mount_underneath_locked(m, at, Loc { mnt: mnt_id, ino: m.metas[mnt_id].root }) {
+                        MountUnderneath::Yes => return Err(EINVAL),
+                        MountUnderneath::No => {}
+                        MountUnderneath::NeedDescendant(ufs, a, c) => {
+                            let fid = fs_id_of(&ufs);
+                            match under_cache {
+                                Some((cfid, ca, cc, cv)) if cfid == fid && ca == a && cc == c => {
+                                    if cv { return Err(EINVAL); }
+                                }
+                                _ => { retry = Some((ufs, a, c)); }
+                            }
+                        }
+                    }
+                    if retry.is_none() && m.metas[at.mnt].shared_group != 0 && Self::has_unbindable_in_subtree(m, mnt_id) {
+                        return Err(EINVAL);
+                    }
                 }
-                mount_check_no_mount_cycle(&m.metas, mnt_id, at.mnt)?;
-                if Self::is_mount_underneath_locked(m, at, Loc { mnt: mnt_id, ino: m.metas[mnt_id].root }) {
-                    return Err(EINVAL);
+                if let Some((ufs, a, c)) = retry {
+                    UnderCacheRetry::NeedDesc(ufs, a, c)
+                } else {
+                    {
+                        let m = tbl.ns_mut(self.ns_id);
+                        mount_activate_attached_subtree_meta(&mut m.metas, mnt_id, at)?;
+                        if mnt_id >= m.aux.len() {
+                            return Err(EINVAL);
+                        }
+                        m.aux[mnt_id].on_parent = clone_opt_loc_str(&on_parent);
+                    }
+                    let prop = Self::propagate_attached_subtree_locked(
+                        &mut *tbl, self.ns_id, at.mnt, at.ino, clone_opt_loc_str(&on_parent), mnt_id, false, &anchor_ancestors,
+                    );
+                    UnderCacheRetry::Done(prop)
                 }
-                if m.metas[at.mnt].shared_group != 0 && Self::has_unbindable_in_subtree(m, mnt_id) {
-                    return Err(EINVAL);
+            };
+            match step {
+                UnderCacheRetry::Done(prop) => {
+                    added_opt = Some(prop);
+                    break;
                 }
-                mount_activate_attached_subtree_meta(&mut m.metas, mnt_id, at)?;
-                m.aux[mnt_id].on_parent = clone_opt_loc_str(&on_parent);
+                UnderCacheRetry::NeedDesc(ufs, a, c) => {
+                    let val = Self::is_descendant(&ufs, ufs.root(), a, c);
+                    if val {
+                        return Err(EINVAL);
+                    }
+                    under_cache = Some((fs_id_of(&ufs), a, c, val));
+                }
             }
-            Self::propagate_attached_subtree_locked(&mut *tbl, self.ns_id, at.mnt, at.ino, on_parent, mnt_id, false)
+            attempt += 1;
+        }
+        let added = match added_opt {
+            Some(v) => v,
+            None => return Err(EBUSY),
         };
         let mut i: usize = 0;
         while i < added.len()
@@ -3042,7 +3326,8 @@ impl Vfs {
         if at.mnt == src.mnt {
             return Err(EINVAL);
         }
-        let (src_fs, src_root) = {
+        let mut under_cache: Option<(usize, Ino, Ino, bool)> = None;
+        let (src_fs, src_root, under_chk) = {
             let tbl = self.table.read();
             let m = tbl.ns(self.ns_id);
             if src.mnt == m.root_mnt {
@@ -3058,14 +3343,22 @@ impl Vfs {
                 return Err(EINVAL);
             }
             mount_check_no_mount_cycle(&m.metas, src.mnt, at.mnt)?;
-            if Self::is_mount_underneath_locked(m, at, src) {
+            let under_chk = Self::check_mount_underneath_locked(m, at, src);
+            if matches!(under_chk, MountUnderneath::Yes) {
                 return Err(EINVAL);
             }
             if m.metas[at.mnt].shared_group != 0 && Self::has_unbindable_in_subtree(m, src.mnt) {
                 return Err(EINVAL);
             }
-            (m.aux[src.mnt].fs.clone(), sm.root)
+            (m.aux[src.mnt].fs.clone(), sm.root, under_chk)
         };
+        if let MountUnderneath::NeedDescendant(ufs, a, c) = under_chk {
+            let val = Self::is_descendant(&ufs, ufs.root(), a, c);
+            if val {
+                return Err(EINVAL);
+            }
+            under_cache = Some((fs_id_of(&ufs), a, c, val));
+        }
         let at_fs = match self.try_fs(at) {
             Some(f) => f,
             None => return Err(ENOENT),
@@ -3078,30 +3371,80 @@ impl Vfs {
             return Err(EINVAL);
         }
         let on_parent = if is_dir(at_mode) { None } else { HAS_NONDIR_MOUNTS.store(true); at_parent };
-        let added = {
-            let mut tbl = self.table.write();
-            {
-                let m = tbl.ns_mut(self.ns_id);
-                if src.mnt == m.root_mnt {
-                    return Err(EINVAL);
+        let anchor_ancestors = self.collect_anchor_ancestors(at, &at_fs, &on_parent);
+        let mut added_opt: Option<Vec<FsHandle>> = None;
+        let mut attempt: usize = 0;
+        while attempt < 8
+            invariant 0 <= attempt <= 8,
+            decreases 8 - attempt,
+        {
+            let step = {
+                let mut tbl = self.table.write();
+                let mut retry: Option<(FsHandle, Ino, Ino)> = None;
+                {
+                    let m = tbl.ns(self.ns_id);
+                    if src.mnt == m.root_mnt {
+                        return Err(EINVAL);
+                    }
+                    if src.mnt >= m.metas.len() || src.mnt >= m.aux.len() || at.mnt >= m.metas.len() { return Err(EINVAL); }
+                    let sm = m.metas[src.mnt];
+                    let old_on = match sm.on { Some(v) => v, None => return Err(EINVAL) };
+                    if !sm.live || sm.root != src.ino || old_on.mnt >= m.metas.len() || m.metas[old_on.mnt].shared_group != 0 {
+                        return Err(EINVAL);
+                    }
+                    mount_check_no_mount_cycle(&m.metas, src.mnt, at.mnt)?;
+                    match Self::check_mount_underneath_locked(m, at, src) {
+                        MountUnderneath::Yes => return Err(EINVAL),
+                        MountUnderneath::No => {}
+                        MountUnderneath::NeedDescendant(ufs, a, c) => {
+                            let fid = fs_id_of(&ufs);
+                            match under_cache {
+                                Some((cfid, ca, cc, cv)) if cfid == fid && ca == a && cc == c => {
+                                    if cv { return Err(EINVAL); }
+                                }
+                                _ => { retry = Some((ufs, a, c)); }
+                            }
+                        }
+                    }
+                    if retry.is_none() && m.metas[at.mnt].shared_group != 0 && Self::has_unbindable_in_subtree(m, src.mnt) {
+                        return Err(EINVAL);
+                    }
                 }
-                if src.mnt >= m.metas.len() || src.mnt >= m.aux.len() || at.mnt >= m.metas.len() { return Err(EINVAL); }
-                let sm = m.metas[src.mnt];
-                let old_on = match sm.on { Some(v) => v, None => return Err(EINVAL) };
-                if !sm.live || sm.root != src.ino || old_on.mnt >= m.metas.len() || m.metas[old_on.mnt].shared_group != 0 {
-                    return Err(EINVAL);
+                if let Some((ufs, a, c)) = retry {
+                    UnderCacheRetry::NeedDesc(ufs, a, c)
+                } else {
+                    {
+                        let m = tbl.ns_mut(self.ns_id);
+                        mount_move_set_parent_meta(&mut m.metas, src.mnt, at)?;
+                        if src.mnt >= m.aux.len() {
+                            return Err(EINVAL);
+                        }
+                        m.aux[src.mnt].on_parent = clone_opt_loc_str(&on_parent);
+                    }
+                    let prop = Self::propagate_attached_subtree_locked(
+                        &mut *tbl, self.ns_id, at.mnt, at.ino, clone_opt_loc_str(&on_parent), src.mnt, true, &anchor_ancestors,
+                    );
+                    UnderCacheRetry::Done(prop)
                 }
-                mount_check_no_mount_cycle(&m.metas, src.mnt, at.mnt)?;
-                if Self::is_mount_underneath_locked(m, at, src) {
-                    return Err(EINVAL);
+            };
+            match step {
+                UnderCacheRetry::Done(prop) => {
+                    added_opt = Some(prop);
+                    break;
                 }
-                if m.metas[at.mnt].shared_group != 0 && Self::has_unbindable_in_subtree(m, src.mnt) {
-                    return Err(EINVAL);
+                UnderCacheRetry::NeedDesc(ufs, a, c) => {
+                    let val = Self::is_descendant(&ufs, ufs.root(), a, c);
+                    if val {
+                        return Err(EINVAL);
+                    }
+                    under_cache = Some((fs_id_of(&ufs), a, c, val));
                 }
-                mount_move_set_parent_meta(&mut m.metas, src.mnt, at)?;
-                m.aux[src.mnt].on_parent = clone_opt_loc_str(&on_parent);
             }
-            Self::propagate_attached_subtree_locked(&mut *tbl, self.ns_id, at.mnt, at.ino, on_parent, src.mnt, true)
+            attempt += 1;
+        }
+        let added = match added_opt {
+            Some(v) => v,
+            None => return Err(EBUSY),
         };
         let mut i: usize = 0;
         while i < added.len()
@@ -3216,7 +3559,6 @@ impl Vfs {
         Ok(())
     }
 
-    #[verifier::exec_allows_no_decreases_clause]
     pub fn set_propagation(&self, l: Loc, prop: u32, recursive: bool) -> Result<()> {
         if prop != MS_UNBINDABLE && prop != MS_PRIVATE && prop != MS_SLAVE && prop != MS_SHARED {
             return Err(EINVAL);
@@ -3231,7 +3573,10 @@ impl Vfs {
             v
         };
         let mut ti: usize = 0;
-        while ti < targets.len() {
+        while ti < targets.len()
+            invariant 0 <= ti <= targets@.len(),
+            decreases targets@.len() - ti,
+        {
             let i = targets[ti];
             ti += 1;
             let (live, old_sg, old_mg) = {
@@ -3243,8 +3588,13 @@ impl Vfs {
             if !live { continue; }
             let fresh_sg = if prop == MS_SHARED && old_sg == 0 {
                 let mut sg = PEER_GROUP_SEQ.fetch_add(1);
-                while sg == 0 || sg == old_mg {
+                let mut tries: usize = 0;
+                while (sg == 0 || sg == old_mg) && tries < 4
+                    invariant 0 <= tries <= 4,
+                    decreases 4 - tries,
+                {
                     sg = PEER_GROUP_SEQ.fetch_add(1);
+                    tries += 1;
                 }
                 sg
             } else if old_mg == 1 {
@@ -3315,66 +3665,117 @@ impl Vfs {
         Ok(())
     }
 
-    fn is_mount_underneath_locked(m: &NsMounts, mut cur: Loc, anc: Loc) -> bool {
+    fn check_mount_underneath_locked(m: &NsMounts, mut cur: Loc, anc: Loc) -> MountUnderneath {
         let mut step: usize = 0;
         while step < 512
             invariant 0 <= step <= 512,
             decreases 512 - step,
         {
-            if cur == anc { return true; }
+            if cur == anc { return MountUnderneath::Yes; }
             if cur.mnt == anc.mnt {
                 if anc.mnt >= m.metas.len() || anc.mnt >= m.aux.len() {
-                    return false;
+                    return MountUnderneath::No;
                 }
                 let sm = m.metas[anc.mnt];
-                let fs = &m.aux[anc.mnt].fs;
-                return anc.ino == sm.root || Self::is_descendant(fs, fs.root(), anc.ino, cur.ino);
+                if anc.ino == sm.root {
+                    return MountUnderneath::Yes;
+                }
+                return MountUnderneath::NeedDescendant(m.aux[anc.mnt].fs.clone(), anc.ino, cur.ino);
             }
             if cur.mnt >= m.metas.len() {
-                return false;
+                return MountUnderneath::No;
             }
             match m.metas[cur.mnt].on {
                 Some(mp) => cur = mp,
-                None => return false,
+                None => return MountUnderneath::No,
             }
             step += 1;
         }
-        false
+        MountUnderneath::No
     }
 
     pub fn pivot_root(&self, cur_root: Loc, new_root: Loc, put_old: Loc) -> Result<()> {
+        let mut under_cache: Option<(usize, Ino, Ino, bool)> = None;
+        let mut done = false;
+        let mut attempt: usize = 0;
+        while attempt < 8
+            invariant 0 <= attempt <= 8,
+            decreases 8 - attempt,
         {
-            let mut tbl = self.table.write();
-            let m = tbl.ns_mut(self.ns_id);
-            if new_root.mnt >= m.metas.len() || put_old.mnt >= m.metas.len() || cur_root.mnt >= m.metas.len() {
-                return Err(EINVAL);
+            let step = {
+                let mut tbl = self.table.write();
+                let mut retry: Option<(FsHandle, Ino, Ino)> = None;
+                {
+                    let m = tbl.ns(self.ns_id);
+                    if new_root.mnt >= m.metas.len() || put_old.mnt >= m.metas.len() || cur_root.mnt >= m.metas.len() {
+                        return Err(EINVAL);
+                    }
+                    if new_root.mnt >= m.aux.len() || cur_root.mnt >= m.aux.len() {
+                        return Err(EINVAL);
+                    }
+                    if new_root.mnt == cur_root.mnt || put_old.mnt == cur_root.mnt {
+                        return Err(EBUSY);
+                    }
+                    if m.metas[new_root.mnt].root != new_root.ino || !m.metas[new_root.mnt].live {
+                        return Err(EBUSY);
+                    }
+                    match Self::check_mount_underneath_locked(m, put_old, new_root) {
+                        MountUnderneath::No => return Err(EINVAL),
+                        MountUnderneath::Yes => {}
+                        MountUnderneath::NeedDescendant(ufs, a, c) => {
+                            let fid = fs_id_of(&ufs);
+                            match under_cache {
+                                Some((cfid, ca, cc, cv)) if cfid == fid && ca == a && cc == c => {
+                                    if !cv { return Err(EINVAL); }
+                                }
+                                _ => { retry = Some((ufs, a, c)); }
+                            }
+                        }
+                    }
+                }
+                if let Some((ufs, a, c)) = retry {
+                    PivotRetry::NeedDesc(ufs, a, c)
+                } else {
+                    let m = tbl.ns_mut(self.ns_id);
+                    if new_root.mnt >= m.metas.len() || cur_root.mnt >= m.metas.len() || new_root.mnt >= m.aux.len() || cur_root.mnt >= m.aux.len() {
+                        return Err(EINVAL);
+                    }
+                    let saved_new = m.metas[new_root.mnt];
+                    let saved_cur = m.metas[cur_root.mnt];
+                    mount_pivot_root_meta(&mut m.metas, cur_root, new_root, put_old)?;
+                    if !mount_table_is_acyclic(&m.metas) {
+                        if new_root.mnt < m.metas.len() && cur_root.mnt < m.metas.len() {
+                            m.metas[new_root.mnt] = saved_new;
+                            m.metas[cur_root.mnt] = saved_cur;
+                        }
+                        return Err(EINVAL);
+                    }
+                    let old_op = m.aux[cur_root.mnt].on_parent.take();
+                    m.aux[new_root.mnt].on_parent = old_op;
+                    m.aux[cur_root.mnt].on_parent = None;
+                    if cur_root.mnt == m.root_mnt {
+                        m.root_mnt = new_root.mnt;
+                    }
+                    PivotRetry::Done
+                }
+            };
+            match step {
+                PivotRetry::Done => {
+                    done = true;
+                    break;
+                }
+                PivotRetry::NeedDesc(ufs, a, c) => {
+                    let val = Self::is_descendant(&ufs, ufs.root(), a, c);
+                    if !val {
+                        return Err(EINVAL);
+                    }
+                    under_cache = Some((fs_id_of(&ufs), a, c, val));
+                }
             }
-            if new_root.mnt >= m.aux.len() || cur_root.mnt >= m.aux.len() {
-                return Err(EINVAL);
-            }
-            if new_root.mnt == cur_root.mnt || put_old.mnt == cur_root.mnt {
-                return Err(EBUSY);
-            }
-            if m.metas[new_root.mnt].root != new_root.ino || !m.metas[new_root.mnt].live {
-                return Err(EBUSY);
-            }
-            if !Self::is_mount_underneath_locked(m, put_old, new_root) {
-                return Err(EINVAL);
-            }
-            let saved_new = m.metas[new_root.mnt];
-            let saved_cur = m.metas[cur_root.mnt];
-            mount_pivot_root_meta(&mut m.metas, cur_root, new_root, put_old)?;
-            if !mount_table_is_acyclic(&m.metas) {
-                m.metas[new_root.mnt] = saved_new;
-                m.metas[cur_root.mnt] = saved_cur;
-                return Err(EINVAL);
-            }
-            let old_op = m.aux[cur_root.mnt].on_parent.take();
-            m.aux[new_root.mnt].on_parent = old_op;
-            m.aux[cur_root.mnt].on_parent = None;
-            if cur_root.mnt == m.root_mnt {
-                m.root_mnt = new_root.mnt;
-            }
+            attempt += 1;
+        }
+        if !done {
+            return Err(EBUSY);
         }
         let mut dc = self.dcache.lock_inv();
         dc.borrow_mut().clear();
@@ -4050,10 +4451,19 @@ impl Vfs {
     }
 
     pub fn is_mount_reachable(&self, mnt_idx: usize, caller_root: Loc) -> bool {
-        let tbl = self.table.read();
-        let m = tbl.ns(self.ns_id);
-        if mnt_idx >= m.metas.len() || !m.metas[mnt_idx].live { return false; }
-        Self::is_mount_underneath_locked(m, Loc { mnt: mnt_idx, ino: m.metas[mnt_idx].root }, caller_root)
+        let chk = {
+            let tbl = self.table.read();
+            let m = tbl.ns(self.ns_id);
+            if mnt_idx >= m.metas.len() || !m.metas[mnt_idx].live { return false; }
+            Self::check_mount_underneath_locked(m, Loc { mnt: mnt_idx, ino: m.metas[mnt_idx].root }, caller_root)
+        };
+        match chk {
+            MountUnderneath::Yes => true,
+            MountUnderneath::No => false,
+            MountUnderneath::NeedDescendant(fs, anc_ino, cur_ino) => {
+                Self::is_descendant(&fs, fs.root(), anc_ino, cur_ino)
+            }
+        }
     }
 
     pub fn stat_mount(&self, mnt_idx: usize) -> Option<MountStat> {

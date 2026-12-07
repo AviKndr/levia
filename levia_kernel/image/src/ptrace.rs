@@ -422,6 +422,7 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
 
     if request == PTRACE_KILL {
         crate::signal::send_process(&target, crate::signal::SIGKILL);
+        target.ptrace_interrupt.store(false);
         target.ptrace_resume_sig.store(0);
         target.ptrace_stopped.store(false);
         target.ptrace_wq.wake_all();
@@ -429,7 +430,8 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
     }
 
     if request == PTRACE_INTERRUPT {
-        crate::signal::send_process(&target, crate::signal::SIGTRAP);
+        target.ptrace_interrupt.store(true);
+        crate::signal::wake_process_threads(&target);
         return Ok(0);
     }
 
@@ -494,6 +496,7 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
                     });
                 }
             }
+            target.ptrace_interrupt.store(false);
             target.ptrace_resume_sig.store(rsig);
             target.ptrace_stopped.store(false);
             target.ptrace_wq.wake_all();
@@ -530,6 +533,7 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
             }
             target.ptracer_pid.store(0);
             target.ptrace_syscall.store(false);
+            target.ptrace_interrupt.store(false);
             target.ptrace_resume_sig.store(rsig);
             target.ptrace_stopped.store(false);
             target.ptrace_stop_reported.store(false);

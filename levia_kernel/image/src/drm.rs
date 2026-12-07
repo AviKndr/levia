@@ -4680,7 +4680,7 @@ impl DrmFile {
             0xc7..=0xc9 => self.ioctl_lease(nr, arg),
             0x41..=0x4b => self.ioctl_virtgpu(nr - 0x40, arg),
             0xa0..=0xbe | 0xce | 0xd0 => {
-                if self.is_render { return Err(EACCES); }
+                if self.is_render && nr != 0xb2 && nr != 0xb3 && nr != 0xb4 { return Err(EACCES); }
                 self.ioctl_kms(nr, arg)
             }
             _ => Err(EINVAL),

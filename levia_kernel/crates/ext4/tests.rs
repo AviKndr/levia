@@ -1272,8 +1272,8 @@ fn atomic_rename_rename_exchange_and_open_orphan_recovery() {
 
 #[test]
 fn errors_remount_ro_dir_nlink_and_link_max() {
-    // 1. Refuse unsupported INCOMPAT flags (mmp, ea_inode, inline_data, encrypt, casefold).
-    for bit in [0x100u32, 0x400, 0x1000, 0x8000, 0x10000, 0x20000] {
+    // 1. Refuse unsupported INCOMPAT flags (mmp, ea_inode, inline_data, encrypt); accept casefold.
+    for bit in [0x100u32, 0x400, 0x1000, 0x8000, 0x10000] {
         let mut img = fixture();
         let mut sb = img[1024..2048].to_vec();
         let cur = le32(&sb, SB_FEATURE_INCOMPAT);

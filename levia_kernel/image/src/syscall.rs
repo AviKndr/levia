@@ -2206,7 +2206,8 @@ pub fn validate_clone3_args(
             requires low_flags == (flags & 0xffff_ffffu64);
     }
     if stack != 0 {
-        if !crate::uaccess::access_ok(stack, stack_size as usize) {
+        let ua_stack = crate::uaccess::untagged_user_va(stack);
+        if ua_stack != stack || !crate::uaccess::access_ok(stack, stack_size as usize) {
             return Err(EINVAL);
         }
         Ok(stack + stack_size)
@@ -3132,8 +3133,9 @@ pub fn sysinfo_encode_raw(
 // ---- Named Exit Theorem: user-boundary, capability-gate, and dispatch contracts ----
 
 pub open spec fn spec_user_ptr_range_ok(addr: u64, len: usize) -> bool {
-    addr < crate::uaccess::USER_TOP
-        && (addr as int) + (len as int) <= (crate::uaccess::USER_TOP as int)
+    let ua = crate::uaccess::spec_untagged_user_va(addr);
+    ua < crate::uaccess::USER_TOP
+        && (ua as int) + (len as int) <= (crate::uaccess::USER_TOP as int)
 }
 
 pub open spec fn spec_cap_gate(allowed: bool) -> Result<(), i32> {
@@ -3152,8 +3154,8 @@ pub proof fn lemma_user_ptr_range_eq_uaccess(addr: u64, len: usize)
     ensures
         spec_user_ptr_range_ok(addr, len) <==> spec_access_ok(addr, len),
         spec_user_ptr_range_ok(addr, len) ==> (
-            addr < crate::uaccess::USER_TOP
-                && (addr as int) + (len as int) <= (crate::uaccess::USER_TOP as int)
+            crate::uaccess::spec_untagged_user_va(addr) < crate::uaccess::USER_TOP
+                && (crate::uaccess::spec_untagged_user_va(addr) as int) + (len as int) <= (crate::uaccess::USER_TOP as int)
         ),
 {
 }
@@ -3163,15 +3165,16 @@ pub fn require_user_range(addr: u64, len: usize) -> (res: Result<(), i32>)
         res.is_ok() <==> spec_user_ptr_range_ok(addr, len),
         res.is_ok() ==> spec_access_ok(addr, len),
         res.is_ok() ==> (
-            addr < crate::uaccess::USER_TOP
-                && ((addr as u64) + (len as u64) <= crate::uaccess::USER_TOP)
+            crate::uaccess::spec_untagged_user_va(addr) < crate::uaccess::USER_TOP
+                && ((crate::uaccess::spec_untagged_user_va(addr) as u64) + (len as u64) <= crate::uaccess::USER_TOP)
         ),
         res.is_err() ==> res.unwrap_err() == EFAULT,
 {
-    if addr >= crate::uaccess::USER_TOP {
+    let ua = crate::uaccess::untagged_user_va(addr);
+    if ua >= crate::uaccess::USER_TOP {
         return Err(EFAULT);
     }
-    let end = match addr.checked_add(len as u64) {
+    let end = match ua.checked_add(len as u64) {
         Some(e) => e,
         None => return Err(EFAULT),
     };
@@ -3186,8 +3189,8 @@ pub fn check_nonzero_user_range(addr: u64, len: usize) -> (res: Result<(), i32>)
         res.is_ok() <==> (addr != 0u64 && spec_user_ptr_range_ok(addr, len)),
         res.is_ok() ==> spec_access_ok(addr, len),
         res.is_ok() ==> (
-            addr < crate::uaccess::USER_TOP
-                && ((addr as u64) + (len as u64) <= crate::uaccess::USER_TOP)
+            crate::uaccess::spec_untagged_user_va(addr) < crate::uaccess::USER_TOP
+                && ((crate::uaccess::spec_untagged_user_va(addr) as u64) + (len as u64) <= crate::uaccess::USER_TOP)
         ),
         res.is_err() ==> res.unwrap_err() == EFAULT,
 {
@@ -3527,7 +3530,8 @@ pub(crate) fn base_for(dirfd: i32, path: &str) -> Result<Loc, i32> {
 
 pub(crate) fn path_arg(p: u64) -> (res: Result<String, i32>)
     ensures
-        (p == 0u64 || p >= crate::uaccess::USER_TOP) ==> res.is_err(),
+        (crate::uaccess::spec_untagged_user_va(p) == 0u64
+            || crate::uaccess::spec_untagged_user_va(p) >= crate::uaccess::USER_TOP) ==> res.is_err(),
 {
     let s = read_cstr(p, PATH_MAX)?;
     if s.is_empty() { return Err(ENOENT); }
@@ -5176,6 +5180,12 @@ pub fn poll_file_non_epoll(f: &File, want: u16, consume: bool) -> u16 {
                     if consume { f.poll_gen.store(cur); }
                     r |= POLLERR | POLLPRI;
                 }
+            } else if let Some(cur) = crate::cgroup::cgroup_event_gen(fs.name(), loc.ino) {
+                r |= POLLIN;
+                if f.poll_gen.load() != cur {
+                    if consume { f.poll_gen.store(cur); }
+                    r |= POLLERR | POLLPRI;
+                }
             } else {
                 r |= POLLIN | POLLOUT;
             }
@@ -5957,6 +5967,7 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
     }
     match cmd {
         0x4321fedc | 0xcdef0123 => {
+            crate::procfs::flush_kmsg_console_sync();
             let _ = ns().unmount_all();
             report_enosys();
             let mut l = crate::console::KLine::new();
@@ -5965,6 +5976,7 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
             crate::psci::system_off(true)
         }
         0x01234567 | 0xa1b2c3d4 => {
+            crate::procfs::flush_kmsg_console_sync();
             let _ = ns().unmount_all();
             report_enosys();
             let mut l = crate::console::KLine::new();
@@ -5974,6 +5986,7 @@ fn sys_reboot(magic1: u32, magic2: u32, cmd: u32) -> R {
         }
         0 | 0x89abcdef => Ok(0), // CAD off/on
         0x45584543 => {
+            crate::procfs::flush_kmsg_console_sync();
             report_enosys();
             crate::kexec_pm::sys_kexec_reboot()
         }
@@ -6566,6 +6579,7 @@ fn sys_getpriority(which: i32, who: u32) -> R {
 
 fn sys_setpriority(which: i32, who: u32, prio: i32) -> R {
     let n = clamp_i32(prio, -20, 19);
+    let nice_rlim = (20i32 - n) as u64;
     let c = crate::perm::current();
     let can_nice = c.has(crate::perm::CAP_SYS_NICE);
     if which == 0 {
@@ -6598,7 +6612,8 @@ fn sys_setpriority(which: i32, who: u32, prio: i32) -> R {
         if c.euid != 0 && c.euid != tc.uid && c.euid != tc.euid && !can_nice {
             return Err(EPERM);
         }
-        if n < th.nice.load() && !can_nice {
+        let rlim_nice = th.process.rlimits.lock_irqsave()[13][0];
+        if n < th.nice.load() && !can_nice && nice_rlim > rlim_nice {
             return Err(EACCES);
         }
         th.nice.store(n);
@@ -6620,7 +6635,8 @@ fn sys_setpriority(which: i32, who: u32, prio: i32) -> R {
         if c.euid != 0 && c.euid != tc.uid && c.euid != tc.euid && !can_nice {
             return Err(EPERM);
         }
-        if n < tp.nice.load() && !can_nice {
+        let rlim_nice = tp.rlimits.lock_irqsave()[13][0];
+        if n < tp.nice.load() && !can_nice && nice_rlim > rlim_nice {
             return Err(EACCES);
         }
         tp.nice.store(n);
@@ -7106,8 +7122,8 @@ pub fn dispatch_inner(regs: &mut PtRegs, nr: usize) -> (x0: u64)
 pub proof fn theorem_syscall_dispatch_safety(addr: u64, len: usize, cap_allowed: bool, res: R)
     ensures
         spec_user_ptr_range_ok(addr, len) <==> (
-            addr < crate::uaccess::USER_TOP
-                && (addr as int) + (len as int) <= (crate::uaccess::USER_TOP as int)
+            crate::uaccess::spec_untagged_user_va(addr) < crate::uaccess::USER_TOP
+                && (crate::uaccess::spec_untagged_user_va(addr) as int) + (len as int) <= (crate::uaccess::USER_TOP as int)
         ),
         spec_user_ptr_range_ok(addr, len) <==> spec_access_ok(addr, len),
         !cap_allowed ==> spec_cap_gate(cap_allowed) == Err::<(), i32>(EPERM),
@@ -7428,9 +7444,10 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
                         if let Some(v) = crate::sched::init_vfs_ref() {
                             let mgen = if cache_eligible { vfs::top_mount_gen() } else { 0 };
                             let rgen = if cache_eligible { vfs::ramfs_mut_gen() } else { 1 };
-                            if cache_eligible && (rgen & 1u64) == 0u64 {
+                            let egen = if cache_eligible { vfs::ext4_stat_gen() } else { 1 };
+                            if cache_eligible && (rgen & 1u64) == 0u64 && (egen & 1u64) == 0u64 {
                                 if let Some((st_dev, a, at_ns, mt_ns, ct_ns)) = crate::syscall_fs::ram_stat_try_get(
-                                    v.ns_id_val(), mgen, rgen, follow_final, pbytes,
+                                    v.ns_id_val(), mgen, rgen, egen, follow_final, pbytes,
                                 ) {
                                     crate::trace::on_func("vfs_statx");
                                     return write_fast_stat_uapi(a2, st_dev, &a, at_ns, mt_ns, ct_ns);
@@ -7462,15 +7479,18 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
                                     }
                                     Some(Ok((l, hit, fs, fs_id, _ro, st_dev))) => {
                                         crate::trace::on_func("vfs_statx");
-                                        if cache_eligible && (rgen & 1u64) == 0u64 {
+                                        if cache_eligible && (rgen & 1u64) == 0u64 && (egen & 1u64) == 0u64 {
                                             let fs_nm = fs.name();
-                                            if (vfs::vops::str_eq(fs_nm, "tmpfs") || vfs::vops::str_eq(fs_nm, "ramfs"))
-                                                && !usermm::is_memfs_inode_cached(fs_id, l.ino)
+                                            let is_mem = vfs::vops::str_eq(fs_nm, "tmpfs") || vfs::vops::str_eq(fs_nm, "ramfs");
+                                            let is_e4 = !is_mem && vfs::vops::str_eq(fs_nm, "ext4");
+                                            if ((is_mem && !usermm::is_memfs_inode_cached(fs_id, l.ino))
+                                                || (is_e4 && !usermm::is_ext4_inode_cached(fs_id, l.ino)))
                                                 && vfs::top_mount_gen() == mgen
                                                 && vfs::ramfs_mut_gen() == rgen
+                                                && vfs::ext4_stat_gen() == egen
                                             {
                                                 crate::syscall_fs::ram_stat_put(
-                                                    v.ns_id_val(), mgen, rgen, follow_final, pbytes,
+                                                    v.ns_id_val(), mgen, rgen, egen, follow_final, pbytes,
                                                     st_dev, hit.attr, hit.atime_ns, hit.mtime_ns, hit.ctime_ns,
                                                 );
                                             }
@@ -8210,8 +8230,7 @@ fn sys_syslog(ty: u32, buf: u64, len: i32) -> (res: R)
     ensures
         ((ty == 2u32 || ty == 3u32 || ty == 4u32)
             && len > 0i32
-            && (buf == 0u64 || buf >= crate::uaccess::USER_TOP
-                || (buf as int) + (len as int) > (crate::uaccess::USER_TOP as int)))
+            && (buf == 0u64 || !crate::uaccess::spec_access_ok(buf, len as usize)))
             ==> res.is_err(),
 {
     const CAP_SYS_ADMIN: u32 = 21;
@@ -8220,8 +8239,15 @@ fn sys_syslog(ty: u32, buf: u64, len: i32) -> (res: R)
         require_cap(crate::perm::has(CAP_SYSLOG) || crate::perm::has(CAP_SYS_ADMIN))?;
     }
     match ty {
-        0 | 1 | 6 | 7 => Ok(0),
-        8 => if len >= 1 && len <= 8 { Ok(0) } else { Err(EINVAL) },
+        0 | 1 => Ok(0),
+        6 => { crate::procfs::CONSOLE_LOGLEVEL.store(1); Ok(0) }
+        7 => { crate::procfs::CONSOLE_LOGLEVEL.store(7); Ok(0) }
+        8 => if len >= 1 && len <= 8 {
+            crate::procfs::CONSOLE_LOGLEVEL.store(len as u32);
+            Ok(0)
+        } else {
+            Err(EINVAL)
+        }
         2 | 3 | 4 => {
             if buf == 0 || len < 0 { return Err(EINVAL); }
             if len == 0 { return Ok(0); }
@@ -8293,7 +8319,14 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
                 }
             };
             let sb = s.as_str().as_bytes();
-            let take = if sb.len() < 15 { sb.len() } else { 15usize };
+            let lim = if sb.len() < 15 { sb.len() } else { 15usize };
+            let mut take: usize = 0;
+            while take < lim && sb[take] != 0u8
+                invariant 0 <= take <= lim <= sb@.len(),
+                decreases lim - take,
+            {
+                take += 1;
+            }
             let name = bytes_to_lossy_string(&sb[..take]);
             *t.comm.lock_irqsave() = name.clone();
             if t.tid == p.pid { *p.comm.lock_irqsave() = name; }
@@ -8459,7 +8492,7 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
             if arg != PR_SET_VMA_ANON_NAME {
                 return Err(EINVAL);
             }
-            let start = arg3;
+            let start = crate::uaccess::untagged_user_va(arg3);
             let len = arg4;
             let name_ptr = arg5;
             if (start & (crate::usermm::PAGE - 1)) != 0 || start >= crate::usermm::TASK_SIZE {
@@ -8500,6 +8533,8 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
 }
 
 fn sys_futex(uaddr: u64, op: u32, val: u32, tmo: u64, uaddr2: u64, val3: u32) -> R {
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
+    let uaddr2 = crate::uaccess::untagged_user_va(uaddr2);
     const FUTEX_WAIT: u32 = 0;
     const FUTEX_WAKE: u32 = 1;
     const FUTEX_REQUEUE: u32 = 3;

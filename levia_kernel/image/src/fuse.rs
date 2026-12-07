@@ -53,6 +53,7 @@ exec static FUSE_REQ_WQ: LockClass = LockClass::new("fuse_req_wq");
 exec static FUSE_REP_WQ: LockClass = LockClass::new("fuse_rep_wq");
 exec static FUSE_POLL_WQ_CLASS: LockClass = LockClass::new("fuse_poll_wq");
 exec static FUSE_FH_CLASS: LockClass = LockClass::new("fuse_fhs");
+exec static FUSE_NODES_CLASS: LockClass = LockClass::new("fuse_nodes");
 exec static FUSE_BACKING_CLASS: LockClass = LockClass::new("fuse_backings");
 
 pub struct FuseConn {
@@ -420,9 +421,16 @@ pub struct FuseFs {
     sb_id: usize,
     conn: Shared<FuseConn>,
     open_fhs: SpinLock<BTreeMap<Ino, FuseOpenEntry>>,
+    nodes: SpinLock<BTreeMap<Ino, (Ino, String)>>,
 }
 
 impl FuseFs {
+    fn record_node(&self, child: Ino, parent: Ino, name: &str) {
+        if child != 0 && child != 1 {
+            self.nodes.lock_irqsave().insert(child, (parent, String::from(name)));
+        }
+    }
+
     fn resolve_open_entry(&self, rep: &[u8], off: usize, writable: bool) -> FuseOpenEntry {
         let (fh, open_flags, backing_id) = decode_fuse_open_out(rep, off);
         let backing = if (open_flags & FOPEN_PASSTHROUGH) != 0
@@ -496,6 +504,7 @@ pub fn mount_fuse(opts: &str) -> Result<vfs::FsHandle, i32> {
         sb_id: vfs::alloc_sb_id(),
         conn,
         open_fhs: SpinLock::new(&FUSE_FH_CLASS, BTreeMap::new()),
+        nodes: SpinLock::new(&FUSE_NODES_CLASS, BTreeMap::new()),
     })))
 }
 
@@ -568,6 +577,19 @@ impl FileSystem for FuseFs {
     fn root(&self) -> Ino { 1 }
 
     fn lookup(&self, dir: Ino, name: &str) -> vfs::Result<Ino> {
+        if vfs::vops::str_eq(name, ".") {
+            return Ok(dir);
+        }
+        if vfs::vops::str_eq(name, "..") {
+            if dir == 1 {
+                return Ok(1);
+            }
+            let g = self.nodes.lock_irqsave();
+            return match g.get(&dir) {
+                Some((parent, _)) => Ok(*parent),
+                None => Err(ENOENT),
+            };
+        }
         let mut body = Vec::with_capacity(name.len().saturating_add(1));
         vfs::vops::vec_extend_from_slice(&mut body, name.as_bytes());
         body.push(0);
@@ -575,6 +597,7 @@ impl FileSystem for FuseFs {
         if rep.len() < 40 { return Err(ENOENT); }
         let nodeid = read_le_u64_prefix(rep.as_slice(), 0);
         if nodeid == 0 { return Err(ENOENT); }
+        self.record_node(nodeid, dir, name);
         Ok(nodeid)
     }
 
@@ -725,6 +748,30 @@ impl FileSystem for FuseFs {
         Ok(out)
     }
 
+    fn find_child_name(&self, dir: Ino, child: Ino) -> vfs::Result<Option<String>> {
+        {
+            let g = self.nodes.lock_irqsave();
+            if let Some((parent, name)) = g.get(&child) {
+                if *parent == dir {
+                    return Ok(Some(name.clone()));
+                }
+            }
+        }
+        let ents = self.readdir(dir)?;
+        let mut i: usize = 0;
+        while i < ents.len()
+            invariant 0 <= i <= ents@.len(),
+            decreases ents@.len() - i,
+        {
+            let e = &ents[i];
+            if e.ino == child && !vfs::vops::str_eq(e.name.as_str(), ".") && !vfs::vops::str_eq(e.name.as_str(), "..") {
+                return Ok(Some(e.name.clone()));
+            }
+            i += 1;
+        }
+        Ok(None)
+    }
+
     fn create(&self, dir: Ino, name: &str, mode: u32, rdev: u32) -> vfs::Result<Ino> {
         if mode & vfs::S_IFMT == 0 || mode & vfs::S_IFMT == S_IFREG {
             let mut body = Vec::with_capacity(16usize.saturating_add(name.len()).saturating_add(1));
@@ -740,6 +787,7 @@ impl FileSystem for FuseFs {
                         let e = self.resolve_open_entry(rep.as_slice(), FUSE_ENTRY_OUT_LEN, true);
                         self.open_fhs.lock_irqsave().insert(nodeid, e);
                     }
+                    self.record_node(nodeid, dir, name);
                     return Ok(nodeid);
                 }
             }
@@ -752,7 +800,9 @@ impl FileSystem for FuseFs {
         body.push(0);
         let rep = self.conn.roundtrip(FUSE_MKNOD, dir, body.as_slice())?;
         if rep.len() < 8 { return Err(EIO); }
-        Ok(read_le_u64_prefix(rep.as_slice(), 0))
+        let nodeid = read_le_u64_prefix(rep.as_slice(), 0);
+        self.record_node(nodeid, dir, name);
+        Ok(nodeid)
     }
 
     fn mkdir(&self, dir: Ino, name: &str, mode: u32) -> vfs::Result<Ino> {
@@ -763,7 +813,9 @@ impl FileSystem for FuseFs {
         body.push(0);
         let rep = self.conn.roundtrip(FUSE_MKDIR, dir, body.as_slice())?;
         if rep.len() < 8 { return Err(EIO); }
-        Ok(read_le_u64_prefix(rep.as_slice(), 0))
+        let nodeid = read_le_u64_prefix(rep.as_slice(), 0);
+        self.record_node(nodeid, dir, name);
+        Ok(nodeid)
     }
 
     fn unlink(&self, dir: Ino, name: &str) -> vfs::Result<()> {
@@ -788,6 +840,25 @@ impl FileSystem for FuseFs {
         vfs::vops::vec_extend_from_slice(&mut body, nname.as_bytes());
         body.push(0);
         let _ = self.conn.roundtrip(FUSE_RENAME, odir, body.as_slice())?;
+        {
+            let mut g = self.nodes.lock_irqsave();
+            let keys = vfs::vops::btree_keys(&*g);
+            let mut i: usize = 0;
+            while i < keys.len()
+                invariant 0 <= i <= keys@.len(),
+                decreases keys@.len() - i,
+            {
+                let k = keys[i];
+                let matches_old = match g.get(&k) {
+                    Some((parent, name)) => *parent == odir && vfs::vops::str_eq(name.as_str(), oname),
+                    None => false,
+                };
+                if matches_old {
+                    g.insert(k, (ndir, String::from(nname)));
+                }
+                i += 1;
+            }
+        }
         Ok(())
     }
 
@@ -799,7 +870,9 @@ impl FileSystem for FuseFs {
         body.push(0);
         let rep = self.conn.roundtrip(FUSE_SYMLINK, dir, body.as_slice())?;
         if rep.len() < 8 { return Err(EIO); }
-        Ok(read_le_u64_prefix(rep.as_slice(), 0))
+        let nodeid = read_le_u64_prefix(rep.as_slice(), 0);
+        self.record_node(nodeid, dir, name);
+        Ok(nodeid)
     }
 
     fn readlink(&self, ino: Ino) -> vfs::Result<String> {
@@ -879,6 +952,7 @@ impl FileSystem for FuseFs {
     fn fs_ctl(&self, ino: Ino, op: FsOp<'_>) -> vfs::Result<FsOpReply> {
         match op {
             FsOp::Forget(nlookup) => {
+                self.nodes.lock_irqsave().remove(&ino);
                 let _ = self.conn.roundtrip(FUSE_FORGET, ino, &encode_forget_in(nlookup));
                 Ok(FsOpReply::Ok)
             }

@@ -20,8 +20,10 @@ pub const IFLS: u64 = 0x34;
 pub const IMSC: u64 = 0x38;
 pub const ICR: u64 = 0x44;
 
+pub const FR_TXFE: u32 = 0x80;
 pub const FR_TXFF: u32 = 0x20;
 pub const FR_RXFE: u32 = 0x10;
+pub const PL011_TX_FIFO_DEPTH: usize = 16;
 pub const CR_UARTEN: u32 = 0x01;
 pub const CR_TXE: u32 = 0x100;
 pub const CR_RXE: u32 = 0x200;
@@ -63,6 +65,13 @@ pub fn pl011_tx_ready(fr: u32) -> (ready: bool)
         ready <==> ((fr & FR_TXFF) == 0u32),
 {
     (fr & FR_TXFF) == 0
+}
+
+pub fn pl011_tx_empty(fr: u32) -> (empty: bool)
+    ensures
+        empty <==> ((fr & FR_TXFE) != 0u32),
+{
+    (fr & FR_TXFE) != 0
 }
 
 pub fn pl011_rx_ready(fr: u32) -> (ready: bool)
@@ -113,6 +122,49 @@ pub fn init(base: u64) {
 pub fn putc(base: u64, c: u8) {
     while !pl011_tx_ready(mmio_read(base.wrapping_add(FR))) {}
     mmio_write(base.wrapping_add(DR), c as u32);
+}
+
+#[verifier::exec_allows_no_decreases_clause]
+fn wait_tx_budget(base: u64) -> (n: usize)
+    ensures
+        1usize <= n && n <= PL011_TX_FIFO_DEPTH,
+{
+    loop {
+        let fr = mmio_read(base.wrapping_add(FR));
+        if pl011_tx_empty(fr) {
+            return PL011_TX_FIFO_DEPTH;
+        }
+        if pl011_tx_ready(fr) {
+            return 1;
+        }
+    }
+}
+
+pub fn put_bytes_crlf(base: u64, b: &[u8]) {
+    let n = b.len();
+    let mut i: usize = 0;
+    let mut budget: usize = 0;
+    while i < n
+        invariant
+            n == b@.len(),
+            0 <= i <= n,
+        decreases n - i,
+    {
+        let ch = b[i];
+        if ch == b'\n' {
+            if budget == 0 {
+                budget = wait_tx_budget(base);
+            }
+            mmio_write(base.wrapping_add(DR), b'\r' as u32);
+            budget -= 1;
+        }
+        if budget == 0 {
+            budget = wait_tx_budget(base);
+        }
+        mmio_write(base.wrapping_add(DR), ch as u32);
+        budget -= 1;
+        i += 1;
+    }
 }
 
 pub fn enable_rx_irq(base: u64) {

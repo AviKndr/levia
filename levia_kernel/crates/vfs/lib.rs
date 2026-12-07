@@ -25,6 +25,7 @@ mod tests;
 
 pub use runtime::*;
 pub use ramfs::{bump_ramfs_mut_gen, ramfs_mut_gen};
+pub use ext4fs::{bump_ext4_stat_gen, ext4_stat_gen};
 
 #[allow(unused_imports)]
 use alloc::collections::{BTreeMap, BTreeSet};

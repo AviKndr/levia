@@ -201,6 +201,7 @@ struct CgNode {
     hugetlb_max_bytes: Option<u64>,
     uclamp_min: u32,
     uclamp_max: u32,
+    events_gen: u64,
     file_attr: BTreeMap<u8, (u32, u32, u32)>,
 }
 
@@ -222,6 +223,7 @@ struct Hierarchy {
     next_id: u64,
     nodes: BTreeMap<u64, CgNode>,
     pid_to_cg: BTreeMap<u32, u64>,
+    tid_to_cg: BTreeMap<u32, u64>,
     release_agent: String,
 }
 
@@ -810,6 +812,7 @@ fn default_cg_node(
         uclamp_min: 0,
         uclamp_max: crate::sched::UCLAMP_MAX_VAL,
         bpf_types: 0,
+        events_gen: 0,
         file_attr: BTreeMap::new(),
     }
 }
@@ -1001,6 +1004,7 @@ impl Hierarchy {
             };
             n.subtree_pids = next;
             if record_notify && ((delta > 0 && prev == 0 && next > 0) || (delta < 0 && prev > 0 && next == 0)) {
+                n.events_gen = n.events_gen.wrapping_add(1);
                 if !vec_contains_u64(notify, cur) {
                     notify.push(cur);
                 }
@@ -1051,6 +1055,10 @@ exec static CG_MEM_LIMIT_BITS: [AtomicU64Cell; 4] = [
     AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
 ];
 exec static CG_MEM_LIMIT_OVERFLOW: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static CG_UCLAMP_BITS: [AtomicU64Cell; 4] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+];
+exec static CG_UCLAMP_OVERFLOW: AtomicBoolCell = AtomicBoolCell::new(false);
 
 fn rebuild_cpu_quota_bits(v2: &Hierarchy) {
     let mut tmp = [0u64; 4];
@@ -1205,6 +1213,84 @@ fn cg_has_mem_limit(cg: u64) -> bool {
             requires cu < 256usize;
     }
     (CG_MEM_LIMIT_BITS[wi].load_relaxed() & (1u64 << bi)) != 0
+}
+
+fn rebuild_uclamp_bits(v2: &Hierarchy) {
+    let mut tmp = [0u64; 4];
+    let mut overflow = false;
+    let mut any_uc = false;
+    let nids = vfs::vops::btree_keys(&v2.nodes);
+    let mut ni: usize = 0;
+    while ni < nids.len()
+        invariant
+            0 <= ni <= nids@.len(),
+            tmp@.len() == 4,
+        decreases nids@.len() - ni,
+    {
+        let nid = nids[ni];
+        let mut has_u = false;
+        let mut cur = nid;
+        let mut step: usize = 0;
+        while step < CG_MAX_DEPTH
+            invariant 0 <= step <= CG_MAX_DEPTH,
+            decreases CG_MAX_DEPTH - step,
+        {
+            let Some(n) = v2.nodes.get(&cur) else { break };
+            if n.uclamp_min > 0 || n.uclamp_max < crate::sched::UCLAMP_MAX_VAL {
+                has_u = true;
+                break;
+            }
+            if cur == 0 || n.parent == cur {
+                break;
+            }
+            cur = n.parent;
+            step += 1;
+        }
+        if has_u {
+            any_uc = true;
+            if (nid as usize) < 256usize {
+                let nu = nid as usize;
+                let wi = nu >> 6usize;
+                let bi = (nu & 63usize) as u64;
+                proof {
+                    assert((nu >> 6usize) < 4usize && (nu & 63usize) < 64usize) by (bit_vector)
+                        requires nu < 256usize;
+                }
+                tmp[wi] = tmp[wi] | (1u64 << bi);
+            } else {
+                overflow = true;
+            }
+        }
+        ni += 1;
+    }
+    let mut k: usize = 0;
+    while k < 4usize
+        invariant 0 <= k <= 4usize,
+        decreases 4usize - k,
+    {
+        CG_UCLAMP_BITS[k].store(tmp[k]);
+        k += 1;
+    }
+    CG_UCLAMP_OVERFLOW.store(overflow);
+    UCLAMP_ACTIVE.store(any_uc);
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub(crate) fn cg_has_uclamp(cg: u64) -> bool {
+    if !UCLAMP_ACTIVE.load_relaxed() {
+        return false;
+    }
+    if CG_UCLAMP_OVERFLOW.load_relaxed() || (cg as usize) >= 256usize {
+        return true;
+    }
+    let cu = cg as usize;
+    let wi = cu >> 6usize;
+    let bi = (cu & 63usize) as u64;
+    proof {
+        assert((cu >> 6usize) < 4usize && (cu & 63usize) < 64usize) by (bit_vector)
+            requires cu < 256usize;
+    }
+    (CG_UCLAMP_BITS[wi].load_relaxed() & (1u64 << bi)) != 0
 }
 
 fn flush_fast_anon_into_v2(v2: &mut Hierarchy) {
@@ -1398,6 +1484,7 @@ pub fn v2_raw_has_bpf_type(raw: u64, attach_type: u32) -> bool {
     (CGROUP_BPF_TYPE_BUCKETS[idx].load_relaxed() & (1u64 << (attach_type as u64))) != 0
 }
 
+#[cfg_attr(not(verus_keep_ghost), inline(never))]
 pub fn rebuild_bpf_type_buckets(attached: &[(u64, u32)]) {
     let mut direct: BTreeMap<u64, u64> = BTreeMap::new();
     let mut ai: usize = 0;
@@ -1659,10 +1746,8 @@ fn is_mem_control_kind(kind: u8) -> bool {
         || kind == 32 || kind == 35 || kind == 64 || kind == 67 || kind == 69
 }
 
-fn ensure_state(slot: &mut Option<State>) {
-    if slot.is_some() {
-        return;
-    }
+#[cfg_attr(not(verus_keep_ghost), inline(never))]
+fn init_state_cold(slot: &mut Option<State>) {
     let cpu_mask = crate::smp::online_mask().max(1);
     let mut nodes = BTreeMap::new();
     nodes.insert(0, default_cg_node(0, String::from("/"), 0o755, cpu_mask, 1, false, true));
@@ -1675,6 +1760,7 @@ fn ensure_state(slot: &mut Option<State>) {
             next_id: 1,
             nodes,
             pid_to_cg: BTreeMap::new(),
+            tid_to_cg: BTreeMap::new(),
             release_agent: String::from("\n"),
         },
         next_hier_id: 1,
@@ -1683,6 +1769,12 @@ fn ensure_state(slot: &mut Option<State>) {
         proc_anon: BTreeMap::new(),
         tmpfs_files: BTreeMap::new(),
     });
+}
+
+fn ensure_state(slot: &mut Option<State>) {
+    if slot.is_none() {
+        init_state_cold(slot);
+    }
 }
 
 fn hier_move_pid_charge(h: &mut Hierarchy, old_cg: u64, new_cg: u64, anon: u64) {
@@ -1727,15 +1819,41 @@ fn notify_events(cgs: &[u64]) {
     if fs_id == 0 {
         return;
     }
+    let mut any = false;
     let mut i: usize = 0;
     while i < cgs.len()
         decreases cgs.len() - i,
     {
         let cg = cgs[i];
         if cg <= CG_MAX_ID {
+            any = true;
             crate::anon::inotify_notify_loc((fs_id, enc_file(cg, 5)), "", 0x2);
         }
         i += 1;
+    }
+    if any {
+        crate::anon::global_poll_hub().notify();
+    }
+}
+
+pub fn cgroup_event_gen(fs_name: &str, ino: u64) -> Option<u64> {
+    if !vfs::vops::str_eq(fs_name, "cgroup2") {
+        return None;
+    }
+    let (cg, kind) = match dec_ino(ino) {
+        Some(v) => v,
+        None => return None,
+    };
+    if kind != 5 {
+        return None;
+    }
+    let cg_g = CG_STATE.lock_irqsave();
+    let Some(ref st) = *cg_g else {
+        return None;
+    };
+    match st.v2.nodes.get(&cg) {
+        Some(n) => Some(n.events_gen),
+        None => None,
     }
 }
 
@@ -1955,6 +2073,7 @@ pub fn on_exit(pid: u32) {
                 n.charged_bytes = new_cg;
             }
         }
+        st.v2.tid_to_cg.remove(&pid);
         if !st.v1_hiers.is_empty() {
             let hids = vfs::vops::btree_keys(&st.v1_hiers);
             let mut hi: usize = 0;
@@ -1970,6 +2089,7 @@ pub fn on_exit(pid: u32) {
                         }
                         h.add_subtree_pids(vcg, -1, &mut dummy_v1, false);
                     }
+                    h.tid_to_cg.remove(&pid);
                 }
                 hi += 1;
             }
@@ -1977,6 +2097,24 @@ pub fn on_exit(pid: u32) {
     }
     if !cgs.is_empty() {
         notify_events(cgs.as_slice());
+    }
+}
+
+pub fn on_thread_exit(tid: u32) {
+    let mut cg_g = CG_STATE.lock_irqsave();
+    let Some(ref mut st) = *cg_g else { return };
+    st.v2.tid_to_cg.remove(&tid);
+    if !st.v1_hiers.is_empty() {
+        let hids = vfs::vops::btree_keys(&st.v1_hiers);
+        let mut hi: usize = 0;
+        while hi < hids.len()
+            decreases hids.len() - hi,
+        {
+            if let Some(h) = st.v1_hiers.get_mut(&hids[hi]) {
+                h.tid_to_cg.remove(&tid);
+            }
+            hi += 1;
+        }
     }
 }
 
@@ -2989,7 +3127,7 @@ pub fn v2_ancestor_ids(cg_id: u64) -> Vec<u64> {
 }
 
 pub fn v2_uclamp_bounds(cg_id: u64) -> (u32, u32) {
-    if !UCLAMP_ACTIVE.load_relaxed() {
+    if !cg_has_uclamp(cg_id) {
         return (0, crate::sched::UCLAMP_MAX_VAL);
     }
     let cg_g = CG_STATE.lock_irqsave();
@@ -3316,14 +3454,24 @@ pub fn cgroup_id_of_pid(pid: u32) -> u64 {
     if cg <= CG_MAX_ID { enc_dir(cg) } else { enc_dir(0) }
 }
 
-pub fn proc_cgroup(pid: u32) -> String {
+pub fn proc_cgroup(pid: u32, tid: u32) -> String {
     let ns_root = crate::nsproxy::current().cgroup.root_cg;
     let mut cg_g = CG_STATE.lock_irqsave();
     ensure_state(&mut *cg_g);
     let Some(ref st) = *cg_g else { return String::from("0::/\n") };
-    let cg = match st.v2.pid_to_cg.get(&pid) {
-        Some(&c) => c,
-        None => 0,
+    let cg = if tid != 0 {
+        match st.v2.tid_to_cg.get(&tid) {
+            Some(&c) => c,
+            None => match st.v2.pid_to_cg.get(&pid) {
+                Some(&c) => c,
+                None => 0,
+            },
+        }
+    } else {
+        match st.v2.pid_to_cg.get(&pid) {
+            Some(&c) => c,
+            None => 0,
+        }
     };
     let rel = if ns_root == 0 || !st.v2.nodes.contains_key(&ns_root) {
         st.v2.path_of(cg)
@@ -3375,9 +3523,19 @@ pub fn proc_cgroup(pid: u32) -> String {
         let hid = hids[hi];
         hi += 1;
         if let Some(h) = st.v1_hiers.get(&hid) {
-            let vcg = match h.pid_to_cg.get(&pid) {
-                Some(&c) => c,
-                None => 0,
+            let vcg = if tid != 0 {
+                match h.tid_to_cg.get(&tid) {
+                    Some(&c) => c,
+                    None => match h.pid_to_cg.get(&pid) {
+                        Some(&c) => c,
+                        None => 0,
+                    },
+                }
+            } else {
+                match h.pid_to_cg.get(&pid) {
+                    Some(&c) => c,
+                    None => 0,
+                }
             };
             vfs::vops::push_dec_u64(&mut s, hid as u64);
             s.push(':');
@@ -3547,7 +3705,11 @@ pub fn fs_v1(target: Option<&str>, opts: &str) -> Result<Arc<CgroupFs>> {
             {
                 continue;
             }
-            if vfs::vops::bytes_eq(tok_b, b"xattr") || vfs::vops::bytes_eq(tok_b, b"clone_children") {
+            if vfs::vops::bytes_eq(tok_b, b"xattr")
+                || vfs::vops::bytes_eq(tok_b, b"clone_children")
+                || vfs::vops::bytes_eq(tok_b, b"cpuset_v2_mode")
+                || vfs::vops::bytes_eq(tok_b, b"memory_recursive_stat")
+            {
                 parts.push(vfs::vops::bytes_slice_to_utf8_string(tok_b)?);
                 continue;
             }
@@ -3668,6 +3830,7 @@ pub fn fs_v1(target: Option<&str>, opts: &str) -> Result<Arc<CgroupFs>> {
                 next_id: 1,
                 nodes,
                 pid_to_cg: BTreeMap::new(),
+                tid_to_cg: BTreeMap::new(),
                 release_agent: rel_agent,
             });
             V1_HIERS_ACTIVE.store(true);
@@ -3880,6 +4043,21 @@ fn read_control(st: &State, fs: &CgroupFs, cg: u64, kind: u8) -> Result<Vec<u8>>
                         out.push('\n');
                     }
                     mi += 1;
+                }
+            }
+            if kind == 2 || kind == 21 {
+                let tid_ents = vfs::vops::btree_entries(&h.tid_to_cg);
+                let mut tei: usize = 0;
+                while tei < tid_ents.len()
+                    invariant 0 <= tei <= tid_ents@.len(),
+                    decreases tid_ents@.len() - tei,
+                {
+                    let (t, c) = tid_ents[tei];
+                    if c == cg {
+                        vfs::vops::push_dec_u64(&mut out, t as u64);
+                        out.push('\n');
+                    }
+                    tei += 1;
                 }
             }
             out
@@ -4346,6 +4524,71 @@ impl FileSystem for CgroupFs {
         let mut freeze_updates: Vec<(u32, bool)> = Vec::new();
         let mut uclamp_sync_cgs: Vec<(u64, u32)> = Vec::new();
         let mut uclamp_move_pid: Option<(u64, u32)> = None;
+        let mut resolved_pid_tid: Option<(u32, u32, Vec<u32>)> = None;
+        if kind == 1 || kind == 2 || kind == 21 {
+            let raw_pid = vfs::vops::parse_u64_dec(s).ok_or(EINVAL)?;
+            if raw_pid > (u32::MAX as u64) {
+                return Err(EINVAL);
+            }
+            if kind == 1 {
+                let target_id = if raw_pid == 0 {
+                    crate::process::current_process().ok_or(EINVAL)?.pid
+                } else {
+                    crate::nsproxy::host_pid_for_current(raw_pid as u32).ok_or(ESRCH)?
+                };
+                let proc_arc = match crate::process::find_process(target_id) {
+                    Some(p) => p,
+                    None => {
+                        let tids = crate::process::TIDS.lock_irqsave();
+                        match tids.get(&target_id) {
+                            Some(t) => t.process.clone(),
+                            None => return Err(ESRCH),
+                        }
+                    }
+                };
+                let move_pid = proc_arc.pid;
+                let mut clear_tids: Vec<u32> = Vec::new();
+                {
+                    let thsg = proc_arc.threads.lock_irqsave();
+                    let ths = thsg.borrow();
+                    let tlen = ths.len();
+                    let mut ti: usize = 0;
+                    while ti < tlen
+                        invariant
+                            0 <= ti <= tlen,
+                            tlen == ths@.len(),
+                        decreases tlen - ti,
+                    {
+                        clear_tids.push(ths[ti].tid);
+                        ti += 1;
+                    }
+                }
+                resolved_pid_tid = Some((move_pid, 0u32, clear_tids));
+            } else {
+                let (move_pid, move_tid) = if raw_pid == 0 {
+                    let p = crate::process::current_process().ok_or(EINVAL)?;
+                    let t = crate::process::current_thread().ok_or(EINVAL)?;
+                    (p.pid, t.tid)
+                } else {
+                    let host_id = crate::nsproxy::host_pid_for_current(raw_pid as u32).ok_or(ESRCH)?;
+                    let tid_proc = {
+                        let tids = crate::process::TIDS.lock_irqsave();
+                        match tids.get(&host_id) {
+                            Some(t) => Some(t.process.pid),
+                            None => None,
+                        }
+                    };
+                    if let Some(ppid) = tid_proc {
+                        (ppid, host_id)
+                    } else if let Some(p) = crate::process::find_process(host_id) {
+                        (p.pid, p.pid)
+                    } else {
+                        return Err(ESRCH);
+                    }
+                };
+                resolved_pid_tid = Some((move_pid, move_tid, Vec::new()));
+            }
+        }
         let hid = self.hier_id;
         {
             let mut cg_g = CG_STATE.lock_irqsave();
@@ -4364,56 +4607,64 @@ impl FileSystem for CgroupFs {
             }
             match kind {
                 1 | 2 | 21 => {
-                    let raw_pid = vfs::vops::parse_u64_dec(s).ok_or(EINVAL)?;
-                    if raw_pid > (u32::MAX as u64) {
-                        return Err(EINVAL);
-                    }
-                    let mut pid = raw_pid as u32;
-                    if pid == 0 {
-                        pid = crate::process::current_process().ok_or(EINVAL)?.pid;
+                    let (pid, move_tid, clear_tids) = resolved_pid_tid.ok_or(EINVAL)?;
+                    if (kind == 2 || kind == 21) && move_tid != 0 && move_tid != pid {
+                        let h = if hid == 0 {
+                            &mut st.v2
+                        } else {
+                            st.v1_hiers.get_mut(&hid).ok_or(ENOENT)?
+                        };
+                        h.tid_to_cg.insert(move_tid, cg);
                     } else {
-                        pid = crate::nsproxy::host_pid_for_current(pid).ok_or(ESRCH)?;
-                    }
-                    if crate::process::find_process(pid).is_none() {
-                        return Err(ESRCH);
-                    }
-                    let anon = if hid == 0 {
-                        match st.proc_anon.get(&pid) {
-                            Some(&v) => v,
-                            None => 0,
-                        }
-                    } else {
-                        0
-                    };
-                    let h = if hid == 0 {
-                        &mut st.v2
-                    } else {
-                        st.v1_hiers.get_mut(&hid).ok_or(ENOENT)?
-                    };
-                    if let Some(old) = h.pid_to_cg.insert(pid, cg) {
-                        if old != cg {
-                            if anon > 0 {
-                                hier_move_pid_charge(h, old, cg, anon);
+                        let anon = if hid == 0 {
+                            match st.proc_anon.get(&pid) {
+                                Some(&v) => v,
+                                None => 0,
                             }
-                            h.add_subtree_pids(old, -1, &mut notify_cgs, hid == 0);
+                        } else {
+                            0
+                        };
+                        let h = if hid == 0 {
+                            &mut st.v2
+                        } else {
+                            st.v1_hiers.get_mut(&hid).ok_or(ENOENT)?
+                        };
+                        h.tid_to_cg.remove(&pid);
+                        if kind == 1 {
+                            let mut cti: usize = 0;
+                            while cti < clear_tids.len()
+                                invariant 0 <= cti <= clear_tids@.len(),
+                                decreases clear_tids@.len() - cti,
+                            {
+                                h.tid_to_cg.remove(&clear_tids[cti]);
+                                cti += 1;
+                            }
+                        }
+                        if let Some(old) = h.pid_to_cg.insert(pid, cg) {
+                            if old != cg {
+                                if anon > 0 {
+                                    hier_move_pid_charge(h, old, cg, anon);
+                                }
+                                h.add_subtree_pids(old, -1, &mut notify_cgs, hid == 0);
+                                h.add_subtree_pids(cg, 1, &mut notify_cgs, hid == 0);
+                            }
+                        } else {
+                            if anon > 0 {
+                                hier_move_pid_charge(h, 0, cg, anon);
+                            }
                             h.add_subtree_pids(cg, 1, &mut notify_cgs, hid == 0);
                         }
-                    } else {
-                        if anon > 0 {
-                            hier_move_pid_charge(h, 0, cg, anon);
+                        let mut ancs = Vec::new();
+                        h.collect_ancestors(cg, &mut ancs);
+                        hier_refresh_peaks(h, &ancs);
+                        if FROZEN_COUNT.load_relaxed() > 0 {
+                            freeze_updates.push((pid, state_is_pid_frozen(st, pid)));
+                        } else {
+                            freeze_updates.push((pid, false));
                         }
-                        h.add_subtree_pids(cg, 1, &mut notify_cgs, hid == 0);
-                    }
-                    let mut ancs = Vec::new();
-                    h.collect_ancestors(cg, &mut ancs);
-                    hier_refresh_peaks(h, &ancs);
-                    if FROZEN_COUNT.load_relaxed() > 0 {
-                        freeze_updates.push((pid, state_is_pid_frozen(st, pid)));
-                    } else {
-                        freeze_updates.push((pid, false));
-                    }
-                    if hid == 0 {
-                        uclamp_move_pid = Some((cg, pid));
+                        if hid == 0 {
+                            uclamp_move_pid = Some((cg, pid));
+                        }
                     }
                 }
                 4 => {
@@ -4497,6 +4748,9 @@ impl FileSystem for CgroupFs {
                         let _ = FROZEN_COUNT.fetch_add(1);
                     } else if was && !f {
                         let _ = FROZEN_COUNT.fetch_sub(1);
+                    }
+                    if was != f {
+                        n.events_gen = n.events_gen.wrapping_add(1);
                     }
                     if hid == 0 {
                         notify_cgs.push(cg);
@@ -4775,9 +5029,6 @@ impl FileSystem for CgroupFs {
                 }
                 82 => {
                     let v = crate::sched::parse_cgroup_uclamp(buf)?;
-                    if v > 0 {
-                        UCLAMP_ACTIVE.store(true);
-                    }
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.uclamp_min = v;
                     if hid == 0 {
@@ -4798,13 +5049,11 @@ impl FileSystem for CgroupFs {
                                 }
                             }
                         }
+                        rebuild_uclamp_bits(h);
                     }
                 }
                 83 => {
                     let v = crate::sched::parse_cgroup_uclamp(buf)?;
-                    if v < crate::sched::UCLAMP_MAX_VAL {
-                        UCLAMP_ACTIVE.store(true);
-                    }
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.uclamp_max = v;
                     if hid == 0 {
@@ -4825,6 +5074,7 @@ impl FileSystem for CgroupFs {
                                 }
                             }
                         }
+                        rebuild_uclamp_bits(h);
                     }
                 }
                 _ => return Err(EACCES),
@@ -5016,6 +5266,9 @@ impl FileSystem for CgroupFs {
         if !self.is_v1 && (MEM_LIMIT_COUNT.load_relaxed() > 0 || MEM_SLOW_PATH.load_relaxed()) {
             rebuild_mem_limit_bits(h);
         }
+        if !self.is_v1 && UCLAMP_ACTIVE.load_relaxed() {
+            rebuild_uclamp_bits(h);
+        }
         IO_MULTI_CG.store(true);
         if self.is_v1 && (self.subsys_mask & CTRL_CPUSET) != 0 {
             CPUSET_CUSTOM.store(true);
@@ -5082,6 +5335,9 @@ impl FileSystem for CgroupFs {
                 }
                 if MEM_LIMIT_COUNT.load_relaxed() > 0 || MEM_SLOW_PATH.load_relaxed() {
                     rebuild_mem_limit_bits(&st.v2);
+                }
+                if UCLAMP_ACTIVE.load_relaxed() {
+                    rebuild_uclamp_bits(&st.v2);
                 }
             }
         }

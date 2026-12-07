@@ -42,14 +42,24 @@ pub const UFFDIO_REGISTER_MODE_ALL: u64 =
         | UFFDIO_REGISTER_MODE_RWP;
 
 pub const UFFD_FEATURE_PAGEFAULT_FLAG_WP: u64 = 1 << 0;
+pub const UFFD_FEATURE_MISSING_SHMEM: u64 = 1 << 5;
+pub const UFFD_FEATURE_SIGBUS: u64 = 1 << 7;
+pub const UFFD_FEATURE_THREAD_ID: u64 = 1 << 8;
 pub const UFFD_FEATURE_MINOR_SHMEM: u64 = 1 << 10;
+pub const UFFD_FEATURE_EXACT_ADDRESS: u64 = 1 << 11;
 pub const UFFD_FEATURE_POISON: u64 = 1 << 14;
+pub const UFFD_FEATURE_MOVE: u64 = 1 << 16;
 pub const UFFD_FEATURE_RWP: u64 = 1 << 17;
 pub const UFFD_FEATURE_RWP_ASYNC: u64 = 1 << 18;
 pub const SUPPORTED_FEATURES: u64 =
     UFFD_FEATURE_PAGEFAULT_FLAG_WP
+        | UFFD_FEATURE_MISSING_SHMEM
+        | UFFD_FEATURE_SIGBUS
+        | UFFD_FEATURE_THREAD_ID
         | UFFD_FEATURE_MINOR_SHMEM
+        | UFFD_FEATURE_EXACT_ADDRESS
         | UFFD_FEATURE_POISON
+        | UFFD_FEATURE_MOVE
         | UFFD_FEATURE_RWP
         | UFFD_FEATURE_RWP_ASYNC;
 
@@ -61,7 +71,6 @@ pub const UFFD_PAGEFAULT_FLAG_RWP: u64 = 1 << 3;
 
 pub const UFFD_COPY_MODE_DONTWAKE: u64 = 1;
 pub const UFFD_MOVE_MODE_DONTWAKE: u64 = 1;
-#[allow(dead_code)]
 pub const UFFD_MOVE_MODE_ALLOW_SRC_HOLES: u64 = 2;
 pub const UFFD_WP_MODE_WRITEPROTECT: u64 = 1;
 pub const UFFD_WP_MODE_DONTWAKE: u64 = 2;
@@ -196,7 +205,14 @@ pub const fn validate_uffd_register(start: u64, len: u64, mode: u64) -> (res: Re
 pub const fn validate_uffd_unregister(start: u64, len: u64) -> (res: Result<u64, i32>)
     ensures
         res.is_ok() <==> spec_valid_uffd_range(start, len),
-        res.is_ok() ==> (res.unwrap() as int) == (start as int) + (len as int) && res.unwrap() <= TASK_SIZE,
+        res.is_ok() ==> ({
+            let end = res.unwrap();
+            (end as int) == (start as int) + (len as int)
+                && start < end
+                && end <= TASK_SIZE
+                && spec_page_aligned(start)
+                && spec_page_aligned(end)
+        }),
         res.is_err() ==> res.unwrap_err() == EINVAL,
 {
     validate_uffd_range(start, len)
@@ -437,12 +453,13 @@ pub proof fn lemma_le64_roundtrip(x: u64)
             b7 == (((x >> 56u64) & 0xffu64) as u8);
 }
 
-pub const fn encode_fault_event(page: u64, flags: u64) -> (ev: [u8; 32])
+pub const fn encode_fault_event_tid(page: u64, flags: u64, ptid: u32) -> (ev: [u8; 32])
     ensures
         ev.len() == 32,
         ev[0] == UFFD_EVENT_PAGEFAULT,
         spec_le64(ev@, 8) == flags,
         spec_le64(ev@, 16) == page,
+        ev[24] == (ptid & 0xff) as u8,
 {
     let ev: [u8; 32] = [
         UFFD_EVENT_PAGEFAULT, 0, 0, 0, 0, 0, 0, 0,
@@ -462,13 +479,27 @@ pub const fn encode_fault_event(page: u64, flags: u64) -> (ev: [u8; 32])
         ((page >> 40) & 0xff) as u8,
         ((page >> 48) & 0xff) as u8,
         ((page >> 56) & 0xff) as u8,
-        0, 0, 0, 0, 0, 0, 0, 0,
+        (ptid & 0xff) as u8,
+        ((ptid >> 8) & 0xff) as u8,
+        ((ptid >> 16) & 0xff) as u8,
+        ((ptid >> 24) & 0xff) as u8,
+        0, 0, 0, 0,
     ];
     proof {
         lemma_le64_roundtrip(flags);
         lemma_le64_roundtrip(page);
     }
     ev
+}
+
+pub const fn encode_fault_event(page: u64, flags: u64) -> (ev: [u8; 32])
+    ensures
+        ev.len() == 32,
+        ev[0] == UFFD_EVENT_PAGEFAULT,
+        spec_le64(ev@, 8) == flags,
+        spec_le64(ev@, 16) == page,
+{
+    encode_fault_event_tid(page, flags, 0)
 }
 
 pub fn uffd_is_registered_mode(ranges: &Vec<UffdRange>, page: u64, mode_bit: u64) -> (hit: bool)
@@ -559,6 +590,10 @@ pub fn uffd_unregister_range(
         invariant
             0 <= i <= n,
             n == ranges@.len(),
+            start < end,
+            end <= TASK_SIZE,
+            spec_page_aligned(start),
+            spec_page_aligned(end),
             forall|k: int| 0 <= k < n ==> spec_range_wf(#[trigger] ranges@[k]),
             forall|k: int| 0 <= k < kept@.len() ==> (
                 spec_range_wf(#[trigger] kept@[k])
@@ -569,6 +604,13 @@ pub fn uffd_unregister_range(
         let r = ranges[i];
         if r.end <= start || r.start >= end {
             kept.push(r);
+        } else {
+            if r.start < start {
+                kept.push(UffdRange { start: r.start, end: start, mode: r.mode });
+            }
+            if r.end > end {
+                kept.push(UffdRange { start: end, end: r.end, mode: r.mode });
+            }
         }
         i += 1;
     }

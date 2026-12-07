@@ -35,6 +35,7 @@ pub const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
 pub const BPF_PROG_QUERY: u32 = 16;
 pub const BPF_BTF_LOAD: u32 = 18;
 pub const BPF_BTF_GET_FD_BY_ID: u32 = 19;
+pub const BPF_MAP_FREEZE: u32 = 22;
 pub const BPF_LINK_CREATE: u32 = 28;
 pub const BPF_LINK_UPDATE: u32 = 29;
 pub const BPF_ENABLE_STATS: u32 = 32;
@@ -52,6 +53,9 @@ pub const BPF_MAP_TYPE_LRU_PERCPU_HASH: u32 = 10;
 pub const BPF_MAP_TYPE_LPM_TRIE: u32 = 11;
 pub const BPF_MAP_TYPE_SOCKMAP: u32 = 15;
 pub const BPF_MAP_TYPE_SOCKHASH: u32 = 18;
+pub const BPF_MAP_TYPE_DEVMAP: u32 = 14;
+pub const BPF_MAP_TYPE_SK_STORAGE: u32 = 24;
+pub const BPF_MAP_TYPE_DEVMAP_HASH: u32 = 25;
 pub const BPF_MAP_TYPE_RINGBUF: u32 = 27;
 
 pub const BPF_PROG_TYPE_UNSPEC: u32 = 0;
@@ -71,6 +75,7 @@ pub const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
 pub const BPF_PROG_TYPE_SK_MSG: u32 = 16;
 pub const BPF_PROG_TYPE_RAW_TRACEPOINT: u32 = 17;
 pub const BPF_PROG_TYPE_CGROUP_SOCK_ADDR: u32 = 18;
+pub const BPF_PROG_TYPE_CGROUP_SOCKOPT: u32 = 25;
 
 pub const BPF_CGROUP_INET_INGRESS: u32 = 0;
 pub const BPF_CGROUP_INET_EGRESS: u32 = 1;
@@ -88,6 +93,9 @@ pub const BPF_CGROUP_UDP4_SENDMSG: u32 = 14;
 pub const BPF_CGROUP_UDP6_SENDMSG: u32 = 15;
 pub const BPF_CGROUP_UDP4_RECVMSG: u32 = 19;
 pub const BPF_CGROUP_UDP6_RECVMSG: u32 = 20;
+pub const BPF_CGROUP_GETSOCKOPT: u32 = 21;
+pub const BPF_CGROUP_SETSOCKOPT: u32 = 22;
+pub const BPF_CGROUP_INET_SOCK_RELEASE: u32 = 34;
 pub const BPF_PERF_EVENT: u32 = 41;
 
 pub const BPF_ANY: u64 = 0;
@@ -146,6 +154,7 @@ pub const BPF_ATOMIC_CMPXCHG: i32 = 0xf1;
 pub const BPF_PSEUDO_MAP_FD: usize = 1;
 pub const BPF_PSEUDO_MAP_VALUE: usize = 2;
 pub const BPF_PSEUDO_CALL: usize = 1;
+pub const BPF_PSEUDO_FUNC: usize = 4;
 
 pub const BPF_BTF_MAGIC: u16 = 0xeb9f;
 pub const BTF_VERSION: u8 = 1;
@@ -175,6 +184,7 @@ pub const BPF_FUNC_PERF_EVENT_OUTPUT: i32 = 25;
 pub const BPF_FUNC_SKB_LOAD_BYTES: i32 = 26;
 pub const BPF_FUNC_GET_STACKID: i32 = 27;
 pub const BPF_FUNC_CSUM_DIFF: i32 = 28;
+pub const BPF_FUNC_SKB_CHANGE_PROTO: i32 = 31;
 pub const BPF_FUNC_SKB_UNDER_CGROUP: i32 = 33;
 pub const BPF_FUNC_GET_HASH_RECALC: i32 = 34;
 pub const BPF_FUNC_GET_CURRENT_TASK: i32 = 35;
@@ -182,6 +192,7 @@ pub const BPF_FUNC_CURRENT_TASK_UNDER_CGROUP: i32 = 37;
 pub const BPF_FUNC_SKB_PULL_DATA: i32 = 39;
 pub const BPF_FUNC_CSUM_UPDATE: i32 = 40;
 pub const BPF_FUNC_GET_NUMA_NODE_ID: i32 = 42;
+pub const BPF_FUNC_SKB_CHANGE_HEAD: i32 = 43;
 pub const BPF_FUNC_XDP_ADJUST_HEAD: i32 = 44;
 pub const BPF_FUNC_PROBE_READ_STR: i32 = 45;
 pub const BPF_FUNC_GET_SOCKET_COOKIE: i32 = 46;
@@ -193,6 +204,7 @@ pub const BPF_FUNC_SK_REDIRECT_MAP: i32 = 52;
 pub const BPF_FUNC_SOCK_MAP_UPDATE: i32 = 53;
 pub const BPF_FUNC_XDP_ADJUST_META: i32 = 54;
 pub const BPF_FUNC_GETSOCKOPT: i32 = 57;
+pub const BPF_FUNC_SOCK_OPS_CB_FLAGS_SET: i32 = 59;
 pub const BPF_FUNC_MSG_REDIRECT_MAP: i32 = 60;
 pub const BPF_FUNC_MSG_APPLY_BYTES: i32 = 61;
 pub const BPF_FUNC_MSG_CORK_BYTES: i32 = 62;
@@ -207,6 +219,11 @@ pub const BPF_FUNC_SK_REDIRECT_HASH: i32 = 72;
 pub const BPF_FUNC_SKB_CGROUP_ID: i32 = 79;
 pub const BPF_FUNC_GET_CURRENT_CGROUP_ID: i32 = 80;
 pub const BPF_FUNC_SKB_ANCESTOR_CGROUP_ID: i32 = 83;
+pub const BPF_FUNC_SK_LOOKUP_TCP: i32 = 84;
+pub const BPF_FUNC_SK_LOOKUP_UDP: i32 = 85;
+pub const BPF_FUNC_SK_RELEASE: i32 = 86;
+pub const BPF_FUNC_SK_FULLSOCK: i32 = 95;
+pub const BPF_FUNC_SK_STORAGE_GET: i32 = 107;
 pub const BPF_FUNC_SEND_SIGNAL: i32 = 109;
 pub const BPF_FUNC_PROBE_READ_USER: i32 = 112;
 pub const BPF_FUNC_PROBE_READ_KERNEL: i32 = 113;
@@ -220,10 +237,15 @@ pub const BPF_FUNC_RINGBUF_RESERVE: i32 = 131;
 pub const BPF_FUNC_RINGBUF_SUBMIT: i32 = 132;
 pub const BPF_FUNC_RINGBUF_DISCARD: i32 = 133;
 pub const BPF_FUNC_RINGBUF_QUERY: i32 = 134;
+pub const BPF_FUNC_LOAD_HDR_OPT: i32 = 143;
+pub const BPF_FUNC_STORE_HDR_OPT: i32 = 144;
 pub const BPF_FUNC_KTIME_GET_COARSE_NS: i32 = 160;
+pub const BPF_FUNC_FOR_EACH_MAP_ELEM: i32 = 164;
 pub const BPF_FUNC_SNPRINTF: i32 = 165;
 pub const BPF_FUNC_GET_FUNC_IP: i32 = 173;
 pub const BPF_FUNC_GET_ATTACH_COOKIE: i32 = 174;
+pub const BPF_FUNC_GET_RETVAL: i32 = 186;
+pub const BPF_FUNC_SET_RETVAL: i32 = 187;
 
 pub const BPF_JA: u8 = 0x00;
 pub const BPF_JEQ: u8 = 0x10;
@@ -272,6 +294,7 @@ pub fn is_array_map_type(map_type: u32) -> (ok: bool)
             || map_type == BPF_MAP_TYPE_PERF_EVENT_ARRAY
             || map_type == BPF_MAP_TYPE_PERCPU_ARRAY
             || map_type == BPF_MAP_TYPE_CGROUP_ARRAY
+            || map_type == BPF_MAP_TYPE_DEVMAP
             || map_type == BPF_MAP_TYPE_SOCKMAP
         ),
 {
@@ -282,6 +305,7 @@ pub fn is_array_map_type(map_type: u32) -> (ok: bool)
             | BPF_MAP_TYPE_PERF_EVENT_ARRAY
             | BPF_MAP_TYPE_PERCPU_ARRAY
             | BPF_MAP_TYPE_CGROUP_ARRAY
+            | BPF_MAP_TYPE_DEVMAP
             | BPF_MAP_TYPE_SOCKMAP
     )
 }
@@ -296,6 +320,7 @@ pub fn is_hash_map_type(map_type: u32) -> (ok: bool)
             || map_type == BPF_MAP_TYPE_LRU_PERCPU_HASH
             || map_type == BPF_MAP_TYPE_LPM_TRIE
             || map_type == BPF_MAP_TYPE_SOCKHASH
+            || map_type == BPF_MAP_TYPE_DEVMAP_HASH
         ),
 {
     matches!(
@@ -307,6 +332,7 @@ pub fn is_hash_map_type(map_type: u32) -> (ok: bool)
             | BPF_MAP_TYPE_LRU_PERCPU_HASH
             | BPF_MAP_TYPE_LPM_TRIE
             | BPF_MAP_TYPE_SOCKHASH
+            | BPF_MAP_TYPE_DEVMAP_HASH
     )
 }
 
@@ -318,7 +344,8 @@ pub fn validate_map_create(
 ) -> (res: Result<MapKind, i32>)
     ensures
         res.is_ok() ==> (
-            1 <= max_entries && max_entries <= MAX_BPF_ENTRIES
+            (map_type == BPF_MAP_TYPE_SK_STORAGE || (1 <= max_entries && max_entries <= MAX_BPF_ENTRIES))
+            && (map_type == BPF_MAP_TYPE_SK_STORAGE ==> max_entries == 0u32)
             && key_size <= MAX_BPF_KEY_SIZE
             && value_size <= MAX_BPF_VALUE_SIZE
         ),
@@ -335,6 +362,12 @@ pub fn validate_map_create(
             key_size == 0u32 && value_size == 0u32 && max_entries >= 4096u32
         ),
 {
+    if map_type == BPF_MAP_TYPE_SK_STORAGE {
+        if max_entries != 0 || key_size != 4 || value_size == 0 || value_size > MAX_BPF_VALUE_SIZE {
+            return Err(EINVAL);
+        }
+        return Ok(MapKind::Hash);
+    }
     if max_entries == 0 || max_entries > MAX_BPF_ENTRIES {
         return Err(EINVAL);
     }
@@ -352,7 +385,7 @@ pub fn validate_map_create(
         if matches!(map_type, BPF_MAP_TYPE_PROG_ARRAY | BPF_MAP_TYPE_PERF_EVENT_ARRAY | BPF_MAP_TYPE_CGROUP_ARRAY) && value_size != 4 {
             return Err(EINVAL);
         }
-        if map_type == BPF_MAP_TYPE_SOCKMAP && value_size != 4 && value_size != 8 {
+        if (map_type == BPF_MAP_TYPE_SOCKMAP || map_type == BPF_MAP_TYPE_DEVMAP) && value_size != 4 && value_size != 8 {
             return Err(EINVAL);
         }
         let Some(tot) = (max_entries as u64).checked_mul(value_size as u64) else {
@@ -376,7 +409,7 @@ pub fn validate_map_create(
         if map_type == BPF_MAP_TYPE_LPM_TRIE && key_size < 4 {
             return Err(EINVAL);
         }
-        if map_type == BPF_MAP_TYPE_SOCKHASH && value_size != 4 && value_size != 8 {
+        if (map_type == BPF_MAP_TYPE_SOCKHASH || map_type == BPF_MAP_TYPE_DEVMAP_HASH) && value_size != 4 && value_size != 8 {
             return Err(EINVAL);
         }
         return Ok(MapKind::Hash);
@@ -1469,10 +1502,11 @@ pub fn ctx_max_bytes(prog_type: u32) -> (sz: i64)
         BPF_PROG_TYPE_TRACEPOINT | BPF_PROG_TYPE_PERF_EVENT | BPF_PROG_TYPE_RAW_TRACEPOINT => 256,
         BPF_PROG_TYPE_XDP => 24,
         BPF_PROG_TYPE_CGROUP_SOCK => 80,
-        BPF_PROG_TYPE_SOCK_OPS => 192,
+        BPF_PROG_TYPE_SOCK_OPS => 224,
         BPF_PROG_TYPE_CGROUP_DEVICE => 12,
         BPF_PROG_TYPE_SK_MSG => 72,
         BPF_PROG_TYPE_CGROUP_SOCK_ADDR => 64,
+        BPF_PROG_TYPE_CGROUP_SOCKOPT => 64,
         _ => 0,
     }
 }
@@ -2531,6 +2565,28 @@ fn check_helper_call(
             let (ni, ns) = mark_stack_range_init(*stack_init, *spills, off, szb.umax as u32, nmaps);
             *stack_init = ni;
             *spills = ns;
+            Ok(RegVal::Scalar(scalar_unknown()))
+        }
+        BPF_FUNC_SK_STORAGE_GET => {
+            let RegVal::MapPtr(midx) = regs[1] else { return Err(EACCES); };
+            if midx >= map_metas.len() { return Err(EACCES); }
+            Ok(RegVal::MapValOrNull(midx))
+        }
+        BPF_FUNC_LOAD_HDR_OPT => {
+            if let (RegVal::Stack(off), RegVal::Scalar(szb)) = (regs[2], regs[3]) {
+                if szb.umax <= MAX_BPF_STACK as u64 && szb.umax > 0 {
+                    check_stack_range(off, szb.umax as u32)?;
+                    let (ni, ns) = mark_stack_range_init(*stack_init, *spills, off, szb.umax as u32, nmaps);
+                    *stack_init = ni;
+                    *spills = ns;
+                }
+            }
+            Ok(RegVal::Scalar(scalar_unknown()))
+        }
+        BPF_FUNC_SKB_CHANGE_PROTO | BPF_FUNC_SKB_CHANGE_HEAD | BPF_FUNC_SOCK_OPS_CB_FLAGS_SET
+        | BPF_FUNC_SK_LOOKUP_TCP | BPF_FUNC_SK_LOOKUP_UDP | BPF_FUNC_SK_RELEASE
+        | BPF_FUNC_SK_FULLSOCK | BPF_FUNC_STORE_HDR_OPT | BPF_FUNC_FOR_EACH_MAP_ELEM
+        | BPF_FUNC_GET_RETVAL | BPF_FUNC_SET_RETVAL => {
             Ok(RegVal::Scalar(scalar_unknown()))
         }
         BPF_FUNC_SEND_SIGNAL | BPF_FUNC_SEND_SIGNAL_THREAD => {

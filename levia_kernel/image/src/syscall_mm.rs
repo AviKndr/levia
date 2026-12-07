@@ -140,50 +140,68 @@ fn vmas_any_splits(vmas: &BTreeMap<u64, Vma>, start: u64, end: u64) -> bool {
     false
 }
 
-#[verifier::exec_allows_no_decreases_clause]
-fn vmas_mprotect_check_write(vmas: &BTreeMap<u64, Vma>, addr: u64, end: u64) -> Result<u64, i32> {
-    if let Some(v) = vmas.get(&addr) {
-        if v.end >= end {
-            if !v.may_write {
+fn vma_mprotect_write_bytes_one(v: &Vma, addr: u64, end: u64) -> Result<u64, i32> {
+    if !v.may_write {
+        return Err(EACCES);
+    }
+    if v.shared {
+        if let Some((ref f, _)) = v.file {
+            if memfd_seals(&f.fs, f.ino) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
                 return Err(EACCES);
             }
-            if v.shared {
-                if let Some((ref f, _)) = v.file {
-                    if memfd_seals(&f.fs, f.ino) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
-                        return Err(EACCES);
-                    }
-                }
-                return Ok(0);
-            }
-            if v.file.is_none() && v.special.is_none() && !v.hugetlb && (v.prot & PROT_WRITE == 0) {
-                return Ok(end.saturating_sub(addr));
-            }
-            return Ok(0);
+        }
+        return Ok(0);
+    }
+    if v.file.is_none() && v.special.is_none() && !v.hugetlb && (v.prot & PROT_WRITE == 0) {
+        let hi = if v.end < end { v.end } else { end };
+        let lo = if v.start > addr { v.start } else { addr };
+        return Ok(hi.saturating_sub(lo));
+    }
+    Ok(0)
+}
+
+fn vmas_mprotect_check_write(vmas: &BTreeMap<u64, Vma>, addr: u64, end: u64) -> Result<u64, i32> {
+    if addr >= end || vmas.is_empty() {
+        return Ok(0);
+    }
+    if let Some(v) = vmas.get(&addr) {
+        if v.end >= end {
+            return vma_mprotect_write_bytes_one(v, addr, end);
         }
     }
-    let mut add_bytes: u64 = 0;
-    let mut it = vmas.iter();
-    while let Some((_k, v)) = it.next() {
-        if v.start >= end {
-            break;
-        }
-        if v.end <= addr {
-            continue;
-        }
-        if !v.may_write {
-            return Err(EACCES);
-        }
-        if v.shared {
-            if let Some((ref f, _)) = v.file {
-                if memfd_seals(&f.fs, f.ino) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
-                    return Err(EACCES);
-                }
+    let prev_k = vfs::vops::btree_prev_key_u64(vmas, addr);
+    if let Some(pk) = prev_k {
+        if let Some(v) = vmas.get(&pk) {
+            if v.end >= end {
+                return vma_mprotect_write_bytes_one(v, addr, end);
             }
-        } else if v.file.is_none() && v.special.is_none() && !v.hugetlb && (v.prot & PROT_WRITE == 0) {
-            let hi = if v.end < end { v.end } else { end };
-            let lo = if v.start > addr { v.start } else { addr };
-            add_bytes = add_bytes.saturating_add(hi.saturating_sub(lo));
         }
+    }
+    let mut keys: Vec<u64> = Vec::new();
+    if let Some(pk) = prev_k {
+        if let Some(v) = vmas.get(&pk) {
+            if v.end > addr {
+                keys.push(pk);
+            }
+        }
+    }
+    vfs::vops::btree_keys_in_range_u64(vmas, addr, end, &mut keys);
+    let mut add_bytes: u64 = 0;
+    let mut ki: usize = 0;
+    while ki < keys.len()
+        invariant 0 <= ki <= keys@.len(),
+        decreases keys@.len() - ki,
+    {
+        if let Some(v) = vmas.get(&keys[ki]) {
+            if v.start >= end {
+                break;
+            }
+            if v.end > addr {
+                let b = vma_mprotect_write_bytes_one(v, addr, end)?;
+                add_bytes = add_bytes.saturating_add(b);
+            }
+        }
+        ki += 1;
     }
     Ok(add_bytes)
 }
@@ -486,15 +504,37 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
             }
         }
         addr
-    } else if is_hugetlb {
-        match g.find_free_aligned(len, usermm::HUGE_PAGE_SIZE) {
-            Some(a) => a,
-            None => return Err(ENOMEM),
-        }
     } else {
-        match g.find_free(len) {
+        let mut hinted: Option<u64> = None;
+        if addr != 0 {
+            let align = if is_hugetlb { usermm::HUGE_PAGE_SIZE } else { PAGE };
+            let h = addr.saturating_add(align - 1) & !(align - 1);
+            if h >= usermm::MMAP_MIN_ADDR {
+                if let Some(hend) = h.checked_add(len) {
+                    if hend <= usermm::TASK_SIZE && !vmas_any_overlap(&g.vmas, h, hend) {
+                        let rlim_as = crate::sched::current_rlimit_as_fast();
+                        let ok_as = if rlim_as < u64::MAX {
+                            vmas_total_bytes(&g.vmas).saturating_add(len) <= rlim_as
+                        } else {
+                            true
+                        };
+                        if ok_as {
+                            hinted = Some(h);
+                        }
+                    }
+                }
+            }
+        }
+        match hinted {
             Some(a) => a,
-            None => return Err(ENOMEM),
+            None if is_hugetlb => match g.find_free_aligned(len, usermm::HUGE_PAGE_SIZE) {
+                Some(a) => a,
+                None => return Err(ENOMEM),
+            },
+            None => match g.find_free(len) {
+                Some(a) => a,
+                None => return Err(ENOMEM),
+            },
         }
     };
     let end = match start.checked_add(len) {
@@ -1250,7 +1290,7 @@ pub(crate) fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_a
             return Err(EINVAL);
         }
     }
-    if flags & MREMAP_DONTUNMAP != 0 && (v.shared || v.file.is_some()) {
+    if flags & MREMAP_DONTUNMAP != 0 && v.special.is_some() {
         return Err(EINVAL);
     }
     if flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) == 0 {

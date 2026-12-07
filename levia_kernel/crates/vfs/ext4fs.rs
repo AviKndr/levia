@@ -8,7 +8,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use ::ext4::{Disk, Error as E, Ext4};
-use sync::hooks::AtomicUsizeCell;
+use sync::hooks::{AtomicU32Cell, AtomicU64Cell, AtomicUsizeCell};
 use sync::lockdep::LockClass;
 use sync::mutex::{LockInv, Mutex};
 use sync::spin::SpinLock;
@@ -19,6 +19,40 @@ use vstd::prelude::*;
 use verus_erase::verus;
 
 verus! {
+
+pub exec static EXT4_ACTIVE_MUTS: AtomicU32Cell = AtomicU32Cell::new(0);
+pub exec static EXT4_MUT_GEN: AtomicU64Cell = AtomicU64Cell::new(0);
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn ext4_stat_gen() -> u64 {
+    let a1 = EXT4_ACTIVE_MUTS.load();
+    let g = EXT4_MUT_GEN.load();
+    let a2 = EXT4_ACTIVE_MUTS.load();
+    if a1 != 0 || a2 != 0 { 1u64 } else { g }
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn bump_ext4_stat_gen() {
+    let _ = EXT4_MUT_GEN.fetch_add(2);
+}
+
+struct Ext4MutGuard;
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn ext4_begin_mut() -> Ext4MutGuard {
+    let _ = EXT4_ACTIVE_MUTS.fetch_add(1);
+    let _ = EXT4_MUT_GEN.fetch_add(2);
+    Ext4MutGuard
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Drop for Ext4MutGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let _ = EXT4_MUT_GEN.fetch_add(2);
+        let _ = EXT4_ACTIVE_MUTS.fetch_sub(1);
+    }
+}
 
 pub open spec fn spec_ext4_error_to_errno(x: E) -> i32 {
     match x {
@@ -1490,6 +1524,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn write(&self, ino: Ino, off: u64, buf: &[u8]) -> Result<usize> {
+        let _mg = ext4_begin_mut();
         let ino32 = ext4_ino_u32(ino)?;
         let _ = ext4_write_bounds(off, buf.len())?;
         let mut g = self.fs.lock_inv();
@@ -1546,6 +1581,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn create(&self, dir: Ino, name: &str, mode: u32, rdev: u32) -> Result<Ino> {
+        let _mg = ext4_begin_mut();
         let dir32 = ext4_ino_u32(dir)?;
         let mode = ext4_create_mode(mode);
         let mut g = self.fs.lock_inv();
@@ -1571,6 +1607,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn create_open(&self, dir: Ino, name: &str, mode: u32, rdev: u32) -> Result<Ino> {
+        let _mg = ext4_begin_mut();
         let dir32 = ext4_ino_u32(dir)?;
         let mode = ext4_create_mode(mode);
         let mut g = self.fs.lock_inv();
@@ -1595,6 +1632,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn mkdir(&self, dir: Ino, name: &str, mode: u32) -> Result<Ino> {
+        let _mg = ext4_begin_mut();
         let dir32 = ext4_ino_u32(dir)?;
         let mut g = self.fs.lock_inv();
         let st = g.borrow_mut();
@@ -1614,6 +1652,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn unlink(&self, dir: Ino, name: &str) -> Result<()> {
+        let _mg = ext4_begin_mut();
         let dir32 = ext4_ino_u32(dir)?;
         let mut g = self.fs.lock_inv();
         let res = Self::unlink_inner(&self.open_refs, g.borrow_mut(), dir32, name);
@@ -1622,6 +1661,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn unlink_ino(&self, dir: Ino, name: &str) -> Result<Option<Ino>> {
+        let _mg = ext4_begin_mut();
         let dir32 = ext4_ino_u32(dir)?;
         let mut g = self.fs.lock_inv();
         let res = Self::unlink_inner(&self.open_refs, g.borrow_mut(), dir32, name);
@@ -1630,6 +1670,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn rmdir(&self, dir: Ino, name: &str) -> Result<()> {
+        let _mg = ext4_begin_mut();
         let dir32 = ext4_ino_u32(dir)?;
         let mut g = self.fs.lock_inv();
         let res = Self::rmdir_inner(&self.open_refs, g.borrow_mut(), dir32, name);
@@ -1638,6 +1679,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn rename(&self, odir: Ino, oname: &str, ndir: Ino, nname: &str) -> Result<()> {
+        let _mg = ext4_begin_mut();
         let odir32 = ext4_ino_u32(odir)?;
         let ndir32 = ext4_ino_u32(ndir)?;
         let mut g = self.fs.lock_inv();
@@ -1666,6 +1708,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn rename_exchange(&self, odir: Ino, oname: &str, ndir: Ino, nname: &str) -> Result<()> {
+        let _mg = ext4_begin_mut();
         let odir32 = ext4_ino_u32(odir)?;
         let ndir32 = ext4_ino_u32(ndir)?;
         let mut g = self.fs.lock_inv();
@@ -1693,6 +1736,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn symlink(&self, dir: Ino, name: &str, target: &str) -> Result<Ino> {
+        let _mg = ext4_begin_mut();
         let dir32 = ext4_ino_u32(dir)?;
         let mut g = self.fs.lock_inv();
         let st = g.borrow_mut();
@@ -1730,6 +1774,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn link(&self, ino: Ino, dir: Ino, name: &str) -> Result<()> {
+        let _mg = ext4_begin_mut();
         let ino32 = ext4_ino_u32(ino)?;
         let dir32 = ext4_ino_u32(dir)?;
         let mut g = self.fs.lock_inv();
@@ -1748,6 +1793,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn setattr(&self, ino: Ino, a: &SetAttr) -> Result<()> {
+        let _mg = ext4_begin_mut();
         let ino32 = ext4_ino_u32(ino)?;
         let mut g = self.fs.lock_inv();
         let st = g.borrow_mut();
@@ -1796,6 +1842,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn create_tmpfile(&self, dir: Ino, mode: u32) -> Result<Ino> {
+        let _mg = ext4_begin_mut();
         let dir32 = ext4_ino_u32(dir)?;
         let mut g = self.fs.lock_inv();
         let res = g.borrow_mut().0.create_tmpfile(dir32, mode as u16);
@@ -1867,6 +1914,18 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
         if matches!(op, FsOp::FlushFile(_) | FsOp::Forget(_)) {
             return Ok(FsOpReply::Ok);
         }
+        let _mg = if matches!(
+            op,
+            FsOp::SetXattr { .. }
+                | FsOp::RemoveXattr(_)
+                | FsOp::SetIflags(_)
+                | FsOp::SetAttrExt(_)
+                | FsOp::Fallocate { .. }
+        ) {
+            Some(ext4_begin_mut())
+        } else {
+            None
+        };
         let ino32 = ext4_ino_u32(ino)?;
         let mut g = self.fs.lock_inv();
         let st = g.borrow_mut();

@@ -162,7 +162,9 @@ def main():
                 failed = True
 
     levia_rtt = parse_rtt(out)
-    stock_img = os.path.join(VM_OUT, "stock-linux-6.18-arm64.Image")
+    stock_img = os.path.join(VM_OUT, "stock-linux-7.3-arm64.Image")
+    if not os.path.isfile(stock_img):
+        stock_img = os.path.join(VM_OUT, "stock-linux-6.18-arm64.Image")
     if os.path.isfile(stock_img) and levia_rtt is not None:
         stock_autorun = (
             "#!/bin/sh\n"

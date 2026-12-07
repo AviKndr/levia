@@ -83,6 +83,9 @@ pub const SI_KERNEL: i32 = 0x80;
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TIMER: i32 = -2;
 pub const SI_TKILL: i32 = -6;
+#[allow(dead_code)]
+pub const BUS_ADRALN: i32 = 1;
+pub const BUS_ADRERR: i32 = 2;
 
 pub const SIGINFO_SIZE: u64 = 128;
 pub const UC_MCONTEXT: u64 = 176;         // in struct ucontext
@@ -232,10 +235,13 @@ pub const fn is_sync_fault_sig(sig: u32) -> (ok: bool)
 
 const fn fault_si_code(sig: u32) -> (code: i32)
     ensures
-        (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGTRAP || sig == SIGFPE) ==> code == 1i32,
+        sig == SIGBUS ==> code == BUS_ADRERR,
+        (sig == SIGSEGV || sig == SIGILL || sig == SIGTRAP || sig == SIGFPE) ==> code == 1i32,
         !(sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGTRAP || sig == SIGFPE) ==> code == SI_KERNEL,
 {
-    if sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGTRAP || sig == SIGFPE {
+    if sig == SIGBUS {
+        BUS_ADRERR
+    } else if sig == SIGSEGV || sig == SIGILL || sig == SIGTRAP || sig == SIGFPE {
         1
     } else {
         SI_KERNEL

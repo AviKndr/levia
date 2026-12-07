@@ -147,6 +147,7 @@ exec static TRANSIT: SpinLock<Vec<Waiter>> = SpinLock::new(&FUTEX_TRANSIT_CLASS,
 /// at different places -- or the same place -- meet on it.
 #[cfg_attr(not(verus_keep_ghost), inline)]
 fn key(uaddr: u64, private: bool) -> (usize, u64, u64) {
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
     if private {
         let mid = sched::current_mm_id_fast();
         if mid != 0 {
@@ -170,6 +171,7 @@ fn key(uaddr: u64, private: bool) -> (usize, u64, u64) {
 /// Combined address validation + key resolution so shared (`!private`) futexes
 /// lock `current_mm()` + `mm.lock()` at most once instead of twice.
 fn check_and_key(uaddr: u64, private: bool) -> Result<(usize, u64, u64), i32> {
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
     if !is_uaddr_aligned(uaddr) {
         return Err(EINVAL);
     }
@@ -220,6 +222,7 @@ fn check_and_key(uaddr: u64, private: bool) -> Result<(usize, u64, u64), i32> {
 }
 
 fn check_uaddr_ex(uaddr: u64, private: bool) -> Result<(), i32> {
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
     if !is_uaddr_aligned(uaddr) {
         return Err(EINVAL);
     }
@@ -577,6 +580,7 @@ fn cleanup_waitv_registered(
 /// FUTEX_WAIT / FUTEX_WAIT_BITSET: sleep if *uaddr == val, until woken, timed out or signalled.
 #[verifier::exec_allows_no_decreases_clause]
 pub fn wait(uaddr: u64, val: u32, timeout_ns: Option<u64>, private: bool, bitset: u32) -> Result<(), i32> {
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
     validate_wait_args(uaddr, bitset)?;
     let k = if private {
         if !is_uaddr_aligned(uaddr) {
@@ -667,6 +671,7 @@ pub fn wait(uaddr: u64, val: u32, timeout_ns: Option<u64>, private: bool, bitset
 
 /// FUTEX_WAKE / FUTEX_WAKE_BITSET: wake up to `n` waiters on uaddr matching `bitset`.
 pub fn wake(uaddr: u64, n: u32, private: bool, bitset: u32) -> Result<u32, i32> {
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
     validate_wake_args(uaddr, n, bitset)?;
     let k = check_and_key(uaddr, private)?;
     proof {
@@ -741,6 +746,7 @@ pub fn wake(uaddr: u64, n: u32, private: bool, bitset: u32) -> Result<u32, i32> 
 
 /// Wake without failing if caller pointer isn't verified (used by exit_thread clear_child_tid).
 pub fn wake_unverified(uaddr: u64, n: u32, private: bool) -> u32 {
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
     if !is_uaddr_aligned(uaddr) || !valid_wake_nr(n) {
         return 0;
     }
@@ -788,6 +794,8 @@ pub fn requeue(
     cmpval: Option<u32>,
     private: bool,
 ) -> Result<u32, i32> {
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
+    let uaddr2 = crate::uaccess::untagged_user_va(uaddr2);
     validate_requeue_args(uaddr, uaddr2, nr_wake, nr_requeue)?;
     let k1 = check_and_key(uaddr, private)?;
     let k2 = check_and_key(uaddr2, private)?;
@@ -942,6 +950,7 @@ fn pop_waiters_for_key(w: &mut Vec<Waiter>, k: (usize, u64, u64), limit: u32) ->
 }
 
 fn handle_wake_op_atomic_err(uaddr2: u64, e: i32, fault_retries: &mut u32) -> Result<(), i32> {
+    let uaddr2 = crate::uaccess::untagged_user_va(uaddr2);
     if e == EFAULT && *fault_retries < 16 {
         *fault_retries += 1;
         crate::usermm::handle_fault(uaddr2, true, false).map_err(|_| EFAULT)?;
@@ -966,6 +975,8 @@ pub fn wake_op(
     encoded_op: u32,
     private: bool,
 ) -> Result<u32, i32> {
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
+    let uaddr2 = crate::uaccess::untagged_user_va(uaddr2);
     validate_wake_op_args(uaddr, uaddr2, nr_wake, nr_wake2)?;
     let spec = decode_wake_op(encoded_op)?;
     check_uaddr_ex(uaddr, private)?;
@@ -1150,10 +1161,11 @@ pub fn waitv(waiters_ptr: u64, nr_futexes: u32, flags: u32, timeout_ptr: u64, cl
         let addr = waitv_entry_addr(waiters_ptr, i).ok_or(EFAULT)?;
         let e: FutexWaitv = crate::uaccess::read_val(addr).map_err(|_| EFAULT)?;
         let private = validate_waitv_entry(e.flags, e.reserved, e.val)?;
-        check_uaddr(e.uaddr)?;
-        let k = key(e.uaddr, private);
+        let euaddr = crate::uaccess::untagged_user_va(e.uaddr);
+        check_uaddr(euaddr)?;
+        let k = key(euaddr, private);
         let b = hash_bucket(k.0, k.1, k.2);
-        entries.push((e.uaddr, e.val as u32, k, b));
+        entries.push((euaddr, e.val as u32, k, b));
         i += 1;
     }
 
@@ -1227,6 +1239,7 @@ pub fn waitv(waiters_ptr: u64, nr_futexes: u32, flags: u32, timeout_ptr: u64, cl
 /// FUTEX_LOCK_PI / FUTEX_LOCK_PI2 / FUTEX_TRYLOCK_PI: acquire PI futex with owner boost.
 #[verifier::exec_allows_no_decreases_clause]
 pub fn lock_pi(uaddr: u64, timeout_ns: Option<u64>, private: bool, trylock: bool) -> Result<(), i32> {
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
     validate_wait_args(uaddr, FUTEX_WAIT_BITSET_ALL)?;
     check_uaddr(uaddr)?;
     if crate::usermm::handle_fault(uaddr, true, false).is_err() {
@@ -1420,6 +1433,7 @@ pub fn lock_pi(uaddr: u64, timeout_ns: Option<u64>, private: bool, trylock: bool
 /// FUTEX_UNLOCK_PI: release PI futex, wake highest-urgency waiter, and restore priority.
 #[verifier::exec_allows_no_decreases_clause]
 pub fn unlock_pi(uaddr: u64, private: bool) -> Result<(), i32> {
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
     validate_wait_args(uaddr, FUTEX_WAIT_BITSET_ALL)?;
     check_uaddr(uaddr)?;
     if crate::usermm::handle_fault(uaddr, true, false).is_err() {
@@ -1563,6 +1577,8 @@ pub fn wait_requeue_pi(
     uaddr2: u64,
     private: bool,
 ) -> Result<(), i32> {
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
+    let uaddr2 = crate::uaccess::untagged_user_va(uaddr2);
     validate_wait_args(uaddr, FUTEX_WAIT_BITSET_ALL)?;
     validate_wait_args(uaddr2, FUTEX_WAIT_BITSET_ALL)?;
     if uaddr == uaddr2 {
@@ -1685,6 +1701,8 @@ pub fn cmp_requeue_pi(
     cmpval: u32,
     private: bool,
 ) -> Result<u32, i32> {
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
+    let uaddr2 = crate::uaccess::untagged_user_va(uaddr2);
     validate_requeue_args(uaddr, uaddr2, nr_wake, nr_requeue)?;
     if uaddr == uaddr2 || nr_wake > 1 {
         return Err(EINVAL);
@@ -1912,6 +1930,7 @@ pub fn get_robust_list(t: &crate::process::Thread) -> (u64, u64) {
 fn exit_robust_entry(entry_raw: u64, futex_offset: i64, vpid: u32, tid: u32) {
     let (entry, pi) = sched::robust_decode_ptr(entry_raw);
     let Some(uaddr) = sched::robust_futex_addr(entry, futex_offset) else { return };
+    let uaddr = crate::uaccess::untagged_user_va(uaddr);
     let _ = crate::usermm::handle_fault(uaddr, true, false);
     let Ok(cur) = crate::uaccess::read_val::<u32>(uaddr) else { return };
     let death = match sched::robust_death_word(cur, vpid) {

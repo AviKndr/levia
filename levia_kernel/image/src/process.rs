@@ -76,6 +76,7 @@ pub struct File {
     pub parent_inotify: SpinLock<Option<((usize, u64), String, bool)>>,
     pub pinned_ns: Option<crate::nsproxy::PinnedNs>,
     pub psi: Option<Shared<crate::psi::PsiTriggerState>>,
+    pub chr_hub: Option<Shared<crate::anon::PollHub>>,
     pub has_file_lock: AtomicBoolCell,
     pub has_dir_cache: AtomicBoolCell,
     pub atime_skip_sec: AtomicU64Cell,
@@ -178,6 +179,13 @@ impl File {
         } else {
             None
         };
+        let ev = match crate::procfs::proc_event_of(fs.name(), loc.ino) {
+            Some(ev) => crate::procfs::proc_event_gen(&ns, ev),
+            None => match crate::cgroup::cgroup_event_gen(fs.name(), loc.ino) {
+                Some(g) => g,
+                None => 0,
+            },
+        };
         Shared::new(File {
             file_id: NEXT_FILE_ID.fetch_add(1),
             kind: Kind::Inode { ns, loc, fs },
@@ -185,7 +193,7 @@ impl File {
             pos_lock: Mutex::new(&FILE_POS_LOCK_CLASS, ()),
             flags: AtomicU32Cell::new(flags),
             dir: SpinLock::new(&DIR_CLASS, None),
-            poll_gen: AtomicU64Cell::new(0),
+            poll_gen: AtomicU64Cell::new(ev),
             path,
             created: false,
             owner_type: AtomicU32Cell::new(1),
@@ -198,6 +206,7 @@ impl File {
             parent_inotify: SpinLock::new(&FILE_INO_CLASS, parent_inotify),
             pinned_ns: None,
             psi,
+            chr_hub: None,
             has_file_lock: AtomicBoolCell::new(false),
             has_dir_cache: AtomicBoolCell::new(false),
             atime_skip_sec: AtomicU64Cell::new(0),
@@ -213,7 +222,7 @@ impl File {
         parent_inotify: Option<((usize, u64), String, bool)>,
         pinned_ns_override: Option<crate::nsproxy::PinnedNs>,
     ) -> Shared<File> {
-        let (poll_gen, derived_pns, psi_st) = match &kind {
+        let (poll_gen, derived_pns, psi_st, chr_hub) = match &kind {
             Kind::Inode { ns, fs, loc } => {
                 fs.open_ref(loc.ino);
                 let fs_id = fs.sb_id();
@@ -222,7 +231,10 @@ impl File {
                 }
                 let ev = match crate::procfs::proc_event_of(fs.name(), loc.ino) {
                     Some(ev) => crate::procfs::proc_event_gen(ns, ev),
-                    None => 0,
+                    None => match crate::cgroup::cgroup_event_gen(fs.name(), loc.ino) {
+                        Some(g) => g,
+                        None => 0,
+                    },
                 };
                 let psi = if flags & O_PATH == 0 {
                     crate::psi::open_psi_for_inode(fs.name(), loc.ino)
@@ -285,9 +297,10 @@ impl File {
                 } else {
                     None
                 };
-                (ev, pns, psi)
+                (ev, pns, psi, None)
             }
-            _ => (0, None, None),
+            Kind::Chr { dev, .. } => (0, None, None, crate::binder::poll_hub_for_dev(dev)),
+            _ => (0, None, None, None),
         };
         let pinned_ns = match pinned_ns_override {
             Some(pns) => Some(pns),
@@ -313,6 +326,7 @@ impl File {
             parent_inotify: SpinLock::new(&FILE_INO_CLASS, parent_inotify),
             pinned_ns,
             psi: psi_st,
+            chr_hub,
             has_file_lock: AtomicBoolCell::new(false),
             has_dir_cache: AtomicBoolCell::new(false),
             atime_skip_sec: AtomicU64Cell::new(0),
@@ -520,13 +534,12 @@ impl PipeRing {
                     }
                 }
                 _ => {
-                    let zeros = [0u8; 4096];
                     let t_c = take.min(4096);
                     let f_c = first.min(t_c);
                     let s_c = t_c - f_c;
-                    vfs::vops::slice_copy(&mut self.data.as_mut_slice()[tail..tail + f_c], &zeros[..f_c]);
+                    vfs::vops::slice_copy(&mut self.data.as_mut_slice()[tail..tail + f_c], &crate::syscall_fs::ZERO_4K[..f_c]);
                     if s_c > 0 {
-                        vfs::vops::slice_copy(&mut self.data.as_mut_slice()[..s_c], &zeros[f_c..f_c + s_c]);
+                        vfs::vops::slice_copy(&mut self.data.as_mut_slice()[..s_c], &crate::syscall_fs::ZERO_4K[f_c..f_c + s_c]);
                     }
                 }
             }
@@ -625,9 +638,8 @@ impl PipeRing {
                         vfs::vops::slice_copy(&mut dst[done..done + take], &p.as_slice()[off..off + take]);
                     }
                     _ => {
-                        let zeros = [0u8; 4096];
                         let t_c = take.min(4096);
-                        vfs::vops::slice_copy(&mut dst[done..done + t_c], &zeros[..t_c]);
+                        vfs::vops::slice_copy(&mut dst[done..done + t_c], &crate::syscall_fs::ZERO_4K[..t_c]);
                     }
                 }
                 done += take;
@@ -869,9 +881,8 @@ impl PipeRing {
                             vfs::vops::vec_extend_from_slice(&mut out, &p.as_slice()[off..off + take]);
                         }
                         _ => {
-                            let zeros = [0u8; 4096];
                             let t_c = take.min(4096);
-                            vfs::vops::vec_extend_from_slice(&mut out, &zeros[..t_c]);
+                            vfs::vops::vec_extend_from_slice(&mut out, &crate::syscall_fs::ZERO_4K[..t_c]);
                         }
                     }
                 }
@@ -1425,13 +1436,12 @@ impl Pipe {
                                 }
                             }
                             _ => {
-                                let zeros = [0u8; 4096];
                                 let dsl = b.data.as_mut_slice();
                                 if tail_end <= dsl.len() {
-                                    vfs::vops::slice_copy(&mut dsl[tail..tail_end], &zeros[..first]);
+                                    vfs::vops::slice_copy(&mut dsl[tail..tail_end], &crate::syscall_fs::ZERO_4K[..first]);
                                 }
                                 if second > 0 && second <= dsl.len() {
-                                    vfs::vops::slice_copy(&mut dsl[..second], &zeros[first..first + second]);
+                                    vfs::vops::slice_copy(&mut dsl[..second], &crate::syscall_fs::ZERO_4K[first..first + second]);
                                 }
                             }
                         }
@@ -2166,14 +2176,15 @@ impl FilesTable {
         }
     }
 
-    pub fn clone_table(&self) -> FilesTable {
+    #[cfg_attr(not(verus_keep_ghost), inline(never))]
+    pub fn clone_table(&self) -> Shared<FilesTable> {
         let g = self.meta.lock();
         let copy_meta = {
             let gr = &*g;
             if gr.wf() { gr.clone_table() } else { FdTableBase::new() }
         };
         let copy_len = copy_meta.fds.len();
-        let out = FilesTable {
+        let out = Shared::new(FilesTable {
             meta: Mutex::new(&FILES_CLASS, copy_meta),
             stripes: [
                 new_fd_stripe(&FD_STRIPE_CLASS), new_fd_stripe(&FD_STRIPE_CLASS),
@@ -2186,7 +2197,7 @@ impl FilesTable {
                 new_fd_stripe(&FD_STRIPE_CLASS), new_fd_stripe(&FD_STRIPE_CLASS),
             ],
             owners: AtomicU32Cell::new(1),
-        };
+        });
         let lim = if copy_len < FD_STRIPES { copy_len } else { FD_STRIPES };
         let mut s: usize = 0;
         while s < lim
@@ -2217,7 +2228,8 @@ impl FilesTable {
         out
     }
 
-    pub fn clone_table_unshare(&self, nr_open: usize) -> Result<FilesTable, i32> {
+    #[cfg_attr(not(verus_keep_ghost), inline(never))]
+    pub fn clone_table_unshare(&self, nr_open: usize) -> Result<Shared<FilesTable>, i32> {
         let g = self.meta.lock();
         let copy_meta = {
             let gr = &*g;
@@ -2227,7 +2239,7 @@ impl FilesTable {
             if gr.wf() { gr.clone_table() } else { FdTableBase::new() }
         };
         let copy_len = copy_meta.fds.len();
-        let out = FilesTable {
+        let out = Shared::new(FilesTable {
             meta: Mutex::new(&FILES_CLASS, copy_meta),
             stripes: [
                 new_fd_stripe(&FD_STRIPE_CLASS), new_fd_stripe(&FD_STRIPE_CLASS),
@@ -2240,7 +2252,7 @@ impl FilesTable {
                 new_fd_stripe(&FD_STRIPE_CLASS), new_fd_stripe(&FD_STRIPE_CLASS),
             ],
             owners: AtomicU32Cell::new(1),
-        };
+        });
         let lim = if copy_len < FD_STRIPES { copy_len } else { FD_STRIPES };
         let mut s: usize = 0;
         while s < lim
@@ -2456,6 +2468,7 @@ pub struct Process {
     pub ptracer_pid: AtomicU32Cell,
     pub ptrace_opts: AtomicU32Cell,
     pub ptrace_stopped: AtomicBoolCell,
+    pub ptrace_interrupt: AtomicBoolCell,
     pub ptrace_stop_sig: AtomicU32Cell,
     pub ptrace_stop_reported: AtomicBoolCell,
     pub ptrace_resume_sig: AtomicU32Cell,
@@ -2886,6 +2899,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         ptracer_pid: AtomicU32Cell::new(0),
         ptrace_opts: AtomicU32Cell::new(0),
         ptrace_stopped: AtomicBoolCell::new(false),
+        ptrace_interrupt: AtomicBoolCell::new(false),
         ptrace_stop_sig: AtomicU32Cell::new(0),
         ptrace_stop_reported: AtomicBoolCell::new(false),
         ptrace_resume_sig: AtomicU32Cell::new(0),
@@ -3092,8 +3106,7 @@ pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
 pub fn unshare_files(p: &Arc<Process>) -> Result<(), i32> {
     let cur = p.files.lock_irqsave().clone();
     let nr_open = crate::storage::NR_OPEN.load() as usize;
-    let copy = cur.clone_table_unshare(nr_open)?;
-    let next = Shared::new(copy);
+    let next = cur.clone_table_unshare(nr_open)?;
     p.files_unshared.store(true);
     let old = {
         let mut pf = p.files.lock_irqsave();
@@ -3113,6 +3126,12 @@ pub fn clone(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tls: u64, c
 
 pub fn clone_into(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64, target_cg: Option<u64>) -> Result<u32, i32> {
     clone_into_tid(regs, flags, stack, ptid, tls, ctid, target_cg, None)
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(never))]
+fn clone_sighand(sh_ref: &Shared<SpinLock<[uapi::Sigaction; 65]>>) -> Shared<SpinLock<[uapi::Sigaction; 65]>> {
+    let s = *sh_ref.lock_irqsave();
+    Shared::new(SpinLock::new(&SIGHAND_CLASS, s))
 }
 
 pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64, target_cg: Option<u64>, req_tid: Option<u32>) -> Result<u32, i32> {
@@ -3179,7 +3198,7 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
             f
         } else {
             let cur = p.files.lock_irqsave().clone();
-            Shared::new(cur.clone_table())
+            cur.clone_table()
         };
         let fs = {
             let f = p.fs.lock_irqsave();
@@ -3190,8 +3209,7 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
             p.sighand.lock_irqsave().clone()
         } else {
             let sh_ref = p.sighand.lock_irqsave().clone();
-            let s = *sh_ref.lock_irqsave();
-            Shared::new(SpinLock::new(&SIGHAND_CLASS, s))
+            clone_sighand(&sh_ref)
         };
         let parent_pid = if flags & CLONE_PARENT != 0 { *p.parent.lock_irqsave() } else { p.pid };
         let np = new_process(tid, mm, files, fs, parent_pid, sighand, p.pgid.load(), p.sid.load(), child_cred,
@@ -3515,6 +3533,7 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
         if t.tid != p.pid {
             pns.unregister_host_id(t.tid);
         }
+        crate::cgroup::on_thread_exit(t.tid);
     } else {
         crate::tty::disassociate_ctty(&p);
         crate::ipc::exit(p.pid);

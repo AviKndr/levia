@@ -1407,18 +1407,24 @@ impl PageTables {
         changed
     }
 
-    /// Scan all `ENTRIES` slots of page-table frame `pfn` once using cached zone geometry
-    /// and append every present child table PFN `(e & 3) == 3` into `out`, returning count.
-    pub fn collect_table_children_geom(
+    /// Scan slots `start..end` (at most 64 entries) of page-table frame `pfn` using cached
+    /// zone geometry and append every present child table PFN `(e & 3) == 3` into `out`.
+    pub fn collect_table_children_geom_chunk(
         &self,
         base: usize,
         np: usize,
         va_base: usize,
         pfn: usize,
-        out: &mut [usize; ENTRIES],
+        start: usize,
+        end: usize,
+        out: &mut [usize; 64],
     ) -> (cnt: usize)
+        requires
+            start <= end,
+            end <= ENTRIES,
+            end - start <= 64,
         ensures
-            cnt <= ENTRIES,
+            cnt <= 64,
     {
         proof { lemma_pgtable_constants(); }
         if pfn < base || pfn - base >= np {
@@ -1437,14 +1443,16 @@ impl PageTables {
             return 0;
         }
         let mut cnt: usize = 0;
-        let mut i: usize = 0;
-        while i < ENTRIES
+        let mut i: usize = start;
+        while i < end
             invariant
-                0 <= i <= ENTRIES,
-                cnt <= i,
+                start <= i <= end,
+                cnt <= i - start,
+                end <= ENTRIES,
                 ENTRIES == 512usize,
-                out@.len() == ENTRIES,
-            decreases ENTRIES - i,
+                end - start <= 64,
+                out@.len() == 64,
+            decreases end - i,
         {
             let e = pt_read_entry_geom(base, np, va_base, pfn, i);
             if (e & 3u64) == 3u64 {

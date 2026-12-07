@@ -107,7 +107,7 @@ umount /mnt/ext4
 
 echo -n "LOWDATA" > /tmp/ovl_low/lower.txt
 echo -n "GONE" > /tmp/ovl_low/rm_me.txt
-grep -q overlay /proc/filesystems || { [ -f /lib/modules/overlay.ko ] && /sbin/insmod /lib/modules/overlay.ko; } || true
+grep -q overlay /proc/filesystems || { KVER=$(uname -r | cut -d. -f1,2); [ -f "/lib/modules/$KVER/overlay.ko" ] && /sbin/insmod "/lib/modules/$KVER/overlay.ko" || { [ -f /lib/modules/overlay.ko ] && /sbin/insmod /lib/modules/overlay.ko; }; } || true
 if mount -t overlay overlay -o lowerdir=/tmp/ovl_low,upperdir=/tmp/ovl_up,workdir=/tmp/ovl_work /tmp/ovl_mnt; then
   /bin/fsdiff_probe --mode suite --root /tmp/ovl_mnt --fstype overlayfs --lower /tmp/ovl_low
   umount /tmp/ovl_mnt
@@ -122,7 +122,9 @@ def run_e2fsck(e2fsck_bin, disk_path):
 
 def main():
     ap = argparse.ArgumentParser(description="Differential filesystem runner (stock vs levia)")
-    ap.add_argument("--stock-image", default=os.path.join(VM_OUT, "stock-linux-6.18-arm64.Image"))
+    _def_73 = os.path.join(VM_OUT, "stock-linux-7.3-arm64.Image")
+    _def_618 = os.path.join(VM_OUT, "stock-linux-6.18-arm64.Image")
+    ap.add_argument("--stock-image", default=_def_73 if os.path.exists(_def_73) else _def_618)
     ap.add_argument("--rust-image", default=os.path.join(REPO_ROOT, "bazel-bin/levia_kernel/image/Image"))
     ap.add_argument("--initrd", default=os.path.join(VM_OUT, "test-initramfs.cpio.gz"))
     ap.add_argument("--out-dir", default=os.path.join(VM_OUT, "fsdiff"))
@@ -154,7 +156,7 @@ def main():
     new_ext4(stock_disk)
     new_ext4(levia_disk)
 
-    print("[fsdiff] Running tmpfs/ext4/overlayfs suite on stock-linux-6.18...")
+    print(f"[fsdiff] Running tmpfs/ext4/overlayfs suite on {os.path.basename(args.stock_image)}...")
     s_rc, s_panic, s_cases = run_vm(
         args.stock_image, suite_initrd, stock_disk, args.timeout, os.path.join(args.out_dir, "suite_stock.log")
     )

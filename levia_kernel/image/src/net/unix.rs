@@ -179,6 +179,7 @@ struct Inner {
     cred: (u32, u32, u32),
     peer_cred: Option<(u32, u32, u32)>,
     bound_at: Option<(usize, u64)>,        // the filesystem node's (mount, inode)
+    bound_abstract: Option<Vec<u8>>,       // the abstract namespace key owned by this bound socket
     landlock_domains: Vec<u64>,
     sec_ctx: String,
     peer_sec_ctx: Option<String>,
@@ -237,6 +238,7 @@ fn new_sock(ty: u32) -> Shared<Unix> {
             cred: cred(),
             peer_cred: None,
             bound_at: None,
+            bound_abstract: None,
             landlock_domains: crate::landlock::current_domain_ids(),
             sec_ctx: crate::selinux::current_sock_ctx(),
             peer_sec_ctx: None,
@@ -822,7 +824,9 @@ impl Socket for Unix {
                 t.insert((net, name.clone()), me);
                 let mut a = af_unix_unnamed();
                 vfs::vops::vec_extend_from_slice(&mut a, &name);
-                self.inner.lock_irqsave().name = Some(a);
+                let mut g = self.inner.lock_irqsave();
+                g.name = Some(a);
+                g.bound_abstract = Some(name);
                 Ok(())
             }
             Ok(Some(Key::Abstract(n))) => {
@@ -832,7 +836,9 @@ impl Socket for Unix {
                 t.insert((net, n.clone()), me);
                 let mut a = af_unix_unnamed();
                 vfs::vops::vec_extend_from_slice(&mut a, &n);
-                self.inner.lock_irqsave().name = Some(a);
+                let mut g = self.inner.lock_irqsave();
+                g.name = Some(a);
+                g.bound_abstract = Some(n);
                 Ok(())
             }
             Ok(Some(Key::Node(..))) => Err(EINVAL),
@@ -946,6 +952,8 @@ impl Socket for Unix {
         }
         let Some(me_s) = self.me.upgrade() else { return Err(EINVAL); };
         let server = new_sock(self.ty);
+        server.common.passcred.store_relaxed(target.common.passcred.load_relaxed());
+        server.common.passsec.store_relaxed(target.common.passsec.load_relaxed());
         let (tname, tcred, tsec) = {
             let t = target.inner.lock_irqsave();
             let nm = match &t.name { Some(v) => Some(vfs::vops::vec_from_slice(v)), None => None };
@@ -1490,14 +1498,13 @@ impl Socket for Unix {
 
     #[verifier::exec_allows_no_decreases_clause]
     fn release(&self) {
-        let (peer, mut backlog, name, node, rx) = {
+        let (peer, mut backlog, bound_abs, node, rx) = {
             let mut g = self.inner.lock_irqsave();
             g.state = State::Closed;
             g.stream = crate::process::PipeRing::new();
             let rx = vfs::vops::mem_replace(&mut g.rx, VecDeque::new());
             let bl = vfs::vops::mem_replace(&mut g.backlog, VecDeque::new());
-            let nm = match &g.name { Some(v) => Some(vfs::vops::vec_from_slice(v)), None => None };
-            (g.peer.take(), bl, nm, g.bound_at.take(), rx)
+            (g.peer.take(), bl, g.bound_abstract.take(), g.bound_at.take(), rx)
         };
         // SCM_RIGHTS files still in flight close here, unlocked: the last
         // close of an ext4 file sleeps
@@ -1513,10 +1520,25 @@ impl Socket for Unix {
             }
             p.common.wake();
         }
-        if let Some((m, i)) = node { NODES.lock_irqsave().remove(&(m, i)); }
-        if let Some(n) = name {
-            if n.len() > 2 && n[2] == 0 {
-                ABSTRACT.lock_irqsave().remove(&(self.common.ns.id, vfs::vops::vec_from_slice(&n[2..])));
+        if let Some((m, i)) = node {
+            let mut nt = NODES.lock_irqsave();
+            let remove_it = match nt.get(&(m, i)) {
+                Some(w) => WeakShared::ptr_eq(w, &self.me) || w.strong_count() == 0,
+                None => false,
+            };
+            if remove_it {
+                nt.remove(&(m, i));
+            }
+        }
+        if let Some(abs_key) = bound_abs {
+            let key = (self.common.ns.id, abs_key);
+            let mut at = ABSTRACT.lock_irqsave();
+            let remove_it = match at.get(&key) {
+                Some(w) => WeakShared::ptr_eq(w, &self.me) || w.strong_count() == 0,
+                None => false,
+            };
+            if remove_it {
+                at.remove(&key);
             }
         }
         self.common.wake();

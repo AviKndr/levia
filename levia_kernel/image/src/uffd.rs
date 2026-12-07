@@ -88,6 +88,45 @@ pub struct UserfaultFd {
 }
 
 impl UserfaultFd {
+    pub fn has_sigbus(&self) -> bool {
+        let g = self.st.lock_irqsave_inv();
+        let on = g.borrow().api_ready && (g.borrow().features & UFFD_FEATURE_SIGBUS) != 0;
+        g.unlock();
+        on
+    }
+
+    pub fn unregister_vma_range(&self, start: u64, end: u64) -> bool {
+        if end <= start {
+            return false;
+        }
+        let len = end - start;
+        let mut g = self.st.lock_irqsave_inv();
+        let mut hit = false;
+        {
+            let ranges = &g.borrow().ranges;
+            let n = ranges.len();
+            let mut i: usize = 0;
+            while i < n
+                invariant
+                    0 <= i <= n,
+                    n == ranges@.len(),
+                decreases n - i,
+            {
+                let r = ranges[i];
+                if !(r.end <= start || r.start >= end) {
+                    hit = true;
+                    break;
+                }
+                i += 1;
+            }
+        }
+        if hit {
+            let _ = uffd_unregister_range(&mut g.borrow_mut().ranges, start, len);
+        }
+        g.unlock();
+        hit
+    }
+
     pub fn is_registered_mode(&self, page: u64, mode_bit: u64) -> bool {
         let g = self.st.lock_irqsave_inv();
         let ok = g.borrow().api_ready && uffd_is_registered_mode(&g.borrow().ranges, page, mode_bit);
@@ -116,19 +155,24 @@ impl UserfaultFd {
         non_empty
     }
 
-    fn wake_faults(&self) {
+    pub fn wake_faults(&self) {
         let _ = self.wake_seq.fetch_add(1);
         self.fault_wq.wake_all();
     }
 
     fn queue_fault_event(&self, page: u64, flags: u64) -> bool {
-        let ev = encode_fault_event(page, flags);
+        let tid = match crate::process::current_thread() {
+            Some(t) => t.tid,
+            None => 0,
+        };
         {
             let mut g = self.st.lock_irqsave_inv();
             if g.borrow().closed {
                 g.unlock();
                 return false;
             }
+            let ptid = if (g.borrow().features & UFFD_FEATURE_THREAD_ID) != 0 { tid } else { 0 };
+            let ev = encode_fault_event_tid(page, flags, ptid);
             g.borrow_mut().events.push_back(ev);
             g.unlock();
         }
@@ -140,6 +184,9 @@ impl UserfaultFd {
     /// Queue a PAGEFAULT event and sleep until another thread resolves `page`, poisons it, or closes uffd.
     #[verifier::exec_allows_no_decreases_clause]
     pub fn handle_missing_fault(&self, page: u64, write: bool, extra_flags: u64) -> Result<(), u32> {
+        if self.has_sigbus() {
+            return Err(crate::signal::SIGBUS);
+        }
         let flags = (if write { UFFD_PAGEFAULT_FLAG_WRITE } else { 0 }) | extra_flags;
         if !self.queue_fault_event(page, flags) {
             return Err(crate::signal::SIGSEGV);
@@ -158,12 +205,18 @@ impl UserfaultFd {
                     return Ok(());
                 }
             }
-            if self.is_closed() || crate::signal::pending_for_current() {
+            if !self.is_registered_mode(page, UFFDIO_REGISTER_MODE_MISSING | UFFDIO_REGISTER_MODE_MINOR) {
+                return Ok(());
+            }
+            if self.is_closed() {
                 let mg = mm_ref.lock();
                 if mg.poisoned_pages.contains(&page) {
                     return Err(crate::signal::SIGBUS);
                 }
                 return if mg.has_page(page) { Ok(()) } else { Err(crate::signal::SIGSEGV) };
+            }
+            if crate::signal::pending_for_current() {
+                return Ok(());
             }
             self.fault_wq.wait_until(|| {
                 self.wake_seq.load() != seq
@@ -177,6 +230,9 @@ impl UserfaultFd {
     /// `page`, the page is poisoned, or uffd closes.
     #[verifier::exec_allows_no_decreases_clause]
     fn handle_prot_fault(&self, page: u64, is_rwp: bool, write: bool) -> Result<(), u32> {
+        if self.has_sigbus() {
+            return Err(crate::signal::SIGBUS);
+        }
         let flags = if is_rwp {
             UFFD_PAGEFAULT_FLAG_RWP | if write { UFFD_PAGEFAULT_FLAG_WRITE } else { 0 }
         } else {
@@ -204,8 +260,14 @@ impl UserfaultFd {
                     return Ok(());
                 }
             }
-            if self.is_closed() || crate::signal::pending_for_current() {
+            if !self.is_registered_mode(page, if is_rwp { UFFDIO_REGISTER_MODE_RWP } else { UFFDIO_REGISTER_MODE_WP }) {
+                return Ok(());
+            }
+            if self.is_closed() {
                 return Err(crate::signal::SIGSEGV);
+            }
+            if crate::signal::pending_for_current() {
+                return Ok(());
             }
             self.fault_wq.wait_until(|| {
                 self.wake_seq.load() != seq
@@ -336,16 +398,18 @@ impl AnonFile for UffdAnon {
                 let end = validate_uffd_register(start, len, mode)?;
                 let mm = self.0.mm.upgrade().ok_or(ESRCH)?;
                 {
-                    let mg = mm.lock();
+                    let mut mg = mm.lock();
                     if !mg.is_mapped(start, end) {
                         return Err(ENOMEM);
                     }
+                    mg.uffd = Some(Shared::downgrade(&self.0));
                 }
                 let mut g = self.0.st.lock_irqsave_inv();
                 if !g.borrow().api_ready {
                     g.unlock();
                     return Err(EINVAL);
                 }
+                let _ = uffd_unregister_range(&mut g.borrow_mut().ranges, start, len);
                 g.borrow_mut().ranges.push(UffdRange { start, end, mode });
                 g.unlock();
                 let ioctls: u64 =
@@ -361,6 +425,7 @@ impl AnonFile for UffdAnon {
                 let res = uffd_unregister_range(&mut g.borrow_mut().ranges, start, len);
                 g.unlock();
                 let _end = res?;
+                self.0.wake_faults();
                 Ok(0)
             }
             UFFDIO_WAKE => {
@@ -417,7 +482,7 @@ impl AnonFile for UffdAnon {
                     self.0.wake_faults();
                 }
                 write_off(arg, 32, &(copied as i64))?;
-                Ok(copied as i64)
+                if copied < len { Err(EAGAIN) } else { Ok(0) }
             }
             UFFDIO_ZEROPAGE => {
                 let start = read_u64_off(arg, 0)?;
@@ -454,7 +519,7 @@ impl AnonFile for UffdAnon {
                     self.0.wake_faults();
                 }
                 write_off(arg, 24, &(done as i64))?;
-                Ok(done as i64)
+                if done < len { Err(EAGAIN) } else { Ok(0) }
             }
             UFFDIO_MOVE => {
                 let dst = read_u64_off(arg, 0)?;
@@ -462,6 +527,7 @@ impl AnonFile for UffdAnon {
                 let len = read_u64_off(arg, 16)?;
                 let mode = read_u64_off(arg, 24)?;
                 let _ = validate_uffd_move(dst, src, len, mode)?;
+                let allow_src_holes = (mode & UFFD_MOVE_MODE_ALLOW_SRC_HOLES) != 0;
                 let mm = self.0.mm.upgrade().ok_or(ESRCH)?;
                 let mut moved = 0u64;
                 let mut kbuf = vfs::vops::vec_zeroed(PAGE as usize);
@@ -476,6 +542,29 @@ impl AnonFile for UffdAnon {
                         kbuf@.len() == PAGE as usize,
                     decreases len - moved,
                 {
+                    let (src_vma, src_present) = {
+                        let mg = mm.lock();
+                        (mg.find(src + moved).is_some(), mg.has_page(src + moved))
+                    };
+                    if !src_vma {
+                        if moved > 0 {
+                            break;
+                        }
+                        write_off(arg, 32, &(-(EFAULT as i64)))?;
+                        return Err(EFAULT);
+                    }
+                    if !src_present {
+                        if allow_src_holes {
+                            proof { lemma_page_step(moved, len); }
+                            moved += PAGE;
+                            continue;
+                        }
+                        if moved > 0 {
+                            break;
+                        }
+                        write_off(arg, 32, &(-(ENOENT as i64)))?;
+                        return Err(ENOENT);
+                    }
                     let frame = Frame::new_zeroed().ok_or(ENOMEM)?;
                     if copy_from_user(kbuf.as_mut_slice(), src + moved).is_err() {
                         if moved > 0 {
@@ -504,7 +593,7 @@ impl AnonFile for UffdAnon {
                     self.0.wake_faults();
                 }
                 write_off(arg, 32, &(moved as i64))?;
-                Ok(0)
+                if moved < len { Err(EAGAIN) } else { Ok(0) }
             }
             UFFDIO_WRITEPROTECT => {
                 let start = read_u64_off(arg, 0)?;
@@ -554,7 +643,7 @@ impl AnonFile for UffdAnon {
                     self.0.wake_faults();
                 }
                 write_off(arg, 24, &(done as i64))?;
-                Ok(0)
+                if done < len { Err(EAGAIN) } else { Ok(0) }
             }
             UFFDIO_POISON => {
                 let start = read_u64_off(arg, 0)?;
@@ -628,7 +717,16 @@ pub fn sys_userfaultfd(flags: u32) -> Result<i64, i32> {
         fault_wq: WaitQueue::with_class(&UFFD_FAULT_WQ),
         wake_seq: AtomicU64Cell::new(0),
     });
-    mm.lock().uffd = Some(Shared::downgrade(&u));
+    {
+        let mut mg = mm.lock();
+        let alive = match &mg.uffd {
+            Some(w) => w.upgrade().is_some(),
+            None => false,
+        };
+        if !alive {
+            mg.uffd = Some(Shared::downgrade(&u));
+        }
+    }
     let anon = AnonHandle::Uffd(Arc::new(UffdAnon(u)));
     crate::anon::install_anon(anon, flags & (O_CLOEXEC | O_NONBLOCK))
 }

@@ -757,12 +757,12 @@ impl BinderAlloc {
     }
 }
 
-/// Validate a sorted, 8-byte aligned array of Binder object offsets within `data_size`.
+/// Validate a sorted, 4-byte aligned array of Binder object offsets within `data_size`.
 pub fn validate_binder_offsets(data_size: usize, offsets: &[u64]) -> (res: Result<(), i32>)
     ensures
         res.is_ok() ==> (
             forall|i: int| 0 <= i < offsets@.len() ==> (
-                (#[trigger] offsets@[i] & 7u64) == 0u64
+                (#[trigger] offsets@[i] & 3u64) == 0u64
                 && (offsets@[i] as usize) + 24usize <= data_size
             )
         ),
@@ -773,13 +773,13 @@ pub fn validate_binder_offsets(data_size: usize, offsets: &[u64]) -> (res: Resul
         invariant
             0usize <= i <= offsets@.len(),
             forall|j: int| 0 <= j < i ==> (
-                (#[trigger] offsets@[j] & 7u64) == 0u64
+                (#[trigger] offsets@[j] & 3u64) == 0u64
                 && (offsets@[j] as usize) + 24usize <= data_size
             ),
         decreases offsets@.len() - i,
     {
         let o64 = offsets[i];
-        if (o64 & 7u64) != 0u64 || o64 > (usize::MAX - 24usize) as u64 {
+        if (o64 & 3u64) != 0u64 || o64 > (usize::MAX - 24usize) as u64 {
             return Err(EINVAL);
         }
         let o = o64 as usize;

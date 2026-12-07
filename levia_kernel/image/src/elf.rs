@@ -1094,6 +1094,7 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
 
     *regs = PtRegs::default();
     regs.user_regs.sp = sp;
+    mmref.lock().start_stack = sp;
     regs.user_regs.pc = match &interp { Some(i) => i.entry, None => main.entry };
     // Match Linux arm64 start_thread_common(): set PSR_SSBS_BIT (bit 12) unconditionally.
     // RES0 on CPUs without FEAT_SSBS; activates hardware PSTATE.SSBS=1 on CPUs (including

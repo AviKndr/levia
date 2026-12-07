@@ -28,7 +28,27 @@ fn io_uring_fuse_drm_aio_uffd_basics() {
     assert_eq!(drm::r16(&[0x34, 0x12], 0), 0x1234);
     assert!(aio::validate_io_setup_args(0, 16).is_ok());
     assert!(uffd::is_page_aligned(0x2000));
+    assert_eq!(uffd::UFFD_FEATURE_SIGBUS, 1 << 7);
+    assert_eq!(uffd::UFFD_FEATURE_THREAD_ID, 1 << 8);
+    assert_eq!(uffd::UFFD_FEATURE_EXACT_ADDRESS, 1 << 11);
     assert!(uffd::validate_uffd_api(uffd::UFFD_API, 0).is_ok());
+    assert!(uffd::validate_uffd_api(uffd::UFFD_API, uffd::UFFD_FEATURE_SIGBUS).is_ok());
+    assert!(uffd::validate_uffd_api(
+        uffd::UFFD_API,
+        uffd::UFFD_FEATURE_SIGBUS | uffd::UFFD_FEATURE_THREAD_ID | uffd::UFFD_FEATURE_MISSING_SHMEM | uffd::UFFD_FEATURE_MOVE,
+    ).is_ok());
+    let mut ranges = Vec::new();
+    assert_eq!(uffd::uffd_register_range(&mut ranges, 0x10000, 0x40000, uffd::UFFDIO_REGISTER_MODE_MISSING), Ok(0x50000));
+    assert_eq!(uffd::uffd_unregister_range(&mut ranges, 0x20000, 0x20000), Ok(0x40000));
+    assert!(
+        ranges
+            == vec![
+                uffd::UffdRange { start: 0x10000, end: 0x20000, mode: uffd::UFFDIO_REGISTER_MODE_MISSING },
+                uffd::UffdRange { start: 0x40000, end: 0x50000, mode: uffd::UFFDIO_REGISTER_MODE_MISSING },
+            ]
+    );
+    let ev = uffd::encode_fault_event_tid(0x4000, 1, 0x1234_5678);
+    assert_eq!(&ev[24..28], &[0x78, 0x56, 0x34, 0x12]);
 }
 
 #[test]
@@ -261,7 +281,9 @@ fn binder_alloc_inheritance_offsets_and_names() {
     assert!(validate_binder_offsets(64, &[0, 24]).is_ok());
     assert!(validate_binder_offsets(64, &[0, 8]).is_err());
     assert!(validate_binder_offsets(40, &[24]).is_err());
-    assert!(validate_binder_offsets(64, &[4]).is_err());
+    assert!(validate_binder_offsets(64, &[4]).is_ok());
+    assert!(validate_binder_offsets(64, &[12, 36]).is_ok());
+    assert!(validate_binder_offsets(64, &[2]).is_err());
     assert!(validate_binderfs_name(b"my-binder\0").is_ok());
     assert!(validate_binderfs_name(b"binder-control\0").is_err());
     assert!(validate_binderfs_name(b"bad/name\0").is_err());

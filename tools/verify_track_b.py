@@ -28,7 +28,8 @@ OUT_DIR = os.environ.get(
     "LEVIA_OUT_DIR",
     _DEFAULT_VM_DIR if (os.path.isdir(_DEFAULT_VM_DIR) or not os.path.isdir(_LEGACY_VM_DIR)) else _LEGACY_VM_DIR,
 )
-STOCK_KERNEL = os.path.join(OUT_DIR, "stock-linux-6.18-arm64.Image")
+_STOCK_73 = os.path.join(OUT_DIR, "stock-linux-7.3-arm64.Image")
+STOCK_KERNEL = _STOCK_73 if os.path.isfile(_STOCK_73) else os.path.join(OUT_DIR, "stock-linux-6.18-arm64.Image")
 RUST_KERNEL = os.path.join(REPO, "bazel-bin/levia_kernel/image/Image")
 DISK_IMG = os.path.join(OUT_DIR, "avos-nixos-desktop.ext4")
 

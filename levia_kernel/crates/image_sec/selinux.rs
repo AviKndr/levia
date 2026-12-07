@@ -3,6 +3,7 @@
 //! access-vector engine (Stage 1 permissive + Stage 2 enforcing TE), and class/perm tables.
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use vfs::errno::*;
@@ -89,11 +90,20 @@ pub struct TypeTransRule {
     pub new_type: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenfsRule {
+    pub fstype: String,
+    pub path: String,
+    pub sclass: u32,
+    pub context: String,
+}
+
 #[derive(Clone)]
 pub struct SePolicy {
     pub version: u32,
     pub rules: Vec<TeRule>,
     pub trans: Vec<TypeTransRule>,
+    pub genfs: Vec<GenfsRule>,
     pub raw_blob: Vec<u8>,
 }
 
@@ -112,6 +122,7 @@ pub fn empty_policy() -> SePolicy {
         version: SELINUX_POLICY_VERS,
         rules: Vec::new(),
         trans: Vec::new(),
+        genfs: Vec::new(),
         raw_blob: Vec::new(),
     }
 }
@@ -350,6 +361,582 @@ fn split_colon_pair(s: &str) -> Option<(String, String)> {
     None
 }
 
+fn pd_u16(b: &[u8], pos: &mut usize) -> (res: Option<u16>)
+    requires *old(pos) <= b@.len(),
+    ensures *final(pos) <= b@.len(),
+{
+    if b.len() - *pos < 2 {
+        return None;
+    }
+    let o = *pos;
+    let v = (b[o] as u16) | ((b[o + 1] as u16) << 8);
+    *pos = o + 2;
+    Some(v)
+}
+
+fn pd_u32(b: &[u8], pos: &mut usize) -> (res: Option<u32>)
+    requires *old(pos) <= b@.len(),
+    ensures *final(pos) <= b@.len(),
+{
+    if b.len() - *pos < 4 {
+        return None;
+    }
+    let v = read_u32_le(b, *pos);
+    *pos += 4;
+    Some(v)
+}
+
+fn pd_skip(b: &[u8], pos: &mut usize, n: usize) -> (res: bool)
+    requires *old(pos) <= b@.len(),
+    ensures *final(pos) <= b@.len(),
+{
+    if b.len() - *pos < n {
+        return false;
+    }
+    *pos += n;
+    true
+}
+
+fn pd_str(b: &[u8], pos: &mut usize, n: usize) -> (res: Option<String>)
+    requires *old(pos) <= b@.len(),
+    ensures *final(pos) <= b@.len(),
+{
+    if b.len() - *pos < n {
+        return None;
+    }
+    let o = *pos;
+    *pos = o + n;
+    vfs::vops::bytes_slice_to_utf8_string(&b[o..o + n]).ok()
+}
+
+fn pd_skip_ebitmap(b: &[u8], pos: &mut usize) -> (res: bool)
+    requires *old(pos) <= b@.len(),
+    ensures *final(pos) <= b@.len(),
+{
+    if pd_u32(b, pos).is_none() || pd_u32(b, pos).is_none() {
+        return false;
+    }
+    let Some(cnt_u32) = pd_u32(b, pos) else { return false; };
+    let cnt = cnt_u32 as usize;
+    if cnt > 1_000_000usize {
+        return false;
+    }
+    pd_skip(b, pos, cnt * 12)
+}
+
+fn pd_read_mls_level(b: &[u8], pos: &mut usize) -> (res: Option<u32>)
+    requires *old(pos) <= b@.len(),
+    ensures *final(pos) <= b@.len(),
+{
+    let sens = pd_u32(b, pos)?;
+    if !pd_skip_ebitmap(b, pos) {
+        return None;
+    }
+    Some(sens)
+}
+
+fn pd_read_mls_range(b: &[u8], pos: &mut usize) -> (res: Option<u32>)
+    requires *old(pos) <= b@.len(),
+    ensures *final(pos) <= b@.len(),
+{
+    let items = pd_u32(b, pos)?;
+    if items == 0 || items > 2 {
+        return None;
+    }
+    let lo = pd_read_mls_level(b, pos)?;
+    if items > 1 {
+        let _hi = pd_read_mls_level(b, pos)?;
+    }
+    Some(lo)
+}
+
+fn pd_read_context(b: &[u8], pos: &mut usize, mls: bool) -> (res: Option<(u32, u32, u32, u32)>)
+    requires *old(pos) <= b@.len(),
+    ensures *final(pos) <= b@.len(),
+{
+    let u = pd_u32(b, pos)?;
+    let r = pd_u32(b, pos)?;
+    let t = pd_u32(b, pos)?;
+    let s = if mls { pd_read_mls_range(b, pos)? } else { 0u32 };
+    Some((u, r, t, s))
+}
+
+fn pd_skip_expr(b: &[u8], pos: &mut usize, ver: u32) -> (res: bool)
+    requires *old(pos) <= b@.len(),
+    ensures *final(pos) <= b@.len(),
+{
+    let Some(nel_u32) = pd_u32(b, pos) else { return false; };
+    let nel = nel_u32 as usize;
+    let mut i: usize = 0;
+    while i < nel
+        invariant
+            0usize <= i <= nel,
+            *pos <= b@.len(),
+        decreases nel - i,
+    {
+        let Some(et) = pd_u32(b, pos) else { return false; };
+        if pd_u32(b, pos).is_none() || pd_u32(b, pos).is_none() {
+            return false;
+        }
+        if et == 5 {
+            if !pd_skip_ebitmap(b, pos) {
+                return false;
+            }
+            if ver >= 25 {
+                if !pd_skip_ebitmap(b, pos) || !pd_skip_ebitmap(b, pos) || pd_u32(b, pos).is_none() {
+                    return false;
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+fn pd_skip_avtab_entries(b: &[u8], pos: &mut usize, nel: usize) -> (res: bool)
+    requires *old(pos) <= b@.len(),
+    ensures *final(pos) <= b@.len(),
+{
+    let mut i: usize = 0;
+    while i < nel
+        invariant
+            0usize <= i <= nel,
+            *pos <= b@.len(),
+        decreases nel - i,
+    {
+        if pd_u16(b, pos).is_none() || pd_u16(b, pos).is_none() || pd_u16(b, pos).is_none() {
+            return false;
+        }
+        let Some(spec) = pd_u16(b, pos) else { return false; };
+        if (spec & 0x0700u16) != 0 {
+            if !pd_skip(b, pos, 34) {
+                return false;
+            }
+        } else if !pd_skip(b, pos, 4) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn format_ctx_ids(
+    users: &BTreeMap<u32, String>,
+    roles: &BTreeMap<u32, String>,
+    types: &BTreeMap<u32, String>,
+    levels: &BTreeMap<u32, String>,
+    u: u32,
+    r: u32,
+    t: u32,
+    s: u32,
+) -> String {
+    let mut out = String::new();
+    match users.get(&u) {
+        Some(us) => out.push_str(us.as_str()),
+        None => out.push('u'),
+    }
+    out.push(':');
+    match roles.get(&r) {
+        Some(rs) => out.push_str(rs.as_str()),
+        None => out.push_str("object_r"),
+    }
+    out.push(':');
+    match types.get(&t) {
+        Some(ts) => out.push_str(ts.as_str()),
+        None => out.push_str("unlabeled"),
+    }
+    out.push(':');
+    match levels.get(&s) {
+        Some(ls) => out.push_str(ls.as_str()),
+        None => out.push_str("s0"),
+    }
+    out
+}
+
+pub fn parse_policydb_genfs(b: &[u8]) -> Vec<GenfsRule> {
+    let mut pos: usize = 0;
+    let Some(magic) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    if magic != SELINUX_POLICYDB_MAGIC {
+        return Vec::new();
+    }
+    let Some(slen) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    if slen > 64 || !pd_skip(b, &mut pos, slen as usize) {
+        return Vec::new();
+    }
+    let Some(ver) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(cfg) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(nsym) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(nocon) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    if nsym != 8 || ver < 15 || ver > 32 || nocon > 16 {
+        return Vec::new();
+    }
+    let mls = (cfg & 1u32) != 0;
+    if ver >= 22 && !pd_skip_ebitmap(b, &mut pos) {
+        return Vec::new();
+    }
+    if ver >= 23 && !pd_skip_ebitmap(b, &mut pos) {
+        return Vec::new();
+    }
+
+    // Symtab 0: commons
+    let Some(_c_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(c_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let mut ci: usize = 0;
+    while ci < (c_nel as usize)
+        invariant 0usize <= ci <= (c_nel as usize), pos <= b@.len(),
+        decreases (c_nel as usize) - ci,
+    {
+        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() { return Vec::new(); }
+        let Some(p_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        if !pd_skip(b, &mut pos, kl as usize) { return Vec::new(); }
+        let mut pi: usize = 0;
+        while pi < (p_nel as usize)
+            invariant 0usize <= pi <= (p_nel as usize), pos <= b@.len(),
+            decreases (p_nel as usize) - pi,
+        {
+            let Some(pkl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+            if pd_u32(b, &mut pos).is_none() || !pd_skip(b, &mut pos, pkl as usize) { return Vec::new(); }
+            pi += 1;
+        }
+        ci += 1;
+    }
+
+    // Symtab 1: classes
+    let Some(_cl_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(cl_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let mut cli: usize = 0;
+    while cli < (cl_nel as usize)
+        invariant 0usize <= cli <= (cl_nel as usize), pos <= b@.len(),
+        decreases (cl_nel as usize) - cli,
+    {
+        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        let Some(cl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() { return Vec::new(); }
+        let Some(p_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        let Some(cn_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        if !pd_skip(b, &mut pos, kl as usize) || !pd_skip(b, &mut pos, cl as usize) { return Vec::new(); }
+        let mut pi: usize = 0;
+        while pi < (p_nel as usize)
+            invariant 0usize <= pi <= (p_nel as usize), pos <= b@.len(),
+            decreases (p_nel as usize) - pi,
+        {
+            let Some(pkl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+            if pd_u32(b, &mut pos).is_none() || !pd_skip(b, &mut pos, pkl as usize) { return Vec::new(); }
+            pi += 1;
+        }
+        let mut cni: usize = 0;
+        while cni < (cn_nel as usize)
+            invariant 0usize <= cni <= (cn_nel as usize), pos <= b@.len(),
+            decreases (cn_nel as usize) - cni,
+        {
+            if pd_u32(b, &mut pos).is_none() || !pd_skip_expr(b, &mut pos, ver) { return Vec::new(); }
+            cni += 1;
+        }
+        if ver >= 19 {
+            let Some(vn_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+            let mut vni: usize = 0;
+            while vni < (vn_nel as usize)
+                invariant 0usize <= vni <= (vn_nel as usize), pos <= b@.len(),
+                decreases (vn_nel as usize) - vni,
+            {
+                if !pd_skip_expr(b, &mut pos, ver) { return Vec::new(); }
+                vni += 1;
+            }
+        }
+        if ver >= 27 {
+            if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() {
+                return Vec::new();
+            }
+        }
+        if ver >= 28 && pd_u32(b, &mut pos).is_none() {
+            return Vec::new();
+        }
+        cli += 1;
+    }
+
+    // Symtab 2: roles
+    let mut roles: BTreeMap<u32, String> = BTreeMap::new();
+    let Some(_r_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(r_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let mut ri: usize = 0;
+    while ri < (r_nel as usize)
+        invariant 0usize <= ri <= (r_nel as usize), pos <= b@.len(),
+        decreases (r_nel as usize) - ri,
+    {
+        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        let Some(val) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        if ver >= 24 && pd_u32(b, &mut pos).is_none() { return Vec::new(); }
+        if kl <= 128 {
+            let Some(k) = pd_str(b, &mut pos, kl as usize) else { return Vec::new(); };
+            roles.insert(val, k);
+        } else if !pd_skip(b, &mut pos, kl as usize) {
+            return Vec::new();
+        }
+        if !pd_skip_ebitmap(b, &mut pos) || !pd_skip_ebitmap(b, &mut pos) {
+            return Vec::new();
+        }
+        ri += 1;
+    }
+
+    // Symtab 3: types
+    let mut types: BTreeMap<u32, String> = BTreeMap::new();
+    let Some(_t_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(t_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let mut ti: usize = 0;
+    while ti < (t_nel as usize)
+        invariant 0usize <= ti <= (t_nel as usize), pos <= b@.len(),
+        decreases (t_nel as usize) - ti,
+    {
+        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        let Some(val) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        if pd_u32(b, &mut pos).is_none() { return Vec::new(); }
+        if ver >= 24 && pd_u32(b, &mut pos).is_none() { return Vec::new(); }
+        if kl <= 256 {
+            let Some(k) = pd_str(b, &mut pos, kl as usize) else { return Vec::new(); };
+            types.insert(val, k);
+        } else if !pd_skip(b, &mut pos, kl as usize) {
+            return Vec::new();
+        }
+        ti += 1;
+    }
+
+    // Symtab 4: users
+    let mut users: BTreeMap<u32, String> = BTreeMap::new();
+    let Some(_u_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(u_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let mut ui: usize = 0;
+    while ui < (u_nel as usize)
+        invariant 0usize <= ui <= (u_nel as usize), pos <= b@.len(),
+        decreases (u_nel as usize) - ui,
+    {
+        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        let Some(val) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        if ver >= 24 && pd_u32(b, &mut pos).is_none() { return Vec::new(); }
+        if kl <= 128 {
+            let Some(k) = pd_str(b, &mut pos, kl as usize) else { return Vec::new(); };
+            users.insert(val, k);
+        } else if !pd_skip(b, &mut pos, kl as usize) {
+            return Vec::new();
+        }
+        if !pd_skip_ebitmap(b, &mut pos) { return Vec::new(); }
+        if mls && (pd_read_mls_range(b, &mut pos).is_none() || pd_read_mls_level(b, &mut pos).is_none()) {
+            return Vec::new();
+        }
+        ui += 1;
+    }
+
+    // Symtab 5: bools
+    let Some(_b_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(b_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let mut bi: usize = 0;
+    while bi < (b_nel as usize)
+        invariant 0usize <= bi <= (b_nel as usize), pos <= b@.len(),
+        decreases (b_nel as usize) - bi,
+    {
+        if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() { return Vec::new(); }
+        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        if !pd_skip(b, &mut pos, kl as usize) { return Vec::new(); }
+        bi += 1;
+    }
+
+    // Symtab 6: levels
+    let mut levels: BTreeMap<u32, String> = BTreeMap::new();
+    let Some(_l_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(l_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let mut li: usize = 0;
+    while li < (l_nel as usize)
+        invariant 0usize <= li <= (l_nel as usize), pos <= b@.len(),
+        decreases (l_nel as usize) - li,
+    {
+        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        let Some(isalias) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        let k_opt = if isalias == 0 && kl <= 128 {
+            pd_str(b, &mut pos, kl as usize)
+        } else {
+            if !pd_skip(b, &mut pos, kl as usize) { return Vec::new(); }
+            None
+        };
+        let Some(sens) = pd_read_mls_level(b, &mut pos) else { return Vec::new(); };
+        if let Some(k) = k_opt {
+            levels.insert(sens, k);
+        }
+        li += 1;
+    }
+
+    // Symtab 7: cats
+    let Some(_ca_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(ca_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let mut cai: usize = 0;
+    while cai < (ca_nel as usize)
+        invariant 0usize <= cai <= (ca_nel as usize), pos <= b@.len(),
+        decreases (ca_nel as usize) - cai,
+    {
+        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() || !pd_skip(b, &mut pos, kl as usize) {
+            return Vec::new();
+        }
+        cai += 1;
+    }
+
+    // avtab
+    let Some(av_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    if !pd_skip_avtab_entries(b, &mut pos, av_nel as usize) {
+        return Vec::new();
+    }
+
+    // cond_list
+    let Some(cond_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let mut coi: usize = 0;
+    while coi < (cond_nel as usize)
+        invariant 0usize <= coi <= (cond_nel as usize), pos <= b@.len(),
+        decreases (cond_nel as usize) - coi,
+    {
+        if pd_u32(b, &mut pos).is_none() { return Vec::new(); }
+        let Some(elen) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        if (elen as usize) > 100_000usize || !pd_skip(b, &mut pos, (elen as usize) * 8) { return Vec::new(); }
+        let Some(t_nel2) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        if !pd_skip_avtab_entries(b, &mut pos, t_nel2 as usize) { return Vec::new(); }
+        let Some(f_nel2) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        if !pd_skip_avtab_entries(b, &mut pos, f_nel2 as usize) { return Vec::new(); }
+        coi += 1;
+    }
+
+    // role_trans
+    let Some(rt_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let rt_sz: usize = if ver >= 26 { 16 } else { 12 };
+    if (rt_nel as usize) > 1_000_000usize || !pd_skip(b, &mut pos, (rt_nel as usize) * rt_sz) {
+        return Vec::new();
+    }
+
+    // role_allow
+    let Some(ra_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    if (ra_nel as usize) > 1_000_000usize || !pd_skip(b, &mut pos, (ra_nel as usize) * 8) {
+        return Vec::new();
+    }
+
+    // filename_trans
+    if ver >= 25 {
+        let Some(ft_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        let mut fti: usize = 0;
+        while fti < (ft_nel as usize)
+            invariant 0usize <= fti <= (ft_nel as usize), pos <= b@.len(),
+            decreases (ft_nel as usize) - fti,
+        {
+            let Some(nl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+            if !pd_skip(b, &mut pos, nl as usize) || !pd_skip(b, &mut pos, 16) {
+                return Vec::new();
+            }
+            fti += 1;
+        }
+    }
+
+    // ocontexts
+    let mut oi: u32 = 0;
+    while oi < nocon
+        invariant 0u32 <= oi <= nocon, pos <= b@.len(),
+        decreases nocon - oi,
+    {
+        let Some(onel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        let mut oii: usize = 0;
+        while oii < (onel as usize)
+            invariant 0usize <= oii <= (onel as usize), pos <= b@.len(),
+            decreases (onel as usize) - oii,
+        {
+            if oi == 0 {
+                if pd_u32(b, &mut pos).is_none() || pd_read_context(b, &mut pos, mls).is_none() { return Vec::new(); }
+            } else if oi == 1 || oi == 3 {
+                let Some(nl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+                if !pd_skip(b, &mut pos, nl as usize)
+                    || pd_read_context(b, &mut pos, mls).is_none()
+                    || pd_read_context(b, &mut pos, mls).is_none()
+                {
+                    return Vec::new();
+                }
+            } else if oi == 2 {
+                if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none()
+                    || pd_read_context(b, &mut pos, mls).is_none()
+                {
+                    return Vec::new();
+                }
+            } else if oi == 4 {
+                if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none()
+                    || pd_read_context(b, &mut pos, mls).is_none()
+                {
+                    return Vec::new();
+                }
+            } else if oi == 5 {
+                if pd_u32(b, &mut pos).is_none() { return Vec::new(); }
+                let Some(nl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+                if !pd_skip(b, &mut pos, nl as usize) || pd_read_context(b, &mut pos, mls).is_none() {
+                    return Vec::new();
+                }
+            } else if oi == 6 {
+                if !pd_skip(b, &mut pos, 32) || pd_read_context(b, &mut pos, mls).is_none() {
+                    return Vec::new();
+                }
+            }
+            oii += 1;
+        }
+        oi += 1;
+    }
+
+    // genfs
+    let mut out: Vec<GenfsRule> = Vec::new();
+    let Some(g_nel) = pd_u32(b, &mut pos) else { return out; };
+    let mut gi: usize = 0;
+    while gi < (g_nel as usize)
+        invariant 0usize <= gi <= (g_nel as usize), pos <= b@.len(),
+        decreases (g_nel as usize) - gi,
+    {
+        let Some(fl) = pd_u32(b, &mut pos) else { break; };
+        let Some(fstype) = pd_str(b, &mut pos, fl as usize) else { break; };
+        let Some(enel) = pd_u32(b, &mut pos) else { break; };
+        let mut ei: usize = 0;
+        while ei < (enel as usize)
+            invariant 0usize <= ei <= (enel as usize), pos <= b@.len(),
+            decreases (enel as usize) - ei,
+        {
+            let Some(nl) = pd_u32(b, &mut pos) else { return out; };
+            let Some(path) = pd_str(b, &mut pos, nl as usize) else { return out; };
+            let Some(sclass) = pd_u32(b, &mut pos) else { return out; };
+            let Some((u, r, t, s)) = pd_read_context(b, &mut pos, mls) else { return out; };
+            let context = format_ctx_ids(&users, &roles, &types, &levels, u, r, t, s);
+            out.push(GenfsRule { fstype: fstype.clone(), path, sclass, context });
+            ei += 1;
+        }
+        gi += 1;
+    }
+    out
+}
+
+pub fn lookup_genfs(policy: &SePolicy, fstype: &str, rel_path: &str) -> Option<String> {
+    let mut best_len: usize = 0;
+    let mut best: Option<String> = None;
+    let rpb = rel_path.as_bytes();
+    let mut i: usize = 0;
+    while i < policy.genfs.len()
+        invariant 0usize <= i <= policy.genfs@.len(),
+        decreases policy.genfs@.len() - i,
+    {
+        let g = &policy.genfs[i];
+        if vfs::vops::str_eq(g.fstype.as_str(), fstype) {
+            let pb = g.path.as_str().as_bytes();
+            if vfs::vops::str_starts_with(rel_path, g.path.as_str()) {
+                let sep_ok = pb.len() == 1
+                    || rpb.len() == pb.len()
+                    || (rpb.len() > pb.len() && rpb[pb.len()] == b'/');
+                if sep_ok && (best.is_none() || pb.len() > best_len) {
+                    best_len = pb.len();
+                    best = Some(g.context.clone());
+                }
+            }
+        }
+        i += 1;
+    }
+    best
+}
+
 /// Load a SELinux binary `policydb` blob OR compact text TE ruleset (`allow`/`deny`/`type_transition`).
 pub fn parse_policy_load(data: &[u8]) -> Result<SePolicy, i32> {
     if data.is_empty() {
@@ -363,10 +950,12 @@ pub fn parse_policy_load(data: &[u8]) -> Result<SePolicy, i32> {
             let v = read_u32_le(data, 12);
             if v >= 15 && v <= 64 { v } else { SELINUX_POLICY_VERS }
         };
+        let genfs = parse_policydb_genfs(data);
         return Ok(SePolicy {
             version: ver,
             rules: Vec::new(),
             trans: Vec::new(),
+            genfs,
             raw_blob: vfs::vops::vec_from_slice(data),
         });
     }
@@ -459,6 +1048,7 @@ pub fn parse_policy_load(data: &[u8]) -> Result<SePolicy, i32> {
         version: SELINUX_POLICY_VERS,
         rules,
         trans,
+        genfs: Vec::new(),
         raw_blob: vfs::vops::vec_from_slice(data),
     })
 }

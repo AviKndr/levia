@@ -273,6 +273,9 @@ exec static INOTIFY_WATCH: AtomicU32Cell = AtomicU32Cell::new(65536);
 exec static PIPE_USER_SOFT: AtomicU32Cell = AtomicU32Cell::new(16384);
 exec static PIPE_USER_HARD: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static SYSRQ_ENABLE: AtomicU32Cell = AtomicU32Cell::new(1);
+exec static MMAP_RND_BITS: AtomicU32Cell = AtomicU32Cell::new(28);
+exec static MMAP_RND_COMPAT_BITS: AtomicU32Cell = AtomicU32Cell::new(11);
+exec static MMAP_MIN_ADDR: AtomicU32Cell = AtomicU32Cell::new(65536);
 
 pub fn set_boot_info(dtb: usize, initrd: Option<(u64, u64)>, bootargs: Option<&'static str>) {
     DTB.store(dtb);
@@ -2999,7 +3002,8 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
     proc_.text("execdomains", || String::from("0-0\tLinux           \t[kernel]\n"));
     proc_.text("iomem", fmt_proc_iomem);
     proc_.text("ioports", fmt_proc_ioports);
-    proc_.text("kmsg", crate::procfs::kmsg_proc_read);
+    let kmsg_ino = proc_.text("kmsg", crate::procfs::kmsg_proc_read);
+    crate::procfs::set_proc_kmsg_ino(kmsg_ino);
     proc_.file("kpagecgroup", 0o400, || fmt_proc_kpage(0));
     proc_.file("kpagecount", 0o400, || fmt_proc_kpage(1));
     proc_.file("kpageflags", 0o400, || fmt_proc_kpage(2));
@@ -3260,7 +3264,38 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
         || match crate::usermm::sysctl_overcommit(0, None) { Ok(s) => s, Err(_) => String::from("0\n") },
         |b: &[u8]| { let _ = crate::usermm::sysctl_overcommit(0, Some(b))?; Ok(b.len()) },
     );
-    proc_.file("sys/vm/mmap_min_addr", 0o644, || vfs::vops::vec_from_slice(b"65536\n"));
+    proc_.rw(
+        "sys/vm/mmap_min_addr",
+        || fmt_u64_nl(MMAP_MIN_ADDR.load() as u64),
+        |b: &[u8]| -> vfs::Result<usize> {
+            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) { return Err(vfs::errno::EPERM); }
+            let x = parse_trimmed_u32(b)?;
+            MMAP_MIN_ADDR.store(x);
+            Ok(b.len())
+        },
+    );
+    proc_.rw(
+        "sys/vm/mmap_rnd_bits",
+        || fmt_u64_nl(MMAP_RND_BITS.load() as u64),
+        |b: &[u8]| -> vfs::Result<usize> {
+            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) { return Err(vfs::errno::EPERM); }
+            let x = parse_trimmed_u32(b)?;
+            if x < 18 || x > 33 { return Err(vfs::errno::EINVAL); }
+            MMAP_RND_BITS.store(x);
+            Ok(b.len())
+        },
+    );
+    proc_.rw(
+        "sys/vm/mmap_rnd_compat_bits",
+        || fmt_u64_nl(MMAP_RND_COMPAT_BITS.load() as u64),
+        |b: &[u8]| -> vfs::Result<usize> {
+            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) { return Err(vfs::errno::EPERM); }
+            let x = parse_trimmed_u32(b)?;
+            if x < 8 || x > 16 { return Err(vfs::errno::EINVAL); }
+            MMAP_RND_COMPAT_BITS.store(x);
+            Ok(b.len())
+        },
+    );
     proc_.rw(
         "sys/vm/overcommit_ratio",
         || match crate::usermm::sysctl_overcommit(1, None) { Ok(s) => s, Err(_) => String::from("50\n") },
@@ -3369,10 +3404,48 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
              move |b: &[u8]| write_u32_sysctl(&crate::mqueue::MSGSIZE_DEFAULT, i32::MAX as u32, b));
     proc_.rw(
         "sys/kernel/printk",
-        || match PRINTK_VAL.lock_irqsave().clone() { Some(s) => s, None => String::from("7\t4\t1\t7\n") },
+        || match PRINTK_VAL.lock_irqsave().clone() {
+            Some(s) => s,
+            None => {
+                let mut out = String::new();
+                vfs::vops::push_dec_u64(&mut out, crate::procfs::CONSOLE_LOGLEVEL.load() as u64);
+                out.push_str("\t4\t1\t7\n");
+                out
+            }
+        },
         |b: &[u8]| -> vfs::Result<usize> {
             if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) { return Err(vfs::errno::EPERM); }
             let s = trim_crlf_bytes(b)?;
+            let sb = s.as_str().as_bytes();
+            let mut val: u32 = 0;
+            let mut has_digit = false;
+            let mut valid = true;
+            let mut pi: usize = 0;
+            while pi < sb.len() && (sb[pi] == b' ' || sb[pi] == b'\t')
+                invariant 0 <= pi <= sb@.len(),
+                decreases sb@.len() - pi,
+            {
+                pi += 1;
+            }
+            while pi < sb.len()
+                invariant 0 <= pi <= sb@.len(),
+                decreases sb@.len() - pi,
+            {
+                let c = sb[pi];
+                if c >= b'0' && c <= b'9' {
+                    has_digit = true;
+                    val = val.saturating_mul(10).saturating_add((c - b'0') as u32);
+                } else if c == b' ' || c == b'\t' {
+                    break;
+                } else {
+                    valid = false;
+                    break;
+                }
+                pi += 1;
+            }
+            if has_digit && valid && val <= 8 {
+                crate::procfs::CONSOLE_LOGLEVEL.store(val);
+            }
             *PRINTK_VAL.lock_irqsave() = Some(fmt_str_nl(s.as_str()));
             Ok(b.len())
         },
@@ -4609,6 +4682,8 @@ impl FileSystem for SysFs {
                     || vfs::vops::str_eq(attr, "mem_used_max")
                     || vfs::vops::str_eq(attr, "uevent")
                     || vfs::vops::str_eq(attr, "scheduler")
+                    || vfs::vops::str_eq(attr, "nr_requests")
+                    || vfs::vops::str_eq(attr, "read_ahead_kb")
                 {
                     S_IFREG | 0o644
                 } else {
@@ -5149,7 +5224,12 @@ impl FileSystem for SysFs {
                         crate::devmodel::emit_uevent_event(act.as_str(), dp.as_str(), "block", Some(dn.as_str()), Some((7, d_id)), &[]);
                         return Ok(b.len());
                     }
-                    if parts.len() == 3 && vfs::vops::str_eq(parts[1].as_str(), "queue") && vfs::vops::str_eq(parts[2].as_str(), "scheduler") {
+                    if parts.len() == 3
+                        && vfs::vops::str_eq(parts[1].as_str(), "queue")
+                        && (vfs::vops::str_eq(parts[2].as_str(), "scheduler")
+                            || vfs::vops::str_eq(parts[2].as_str(), "nr_requests")
+                            || vfs::vops::str_eq(parts[2].as_str(), "read_ahead_kb"))
+                    {
                         return Ok(b.len());
                     }
                 }
