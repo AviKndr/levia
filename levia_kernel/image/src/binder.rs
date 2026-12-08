@@ -55,10 +55,15 @@ exec static NEXT_BINDER_MINOR: AtomicU32Cell = AtomicU32Cell::new(16);
 
 struct BinderNodeInner {
     dead: bool,
-    strong_refs: u32,
-    weak_refs: u32,
-    sent_strong: bool,
-    sent_weak: bool,
+    internal_strong_refs: u32,
+    local_strong_refs: u32,
+    local_weak_refs: u32,
+    remote_refs: u32,
+    has_strong_ref: bool,
+    pending_strong_ref: bool,
+    has_weak_ref: bool,
+    pending_weak_ref: bool,
+    work_queued: bool,
     death_listeners: Vec<(WeakShared<BinderProc>, u64)>,
 }
 
@@ -72,11 +77,27 @@ struct BinderNode {
     inner: SpinLock<BinderNodeInner>,
 }
 
+struct BinderRef {
+    node: Shared<BinderNode>,
+    strong: u32,
+    weak: u32,
+}
+
 struct BinderRefTable {
     nodes_by_ptr: BTreeMap<u64, Shared<BinderNode>>,
-    handles_by_desc: BTreeMap<u32, Shared<BinderNode>>,
+    handles_by_desc: BTreeMap<u32, BinderRef>,
     desc_by_node: BTreeMap<u64, u32>,
     next_desc: u32,
+}
+
+enum BufRef {
+    LocalNode { node: Shared<BinderNode>, is_strong: bool },
+    RemoteHandle { desc: u32, is_strong: bool },
+}
+
+struct BufRefs {
+    target: Option<Shared<BinderNode>>,
+    objs: Vec<BufRef>,
 }
 
 pub struct BinderMmap {
@@ -107,7 +128,7 @@ enum BinderWork {
     FailedReply(bool),
     FrozenReply,
     PendingFrozen,
-    RefCmd { cmd: u32, ptr: u64, cookie: u64 },
+    NodeRef(Shared<BinderNode>),
     DeadBinder(u64),
     ClearDeathDone(u64),
     Transaction {
@@ -151,6 +172,7 @@ struct BinderWorkQueue {
     async_todo: VecDeque<BinderWork>,
     node_async_busy: BTreeMap<u64, VecDeque<BinderWork>>,
     async_buf_node: BTreeMap<usize, u64>,
+    buf_refs: BTreeMap<usize, BufRefs>,
     dead_notifs_inflight: BTreeMap<u64, bool>,
     threads: BTreeMap<u32, BinderThread>,
     max_threads: u32,
@@ -367,28 +389,112 @@ fn cancel_queued_dead_binder(q: &mut BinderWorkQueue, cookie: u64) -> bool {
     false
 }
 
-fn node_acquire_ref_cmds(node: &Shared<BinderNode>, is_strong: bool) -> (bool, bool) {
-    let mut inner = node.inner.lock_irqsave();
-    let has_ptr = node.ptr != 0;
-    if is_strong {
-        let send_w = has_ptr && !inner.sent_weak;
-        let send_s = has_ptr && !inner.sent_strong;
-        inner.sent_weak = true;
-        inner.sent_strong = true;
-        inner.strong_refs = inner.strong_refs.saturating_add(1);
-        (send_w, send_s)
-    } else {
-        let send_w = has_ptr && !inner.sent_weak;
-        inner.sent_weak = true;
-        inner.weak_refs = inner.weak_refs.saturating_add(1);
-        (send_w, false)
+fn node_strong_wanted(inner: &BinderNodeInner) -> bool {
+    inner.internal_strong_refs > 0 || inner.local_strong_refs > 0
+}
+
+fn node_weak_wanted(inner: &BinderNodeInner) -> bool {
+    node_strong_wanted(inner) || inner.remote_refs > 0 || inner.local_weak_refs > 0
+}
+
+fn node_needs_work(inner: &BinderNodeInner) -> bool {
+    if inner.dead {
+        return false;
+    }
+    let strong = node_strong_wanted(inner);
+    let weak = node_weak_wanted(inner);
+    if weak && !inner.has_weak_ref {
+        return true;
+    }
+    if strong && !inner.has_strong_ref {
+        return true;
+    }
+    if !strong && inner.has_strong_ref && !inner.pending_strong_ref {
+        return true;
+    }
+    if !weak && inner.has_weak_ref && !inner.pending_weak_ref && !inner.has_strong_ref && !inner.pending_strong_ref {
+        return true;
+    }
+    false
+}
+
+fn schedule_node_work(node: &Shared<BinderNode>, preferred_tid: Option<u32>) {
+    if node.ptr == 0 {
+        return;
+    }
+    let owner = match node.owner.upgrade() {
+        Some(o) => o,
+        None => return,
+    };
+    if owner.dead.load() {
+        return;
+    }
+    let (queued, wake_proc) = {
+        let mut inner = node.inner.lock_irqsave();
+        let need_acquire = !inner.dead
+            && ((node_weak_wanted(&inner) && !inner.has_weak_ref)
+                || (node_strong_wanted(&inner) && !inner.has_strong_ref));
+        if let Some(t) = preferred_tid {
+            if need_acquire {
+                inner.work_queued = true;
+                let mut q = owner.work.lock_irqsave();
+                push_thread_todo(&mut q, t, BinderWork::NodeRef(node.clone()));
+                (true, false)
+            } else if node_needs_work(&inner) && !inner.work_queued {
+                inner.work_queued = true;
+                let mut q = owner.work.lock_irqsave();
+                push_thread_todo(&mut q, t, BinderWork::NodeRef(node.clone()));
+                (true, false)
+            } else {
+                (false, false)
+            }
+        } else if node_needs_work(&inner) && !inner.work_queued {
+            inner.work_queued = true;
+            let mut q = owner.work.lock_irqsave();
+            q.todo.push_back(BinderWork::NodeRef(node.clone()));
+            (true, true)
+        } else {
+            (false, false)
+        }
+    };
+    if queued && wake_proc {
+        owner.wq.wake_all();
+        owner.hub.notify();
     }
 }
 
-fn proc_lookup_or_create_node(proc: &Shared<BinderProc>, ptr: u64, cookie: u64, flags: u32) -> Shared<BinderNode> {
+fn proc_lookup_or_create_node_pinned(
+    proc: &Shared<BinderProc>,
+    ptr: u64,
+    cookie: u64,
+    flags: u32,
+    is_strong: bool,
+) -> Shared<BinderNode> {
     let mut r = proc.refs.lock_irqsave();
-    if let Some(n) = r.nodes_by_ptr.get(&ptr) {
-        return n.clone();
+    let existing = match r.nodes_by_ptr.get(&ptr) {
+        Some(n) => Some(n.clone()),
+        None => None,
+    };
+    if let Some(n) = existing {
+        let alive = {
+            let mut inner = n.inner.lock_irqsave();
+            if inner.dead || n.cookie != cookie {
+                false
+            } else {
+                if n.ptr != 0 {
+                    if is_strong {
+                        inner.local_strong_refs = inner.local_strong_refs.saturating_add(1);
+                    } else {
+                        inner.local_weak_refs = inner.local_weak_refs.saturating_add(1);
+                    }
+                }
+                true
+            }
+        };
+        if alive {
+            return n;
+        }
+        r.nodes_by_ptr.remove(&ptr);
     }
     let nid = NEXT_BINDER_ID.fetch_add(1);
     let node = Shared::new(BinderNode {
@@ -400,10 +506,15 @@ fn proc_lookup_or_create_node(proc: &Shared<BinderProc>, ptr: u64, cookie: u64, 
         dead_fast: AtomicBoolCell::new(false),
         inner: SpinLock::new(&BINDER_NODE_CLASS, BinderNodeInner {
             dead: false,
-            strong_refs: 0,
-            weak_refs: 0,
-            sent_strong: false,
-            sent_weak: false,
+            internal_strong_refs: 0,
+            local_strong_refs: if ptr != 0 && is_strong { 1 } else { 0 },
+            local_weak_refs: if ptr != 0 && !is_strong { 1 } else { 0 },
+            remote_refs: 0,
+            has_strong_ref: false,
+            pending_strong_ref: false,
+            has_weak_ref: false,
+            pending_weak_ref: false,
+            work_queued: false,
             death_listeners: Vec::new(),
         }),
     });
@@ -411,57 +522,278 @@ fn proc_lookup_or_create_node(proc: &Shared<BinderProc>, ptr: u64, cookie: u64, 
     node
 }
 
-fn proc_get_or_create_handle(proc: &Shared<BinderProc>, node: &Shared<BinderNode>) -> (u32, bool) {
+fn proc_inc_ref_for_node(proc: &Shared<BinderProc>, node: &Shared<BinderNode>, is_strong: bool) -> Option<u32> {
     let mut r = proc.refs.lock_irqsave();
-    if let Some(&desc) = r.desc_by_node.get(&node.id) {
-        return (desc, false);
+    if proc.dead.load() {
+        return None;
     }
-    if r.next_desc == 0 {
-        r.next_desc = 1;
+    let (desc, is_new) = if let Some(&d) = r.desc_by_node.get(&node.id) {
+        (d, false)
+    } else {
+        if r.next_desc == 0 {
+            r.next_desc = 1;
+        }
+        let mut d = r.next_desc;
+        let mut tries: usize = 0;
+        while r.handles_by_desc.contains_key(&d) && tries < 65536
+            decreases 65536usize - tries,
+        {
+            d = d.wrapping_add(1);
+            if d == 0 { d = 1; }
+            tries += 1;
+        }
+        if r.handles_by_desc.contains_key(&d) {
+            return None;
+        }
+        r.next_desc = d.wrapping_add(1);
+        r.handles_by_desc.insert(d, BinderRef {
+            node: node.clone(),
+            strong: 0,
+            weak: 0,
+        });
+        r.desc_by_node.insert(node.id, d);
+        (d, true)
+    };
+    let mut inc_internal_strong = false;
+    if let Some(bref) = r.handles_by_desc.get_mut(&desc) {
+        if is_strong {
+            if bref.strong == 0 {
+                inc_internal_strong = true;
+            }
+            bref.strong = bref.strong.saturating_add(1);
+        } else {
+            bref.weak = bref.weak.saturating_add(1);
+        }
     }
-    let mut desc = r.next_desc;
-    let mut tries: usize = 0;
-    while r.handles_by_desc.contains_key(&desc) && tries < 65536
-        decreases 65536usize - tries,
+    if is_new || inc_internal_strong {
+        let mut inner = node.inner.lock_irqsave();
+        if is_new {
+            inner.remote_refs = inner.remote_refs.saturating_add(1);
+        }
+        if inc_internal_strong {
+            inner.internal_strong_refs = inner.internal_strong_refs.saturating_add(1);
+        }
+    }
+    Some(desc)
+}
+
+fn proc_inc_ref_by_desc(proc: &Shared<BinderProc>, desc: u32, is_strong: bool) {
+    if desc == 0 {
+        return;
+    }
+    let node_opt: Option<Shared<BinderNode>> = {
+        let mut r = proc.refs.lock_irqsave();
+        let mut inc_internal_strong = false;
+        let mut found_node: Option<Shared<BinderNode>> = None;
+        if let Some(bref) = r.handles_by_desc.get_mut(&desc) {
+            if is_strong {
+                if bref.strong == 0 {
+                    inc_internal_strong = true;
+                }
+                bref.strong = bref.strong.saturating_add(1);
+            } else {
+                bref.weak = bref.weak.saturating_add(1);
+            }
+            found_node = Some(bref.node.clone());
+        }
+        if let Some(ref nd) = found_node {
+            if inc_internal_strong {
+                let mut inner = nd.inner.lock_irqsave();
+                inner.internal_strong_refs = inner.internal_strong_refs.saturating_add(1);
+            }
+        }
+        if inc_internal_strong { found_node } else { None }
+    };
+    if let Some(nd) = node_opt {
+        schedule_node_work(&nd, None);
+    }
+}
+
+fn proc_dec_ref_by_desc(proc: &Shared<BinderProc>, desc: u32, is_strong: bool) {
+    if desc == 0 {
+        return;
+    }
+    let node_opt: Option<Shared<BinderNode>> = {
+        let mut r = proc.refs.lock_irqsave();
+        let mut dec_internal_strong = false;
+        let mut remove_ref = false;
+        let mut node_id_rm: u64 = 0;
+        let mut found_node: Option<Shared<BinderNode>> = None;
+        if let Some(bref) = r.handles_by_desc.get_mut(&desc) {
+            if is_strong {
+                if bref.strong > 0 {
+                    bref.strong -= 1;
+                    if bref.strong == 0 {
+                        dec_internal_strong = true;
+                    }
+                }
+            } else if bref.weak > 0 {
+                bref.weak -= 1;
+            }
+            if bref.strong == 0 && bref.weak == 0 {
+                remove_ref = true;
+                node_id_rm = bref.node.id;
+            }
+            found_node = Some(bref.node.clone());
+        }
+        if remove_ref {
+            r.handles_by_desc.remove(&desc);
+            if let Some(&cur_d) = r.desc_by_node.get(&node_id_rm) {
+                if cur_d == desc {
+                    r.desc_by_node.remove(&node_id_rm);
+                }
+            }
+        }
+        if let Some(ref nd) = found_node {
+            if dec_internal_strong || remove_ref {
+                let mut inner = nd.inner.lock_irqsave();
+                if dec_internal_strong {
+                    let cur = inner.internal_strong_refs;
+                    if cur > 0 {
+                        inner.internal_strong_refs = cur - 1;
+                    }
+                }
+                if remove_ref {
+                    let cur = inner.remote_refs;
+                    if cur > 0 {
+                        inner.remote_refs = cur - 1;
+                    }
+                }
+            }
+        }
+        if dec_internal_strong || remove_ref { found_node } else { None }
+    };
+    if let Some(nd) = node_opt {
+        schedule_node_work(&nd, None);
+    }
+}
+
+fn node_dec_local_no_schedule(node: &Shared<BinderNode>, is_strong: bool) {
+    if node.ptr == 0 {
+        return;
+    }
+    let mut inner = node.inner.lock_irqsave();
+    if is_strong {
+        let cur = inner.local_strong_refs;
+        if cur > 0 {
+            inner.local_strong_refs = cur - 1;
+        }
+    } else {
+        let cur = inner.local_weak_refs;
+        if cur > 0 {
+            inner.local_weak_refs = cur - 1;
+        }
+    }
+}
+
+fn release_target_pin(target_pin: &Option<Shared<BinderNode>>) {
+    if let Some(ref tn) = target_pin {
+        node_dec_local(tn, true);
+    }
+}
+
+fn node_dec_local(node: &Shared<BinderNode>, is_strong: bool) {
+    if node.ptr == 0 {
+        return;
+    }
+    let changed = {
+        let mut inner = node.inner.lock_irqsave();
+        if is_strong {
+            let cur = inner.local_strong_refs;
+            if cur > 0 {
+                inner.local_strong_refs = cur - 1;
+                cur == 1
+            } else {
+                false
+            }
+        } else {
+            let cur = inner.local_weak_refs;
+            if cur > 0 {
+                inner.local_weak_refs = cur - 1;
+                cur == 1
+            } else {
+                false
+            }
+        }
+    };
+    if changed {
+        schedule_node_work(node, None);
+    }
+}
+
+fn release_buf_refs(proc: &Shared<BinderProc>, br: BufRefs) {
+    if let Some(ref tn) = br.target {
+        node_dec_local(tn, true);
+    }
+    let mut i: usize = 0;
+    while i < br.objs.len()
+        invariant 0usize <= i <= br.objs@.len(),
+        decreases br.objs@.len() - i,
     {
-        desc = desc.wrapping_add(1);
-        if desc == 0 { desc = 1; }
-        tries += 1;
+        match &br.objs[i] {
+            BufRef::LocalNode { node, is_strong } => {
+                node_dec_local(node, *is_strong);
+            }
+            BufRef::RemoteHandle { desc, is_strong } => {
+                proc_dec_ref_by_desc(proc, *desc, *is_strong);
+            }
+        }
+        i += 1;
     }
-    r.next_desc = desc.wrapping_add(1);
-    r.handles_by_desc.insert(desc, node.clone());
-    r.desc_by_node.insert(node.id, desc);
-    (desc, true)
+}
+
+fn handle_node_ref_done(proc: &Shared<BinderProc>, ptr: u64, is_strong: bool) {
+    let node_opt = proc.refs.lock_irqsave().nodes_by_ptr.get(&ptr).cloned();
+    if let Some(node) = node_opt {
+        {
+            let mut inner = node.inner.lock_irqsave();
+            if is_strong {
+                inner.pending_strong_ref = false;
+            } else {
+                inner.pending_weak_ref = false;
+            }
+        }
+        schedule_node_work(&node, None);
+    }
 }
 
 fn proc_lookup_handle(proc: &Shared<BinderProc>, handle: u32) -> Option<Shared<BinderNode>> {
     if handle == 0 {
         return proc.ctx.state.lock_irqsave().context_mgr.clone();
     }
-    proc.refs.lock_irqsave().handles_by_desc.get(&handle).cloned()
+    let r = proc.refs.lock_irqsave();
+    match r.handles_by_desc.get(&handle) {
+        Some(bref) => Some(bref.node.clone()),
+        None => None,
+    }
 }
 
-fn emit_ref_cmd(node: &Shared<BinderNode>, cmd: u32) {
-    if node.ptr == 0 {
-        return;
+fn proc_lookup_handle_pinned(proc: &Shared<BinderProc>, handle: u32, is_strong: bool) -> Option<Shared<BinderNode>> {
+    if handle == 0 {
+        return proc.ctx.state.lock_irqsave().context_mgr.clone();
     }
-    let owner = match node.owner.upgrade() {
-        Some(o) => o,
-        None => return,
+    let r = proc.refs.lock_irqsave();
+    let Some(bref) = r.handles_by_desc.get(&handle) else {
+        return None;
     };
-    if owner.dead.load() {
-        return;
+    if is_strong && bref.strong == 0 {
+        return None;
     }
-    {
-        let mut q = owner.work.lock_irqsave();
-        q.todo.push_back(BinderWork::RefCmd {
-            cmd,
-            ptr: node.ptr,
-            cookie: node.cookie,
-        });
+    let mut inner = bref.node.inner.lock_irqsave();
+    if inner.dead {
+        return None;
     }
-    owner.wq.wake_all();
-    owner.hub.notify();
+    if bref.node.ptr != 0 {
+        if is_strong {
+            if !inner.has_strong_ref && inner.internal_strong_refs == 0 && inner.local_strong_refs == 0 {
+                return None;
+            }
+            inner.local_strong_refs = inner.local_strong_refs.saturating_add(1);
+        } else {
+            inner.local_weak_refs = inner.local_weak_refs.saturating_add(1);
+        }
+    }
+    Some(bref.node.clone())
 }
 
 fn cleanup_proc_death(proc: &Shared<BinderProc>) {
@@ -479,7 +811,7 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
         }
         c.procs.remove(&proc.pid);
     }
-    let nodes: Vec<Shared<BinderNode>> = {
+    let (nodes, remote_refs): (Vec<Shared<BinderNode>>, Vec<BinderRef>) = {
         let mut r = proc.refs.lock_irqsave();
         let mut v = Vec::new();
         let ks = vfs::vops::btree_keys(&r.nodes_by_ptr);
@@ -493,10 +825,22 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
             }
             ki += 1;
         }
+        let mut rv: Vec<BinderRef> = Vec::new();
+        let hks = vfs::vops::btree_keys(&r.handles_by_desc);
+        let mut hi: usize = 0;
+        while hi < hks.len()
+            invariant 0usize <= hi <= hks@.len(),
+            decreases hks@.len() - hi,
+        {
+            if let Some(br) = r.handles_by_desc.remove(&hks[hi]) {
+                rv.push(br);
+            }
+            hi += 1;
+        }
         r.nodes_by_ptr.clear();
         r.handles_by_desc.clear();
         r.desc_by_node.clear();
-        v
+        (v, rv)
     };
     let mut ni: usize = 0;
     while ni < nodes.len()
@@ -540,6 +884,48 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
             wi += 1;
         }
         ni += 1;
+    }
+    // Release all remote node handles held by this dying process so owners receive
+    // BR_RELEASE / BR_DECREFS (e.g., hwcomposer ComposerClient, media.swcodec, SurfaceFlinger).
+    let mut ri: usize = 0;
+    while ri < remote_refs.len()
+        invariant 0usize <= ri <= remote_refs@.len(),
+        decreases remote_refs@.len() - ri,
+    {
+        let bref = &remote_refs[ri];
+        {
+            let mut inner = bref.node.inner.lock_irqsave();
+            if bref.strong > 0 {
+                let cur = inner.internal_strong_refs;
+                if cur > 0 {
+                    inner.internal_strong_refs = cur - 1;
+                }
+            }
+            {
+                let cur = inner.remote_refs;
+                if cur > 0 {
+                    inner.remote_refs = cur - 1;
+                }
+            }
+            let old_dl = vfs::vops::mem_replace(&mut inner.death_listeners, Vec::new());
+            let mut dli: usize = 0;
+            while dli < old_dl.len()
+                invariant 0usize <= dli <= old_dl@.len(),
+                decreases old_dl@.len() - dli,
+            {
+                let (ref wp, ck) = old_dl[dli];
+                let keep = match wp.upgrade() {
+                    Some(lp) => !Shared::ptr_eq(&lp, proc) && !lp.dead.load(),
+                    None => false,
+                };
+                if keep {
+                    inner.death_listeners.push((wp.clone(), ck));
+                }
+                dli += 1;
+            }
+        }
+        schedule_node_work(&bref.node, None);
+        ri += 1;
     }
     // Fail any pending sync waiters waiting on replies from this dead proc.
     let mut pending_replies: Vec<(u64, u32)> = Vec::new();
@@ -594,6 +980,7 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
         w.async_todo.clear();
         w.node_async_busy.clear();
         w.async_buf_node.clear();
+        w.buf_refs.clear();
     }
     let mut to_wake: Vec<(Shared<BinderProc>, u32)> = Vec::new();
     let mut pi: usize = 0;
@@ -823,10 +1210,11 @@ fn process_transaction(
         return Ok(());
     }
 
-    let (target_proc, target_node_opt, active_reply_meta): (
+    let (target_proc, target_node_opt, active_reply_meta, target_pin): (
         Shared<BinderProc>,
         Option<Shared<BinderNode>>,
         Option<BinderActiveTxn>,
+        Option<Shared<BinderNode>>,
     ) = if is_reply {
         let (top, wake_freeze) = {
             let mut q = sender.work.lock_irqsave();
@@ -868,22 +1256,25 @@ fn process_transaction(
             deliver_reply_work(sender, tid, BinderWork::DeadReply(false));
             return Ok(());
         }
-        (tp, None, Some(act))
+        (tp, None, Some(act), None)
     } else {
         let handle = (target_val & 0xffff_ffffu64) as u32;
-        let Some(node) = proc_lookup_handle(sender, handle) else {
+        let Some(node) = proc_lookup_handle_pinned(sender, handle, true) else {
             deliver_reply_work(sender, tid, BinderWork::FailedReply(false));
             return Ok(());
         };
+        let tpin = if node.ptr != 0 { Some(node.clone()) } else { None };
         let Some(tp) = node.owner.upgrade() else {
+            release_target_pin(&tpin);
             deliver_reply_work(sender, tid, BinderWork::DeadReply(false));
             return Ok(());
         };
         if tp.dead.load_relaxed() || node.dead_fast.load_relaxed() {
+            release_target_pin(&tpin);
             deliver_reply_work(sender, tid, BinderWork::DeadReply(false));
             return Ok(());
         }
-        (tp, Some(node), None)
+        (tp, Some(node), None, tpin)
     };
 
     if !is_reply && crate::selinux::is_enforcing() {
@@ -893,6 +1284,7 @@ fn process_transaction(
             None => String::from("u:r:kernel:s0"),
         };
         if crate::selinux::check_binder_call(src_ctx.as_str(), dst_ctx.as_str()).is_err() {
+            release_target_pin(&target_pin);
             deliver_reply_work(sender, tid, BinderWork::FailedReply(false));
             return Ok(());
         }
@@ -924,17 +1316,21 @@ fn process_transaction(
     };
     let need_sec_slow = wants_secctx && !is_reply && sec_len == 0usize;
 
-    let (user_va, layout, deferred_fds, pending_ref_cmds, secctx_rel_extra): (
+    let (user_va, layout, deferred_fds, pending_ref_nodes, buf_obj_refs, secctx_rel_extra): (
         u64,
         BinderBufLayout,
         Vec<(usize, Shared<File>)>,
-        Vec<(Shared<BinderNode>, u32)>,
+        Vec<Shared<BinderNode>>,
+        Vec<BufRef>,
         Option<usize>,
     ) = if offsets_size == 0 && extra_buffers_size == 0 && !need_sec_slow && data_size <= 64 {
         let ds = data_size as usize;
         let mut small_buf = [0u8; 64];
         if ds > 0 {
-            copy_user_bytes(data_ptr, &mut small_buf[..ds])?;
+            if let Err(e) = copy_user_bytes(data_ptr, &mut small_buf[..ds]) {
+                release_target_pin(&target_pin);
+                return Err(e);
+            }
         }
         if !is_reply && !is_oneway && target_proc.frozen_fast.load_relaxed() {
             let is_frz = {
@@ -947,6 +1343,7 @@ fn process_transaction(
                 }
             };
             if is_frz {
+                release_target_pin(&target_pin);
                 deliver_reply_work(sender, tid, BinderWork::FrozenReply);
                 return Ok(());
             }
@@ -965,10 +1362,12 @@ fn process_transaction(
             }
         };
         let Some(frames) = frames_opt else {
+            release_target_pin(&target_pin);
             deliver_reply_work(sender, tid, BinderWork::DeadReply(false));
             return Ok(());
         };
         let Ok(lay) = lay_res else {
+            release_target_pin(&target_pin);
             fail_txn(sender, tid, &target_proc, &active_reply_meta, 1);
             return Ok(());
         };
@@ -981,18 +1380,25 @@ fn process_transaction(
         } else {
             None
         };
-        (uva, lay, Vec::new(), Vec::new(), sec_rel)
+        (uva, lay, Vec::new(), Vec::new(), Vec::new(), sec_rel)
     } else {
     let mut payload = vfs::vops::vec_zeroed(data_size as usize);
     if data_size > 0 {
-        copy_user_bytes(data_ptr, &mut payload)?;
+        if let Err(e) = copy_user_bytes(data_ptr, &mut payload) {
+            release_target_pin(&target_pin);
+            return Err(e);
+        }
     }
     let n_offs = (offsets_size / 8) as usize;
     let mut offsets: Vec<u64> = Vec::with_capacity(n_offs);
     if n_offs > 0 {
         let mut off_raw = vfs::vops::vec_zeroed(offsets_size as usize);
-        copy_user_bytes(offsets_ptr, &mut off_raw)?;
+        if let Err(e) = copy_user_bytes(offsets_ptr, &mut off_raw) {
+            release_target_pin(&target_pin);
+            return Err(e);
+        }
         if off_raw.len() != (offsets_size as usize) {
+            release_target_pin(&target_pin);
             return Err(EINVAL);
         }
         let mut oi: usize = 0;
@@ -1008,6 +1414,7 @@ fn process_transaction(
             oi += 1;
         }
         if validate_binder_offsets(data_size as usize, &offsets).is_err() {
+            release_target_pin(&target_pin);
             fail_txn(sender, tid, &target_proc, &active_reply_meta, 2);
             return Ok(());
         }
@@ -1017,7 +1424,8 @@ fn process_transaction(
     let mut extra_buf: Vec<u8> = Vec::new();
     let mut ptr_fixups: Vec<(usize, usize, usize)> = Vec::new(); // (obj_idx, extra_off, len)
     let mut deferred_ptr_patches: Vec<(usize, u64)> = Vec::new(); // (off_in_extra, value_u64)
-    let mut pending_ref_cmds: Vec<(Shared<BinderNode>, u32)> = Vec::new();
+    let mut pending_ref_nodes: Vec<Shared<BinderNode>> = Vec::new();
+    let mut buf_obj_refs: Vec<BufRef> = Vec::new();
 
     let mut oi: usize = 0;
     while oi < offsets.len()
@@ -1026,6 +1434,7 @@ fn process_transaction(
     {
         let obj_off = offsets[oi] as usize;
         if obj_off > payload.len() || payload.len() - obj_off < 24 {
+            release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
             fail_txn(sender, tid, &target_proc, &active_reply_meta, 3);
             return Ok(());
         }
@@ -1036,15 +1445,16 @@ fn process_transaction(
             let nptr = r64(&payload, obj_off + 8);
             let ncookie = r64(&payload, obj_off + 16);
             if !Shared::ptr_eq(sender, &target_proc) {
-                let node = proc_lookup_or_create_node(sender, nptr, ncookie, nflags);
-                let (desc, _is_new) = proc_get_or_create_handle(&target_proc, &node);
-                let (sw, ss) = node_acquire_ref_cmds(&node, is_strong);
-                if sw {
-                    pending_ref_cmds.push((node.clone(), BR_INCREFS));
-                }
-                if ss {
-                    pending_ref_cmds.push((node, BR_ACQUIRE));
-                }
+                let node = proc_lookup_or_create_node_pinned(sender, nptr, ncookie, nflags, is_strong);
+                let Some(desc) = proc_inc_ref_for_node(&target_proc, &node, is_strong) else {
+                    node_dec_local(&node, is_strong);
+                    release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
+                    deliver_reply_work(sender, tid, BinderWork::DeadReply(false));
+                    return Ok(());
+                };
+                node_dec_local_no_schedule(&node, is_strong);
+                buf_obj_refs.push(BufRef::RemoteHandle { desc, is_strong });
+                pending_ref_nodes.push(node);
                 w32(&mut payload, obj_off, if is_strong { BINDER_TYPE_HANDLE } else { BINDER_TYPE_WEAK_HANDLE });
                 w32(&mut payload, obj_off + 4, nflags);
                 w64(&mut payload, obj_off + 8, desc as u64);
@@ -1054,7 +1464,8 @@ fn process_transaction(
             let is_strong = ty == BINDER_TYPE_HANDLE;
             let nflags = r32(&payload, obj_off + 4);
             let desc = r32(&payload, obj_off + 8);
-            let Some(node) = proc_lookup_handle(sender, desc) else {
+            let Some(node) = proc_lookup_handle_pinned(sender, desc, is_strong) else {
+                release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                 fail_txn(sender, tid, &target_proc, &active_reply_meta, 4);
                 return Ok(());
             };
@@ -1063,35 +1474,41 @@ fn process_transaction(
                 None => false,
             };
             if is_self {
+                buf_obj_refs.push(BufRef::LocalNode { node: node.clone(), is_strong });
+                pending_ref_nodes.push(node.clone());
                 w32(&mut payload, obj_off, if is_strong { BINDER_TYPE_BINDER } else { BINDER_TYPE_WEAK_BINDER });
                 w64(&mut payload, obj_off + 8, node.ptr);
                 w64(&mut payload, obj_off + 16, node.cookie);
             } else {
-                let (ndesc, _is_new) = proc_get_or_create_handle(&target_proc, &node);
-                let (sw, ss) = node_acquire_ref_cmds(&node, is_strong);
-                if sw {
-                    pending_ref_cmds.push((node.clone(), BR_INCREFS));
-                }
-                if ss {
-                    pending_ref_cmds.push((node, BR_ACQUIRE));
-                }
+                let Some(ndesc) = proc_inc_ref_for_node(&target_proc, &node, is_strong) else {
+                    node_dec_local(&node, is_strong);
+                    release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
+                    deliver_reply_work(sender, tid, BinderWork::DeadReply(false));
+                    return Ok(());
+                };
+                node_dec_local_no_schedule(&node, is_strong);
+                buf_obj_refs.push(BufRef::RemoteHandle { desc: ndesc, is_strong });
+                pending_ref_nodes.push(node);
                 w32(&mut payload, obj_off + 4, nflags);
                 w64(&mut payload, obj_off + 8, ndesc as u64);
                 w64(&mut payload, obj_off + 16, 0);
             }
         } else if ty == BINDER_TYPE_FD {
             if !accepts_fds {
+                release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                 fail_txn(sender, tid, &target_proc, &active_reply_meta, 5);
                 return Ok(());
             }
             let fd = r32(&payload, obj_off + 8) as i32;
             let Ok(f) = crate::syscall::file(fd) else {
+                release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                 fail_txn(sender, tid, &target_proc, &active_reply_meta, 6);
                 return Ok(());
             };
             deferred_fds.push((obj_off + 8, f));
         } else if ty == BINDER_TYPE_PTR {
             if payload.len() < 40 || obj_off > payload.len() - 40 {
+                release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                 fail_txn(sender, tid, &target_proc, &active_reply_meta, 7);
                 return Ok(());
             }
@@ -1099,6 +1516,7 @@ fn process_transaction(
             let ubuf = r64(&payload, obj_off + 8);
             let blen_u64 = r64(&payload, obj_off + 16);
             if blen_u64 > (BINDER_MAX_MMAP_SIZE as u64) {
+                release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                 fail_txn(sender, tid, &target_proc, &active_reply_meta, 8);
                 return Ok(());
             }
@@ -1106,6 +1524,7 @@ fn process_transaction(
             let cur_off = match binder_align8(extra_buf.len()) {
                 Some(v) => v,
                 None => {
+                    release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                     fail_txn(sender, tid, &target_proc, &active_reply_meta, 9);
                     return Ok(());
                 }
@@ -1118,13 +1537,17 @@ fn process_transaction(
             let new_end = match cur_off.checked_add(blen) {
                 Some(v) if (v as u64) <= extra_buffers_size => v,
                 _ => {
+                    release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                     fail_txn(sender, tid, &target_proc, &active_reply_meta, 10);
                     return Ok(());
                 }
             };
             let mut seg = vfs::vops::vec_zeroed(blen);
             if blen > 0 {
-                copy_user_bytes(ubuf, &mut seg)?;
+                if let Err(e) = copy_user_bytes(ubuf, &mut seg) {
+                    release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
+                    return Err(e);
+                }
             }
             vfs::vops::vec_extend_from_slice(&mut extra_buf, &seg);
             ptr_fixups.push((oi, cur_off, blen));
@@ -1155,6 +1578,7 @@ fn process_transaction(
             }
         } else if ty == BINDER_TYPE_FDA {
             if !accepts_fds || payload.len() < 32 || obj_off > payload.len() - 32 {
+                release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                 fail_txn(sender, tid, &target_proc, &active_reply_meta, 11);
                 return Ok(());
             }
@@ -1174,10 +1598,12 @@ fn process_transaction(
                 pfi += 1;
             }
             let Some((poff, plen)) = found_p else {
+                release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                 fail_txn(sender, tid, &target_proc, &active_reply_meta, 12);
                 return Ok(());
             };
             let Some(fda_bytes) = num_fds.checked_mul(4) else {
+                release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                 fail_txn(sender, tid, &target_proc, &active_reply_meta, 13);
                 return Ok(());
             };
@@ -1188,6 +1614,7 @@ fn process_transaction(
             let base_off = match poff.checked_add(parent_off) {
                 Some(b) => b,
                 None => {
+                    release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                     fail_txn(sender, tid, &target_proc, &active_reply_meta, 14);
                     return Ok(());
                 }
@@ -1195,11 +1622,13 @@ fn process_transaction(
             let _end_extra = match base_off.checked_add(fda_bytes) {
                 Some(e) if e <= extra_buf.len() && e <= BINDER_MAX_MMAP_SIZE => e,
                 _ => {
+                    release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                     fail_txn(sender, tid, &target_proc, &active_reply_meta, 15);
                     return Ok(());
                 }
             };
             if !fda_ok || fda_bytes / 4 != num_fds {
+                release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                 fail_txn(sender, tid, &target_proc, &active_reply_meta, 16);
                 return Ok(());
             }
@@ -1216,6 +1645,7 @@ fn process_transaction(
                 let e_off = base_off + fdi * 4;
                 let fd = r32(&extra_buf, e_off) as i32;
                 let Ok(f) = crate::syscall::file(fd) else {
+                    release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
                     fail_txn(sender, tid, &target_proc, &active_reply_meta, 17);
                     return Ok(());
                 };
@@ -1257,6 +1687,7 @@ fn process_transaction(
             }
         };
         if is_frz {
+            release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
             deliver_reply_work(sender, tid, BinderWork::FrozenReply);
             return Ok(());
         }
@@ -1299,10 +1730,12 @@ fn process_transaction(
             }
         };
         let Some(frames) = frames_opt else {
+            release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
             deliver_reply_work(sender, tid, BinderWork::DeadReply(false));
             return Ok(());
         };
         let Ok(lay) = lay_res else {
+            release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
             fail_txn(sender, tid, &target_proc, &active_reply_meta, 18);
             return Ok(());
         };
@@ -1359,7 +1792,7 @@ fn process_transaction(
         }
         (uva, lay)
     };
-        (uva_slow, lay_slow, deferred_fds, pending_ref_cmds, secctx_rel_extra)
+        (uva_slow, lay_slow, deferred_fds, pending_ref_nodes, buf_obj_refs, secctx_rel_extra)
     };
 
     let _ = user_va;
@@ -1389,39 +1822,25 @@ fn process_transaction(
         None
     };
 
-    // Emit any newly created refcommands to node owners before queueing txn.
-    // Deliver self-owned refcommands to sender's current thread todo before
+    // Emit any newly created node ref work to node owners before queueing txn.
+    // Deliver self-owned ref work to sender's current thread todo before
     // BR_TRANSACTION_COMPLETE so non-looper callers retain strong refs before
     // dropping temporary BBinder objects.
     let mut rci: usize = 0;
-    while rci < pending_ref_cmds.len()
-        invariant 0usize <= rci <= pending_ref_cmds@.len(),
-        decreases pending_ref_cmds@.len() - rci,
+    while rci < pending_ref_nodes.len()
+        invariant 0usize <= rci <= pending_ref_nodes@.len(),
+        decreases pending_ref_nodes@.len() - rci,
     {
-        let nd = &pending_ref_cmds[rci].0;
-        let rcmd = pending_ref_cmds[rci].1;
+        let nd = &pending_ref_nodes[rci];
         let is_sender_owner = match nd.owner.upgrade() {
             Some(ow) => Shared::ptr_eq(&ow, sender),
             None => false,
         };
-        if is_sender_owner {
-            if !sender.dead.load() {
-                deliver_reply_work_mode(
-                    sender,
-                    tid,
-                    BinderWork::RefCmd {
-                        cmd: rcmd,
-                        ptr: nd.ptr,
-                        cookie: nd.cookie,
-                    },
-                    0,
-                );
-            }
-        } else {
-            emit_ref_cmd(nd, rcmd);
-        }
+        schedule_node_work(nd, if is_sender_owner { Some(tid) } else { None });
         rci += 1;
     }
+
+    let buf_refs = BufRefs { target: target_pin, objs: buf_obj_refs };
 
     let nested_target_tid = if !is_reply && !is_oneway {
         find_nested_target_tid(sender, tid, target_proc.id)
@@ -1509,18 +1928,58 @@ fn process_transaction(
             None => 0,
         };
         deliver_reply_work_mode(sender, tid, BinderWork::Complete, 0);
-        deliver_reply_work_mode(&target_proc, reply_tid, txn_work, 2);
+        let dead_buf_refs: Option<BufRefs> = {
+            let mut tq = target_proc.work.lock_irqsave();
+            if target_proc.dead.load() {
+                Some(buf_refs)
+            } else {
+                if buf_refs.target.is_some() || !buf_refs.objs.is_empty() {
+                    tq.buf_refs.insert(layout.offset, buf_refs);
+                }
+                push_thread_todo(&mut tq, reply_tid, txn_work);
+                None
+            }
+        };
+        if let Some(br) = dead_buf_refs {
+            release_buf_refs(&target_proc, br);
+            let mut tal = target_proc.alloc.lock_inv();
+            let _ = tal.borrow_mut().arena.free(layout.offset);
+            tal.unlock();
+        } else {
+            target_proc.wq.wake_all_sync();
+            if target_proc.hub.sub_count.load_relaxed() != 0 {
+                target_proc.hub.notify();
+            }
+        }
     } else {
         let target_node_id: u64 = match &target_node_opt {
             Some(n) => n.id,
             None => 0,
         };
-        let queued_state = {
+        // Record BR_TRANSACTION_COMPLETE and outbound_sync on `sender` BEFORE exposing
+        // `txn_work` to `target_proc`, so a fast BR_REPLY or cleanup_proc_death()
+        // BR_DEAD_REPLY on another CPU can never arrive before Complete / outbound_sync.
+        {
+            let mut sq = sender.work.lock_irqsave();
+            ensure_thread_exists(&mut sq, tid);
+            if let Some(th) = sq.threads.get_mut(&tid) {
+                if !is_oneway {
+                    th.outbound_sync = th.outbound_sync.saturating_add(1);
+                }
+                th.todo.push_back(BinderWork::Complete);
+            }
+        }
+        let (queued_state, rejected_buf_refs): (u8, Option<BufRefs>) = {
             let mut tq = target_proc.work.lock_irqsave();
-            if is_oneway {
+            if target_proc.dead.load() {
+                (4u8, Some(buf_refs)) // target died after initial check
+            } else if is_oneway {
                 let is_frz = tq.is_frozen || tq.cg_frozen;
                 if is_frz {
                     tq.async_recv = true;
+                }
+                if buf_refs.target.is_some() || !buf_refs.objs.is_empty() {
+                    tq.buf_refs.insert(layout.offset, buf_refs);
                 }
                 let pushed_live = if let Some(dq) = tq.node_async_busy.get_mut(&target_node_id) {
                     dq.push_back(txn_work);
@@ -1537,47 +1996,63 @@ fn process_transaction(
                     }
                 };
                 if is_frz {
-                    1u8 // oneway deferred while frozen
+                    (1u8, None) // oneway deferred while frozen
                 } else if pushed_live {
-                    0u8 // queued live in todo
+                    (0u8, None) // queued live in todo
                 } else {
-                    3u8 // queued behind active per-node async txn
+                    (3u8, None) // queued behind active per-node async txn
                 }
             } else if tq.is_frozen || tq.cg_frozen {
                 tq.sync_recv = true;
-                2u8 // sync rejected because frozen
+                (2u8, Some(buf_refs)) // sync rejected because frozen
             } else {
+                if buf_refs.target.is_some() || !buf_refs.objs.is_empty() {
+                    tq.buf_refs.insert(layout.offset, buf_refs);
+                }
                 tq.outstanding_txns = tq.outstanding_txns.saturating_add(1);
                 if let Some(ttid) = nested_target_tid {
                     push_thread_todo(&mut tq, ttid, txn_work);
                 } else {
                     tq.todo.push_back(txn_work);
                 }
-                0u8 // queued live
+                (0u8, None) // queued live
             }
         };
-        if queued_state == 2u8 {
+        if queued_state == 4u8 || queued_state == 2u8 {
+            if let Some(br) = rejected_buf_refs {
+                release_buf_refs(&target_proc, br);
+            }
             {
                 let mut tal = target_proc.alloc.lock_inv();
                 let _ = tal.borrow_mut().arena.free(layout.offset);
                 tal.unlock();
             }
-            deliver_reply_work(sender, tid, BinderWork::FrozenReply);
+            {
+                let mut sq = sender.work.lock_irqsave();
+                if let Some(th) = sq.threads.get_mut(&tid) {
+                    let _ = th.todo.pop_back();
+                    if !is_oneway && th.outbound_sync > 0 {
+                        th.outbound_sync -= 1;
+                    }
+                }
+            }
+            let rw = if queued_state == 4u8 {
+                BinderWork::DeadReply(false)
+            } else {
+                BinderWork::FrozenReply
+            };
+            deliver_reply_work(sender, tid, rw);
             return Ok(());
         }
         if queued_state == 1u8 {
+            {
+                let mut sq = sender.work.lock_irqsave();
+                if let Some(th) = sq.threads.get_mut(&tid) {
+                    let _ = th.todo.pop_back();
+                }
+            }
             deliver_reply_work(sender, tid, BinderWork::PendingFrozen);
             return Ok(());
-        }
-        {
-            let mut sq = sender.work.lock_irqsave();
-            ensure_thread_exists(&mut sq, tid);
-            if let Some(th) = sq.threads.get_mut(&tid) {
-                if !is_oneway {
-                    th.outbound_sync = th.outbound_sync.saturating_add(1);
-                }
-                th.todo.push_back(BinderWork::Complete);
-            }
         }
         if sender.hub.sub_count.load_relaxed() != 0 {
             sender.hub.notify();
@@ -1615,7 +2090,7 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
             if kbuf.len() - consumed < 8 { return Err(EINVAL); }
             let uptr = r64(&kbuf, consumed);
             consumed += 8;
-            let free_res = {
+            let (wake_next, freed_refs): (bool, Option<BufRefs>) = {
                 let mut al = proc.alloc.lock_inv();
                 let uva = al.borrow().user_va;
                 let fopt = al.borrow().frames.clone();
@@ -1625,20 +2100,18 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
                 } else {
                     Err(EINVAL)
                 };
-                if let Ok((free_off, total_len, clear)) = res {
+                let pair = if let Ok((free_off, total_len, clear)) = res {
                     if clear {
                         if let Some(ref f) = fopt {
                             zero_frames(f, free_off, total_len);
                         }
                     }
-                }
-                al.unlock();
-                res
-            };
-            if let Ok((free_off, _total_len, _clear)) = free_res {
-                let wake_next = {
+                    // Remove buf_refs & async_buf_node BEFORE unlocking `proc.alloc`
+                    // so another CPU cannot allocate `free_off` and have its BufRefs
+                    // clobbered or prematurely released!
                     let mut q = proc.work.lock_irqsave();
-                    if let Some(nid) = q.async_buf_node.remove(&free_off) {
+                    let frefs = q.buf_refs.remove(&free_off);
+                    let wk = if let Some(nid) = q.async_buf_node.remove(&free_off) {
                         let mut next_opt: Option<BinderWork> = None;
                         if let Some(dq) = q.node_async_busy.get_mut(&nid) {
                             next_opt = dq.pop_front();
@@ -1665,44 +2138,39 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
                         }
                     } else {
                         false
-                    }
+                    };
+                    (wk, frefs)
+                } else {
+                    (false, None)
                 };
-                if wake_next {
-                    proc.wq.wake_all();
-                    proc.hub.notify();
-                }
+                al.unlock();
+                pair
+            };
+            if let Some(br) = freed_refs {
+                release_buf_refs(proc, br);
+            }
+            if wake_next {
+                proc.wq.wake_all();
+                proc.hub.notify();
             }
         } else if cmd == BC_INCREFS || cmd == BC_ACQUIRE || cmd == BC_RELEASE || cmd == BC_DECREFS {
             if kbuf.len() - consumed < 4 { return Err(EINVAL); }
             let handle = r32(&kbuf, consumed);
             consumed += 4;
-            if let Some(node) = proc_lookup_handle(proc, handle) {
-                if cmd == BC_INCREFS {
-                    let (sw, _) = node_acquire_ref_cmds(&node, false);
-                    if sw {
-                        emit_ref_cmd(&node, BR_INCREFS);
-                    }
-                } else if cmd == BC_ACQUIRE {
-                    let (sw, ss) = node_acquire_ref_cmds(&node, true);
-                    if sw {
-                        emit_ref_cmd(&node, BR_INCREFS);
-                    }
-                    if ss {
-                        emit_ref_cmd(&node, BR_ACQUIRE);
-                    }
-                } else if cmd == BC_RELEASE {
-                    let mut inner = node.inner.lock_irqsave();
-                    let sr = inner.strong_refs;
-                    if sr > 0 { inner.strong_refs = sr - 1; }
-                } else {
-                    let mut inner = node.inner.lock_irqsave();
-                    let wr = inner.weak_refs;
-                    if wr > 0 { inner.weak_refs = wr - 1; }
-                }
+            if cmd == BC_INCREFS {
+                proc_inc_ref_by_desc(proc, handle, false);
+            } else if cmd == BC_ACQUIRE {
+                proc_inc_ref_by_desc(proc, handle, true);
+            } else if cmd == BC_RELEASE {
+                proc_dec_ref_by_desc(proc, handle, true);
+            } else {
+                proc_dec_ref_by_desc(proc, handle, false);
             }
         } else if cmd == BC_INCREFS_DONE || cmd == BC_ACQUIRE_DONE {
             if kbuf.len() - consumed < 16 { return Err(EINVAL); }
+            let ptr = r64(&kbuf, consumed);
             consumed += 16;
+            handle_node_ref_done(proc, ptr, cmd == BC_ACQUIRE_DONE);
         } else if cmd == BC_ENTER_LOOPER || cmd == BC_REGISTER_LOOPER || cmd == BC_EXIT_LOOPER {
             let wake_looper = {
                 let mut q = proc.work.lock_irqsave();
@@ -2054,20 +2522,101 @@ fn process_read_buffer(
                     out.push_u32_le(BR_TRANSACTION_PENDING_FROZEN);
                     got_any = true;
                 }
-                BinderWork::RefCmd { cmd, ptr, cookie } => {
+                BinderWork::NodeRef(node) => {
                     if max_bytes < out.len() || max_bytes - out.len() < 20 {
                         let mut q = proc.work.lock_irqsave();
                         if from_thread_todo {
-                            push_thread_todo_front(&mut q, tid, item);
+                            push_thread_todo_front(&mut q, tid, BinderWork::NodeRef(node));
                         } else {
-                            q.todo.push_front(item);
+                            q.todo.push_front(BinderWork::NodeRef(node));
                         }
                         break;
                     }
-                    out.push_u32_le(cmd);
-                    out.push_u64_le(ptr);
-                    out.push_u64_le(cookie);
-                    got_any = true;
+                    let room = max_bytes - out.len();
+                    let (c1, c2, still_needs): (u32, u32, bool) = {
+                        let mut refs = proc.refs.lock_irqsave();
+                        let mut inner = node.inner.lock_irqsave();
+                        let mut cmd1: u32 = 0;
+                        let mut cmd2: u32 = 0;
+                        if !inner.dead {
+                            let strong = node_strong_wanted(&inner);
+                            let weak = node_weak_wanted(&inner);
+                            if weak && !inner.has_weak_ref {
+                                cmd1 = BR_INCREFS;
+                                inner.has_weak_ref = true;
+                                inner.pending_weak_ref = true;
+                                if strong && !inner.has_strong_ref && room >= 40 {
+                                    cmd2 = BR_ACQUIRE;
+                                    inner.has_strong_ref = true;
+                                    inner.pending_strong_ref = true;
+                                }
+                            } else if strong && !inner.has_strong_ref {
+                                cmd1 = BR_ACQUIRE;
+                                inner.has_strong_ref = true;
+                                inner.pending_strong_ref = true;
+                            } else if !strong && inner.has_strong_ref && !inner.pending_strong_ref {
+                                cmd1 = BR_RELEASE;
+                                inner.has_strong_ref = false;
+                                if !weak && inner.has_weak_ref && !inner.pending_weak_ref && room >= 40 {
+                                    cmd2 = BR_DECREFS;
+                                    inner.has_weak_ref = false;
+                                    inner.dead = true;
+                                    node.dead_fast.store(true);
+                                    let same_node = match refs.nodes_by_ptr.get(&node.ptr) {
+                                        Some(cur) => cur.id == node.id,
+                                        None => false,
+                                    };
+                                    if same_node {
+                                        refs.nodes_by_ptr.remove(&node.ptr);
+                                    }
+                                }
+                            } else if !weak
+                                && !inner.pending_weak_ref
+                                && !inner.has_strong_ref
+                                && !inner.pending_strong_ref
+                            {
+                                if inner.has_weak_ref {
+                                    cmd1 = BR_DECREFS;
+                                    inner.has_weak_ref = false;
+                                }
+                                inner.dead = true;
+                                node.dead_fast.store(true);
+                                let same_node = match refs.nodes_by_ptr.get(&node.ptr) {
+                                    Some(cur) => cur.id == node.id,
+                                    None => false,
+                                };
+                                if same_node {
+                                    refs.nodes_by_ptr.remove(&node.ptr);
+                                }
+                            }
+                        }
+                        let more = node_needs_work(&inner);
+                        inner.work_queued = more;
+                        (cmd1, cmd2, more)
+                    };
+                    if c1 != 0 {
+                        out.push_u32_le(c1);
+                        out.push_u64_le(node.ptr);
+                        out.push_u64_le(node.cookie);
+                        got_any = true;
+                    }
+                    if c2 != 0 {
+                        out.push_u32_le(c2);
+                        out.push_u64_le(node.ptr);
+                        out.push_u64_le(node.cookie);
+                        got_any = true;
+                    }
+                    if still_needs {
+                        let mut q = proc.work.lock_irqsave();
+                        if from_thread_todo {
+                            push_thread_todo_front(&mut q, tid, BinderWork::NodeRef(node));
+                        } else {
+                            q.todo.push_front(BinderWork::NodeRef(node));
+                        }
+                        if max_bytes < out.len() || max_bytes - out.len() < 20 {
+                            break;
+                        }
+                    }
                 }
                 BinderWork::DeadBinder(cookie) => {
                     if max_bytes < out.len() || max_bytes - out.len() < 12 {
@@ -2152,11 +2701,13 @@ fn process_read_buffer(
                                     decreases deferred_fds@.len() - fi,
                                 {
                                     let (rel_off, ref fref) = deferred_fds[fi];
-                                    if let Ok(new_fd) = ft.alloc(0, crate::process::Fd { file: fref.clone(), cloexec: true }) {
-                                        let mut fdb = [0u8; 4];
-                                        w32(&mut fdb, 0, new_fd as u32);
-                                        write_frames(frames, buf_off.saturating_add(rel_off), &fdb);
-                                    }
+                                    let fd_val: u32 = match ft.alloc(0, crate::process::Fd { file: fref.clone(), cloexec: true }) {
+                                        Ok(new_fd) => new_fd as u32,
+                                        Err(_) => 0xffff_ffffu32,
+                                    };
+                                    let mut fdb = [0u8; 4];
+                                    w32(&mut fdb, 0, fd_val);
+                                    write_frames(frames, buf_off.saturating_add(rel_off), &fdb);
                                     fi += 1;
                                 }
                             }
@@ -2389,10 +2940,15 @@ impl CharDevice for BinderFile {
                 dead_fast: AtomicBoolCell::new(false),
                 inner: SpinLock::new(&BINDER_NODE_CLASS, BinderNodeInner {
                     dead: false,
-                    strong_refs: 1,
-                    weak_refs: 0,
-                    sent_strong: true,
-                    sent_weak: ptr == 0,
+                    internal_strong_refs: 1,
+                    local_strong_refs: 0,
+                    local_weak_refs: 0,
+                    remote_refs: 0,
+                    has_strong_ref: true,
+                    pending_strong_ref: false,
+                    has_weak_ref: ptr == 0,
+                    pending_weak_ref: false,
+                    work_queued: false,
                     death_listeners: Vec::new(),
                 }),
             });
@@ -2422,8 +2978,8 @@ impl CharDevice for BinderFile {
             let Some(node) = node_opt else { return Err(EINVAL); };
             let inner = node.inner.lock_irqsave();
             w64(&mut req, 8, node.cookie);
-            w32(&mut req, 16, if inner.strong_refs > 0 { 1 } else { 0 });
-            w32(&mut req, 20, if inner.weak_refs > 0 { 1 } else { 0 });
+            w32(&mut req, 16, if inner.has_strong_ref { 1 } else { 0 });
+            w32(&mut req, 20, if inner.has_weak_ref { 1 } else { 0 });
             copy_to_user_bytes(arg, &req)?;
             return Ok(0);
         }
@@ -2592,6 +3148,7 @@ impl CharDeviceNode for BinderDev {
                 async_todo: VecDeque::new(),
                 node_async_busy: BTreeMap::new(),
                 async_buf_node: BTreeMap::new(),
+                buf_refs: BTreeMap::new(),
                 dead_notifs_inflight: BTreeMap::new(),
                 threads: BTreeMap::new(),
                 max_threads: 0,

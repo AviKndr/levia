@@ -511,6 +511,45 @@ pub fn read_phys_bytes(pa: u64, dst: &mut [u8])
     read_virt_bytes(p2v(pa), dst);
 }
 
+#[cfg_attr(not(verus_keep_ghost), cold, inline(never))]
+fn fatal_nonlin_free(addr: u64, order: usize) -> ! {
+    let mut line = crate::console::KLine::new();
+    line.push_str("free_pages bad addr=");
+    line.push_hex_u64(addr);
+    line.push_str(" order=");
+    line.push_dec_u64(order as u64);
+    line.push_str(" syscall=");
+    line.push_dec_u64(current_nr() as u64);
+    line.push_str(" bt=");
+    let sp = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSp, 0);
+    let mut fp = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadFp, 0);
+    let sp_end = sp.saturating_add(32768);
+    let mut depth: usize = 0;
+    while depth < 8 && fp >= sp && fp < sp_end && (fp & 7u64) == 0u64
+        invariant
+            0 <= depth <= 8,
+            line.spec_wf(),
+        decreases 8usize - depth,
+    {
+        if fp > u64::MAX - 8u64 {
+            break;
+        }
+        let next_fp = crate::sysreg::mmio_read64(fp);
+        let lr = crate::sysreg::mmio_read64(fp + 8u64);
+        if depth > 0 {
+            line.push_byte(b',');
+        }
+        line.push_hex_u64(lr);
+        if next_fp <= fp {
+            break;
+        }
+        fp = next_fp;
+        depth += 1;
+    }
+    line.print_line();
+    fatal_halt("free_pages: not a linear-map address")
+}
+
 fn free_va_slice_locked(z: &mut Zone, vas: &[u64])
     requires
         old(z).spec_wf(),
@@ -528,7 +567,7 @@ fn free_va_slice_locked(z: &mut Zone, vas: &[u64])
     {
         match z.pfn_of_va(vas[i] as usize) {
             Some(pfn) => z.free_pages(pfn, 0),
-            None => fatal_halt("free_pages: not a linear-map address"),
+            None => fatal_nonlin_free(vas[i], 0),
         }
         i += 1;
     }
@@ -921,7 +960,7 @@ pub fn free_pages(addr: u64, order: usize) {
             Some(z) => {
                 match z.pfn_of_va(addr as usize) {
                     Some(pfn) => z.free_pages(pfn, order),
-                    None => fatal_halt("free_pages: not a linear-map address"),
+                    None => fatal_nonlin_free(addr, order),
                 }
                 note_zone_free(z.nr_free());
             }
@@ -996,7 +1035,7 @@ pub fn free_pages_batch_order0(addrs: &[u64]) {
                         if has_nonlin {
                             match z.pfn_of_va(nonlin as usize) {
                                 Some(pfn) => z.free_pages(pfn, 0),
-                                None => fatal_halt("free_pages: not a linear-map address"),
+                                None => fatal_nonlin_free(nonlin, 0),
                             }
                         }
                         note_zone_free(z.nr_free());
@@ -1159,7 +1198,16 @@ pub fn global_alloc_bytes(orig_size: usize, align: usize) -> *mut u8 {
         && !sync::hooks::in_atomic()
         && !RECLAIM_ACTIVE.this().swap(true)
     {
-        if invoke_reclaim_hook(16) > 0 {
+        let need_pages = size.saturating_add(4095usize) >> 12usize;
+        let scaled = need_pages.saturating_mul(8);
+        let reclaim_target = if scaled > 4096usize {
+            4096usize
+        } else if scaled > 64usize {
+            scaled
+        } else {
+            64usize
+        };
+        if invoke_reclaim_hook(reclaim_target) > 0 {
             drain_all_pcp();
         }
         if let Some(p) = try_kmalloc_only(size) {
@@ -1168,6 +1216,13 @@ pub fn global_alloc_bytes(orig_size: usize, align: usize) -> *mut u8 {
         }
         let _ = invoke_compact_hook();
         drain_all_pcp();
+        if let Some(p) = try_kmalloc_only(size) {
+            RECLAIM_ACTIVE.this().store(false);
+            return p;
+        }
+        if invoke_reclaim_hook(4096) > 0 {
+            drain_all_pcp();
+        }
         let retry = try_kmalloc_only(size);
         RECLAIM_ACTIVE.this().store(false);
         if let Some(p) = retry {

@@ -2381,6 +2381,9 @@ pub struct Thread {
     pub has_altstack: AtomicBoolCell,
     pub saved_mask: SpinLock<Option<u64>>, // rt_sigsuspend's mask to restore
     pub has_saved_mask: AtomicBoolCell,
+    /// True once this thread called `unshare(CLONE_FS | CLONE_NEWNS)`, mirroring
+    /// Linux's private `fs_struct` (`fs->users == 1`) check in `mntns_install`.
+    pub fs_unshared: AtomicBoolCell,
     /// Queued siginfo for this thread's pending signals (sigpending's list).
     pub sigq: SpinLock<Vec<(u32, crate::signal::Info)>>,
     pub comm: SpinLock<String>,
@@ -2438,6 +2441,8 @@ pub struct Process {
     pub sid: AtomicU32Cell,
     pub comm: SpinLock<String>,
     pub cmdline: SpinLock<Vec<u8>>,
+    pub arg_start: AtomicU64Cell,
+    pub arg_end: AtomicU64Cell,
     pub exe: SpinLock<String>,
     pub exe_loc: SpinLock<Option<vfs::Loc>>,
     pub start_ns: u64,
@@ -2880,6 +2885,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         signalfd_hub: Arc::new(crate::anon::PollHub::new()),
         child_wq: WaitQueue::new(), pgid: AtomicU32Cell::new(pgid), sid: AtomicU32Cell::new(sid),
         comm: SpinLock::new(&P_COMM, String::new()), cmdline: SpinLock::new(&P_CMDLINE, Vec::new()),
+        arg_start: AtomicU64Cell::new(0), arg_end: AtomicU64Cell::new(0),
         exe: SpinLock::new(&P_EXE, String::new()), exe_loc: SpinLock::new(&P_EXE_LOC, None), start_ns: crate::time::now_ns(),
         utime_ns: AtomicU64Cell::new(0), cutime_ns: AtomicU64Cell::new(0),
         stime_ns: AtomicU64Cell::new(0), cstime_ns: AtomicU64Cell::new(0),
@@ -2981,7 +2987,7 @@ fn new_thread(tid: u32, p: Arc<Process>, sigmask: u64) -> Arc<Thread> {
         tpidr: AtomicU64Cell::new(0), clear_child_tid: AtomicU64Cell::new(0), sigmask: AtomicU64Cell::new(sigmask),
         pending: AtomicU64Cell::new(0), altstack: SpinLock::new(&T_ALTSTACK, (0, 0, 2)), // SS_DISABLE
         has_altstack: AtomicBoolCell::new(false),
-        saved_mask: SpinLock::new(&T_SAVED_MASK, None), has_saved_mask: AtomicBoolCell::new(false), sigq: SpinLock::new(&T_SIGQ, Vec::new()),
+        saved_mask: SpinLock::new(&T_SAVED_MASK, None), has_saved_mask: AtomicBoolCell::new(false), fs_unshared: AtomicBoolCell::new(false), sigq: SpinLock::new(&T_SIGQ, Vec::new()),
         comm: SpinLock::new(&T_COMM, init_comm),
         sigwait_mask: AtomicU64Cell::new(0),
         nice: AtomicI32Cell::new(init_nice),
@@ -3227,6 +3233,8 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         *np.comm.lock_irqsave() = comm;
         let cmdline = p.cmdline.lock_irqsave().clone();
         *np.cmdline.lock_irqsave() = cmdline;
+        np.arg_start.store_relaxed(p.arg_start.load_relaxed());
+        np.arg_end.store_relaxed(p.arg_end.load_relaxed());
         let exe = p.exe.lock_irqsave().clone();
         *np.exe.lock_irqsave() = exe;
         let exe_loc = *p.exe_loc.lock_irqsave();
@@ -3336,6 +3344,11 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     if flags & CLONE_CHILD_CLEARTID != 0 { t.clear_child_tid.store(ctid); }
     {
         let mut ths = proc_.threads.lock_irqsave();
+        if !new_proc && proc_.exiting.load() {
+            vfs::vops::drop_val(ths);
+            proc_.ns.lock_irqsave().pid.clone().unregister_host_id(tid);
+            return Err(crate::signal::ERESTARTNOINTR);
+        }
         ths.push(t.clone());
         proc_.thread_count.store(ths.len() as u32);
     }
@@ -3363,6 +3376,9 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     } else { None };
     let task = sched::spawn_user(t.clone(), cregs);
     t.task_id.store(task.id);
+    if !new_proc && proc_.exiting.load() {
+        crate::signal::send_thread(&t, crate::signal::SIGKILL);
+    }
     let _ = new_proc;
     if let Some(c) = vfork { c.wait(); }
     Ok(tid)
@@ -3464,20 +3480,37 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
         None => crate::memory::fatal_halt("exit from a kernel thread"),
     };
     let p = t.process.clone();
-    if group && !p.exiting.swap(true) {
-        p.exit_status.store(code);
-        // every other thread gets SIGKILL
-        let ths = p.threads.lock_irqsave().clone();
-        let mut ti: usize = 0;
-        while ti < ths.len() {
-            if ths[ti].tid != t.tid {
-                crate::signal::send_thread(&ths[ti], crate::signal::SIGKILL);
+    let mut kill_peers: Vec<Arc<Thread>> = Vec::new();
+    if group {
+        let ths = p.threads.lock_irqsave();
+        if !p.exiting.swap(true) {
+            p.exit_status.store(code);
+            let thr = ths.borrow();
+            let mut ti: usize = 0;
+            while ti < thr.len()
+                invariant 0 <= ti <= thr@.len(),
+                decreases thr@.len() - ti,
+            {
+                if thr[ti].tid != t.tid {
+                    kill_peers.push(thr[ti].clone());
+                }
+                ti += 1;
             }
-            ti += 1;
         }
-    } else if !group && !p.exiting.load() && p.threads.lock_irqsave().len() == 1 {
-        p.exit_status.store(code);
-        p.exiting.store(true);
+    } else {
+        let ths = p.threads.lock_irqsave();
+        if !p.exiting.load() && ths.borrow().len() == 1 {
+            p.exit_status.store(code);
+            p.exiting.store(true);
+        }
+    }
+    let mut ki: usize = 0;
+    while ki < kill_peers.len()
+        invariant 0 <= ki <= kill_peers@.len(),
+        decreases kill_peers@.len() - ki,
+    {
+        crate::signal::send_thread(&kill_peers[ki], crate::signal::SIGKILL);
+        ki += 1;
     }
     // clear_child_tid: zero it and wake a futex waiter (pthread_join)
     let ctid = t.clear_child_tid.swap(0);
@@ -3770,6 +3803,18 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
     crate::usermm::activate(None);
     p.mm_exiting.fetch_sub(1);
     sched::preempt_enable();
+    // exit_mm(): release the process's address space once the process is a zombie
+    // and all threads have switched away from its TTBR0, so unreaped zombies never
+    // pin page tables, anonymous frames, file cache entries, or dmabuf mappings.
+    let old_mm = if p.zombie.load() && p.mm_exiting.load() == 0 {
+        match crate::usermm::dead_mm() {
+            Some(dm) => Some(vfs::vops::mem_replace(&mut *p.mm.lock_irqsave(), dm)),
+            None => None,
+        }
+    } else {
+        None
+    };
+    vfs::vops::drop_val(old_mm);
     vfs::vops::drop_val(t);
     vfs::vops::drop_val(p);
     sched::exit()

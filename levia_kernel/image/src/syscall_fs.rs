@@ -683,7 +683,9 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                     fs.release(loc.ino);
                                     return Err(ETXTBSY);
                                 }
-                                let perm_res = if hit.has_xattrs {
+                                let perm_res = if !fs.default_permissions() {
+                                    Ok(())
+                                } else if hit.has_xattrs {
                                     crate::perm::check_loc(&fs, loc.ino, &a, mask)
                                 } else {
                                     crate::perm::check_fast_current(&a, mask)
@@ -844,9 +846,11 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                             && !(crate::anon::has_inotify_watches()
                                                 && crate::anon::inotify_may_match((fs_id, dir_loc.ino), None, 0x100 | 0x20))
                                         {
-                                            if let Err(e) = crate::perm::check_fast_current(&dir_hit.attr, vfs::MAY_WRITE | vfs::MAY_EXEC) {
-                                                crate::trace::on_openat(dirfd, p_str, flags, mode);
-                                                return Err(e);
+                                            if fs.default_permissions() {
+                                                if let Err(e) = crate::perm::check_fast_current(&dir_hit.attr, vfs::MAY_WRITE | vfs::MAY_EXEC) {
+                                                    crate::trace::on_openat(dirfd, p_str, flags, mode);
+                                                    return Err(e);
+                                                }
                                             }
                                             let umask = crate::sched::current_umask_fast();
                                             let new_mode = open_masked_mode(mode, umask);
@@ -856,7 +860,7 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                                         let loc = Loc { mnt: dir_loc.mnt, ino };
                                                         let fsuid = crate::sched::current_cred_fsuid_fast();
                                                         let fsgid = crate::sched::current_cred_fsgid_fast();
-                                                        if fsuid != 0 || fsgid != 0 {
+                                                        if fs.default_permissions() && (fsuid != 0 || fsgid != 0) {
                                                             let _ = fs.setattr(
                                                                 ino,
                                                                 &vfs::SetAttr {
@@ -944,7 +948,9 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
         if v.is_ro(dir_loc) {
             return Err(EROFS);
         }
-        crate::perm::check_loc(&v.fs(dir_loc), dir_loc.ino, &dir_attr, vfs::MAY_WRITE | vfs::MAY_EXEC)?;
+        if v.fs(dir_loc).default_permissions() {
+            crate::perm::check_loc(&v.fs(dir_loc), dir_loc.ino, &dir_attr, vfs::MAY_WRITE | vfs::MAY_EXEC)?;
+        }
         let mut new_mode = open_masked_mode(mode, umask);
         let ino = v.fs(dir_loc).create_tmpfile(dir_loc.ino, vfs::S_IFREG | new_mode)?;
         usermm::page_cache_truncate(&v.fs(dir_loc), ino, 0);
@@ -1051,7 +1057,7 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
         }
         if ifl & FS_APPEND_FL != 0 && ((flags & O_ACCMODE != O_RDONLY && flags & O_APPEND == 0) || flags & O_TRUNC != 0) { return Err(EPERM); }
         if mask & vfs::MAY_WRITE != 0 && fmt == vfs::S_IFREG && usermm::text_busy(&fs_arc, l.ino) { return Err(ETXTBSY); }
-        if !vfs::is_lnk(a.mode) { crate::perm::check_loc(&fs_arc, l.ino, &a, mask)?; }
+        if !vfs::is_lnk(a.mode) && fs_arc.default_permissions() { crate::perm::check_loc(&fs_arc, l.ino, &a, mask)?; }
         if crate::selinux::is_enforcing() && !vfs::is_lnk(a.mode) && !vfs::vops::str_eq(fs_arc.name(), "selinuxfs") {
             let mut req_perm = crate::selinux::FILE_PERM_OPEN;
             if flags & O_ACCMODE != O_WRONLY {
@@ -4028,6 +4034,14 @@ pub(crate) fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> R {
         }
         Kind::Socket(sk) => sk.0.ioctl(cmd, arg),
         Kind::Anon(a) if cmd != 0x541b => a.ioctl(cmd, arg),
+        Kind::Inode { ns: _, fs, loc: _ } if cmd == 0x8004_587d => {
+            // EXT4_IOC_SHUTDOWN (_IOR('X', 125, __u32)): cleanly checkpoint & flush FS on shutdown.
+            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) {
+                return Err(EPERM);
+            }
+            let _ = fs.unmount();
+            Ok(0)
+        }
         Kind::Inode { ns, fs, loc } if cmd == FS_IOC_GETFLAGS || cmd == FS_IOC_SETFLAGS => {
             let key = (fs.sb_id(), loc.ino);
             if cmd == FS_IOC_GETFLAGS {
@@ -4722,7 +4736,9 @@ pub(crate) fn sys_unlinkat(dirfd: i32, path: u64, flags: u32) -> R {
                                                 && (crate::anon::has_inotify_mask(0x400 | 0x4)
                                                     || crate::anon::inotify_may_match((fs_id, dir_loc.ino), None, 0x200)))
                                         {
-                                            crate::perm::check_fast_current(&dir_hit.attr, vfs::MAY_WRITE | vfs::MAY_EXEC)?;
+                                            if fs.default_permissions() {
+                                                crate::perm::check_fast_current(&dir_hit.attr, vfs::MAY_WRITE | vfs::MAY_EXEC)?;
+                                            }
                                             let victim_opt = fs.unlink_ino(dir_loc.ino, base_name)?;
                                             if dir_loc.mnt == 0 && dir_loc.ino == fs.root() {
                                                 let _ = vfs::TOP_MOUNT_GEN.fetch_add(1);
@@ -5261,6 +5277,9 @@ pub(crate) fn sys_faccessat(dirfd: i32, path: u64, mode: u32, flags: u32) -> R {
         return Err(EACCES);
     }
     if let Some(fs) = ns().try_fs(l) {
+        if !fs.default_permissions() {
+            return Ok(0);
+        }
         if let Ok(vfs::FsOpReply::Bytes(acl_bytes)) = fs.fs_ctl(l.ino, vfs::FsOp::GetXattr("system.posix_acl_access")) {
             if !acl_bytes.is_empty() {
                 let mut c = crate::perm::cred_for_inode(&a);
@@ -6133,9 +6152,9 @@ pub(crate) fn make_fs(ty: &str, v: &Arc<Vfs>, opts: &str) -> Result<vfs::FsHandl
         Ok(crate::storage::new_sys())
     } else if vfs::vops::str_eq(ty, "tmpfs") {
         let (lim, uid, gid, mode) = tmpfs_opts(opts)?;
-        let fs = vfs::FsHandle::new(Arc::new(vfs::ramfs::RamFs::with_clock_limit(
+        let fs = vfs::FsHandle::new(Arc::new(vfs::ramfs::RamFs::with_ns_clock_limit(
             "tmpfs",
-            crate::storage::clock,
+            crate::storage::clock_ns,
             Some(lim),
         )));
         if mode.is_some() || uid.is_some() || gid.is_some() {
@@ -6143,9 +6162,9 @@ pub(crate) fn make_fs(ty: &str, v: &Arc<Vfs>, opts: &str) -> Result<vfs::FsHandl
         }
         Ok(fs)
     } else if vfs::vops::str_eq(ty, "ramfs") {
-        Ok(vfs::FsHandle::new(Arc::new(vfs::ramfs::RamFs::with_clock("ramfs", crate::storage::clock))))
+        Ok(vfs::FsHandle::new(Arc::new(vfs::ramfs::RamFs::with_ns_clock_limit("ramfs", crate::storage::clock_ns, None))))
     } else if vfs::vops::str_eq(ty, "devtmpfs") {
-        let d = vfs::FsHandle::new(Arc::new(vfs::ramfs::RamFs::with_clock("devtmpfs", crate::storage::clock)));
+        let d = vfs::FsHandle::new(Arc::new(vfs::ramfs::RamFs::with_ns_clock_limit("devtmpfs", crate::storage::clock_ns, None)));
         crate::storage::populate_devtmpfs(&d);
         Ok(d)
     } else if vfs::vops::str_eq(ty, "devpts") {
@@ -8121,7 +8140,22 @@ pub(crate) fn do_setxattr((v, l, mode, _p): (Arc<Vfs>, Loc, u32, Option<String>)
     if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0 { return Err(EINVAL); }
     if size > 65536 { return Err(E2BIG); }
     let name = read_xattr_name(name_ptr)?;
-    check_xattr_ns(&name, mode, true)?;
+    if vfs::vops::str_eq(&name, "security.selinux") {
+        // Linux `selinux_inode_setxattr`: delegates `security.selinux` to SELinux
+        // rather than requiring CAP_SYS_ADMIN/CAP_MAC_ADMIN. Non-root daemons like
+        // Android `artd` relabel files they own (or with CAP_FOWNER).
+        let attr = v.stat(l)?;
+        let cred = crate::perm::current();
+        let owner_ok = cred.fsuid == attr.uid
+            || crate::perm::has(crate::perm::CAP_FOWNER)
+            || crate::perm::has(crate::perm::CAP_SYS_ADMIN)
+            || crate::perm::has(crate::perm::CAP_MAC_ADMIN);
+        if !owner_ok {
+            return Err(EPERM);
+        }
+    } else {
+        check_xattr_ns(&name, mode, true)?;
+    }
     if v.is_ro(l) { return Err(EROFS); }
     if inode_flags(&v, l) & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 { return Err(EPERM); }
     let mut val = vfs::vops::vec_zeroed(size);
@@ -8316,7 +8350,22 @@ pub(crate) fn do_listxattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String
 
 pub(crate) fn do_removexattr((v, l, mode, _p): (Arc<Vfs>, Loc, u32, Option<String>), name_ptr: u64) -> R {
     let name = read_xattr_name(name_ptr)?;
-    check_xattr_ns(&name, mode, true)?;
+    if vfs::vops::str_eq(&name, "security.selinux") {
+        // Linux `selinux_inode_setxattr`: delegates `security.selinux` to SELinux
+        // rather than requiring CAP_SYS_ADMIN/CAP_MAC_ADMIN. Non-root daemons like
+        // Android `artd` relabel files they own (or with CAP_FOWNER).
+        let attr = v.stat(l)?;
+        let cred = crate::perm::current();
+        let owner_ok = cred.fsuid == attr.uid
+            || crate::perm::has(crate::perm::CAP_FOWNER)
+            || crate::perm::has(crate::perm::CAP_SYS_ADMIN)
+            || crate::perm::has(crate::perm::CAP_MAC_ADMIN);
+        if !owner_ok {
+            return Err(EPERM);
+        }
+    } else {
+        check_xattr_ns(&name, mode, true)?;
+    }
     if v.is_ro(l) { return Err(EROFS); }
     if inode_flags(&v, l) & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 { return Err(EPERM); }
     match v.fs(l).fs_ctl(l.ino, vfs::FsOp::RemoveXattr(&name)) {

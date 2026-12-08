@@ -8444,6 +8444,8 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
         35 => { // PR_SET_MM
             const PR_SET_MM_START_BRK: u64 = 6;
             const PR_SET_MM_BRK: u64 = 7;
+            const PR_SET_MM_ARG_START: u64 = 8;
+            const PR_SET_MM_ARG_END: u64 = 9;
             const PR_SET_MM_MAP: u64 = 14;
             const PR_SET_MM_MAP_SIZE: u64 = 15;
             if arg == PR_SET_MM_MAP_SIZE {
@@ -8464,12 +8466,21 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
                 if copy_from_user(&mut raw, arg3).is_err() { return Err(EFAULT); }
                 let start_brk = read_u64_le_at(&raw, 32);
                 let brk = read_u64_le_at(&raw, 40);
+                let arg_start = read_u64_le_at(&raw, 56);
+                let arg_end = read_u64_le_at(&raw, 64);
                 if start_brk >= crate::usermm::TASK_SIZE || brk >= crate::usermm::TASK_SIZE || brk < start_brk {
+                    return Err(EINVAL);
+                }
+                if arg_start >= crate::usermm::TASK_SIZE || arg_end >= crate::usermm::TASK_SIZE || arg_end < arg_start {
                     return Err(EINVAL);
                 }
                 let mut g = mm.lock();
                 g.brk_start = start_brk;
                 g.brk = brk;
+                if arg_start != 0 && arg_end > arg_start {
+                    p.arg_start.store(arg_start);
+                    p.arg_end.store(arg_end);
+                }
                 return Ok(0);
             }
             if arg >= 1 && arg <= 13 {
@@ -8480,6 +8491,10 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
                 } else if arg == PR_SET_MM_BRK {
                     if arg3 < g.brk_start { return Err(EINVAL); }
                     g.brk = arg3;
+                } else if arg == PR_SET_MM_ARG_START {
+                    p.arg_start.store(arg3);
+                } else if arg == PR_SET_MM_ARG_END {
+                    p.arg_end.store(arg3);
                 }
                 return Ok(0);
             }

@@ -1920,7 +1920,41 @@ impl ProcFs {
                 vfs::vops::push_dec_u64(&mut s, data); s.push_str(" 0\n");
                 vfs::vops::vec_from_slice(s.as_str().as_bytes())
             }
-            E::Cmdline => p.cmdline.lock_irqsave().clone(),
+            E::Cmdline => {
+                let a_start = p.arg_start.load_relaxed();
+                let a_end = p.arg_end.load_relaxed();
+                if !p.zombie.load() && a_start != 0 && a_end > a_start {
+                    let span_u64 = a_end - a_start;
+                    let len = if span_u64 > 4096u64 { 4096usize } else { span_u64 as usize };
+                    let mut buf = vfs::vops::vec_zeroed(len);
+                    let mm = p.mm.lock_irqsave().clone();
+                    let ok = {
+                        let mut g = mm.lock();
+                        g.read_bytes(a_start, buf.as_mut_slice()).is_ok()
+                    };
+                    if ok && !buf.is_empty() {
+                        // Match Linux get_mm_cmdline(): trim redundant trailing NUL padding
+                        // (e.g. Android Zygote setArgV0 overwriting argv[0] in place).
+                        let mut end_len = buf.len();
+                        while end_len > 1 && buf[end_len - 1] == 0u8 && buf[end_len - 2] == 0u8
+                            invariant 1 <= end_len <= buf@.len(),
+                            decreases end_len,
+                        {
+                            end_len -= 1;
+                        }
+                        if end_len == 1 && buf[0] == 0u8 {
+                            p.cmdline.lock_irqsave().clone()
+                        } else {
+                            buf.truncate(end_len);
+                            buf
+                        }
+                    } else {
+                        p.cmdline.lock_irqsave().clone()
+                    }
+                } else {
+                    p.cmdline.lock_irqsave().clone()
+                }
+            }
             E::Comm => {
                 let mut s = comm;
                 s.push('\n');

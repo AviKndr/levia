@@ -230,6 +230,13 @@ if [ "$MODE" = "provision" ]; then
   pm disable-user --user 0 com.android.launcher3.overlay >/dev/null 2>&1 || true
   am start -a android.intent.action.MAIN -c android.intent.category.HOME -n rip.moth.cocoonshell/rip.moth.cocoonshell.MainActivity >/dev/null 2>&1 || true
 
+  # Pre-compile core userland apps (matches prebuilt OATs on stock ROMs)
+  for pkg in org.lineageos.jelly rip.moth.cocoonshell org.cromite.cromite; do
+    if pm path "$pkg" >/dev/null 2>&1; then
+      cmd package compile -m speed -f "$pkg" >/dev/kmsg 2>&1 || true
+    fi
+  done
+
   touch /data/.levia_provisioned
   setprop levia.provision.done 1
   echo "LEVIA_ANDROID_PROVISIONED" > /dev/kmsg 2>/dev/null || true

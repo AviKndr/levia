@@ -44,6 +44,7 @@ pub const EROFS_CHUNK_FORMAT_INDEXES: u16 = 0x0020;
 
 pub const Z_EROFS_ADVISE_COMPACTED_2B: u16 = 0x0001;
 pub const Z_EROFS_ADVISE_BIG_PCLUSTER_1: u16 = 0x0002;
+pub const Z_EROFS_ADVISE_BIG_PCLUSTER_2: u16 = 0x0004;
 pub const Z_EROFS_ADVISE_INLINE_PCLUSTER: u16 = 0x0008;
 
 pub const Z_EROFS_LCLUSTER_TYPE_PLAIN: u16 = 0;
@@ -254,14 +255,16 @@ pub fn erofs_lz4_decompress(
                 }
             }
         }
-        if lit_len > slen - si || lit_len > expected_out - di {
+        if lit_len > slen - si {
             return Err(EIO);
         }
-        if lit_len > 0 {
-            slice_copy(&mut dst[di..di + lit_len], &src[si..si + lit_len]);
-            si += lit_len;
-            di += lit_len;
+        let rem_lit = expected_out - di;
+        let copy_lit = if lit_len > rem_lit { rem_lit } else { lit_len };
+        if copy_lit > 0 {
+            slice_copy(&mut dst[di..di + copy_lit], &src[si..si + copy_lit]);
+            di += copy_lit;
         }
+        si += lit_len;
         if di == expected_out || si >= slen {
             break;
         }
@@ -377,6 +380,12 @@ fn read_bits_le(buf: &[u8], bit_pos: usize, width: usize) -> u16 {
 }
 
 pub exec static EROFS_CACHE_CLASS: LockClass = LockClass::new("erofs_cache");
+pub exec static EROFS_LC_CACHE_CLASS: LockClass = LockClass::new("erofs_lc_cache");
+pub exec static EROFS_PC_CACHE_CLASS: LockClass = LockClass::new("erofs_pc_cache");
+
+const EROFS_LCLUSTER_CACHE_MAX: usize = 16;
+const EROFS_LCLUSTER_ENTRY_MAX: usize = 8192;
+const EROFS_PCLUSTER_CACHE_MAX: usize = 8;
 
 pub struct ErofsFs {
     sb_id: usize,
@@ -391,6 +400,8 @@ pub struct ErofsFs {
     feature_incompat: u32,
     long_prefixes: Vec<XattrLongPrefix>,
     inode_cache: Mutex<BTreeMap<u64, ErofsInodeMeta>>,
+    lcluster_cache: Mutex<BTreeMap<u64, Arc<Vec<LclusterInfo>>>>,
+    pcluster_cache: Mutex<BTreeMap<(u64, usize), Arc<Vec<u8>>>>,
 }
 
 impl ErofsFs {
@@ -469,6 +480,8 @@ impl ErofsFs {
             feature_incompat,
             long_prefixes,
             inode_cache: Mutex::new(&EROFS_CACHE_CLASS, BTreeMap::new()),
+            lcluster_cache: Mutex::new(&EROFS_LC_CACHE_CLASS, BTreeMap::new()),
+            pcluster_cache: Mutex::new(&EROFS_PC_CACHE_CLASS, BTreeMap::new()),
         }))
     }
 
@@ -746,9 +759,10 @@ impl ErofsFs {
         let rem_file = meta.size - off;
         let to_read = if (dst.len() as u64) < rem_file { dst.len() } else { rem_file as usize };
         let zero_pad = (self.feature_incompat & EROFS_FEATURE_INCOMPAT_ZERO_PADDING) != 0;
-        let map_off = round_up_u64(self.inline_data_off(meta), 4);
+        let map_off = round_up_u64(self.inline_data_off(meta), 8);
         let mut mhdr = [0u8; 8];
         read_exact_reader(&*self.reader, map_off, &mut mhdr)?;
+        let idata_sz = le16(&mhdr, 0) as usize;
         let advise = le16(&mhdr, 4);
         let alg = mhdr[6] & 0x0f;
         let lcbits = self.effective_blkszbits().saturating_add(mhdr[7] & 0x07);
@@ -765,7 +779,31 @@ impl ErofsFs {
         }
         let n_lclusters = n_lc_u64 as usize;
         let estart = map_off.saturating_add(8);
-        let clusters = self.decode_lclusters(meta.datalayout, advise, estart, n_lclusters)?;
+        let clusters_arc: Arc<Vec<LclusterInfo>> = {
+            let cached_lc: Option<Arc<Vec<LclusterInfo>>> = {
+                let g = self.lcluster_cache.lock();
+                match g.get(&meta.inode_off) {
+                    Some(v) => Some(v.clone()),
+                    None => None,
+                }
+            };
+            match cached_lc {
+                Some(v) => v,
+                None => {
+                    let decoded = self.decode_lclusters(meta.datalayout, advise, estart, n_lclusters)?;
+                    let arc_lc = Arc::new(decoded);
+                    if n_lclusters <= EROFS_LCLUSTER_ENTRY_MAX {
+                        let mut g = self.lcluster_cache.lock();
+                        if g.len() >= EROFS_LCLUSTER_CACHE_MAX {
+                            g.clear();
+                        }
+                        g.insert(meta.inode_off, arc_lc.clone());
+                    }
+                    arc_lc
+                }
+            }
+        };
+        let clusters: &Vec<LclusterInfo> = &*clusters_arc;
         let total_lc = clusters.len();
         if total_lc == 0 {
             return Ok(0);
@@ -826,7 +864,8 @@ impl ErofsFs {
             }
             let pcluster_out_len = (clamped_end - logical_start) as usize;
             let mut pcluster_blks: u64 = 1;
-            if (advise & Z_EROFS_ADVISE_BIG_PCLUSTER_1) != 0 && head_lcn + 1 < total_lc {
+            let big_pc = (advise & (Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2)) != 0;
+            if big_pc && head_lcn + 1 < total_lc {
                 if clusters[head_lcn + 1].kind == Z_EROFS_LCLUSTER_TYPE_NONHEAD
                     && (clusters[head_lcn + 1].delta0 & 0x0800) != 0
                 {
@@ -836,33 +875,56 @@ impl ErofsFs {
                     }
                 }
             }
-            let p_bytes = pcluster_blks.saturating_mul(bsz) as usize;
-            let raw = if (advise & Z_EROFS_ADVISE_INLINE_PCLUSTER) != 0 && next_head >= total_lc {
-                let inl_off = estart.saturating_add(self.compact_table_bytes(advise, estart, total_lc));
-                read_exact_vec(&*self.reader, inl_off, p_bytes)?
-            } else {
-                let p_off = (hc.blkaddr as u64).saturating_mul(bsz);
-                read_exact_vec(&*self.reader, p_off, p_bytes)?
-            };
-
-            let mut decomp = vec_zeroed(pcluster_out_len);
-            if hc.kind == Z_EROFS_LCLUSTER_TYPE_PLAIN {
-                let copy_n = if p_bytes < pcluster_out_len { p_bytes } else { pcluster_out_len };
-                copy_to_vec(&mut decomp, 0, raw.as_slice(), 0, copy_n);
-            } else {
-                let _ = erofs_lz4_decompress(raw.as_slice(), decomp.as_mut_slice(), pcluster_out_len, zero_pad)?;
-                if decomp.len() != pcluster_out_len {
-                    return Err(EIO);
+            let pc_key = (meta.inode_off, head_lcn);
+            let cached_pc: Option<Arc<Vec<u8>>> = {
+                let g = self.pcluster_cache.lock();
+                match g.get(&pc_key) {
+                    Some(v) => Some(v.clone()),
+                    None => None,
                 }
-            }
+            };
+            let decomp_arc: Arc<Vec<u8>> = match cached_pc {
+                Some(v) if v.len() == pcluster_out_len => v,
+                _ => {
+                    let p_bytes = pcluster_blks.saturating_mul(bsz) as usize;
+                    let raw = if (advise & Z_EROFS_ADVISE_INLINE_PCLUSTER) != 0 && next_head >= total_lc {
+                        let inl_off = estart.saturating_add(self.compact_table_bytes(advise, estart, total_lc));
+                        let inl_len = if idata_sz > 0 && idata_sz <= p_bytes { idata_sz } else { p_bytes };
+                        read_exact_vec(&*self.reader, inl_off, inl_len)?
+                    } else {
+                        let p_off = (hc.blkaddr as u64).saturating_mul(bsz);
+                        read_exact_vec(&*self.reader, p_off, p_bytes)?
+                    };
+
+                    let mut decomp = vec_zeroed(pcluster_out_len);
+                    if hc.kind == Z_EROFS_LCLUSTER_TYPE_PLAIN {
+                        let copy_n = if raw.len() < pcluster_out_len { raw.len() } else { pcluster_out_len };
+                        copy_to_vec(&mut decomp, 0, raw.as_slice(), 0, copy_n);
+                    } else {
+                        let _ = erofs_lz4_decompress(raw.as_slice(), decomp.as_mut_slice(), pcluster_out_len, zero_pad)?;
+                        if decomp.len() != pcluster_out_len {
+                            return Err(EIO);
+                        }
+                    }
+                    let arc_d = Arc::new(decomp);
+                    if pcluster_out_len <= 262_144 {
+                        let mut g = self.pcluster_cache.lock();
+                        if g.len() >= EROFS_PCLUSTER_CACHE_MAX {
+                            g.clear();
+                        }
+                        g.insert(pc_key, arc_d.clone());
+                    }
+                    arc_d
+                }
+            };
             let in_p = (cur - logical_start) as usize;
-            if in_p >= pcluster_out_len {
+            if in_p >= pcluster_out_len || decomp_arc.len() < pcluster_out_len {
                 return Err(EIO);
             }
             let avail = pcluster_out_len - in_p;
             let rem_todo = to_read - done;
             let take = if avail < rem_todo { avail } else { rem_todo };
-            slice_copy(&mut dst[done..done + take], &decomp[in_p..in_p + take]);
+            slice_copy(&mut dst[done..done + take], &decomp_arc.as_slice()[in_p..in_p + take]);
             done += take;
         }
         Ok(to_read)
@@ -928,9 +990,17 @@ impl ErofsFs {
             return Ok(out);
         }
 
-        let mut pos = estart;
+        let tbl_bytes_u64 = self.compact_table_bytes(advise, estart, n_lclusters);
+        if tbl_bytes_u64 > 16_777_216 {
+            return Err(EIO);
+        }
+        let tbl_bytes = tbl_bytes_u64 as usize;
+        let tbl = read_exact_vec(&*self.reader, estart, tbl_bytes)?;
+        let tbl_s = tbl.as_slice();
+        let mut rel: usize = 0;
         let mut i: usize = 0;
         let use_2b = (advise & Z_EROFS_ADVISE_COMPACTED_2B) != 0;
+        let big_pc = (advise & (Z_EROFS_ADVISE_BIG_PCLUSTER_1 | Z_EROFS_ADVISE_BIG_PCLUSTER_2)) != 0;
         let initial = if use_2b {
             let align_rem = (estart % 32) as usize;
             if align_rem == 0 { 0 } else { (32 - align_rem) / 4 }
@@ -943,78 +1013,112 @@ impl ErofsFs {
                 0 <= i <= n_lclusters,
                 init_limit <= n_lclusters,
                 out@.len() == i,
+                tbl_s@.len() == tbl_bytes,
+                rel <= tbl_bytes,
             decreases n_lclusters - i,
         {
-            let mut pk = [0u8; 8];
-            read_exact_reader(&*self.reader, pos, &mut pk)?;
-            pos = pos.saturating_add(8);
-            let startblk = le32(&pk, 4);
-            let lo0 = le16(&pk, 0);
-            let lo1 = le16(&pk, 2);
+            if tbl_bytes - rel < 8 {
+                return Err(EIO);
+            }
+            let pk = &tbl_s[rel..rel + 8];
+            rel += 8;
+            let mut cur_blk = le32(pk, 4);
+            let lo0 = le16(pk, 0);
+            let lo1 = le16(pk, 2);
             let k0 = (lo0 >> 12) & 0x3;
-            let k1 = (lo1 >> 12) & 0x3;
+            let v0 = lo0 & 0x0fff;
             let h0 = k0 != Z_EROFS_LCLUSTER_TYPE_NONHEAD;
+            let k1 = (lo1 >> 12) & 0x3;
+            let v1 = lo1 & 0x0fff;
             let h1 = k1 != Z_EROFS_LCLUSTER_TYPE_NONHEAD;
-            let mut heads: u32 = 0;
-            if h0 { heads = heads.saturating_add(1); }
+            if !h0 && big_pc && (v0 & 0x0800) != 0 {
+                let c0 = (v0 & 0x07ff) as u32;
+                if c0 > 0 {
+                    cur_blk = cur_blk.saturating_add(c0);
+                }
+            }
+            let b0 = cur_blk;
+            if h0 {
+                let mut step: u32 = 1;
+                if i + 1 < n_lclusters && big_pc && !h1 && (v1 & 0x0800) != 0 {
+                    let c1 = (v1 & 0x07ff) as u32;
+                    if c1 > 0 {
+                        step = c1;
+                    }
+                }
+                cur_blk = cur_blk.saturating_add(step);
+            }
             out.push(LclusterInfo {
                 kind: k0,
-                clusterofs: lo0 & 0x0fff,
-                delta0: if !h0 { lo0 & 0x0fff } else { 0 },
-                blkaddr: startblk.saturating_add(heads),
+                clusterofs: v0,
+                delta0: if !h0 { v0 } else { 0 },
+                blkaddr: b0,
             });
             i += 1;
             if i < n_lclusters {
-                if h1 { heads = heads.saturating_add(1); }
-                let b1 = startblk.saturating_add(heads);
-                let prev_h = find_prev_head_idx(&out);
-                let d1_raw = i.saturating_sub(prev_h);
-                let back_d = if d1_raw > 0xffff { 0xffffu16 } else { d1_raw as u16 };
                 out.push(LclusterInfo {
                     kind: k1,
-                    clusterofs: lo1 & 0x0fff,
-                    delta0: if !h1 && (lo1 & 0x0fff) == 1 { 1 } else if !h1 { back_d } else { 0 },
-                    blkaddr: b1,
+                    clusterofs: v1,
+                    delta0: if !h1 { v1 } else { 0 },
+                    blkaddr: cur_blk,
                 });
                 i += 1;
             }
         }
         if use_2b {
             while n_lclusters - i >= 16
-                invariant 0 <= i <= n_lclusters, out@.len() == i,
+                invariant
+                    0 <= i <= n_lclusters,
+                    out@.len() == i,
+                    tbl_s@.len() == tbl_bytes,
+                    rel <= tbl_bytes,
                 decreases n_lclusters - i,
             {
-                let mut pk = [0u8; 32];
-                read_exact_reader(&*self.reader, pos, &mut pk)?;
-                pos = pos.saturating_add(32);
-                let startblk = le32(&pk, 28);
-                let mut heads: u32 = 0;
+                if tbl_bytes - rel < 32 {
+                    return Err(EIO);
+                }
+                let pk = &tbl_s[rel..rel + 32];
+                rel += 32;
+                let mut cur_blk = le32(pk, 28);
                 let mut sub: usize = 0;
                 while sub < 16
-                    invariant 0 <= sub <= 16, out@.len() == i + sub, i + 16 <= n_lclusters,
+                    invariant
+                        0 <= sub <= 16,
+                        out@.len() == i + sub,
+                        i + 16 <= n_lclusters,
+                        pk@.len() == 32,
                     decreases 16 - sub,
                 {
-                    let lo = read_bits_le(&pk, sub * 14, 14);
+                    let lo = read_bits_le(pk, sub * 14, 14);
                     let k = (lo >> 12) & 0x3;
+                    let v = lo & 0x0fff;
                     let is_head = k != Z_EROFS_LCLUSTER_TYPE_NONHEAD;
-                    if is_head {
-                        heads = heads.saturating_add(1);
+                    if sub == 0 && !is_head && big_pc && (v & 0x0800) != 0 {
+                        let c0 = (v & 0x07ff) as u32;
+                        if c0 > 0 {
+                            cur_blk = cur_blk.saturating_add(c0);
+                        }
                     }
-                    let blk_here = startblk.saturating_add(heads);
-                    let prev_h = find_prev_head_idx(&out);
-                    let d_raw = (i + sub).saturating_sub(prev_h);
-                    let back_d = if d_raw > 0xffff { 0xffffu16 } else { d_raw as u16 };
-                    let d0 = if is_head {
-                        0
-                    } else if (sub & 1) == 0 {
-                        lo & 0x0fff
-                    } else {
-                        back_d
-                    };
+                    let blk_here = cur_blk;
+                    if is_head {
+                        let mut step: u32 = 1;
+                        if big_pc && sub + 1 < 16 {
+                            let nlo = read_bits_le(pk, (sub + 1) * 14, 14);
+                            let nk = (nlo >> 12) & 0x3;
+                            let nv = nlo & 0x0fff;
+                            if nk == Z_EROFS_LCLUSTER_TYPE_NONHEAD && (nv & 0x0800) != 0 {
+                                let cn = (nv & 0x07ff) as u32;
+                                if cn > 0 {
+                                    step = cn;
+                                }
+                            }
+                        }
+                        cur_blk = cur_blk.saturating_add(step);
+                    }
                     out.push(LclusterInfo {
                         kind: k,
-                        clusterofs: lo & 0x0fff,
-                        delta0: d0,
+                        clusterofs: v,
+                        delta0: if !is_head { v } else { 0 },
                         blkaddr: blk_here,
                     });
                     sub += 1;
@@ -1023,67 +1127,63 @@ impl ErofsFs {
             }
         }
         while i < n_lclusters
-            invariant 0 <= i <= n_lclusters, out@.len() == i,
+            invariant
+                0 <= i <= n_lclusters,
+                out@.len() == i,
+                tbl_s@.len() == tbl_bytes,
+                rel <= tbl_bytes,
             decreases n_lclusters - i,
         {
-            let mut pk = [0u8; 8];
-            read_exact_reader(&*self.reader, pos, &mut pk)?;
-            pos = pos.saturating_add(8);
-            let startblk = le32(&pk, 4);
-            let lo0 = le16(&pk, 0);
-            let lo1 = le16(&pk, 2);
+            if tbl_bytes - rel < 8 {
+                return Err(EIO);
+            }
+            let pk = &tbl_s[rel..rel + 8];
+            rel += 8;
+            let mut cur_blk = le32(pk, 4);
+            let lo0 = le16(pk, 0);
+            let lo1 = le16(pk, 2);
             let k0 = (lo0 >> 12) & 0x3;
+            let v0 = lo0 & 0x0fff;
             let h0 = k0 != Z_EROFS_LCLUSTER_TYPE_NONHEAD;
-            let mut heads: u32 = 0;
-            if h0 { heads = heads.saturating_add(1); }
-            let d0 = if !h0 { lo0 & 0x0fff } else { 0 };
+            let k1 = (lo1 >> 12) & 0x3;
+            let v1 = lo1 & 0x0fff;
+            let h1 = k1 != Z_EROFS_LCLUSTER_TYPE_NONHEAD;
+            if !h0 && big_pc && (v0 & 0x0800) != 0 {
+                let c0 = (v0 & 0x07ff) as u32;
+                if c0 > 0 {
+                    cur_blk = cur_blk.saturating_add(c0);
+                }
+            }
+            let b0 = cur_blk;
+            if h0 {
+                let mut step: u32 = 1;
+                if i + 1 < n_lclusters && big_pc && !h1 && (v1 & 0x0800) != 0 {
+                    let c1 = (v1 & 0x07ff) as u32;
+                    if c1 > 0 {
+                        step = c1;
+                    }
+                }
+                cur_blk = cur_blk.saturating_add(step);
+            }
             out.push(LclusterInfo {
                 kind: k0,
-                clusterofs: lo0 & 0x0fff,
-                delta0: d0,
-                blkaddr: startblk.saturating_add(heads),
+                clusterofs: v0,
+                delta0: if !h0 { v0 } else { 0 },
+                blkaddr: b0,
             });
             i += 1;
             if i < n_lclusters {
-                let k1 = (lo1 >> 12) & 0x3;
-                let h1 = k1 != Z_EROFS_LCLUSTER_TYPE_NONHEAD;
-                if h1 { heads = heads.saturating_add(1); }
-                let b1 = startblk.saturating_add(heads);
-                let prev_h = find_prev_head_idx(&out);
-                let d1_raw = i.saturating_sub(prev_h);
-                let d1_back = if !h1 {
-                    if d1_raw > 0xffff { 0xffffu16 } else { d1_raw as u16 }
-                } else {
-                    0
-                };
                 out.push(LclusterInfo {
                     kind: k1,
-                    clusterofs: lo1 & 0x0fff,
-                    delta0: d1_back,
-                    blkaddr: b1,
+                    clusterofs: v1,
+                    delta0: if !h1 { v1 } else { 0 },
+                    blkaddr: cur_blk,
                 });
                 i += 1;
             }
         }
         Ok(out)
     }
-}
-
-fn find_prev_head_idx(v: &Vec<LclusterInfo>) -> (res: usize)
-    ensures
-        res <= v@.len(),
-{
-    let mut j = v.len();
-    while j > 0
-        invariant 0 <= j <= v@.len(),
-        decreases j,
-    {
-        j -= 1;
-        if v[j].kind != Z_EROFS_LCLUSTER_TYPE_NONHEAD {
-            return j;
-        }
-    }
-    0
 }
 
 impl FileSystem for ErofsFs {
@@ -1260,6 +1360,30 @@ impl FileSystem for ErofsFs {
             ffree: 0,
             namelen: 255,
         }
+    }
+
+    fn shrink_cache(&self, target_pages: usize) -> usize {
+        if target_pages == 0 {
+            return 0;
+        }
+        let mut freed: usize = 0;
+        if let Some(mut g) = self.pcluster_cache.try_lock() {
+            let n = g.len();
+            if n > 0 {
+                g.clear();
+                freed = freed.saturating_add(n.saturating_mul(4));
+            }
+        }
+        if freed < target_pages {
+            if let Some(mut g) = self.lcluster_cache.try_lock() {
+                let n = g.len();
+                if n > 0 {
+                    g.clear();
+                    freed = freed.saturating_add(n);
+                }
+            }
+        }
+        freed
     }
 
     fn fs_ctl(&self, ino: Ino, op: FsOp<'_>) -> vfs::Result<FsOpReply> {

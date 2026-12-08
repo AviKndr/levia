@@ -518,7 +518,7 @@ impl<D: Disk> Ext4<D> {
                     assert(old(self).cache@[k] == self.cache@[k]);
                 };
             };
-            assert(self.cache_max_blocks >= CACHE_BLOCKS);
+            assert(self.cache_max_blocks >= CACHE_BLOCKS_MIN);
         }
         if self.cache_order.len() > self.cache_max_blocks.saturating_mul(2) {
             let n = self.cache_order.len();
@@ -1272,7 +1272,7 @@ impl<D: Disk> Ext4<D> {
         requires old(self).wf(),
         ensures final(self).wf(),
     {
-        let lo = if max > CACHE_BLOCKS { max } else { CACHE_BLOCKS };
+        let lo = if max > CACHE_BLOCKS_MIN { max } else { CACHE_BLOCKS_MIN };
         self.cache_max_blocks = if lo < 262_144usize { lo } else { 262_144usize };
     }
 
@@ -1282,8 +1282,12 @@ impl<D: Disk> Ext4<D> {
         ensures
             final(self).wf(),
     {
+        let pool_n = self.blk_pool.len();
+        if pool_n > 0 {
+            self.blk_pool.clear();
+        }
         let mut steps = self.cache_order.len();
-        let mut evicted: usize = 0;
+        let mut evicted: usize = pool_n;
         while evicted < target_blocks && steps > 0
             invariant
                 self.wf(),

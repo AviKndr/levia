@@ -54,8 +54,144 @@ pub open spec fn spec_crc32(init: u32, s: Seq<u8>) -> u32 {
     !spec_crc32_raw(!init, s)
 }
 
-/// IEEE 802.3 CRC32 (RFC 1952) over `data` starting from `init`.
-pub fn crc32(init: u32, data: &[u8]) -> (res: u32)
+proof fn lemma_crc32_step_one_xor(a: u32, b: u32)
+    ensures
+        spec_crc32_step(a ^ b, 1) == (spec_crc32_step(a, 1) ^ spec_crc32_step(b, 1)),
+{
+    reveal_with_fuel(spec_crc32_step, 2);
+    assert(
+        (if ((a ^ b) & 1u32) != 0u32 { ((a ^ b) >> 1u32) ^ 0xedb8_8320u32 } else { (a ^ b) >> 1u32 })
+        == (
+            (if (a & 1u32) != 0u32 { (a >> 1u32) ^ 0xedb8_8320u32 } else { a >> 1u32 })
+            ^ (if (b & 1u32) != 0u32 { (b >> 1u32) ^ 0xedb8_8320u32 } else { b >> 1u32 })
+        )
+    ) by (bit_vector);
+}
+
+proof fn lemma_crc32_step_xor(a: u32, b: u32, k: nat)
+    ensures
+        spec_crc32_step(a ^ b, k) == (spec_crc32_step(a, k) ^ spec_crc32_step(b, k)),
+    decreases k,
+{
+    if k > 0 {
+        lemma_crc32_step_xor(a, b, (k - 1) as nat);
+        let pa = spec_crc32_step(a, (k - 1) as nat);
+        let pb = spec_crc32_step(b, (k - 1) as nat);
+        lemma_crc32_step_one_xor(pa, pb);
+        reveal_with_fuel(spec_crc32_step, 2);
+        assert(spec_crc32_step(pa, 1) == spec_crc32_step(a, k));
+        assert(spec_crc32_step(pb, 1) == spec_crc32_step(b, k));
+        assert(spec_crc32_step(pa ^ pb, 1) == spec_crc32_step(a ^ b, k));
+    }
+}
+
+proof fn lemma_crc32_step_high_byte(hi: u32)
+    requires
+        (hi & 0xffu32) == 0u32,
+    ensures
+        spec_crc32_step(hi, 8) == (hi >> 8u32),
+{
+    reveal_with_fuel(spec_crc32_step, 9);
+    let s1 = hi >> 1u32;
+    let s2 = hi >> 2u32;
+    let s3 = hi >> 3u32;
+    let s4 = hi >> 4u32;
+    let s5 = hi >> 5u32;
+    let s6 = hi >> 6u32;
+    let s7 = hi >> 7u32;
+    let s8 = hi >> 8u32;
+    assert(
+        (hi & 0xffu32) == 0u32 ==> (
+            (hi & 1u32) == 0u32
+            && (s1 & 1u32) == 0u32 && (s1 >> 1u32) == s2
+            && (s2 & 1u32) == 0u32 && (s2 >> 1u32) == s3
+            && (s3 & 1u32) == 0u32 && (s3 >> 1u32) == s4
+            && (s4 & 1u32) == 0u32 && (s4 >> 1u32) == s5
+            && (s5 & 1u32) == 0u32 && (s5 >> 1u32) == s6
+            && (s6 & 1u32) == 0u32 && (s6 >> 1u32) == s7
+            && (s7 & 1u32) == 0u32 && (s7 >> 1u32) == s8
+        )
+    ) by (bit_vector)
+        requires
+            s1 == (hi >> 1u32),
+            s2 == (hi >> 2u32),
+            s3 == (hi >> 3u32),
+            s4 == (hi >> 4u32),
+            s5 == (hi >> 5u32),
+            s6 == (hi >> 6u32),
+            s7 == (hi >> 7u32),
+            s8 == (hi >> 8u32);
+    assert(spec_crc32_step(hi, 0) == hi);
+    assert(spec_crc32_step(hi, 1) == s1);
+    assert(spec_crc32_step(hi, 2) == s2);
+    assert(spec_crc32_step(hi, 3) == s3);
+    assert(spec_crc32_step(hi, 4) == s4);
+    assert(spec_crc32_step(hi, 5) == s5);
+    assert(spec_crc32_step(hi, 6) == s6);
+    assert(spec_crc32_step(hi, 7) == s7);
+    assert(spec_crc32_step(hi, 8) == s8);
+}
+
+proof fn lemma_crc32_table_step(c: u32, b: u8, tbl: &[u32; 256])
+    requires
+        forall|j: int| 0 <= j < 256 ==> #[trigger] tbl@[j] == spec_crc32_step(j as u32, 8),
+    ensures
+        (tbl@[((c ^ (b as u32)) & 0xffu32) as int] ^ (c >> 8u32)) == spec_crc32_byte(c, b),
+{
+    let x = c ^ (b as u32);
+    let hi = x & !0xffu32;
+    let lo = x & 0xffu32;
+    assert(
+        (hi ^ lo) == x
+        && (hi & 0xffu32) == 0u32
+        && (hi >> 8u32) == (c >> 8u32)
+        && lo < 256u32
+    ) by (bit_vector)
+        requires
+            x == (c ^ (b as u32)),
+            hi == (x & !0xffu32),
+            lo == (x & 0xffu32);
+    lemma_crc32_step_xor(hi, lo, 8);
+    lemma_crc32_step_high_byte(hi);
+    let tv = tbl@[lo as int];
+    assert(tv == spec_crc32_step(lo, 8));
+    assert((tv ^ (c >> 8u32)) == ((c >> 8u32) ^ tv)) by (bit_vector);
+}
+
+fn build_crc32_table() -> (t: [u32; 256])
+    ensures
+        forall|j: int| 0 <= j < 256 ==> #[trigger] t@[j] == spec_crc32_step(j as u32, 8),
+{
+    let mut t = [0u32; 256];
+    let mut i: usize = 0;
+    while i < 256
+        invariant
+            0 <= i <= 256,
+            forall|j: int| 0 <= j < i ==> #[trigger] t@[j] == spec_crc32_step(j as u32, 8),
+        decreases 256 - i,
+    {
+        let mut c = i as u32;
+        let mut bit: usize = 0;
+        while bit < 8
+            invariant
+                0 <= i < 256,
+                0 <= bit <= 8,
+                c == spec_crc32_step(i as u32, bit as nat),
+            decreases 8 - bit,
+        {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+            bit += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+}
+
+/// Table-accelerated IEEE 802.3 CRC32 (RFC 1952) over `data` starting from `init`.
+pub fn crc32_with_table(init: u32, data: &[u8], tbl: &[u32; 256]) -> (res: u32)
+    requires
+        forall|j: int| 0 <= j < 256 ==> #[trigger] tbl@[j] == spec_crc32_step(j as u32, 8),
     ensures
         res == spec_crc32(init, data@),
         data@.len() == 0 ==> res == init,
@@ -66,21 +202,17 @@ pub fn crc32(init: u32, data: &[u8]) -> (res: u32)
         invariant
             0 <= i <= data@.len(),
             c == spec_crc32_raw(!init, data@.take(i as int)),
+            forall|j: int| 0 <= j < 256 ==> #[trigger] tbl@[j] == spec_crc32_step(j as u32, 8),
         decreases data@.len() - i,
     {
         let b = data[i];
-        c ^= b as u32;
-        let _c_start = c;
-        let mut bit: usize = 0;
-        while bit < 8
-            invariant
-                0 <= bit <= 8,
-                c == spec_crc32_step(_c_start, bit as nat),
-            decreases 8 - bit,
-        {
-            c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
-            bit += 1;
+        let idx = ((c ^ (b as u32)) & 0xffu32) as usize;
+        proof {
+            assert(idx < 256usize) by (bit_vector)
+                requires idx == (((c ^ (b as u32)) & 0xffu32) as usize);
+            lemma_crc32_table_step(c, b, tbl);
         }
+        c = tbl[idx] ^ (c >> 8u32);
         proof {
             let pref = data@.take((i + 1) as int);
             assert(pref.drop_last() =~= data@.take(i as int));
@@ -93,6 +225,16 @@ pub fn crc32(init: u32, data: &[u8]) -> (res: u32)
         assert(!(!init) == init) by (bit_vector);
     }
     !c
+}
+
+/// IEEE 802.3 CRC32 (RFC 1952) over `data` starting from `init`.
+pub fn crc32(init: u32, data: &[u8]) -> (res: u32)
+    ensures
+        res == spec_crc32(init, data@),
+        data@.len() == 0 ==> res == init,
+{
+    let tbl = build_crc32_table();
+    crc32_with_table(init, data, &tbl)
 }
 
 /// Generic fallible-free byte-range reader for streaming RFC 1952 decompression
@@ -137,7 +279,7 @@ impl<'a> ByteSource for SliceSource<'a> {
     }
 }
 
-pub const BITS_BUF_SIZE: usize = 4096;
+pub const BITS_BUF_SIZE: usize = 65536;
 
 struct Bits<'a, R: ByteSource> {
     src: &'a R,
@@ -1425,6 +1567,7 @@ struct Window {
     total: u64,
     hist_len: usize,
     crc: u32,
+    crc_tbl: [u32; 256],
 }
 
 impl Window {
@@ -1433,6 +1576,7 @@ impl Window {
             && self.pos < WIN_SIZE
             && self.flushed <= self.pos
             && self.hist_len <= WIN_SIZE
+            && (forall|j: int| 0 <= j < 256 ==> #[trigger] self.crc_tbl@[j] == spec_crc32_step(j as u32, 8))
     }
 
     fn new() -> (w: Self)
@@ -1446,6 +1590,7 @@ impl Window {
             total: 0,
             hist_len: 0,
             crc: 0,
+            crc_tbl: build_crc32_table(),
         }
     }
 
@@ -1474,7 +1619,7 @@ impl Window {
     {
         if start < end {
             let chunk = &self.buf[start..end];
-            self.crc = crc32(self.crc, chunk);
+            self.crc = crc32_with_table(self.crc, chunk, &self.crc_tbl);
             sink.write_chunk(chunk)?;
         }
         Ok(())
@@ -1546,6 +1691,39 @@ impl Window {
     {
         if dist == 0 || dist > self.hist_len {
             return Err(EINVAL);
+        }
+        // Fast path: non-overlapping copy fully inside the current linear window segment
+        // without wrapping or crossing the 32 KiB flush threshold.
+        if len > 0
+            && dist >= len
+            && self.pos >= dist
+            && len < WIN_SIZE - self.pos
+            && (self.pos - self.flushed) + len < 32768
+        {
+            let src0 = self.pos - dist;
+            let dst0 = self.pos;
+            let mut k: usize = 0;
+            while k < len
+                invariant
+                    self.inv(),
+                    0 <= k <= len,
+                    src0 + len <= dst0,
+                    dst0 + len < WIN_SIZE,
+                decreases len - k,
+            {
+                let b = self.buf[src0 + k];
+                self.buf[dst0 + k] = b;
+                k += 1;
+            }
+            self.pos = dst0 + len;
+            self.total = self.total.wrapping_add(len as u64);
+            let avail_h = WIN_SIZE - self.hist_len;
+            if len < avail_h {
+                self.hist_len += len;
+            } else {
+                self.hist_len = WIN_SIZE;
+            }
+            return Ok(());
         }
         let mut i: usize = 0;
         while i < len

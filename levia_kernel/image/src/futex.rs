@@ -314,6 +314,22 @@ fn remove_waiter_across_buckets(
     removed
 }
 
+fn wait_interrupt_err(deadline: Option<u64>) -> i32 {
+    if crate::signal::pending_for_current() {
+        return crate::signal::ERESTARTSYS;
+    }
+    match deadline {
+        Some(d) => {
+            if crate::time::now_ns() >= d {
+                ETIMEDOUT
+            } else {
+                crate::signal::ERESTARTSYS
+            }
+        }
+        None => crate::signal::ERESTARTSYS,
+    }
+}
+
 #[verifier::exec_allows_no_decreases_clause]
 fn sleep_until_woken_or_stop(woken: &Shared<AtomicBoolCell>, deadline: Option<u64>, now_hint: u64) {
     let mut cached_now = now_hint;
@@ -662,11 +678,7 @@ pub fn wait(uaddr: u64, val: u32, timeout_ns: Option<u64>, private: bool, bitset
     if !remove_waiter_across_buckets(&cur_bucket, &woken) {
         return Ok(());
     }
-    if crate::signal::pending_for_current() {
-        Err(crate::signal::ERESTARTSYS)
-    } else {
-        Err(ETIMEDOUT)
-    }
+    Err(wait_interrupt_err(deadline))
 }
 
 /// FUTEX_WAKE / FUTEX_WAKE_BITSET: wake up to `n` waiters on uaddr matching `bitset`.
@@ -1229,11 +1241,7 @@ pub fn waitv(waiters_ptr: u64, nr_futexes: u32, flags: u32, timeout_ptr: u64, cl
     if idx >= 0 {
         return Ok(idx as i64);
     }
-    if crate::signal::pending_for_current() {
-        Err(crate::signal::ERESTARTSYS)
-    } else {
-        Err(ETIMEDOUT)
-    }
+    Err(wait_interrupt_err(deadline))
 }
 
 /// FUTEX_LOCK_PI / FUTEX_LOCK_PI2 / FUTEX_TRYLOCK_PI: acquire PI futex with owner boost.
@@ -1423,10 +1431,7 @@ pub fn lock_pi(uaddr: u64, timeout_ns: Option<u64>, private: bool, trylock: bool
             }
             return Ok(());
         }
-        if crate::signal::pending_for_current() {
-            return Err(crate::signal::ERESTARTSYS);
-        }
-        return Err(ETIMEDOUT);
+        return Err(wait_interrupt_err(deadline));
     }
 }
 
@@ -1683,11 +1688,7 @@ pub fn wait_requeue_pi(
             ot.set_pi_prio(top);
         }
     }
-    if crate::signal::pending_for_current() {
-        Err(crate::signal::ERESTARTSYS)
-    } else {
-        Err(ETIMEDOUT)
-    }
+    Err(wait_interrupt_err(deadline))
 }
 
 /// FUTEX_CMP_REQUEUE_PI: wake up to `nr_wake` (at most 1) waiter via `uaddr2` PI handoff,

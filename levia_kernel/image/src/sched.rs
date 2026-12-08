@@ -4438,6 +4438,42 @@ pub fn schedule() {
     };
     if !prev.idle {
         if prev_state == RUNNING && !need_migrate {
+            if prev_yielded && prev_cls == SCHED_CLASS_FAIR {
+                // Advance a yielding SCHED_OTHER task's vruntime behind any runnable
+                // fair peer on this CPU's run queue so `pick_next()` actually yields.
+                let mut max_peer_vr: u64 = 0;
+                let mut has_fair_peer = false;
+                {
+                    let rq_b = rq.borrow();
+                    let rn = rq_b.tasks.len();
+                    let mut ri: usize = 0;
+                    while ri < rn
+                        invariant 0 <= ri <= rn == rq_b.tasks@.len(),
+                        decreases rn - ri,
+                    {
+                        let peer = &rq_b.tasks[ri];
+                        if peer.id != prev.id && !peer.idle {
+                            let ppol = peer.policy.load_relaxed();
+                            let ppi = peer.pi_prio.load_relaxed();
+                            if effective_sched_class(ppol, ppi) == SCHED_CLASS_FAIR {
+                                let pvr = peer.vruntime.load_relaxed();
+                                if !has_fair_peer || pvr > max_peer_vr {
+                                    max_peer_vr = pvr;
+                                    has_fair_peer = true;
+                                }
+                            }
+                        }
+                        ri += 1;
+                    }
+                }
+                if has_fair_peer {
+                    let cur_vr = prev.vruntime.load_relaxed();
+                    let bumped = max_peer_vr.saturating_add(1);
+                    if cur_vr < bumped {
+                        prev.vruntime.store_relaxed(bumped);
+                    }
+                }
+            }
             let front = should_requeue_fifo_front(prev_pol, prev_cls, prev_yielded, was_preempt);
             rq_enqueue(rq.borrow_mut(), prev.clone(), front, true, now);
         } else {

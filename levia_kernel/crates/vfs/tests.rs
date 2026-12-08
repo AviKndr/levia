@@ -1487,6 +1487,33 @@ fn ramfs_xattrs_iflags_and_nsec_timestamps() {
         }
         _ => panic!("expected AttrExt"),
     }
+
+    // Sub-second timestamps from an ns clock distinguish writes/renames within
+    // the same wall-clock second (required by Android libvintf/servicemanager
+    // detecting updates to /apex/apex-info-list.xml).
+    static TEST_NS_TICK: core::sync::atomic::AtomicU32 =
+        core::sync::atomic::AtomicU32::new(100_000_000);
+    fn test_ns_clock() -> (u64, u32) {
+        let ns = TEST_NS_TICK.fetch_add(100_000_000, core::sync::atomic::Ordering::Relaxed);
+        (1_700_000_001, ns)
+    }
+    let ns_fs = RamFs::with_ns_clock_limit("tmpfs", test_ns_clock, None);
+    let f1 = ns_fs.create(ns_fs.root(), "list.xml", S_IFREG | 0o644, 0).unwrap();
+    ns_fs.write(f1, 0, b"bootstrap").unwrap();
+    let t1 = match ns_fs.fs_ctl(f1, FsOp::GetAttrExt).unwrap() {
+        FsOpReply::Attr(ae) => (ae.attr.mtime, ae.mtime_ns),
+        _ => panic!("expected AttrExt"),
+    };
+    let f2 = ns_fs.create(ns_fs.root(), "list.xml.tmp", S_IFREG | 0o644, 0).unwrap();
+    ns_fs.write(f2, 0, b"full-apex").unwrap();
+    ns_fs.rename(ns_fs.root(), "list.xml.tmp", ns_fs.root(), "list.xml").unwrap();
+    let f_cur = ns_fs.lookup(ns_fs.root(), "list.xml").unwrap();
+    let t2 = match ns_fs.fs_ctl(f_cur, FsOp::GetAttrExt).unwrap() {
+        FsOpReply::Attr(ae) => (ae.attr.mtime, ae.mtime_ns),
+        _ => panic!("expected AttrExt"),
+    };
+    assert_eq!(t1.0, t2.0);
+    assert!(t1.1 > 0 && t2.1 > t1.1, "expected advancing sub-second mtime_ns: {:?} -> {:?}", t1, t2);
 }
 
 #[test]

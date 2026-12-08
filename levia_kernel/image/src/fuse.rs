@@ -420,6 +420,7 @@ impl CharDeviceNode for FuseDev {
 pub struct FuseFs {
     sb_id: usize,
     conn: Shared<FuseConn>,
+    default_permissions: bool,
     open_fhs: SpinLock<BTreeMap<Ino, FuseOpenEntry>>,
     nodes: SpinLock<BTreeMap<Ino, (Ino, String)>>,
 }
@@ -503,6 +504,7 @@ pub fn mount_fuse(opts: &str) -> Result<vfs::FsHandle, i32> {
     Ok(vfs::FsHandle::new(Arc::new(FuseFs {
         sb_id: vfs::alloc_sb_id(),
         conn,
+        default_permissions: mo.fuse_default_permissions,
         open_fhs: SpinLock::new(&FUSE_FH_CLASS, BTreeMap::new()),
         nodes: SpinLock::new(&FUSE_NODES_CLASS, BTreeMap::new()),
     })))
@@ -575,6 +577,7 @@ impl FileSystem for FuseFs {
     fn name(&self) -> &'static str { "fuse" }
     fn sb_id(&self) -> usize { self.sb_id }
     fn root(&self) -> Ino { 1 }
+    fn default_permissions(&self) -> bool { self.default_permissions }
 
     fn lookup(&self, dir: Ino, name: &str) -> vfs::Result<Ino> {
         if vfs::vops::str_eq(name, ".") {

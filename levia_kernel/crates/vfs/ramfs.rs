@@ -1098,14 +1098,14 @@ fn make_attr(ino: Ino, mode: u32, nlink: u32, rdev: u32, size: u64, now: u64) ->
 }
 
 pub trait RamFsClock: Send + Sync {
-    fn now_secs(&self) -> u64;
+    fn now_timespec(&self) -> (u64, u32);
 }
 
 struct ZeroRamFsClock;
 
 impl RamFsClock for ZeroRamFsClock {
-    fn now_secs(&self) -> u64 {
-        0
+    fn now_timespec(&self) -> (u64, u32) {
+        (0, 0)
     }
 }
 
@@ -1121,11 +1121,32 @@ impl<F: Fn() -> u64 + Send + Sync + 'static> FnRamFsClock<F> {
 }
 
 impl<F: Fn() -> u64 + Send + Sync + 'static> RamFsClock for FnRamFsClock<F> {
-    fn now_secs(&self) -> u64 {
+    fn now_timespec(&self) -> (u64, u32) {
         proof {
             use_type_invariant(self);
         }
-        (self.f)()
+        ((self.f)(), 0)
+    }
+}
+
+struct FnRamFsNsClock<F: Fn() -> (u64, u32) + Send + Sync + 'static> {
+    f: F,
+}
+
+impl<F: Fn() -> (u64, u32) + Send + Sync + 'static> FnRamFsNsClock<F> {
+    #[verifier::type_invariant]
+    spec fn wf(&self) -> bool {
+        self.f.requires(())
+    }
+}
+
+impl<F: Fn() -> (u64, u32) + Send + Sync + 'static> RamFsClock for FnRamFsNsClock<F> {
+    fn now_timespec(&self) -> (u64, u32) {
+        proof {
+            use_type_invariant(self);
+        }
+        let (sec, ns) = (self.f)();
+        (sec, if ns < 1_000_000_000u32 { ns } else { 0u32 })
     }
 }
 
@@ -1207,11 +1228,45 @@ impl RamFs {
         }
     }
 
+    pub fn with_ns_clock_limit<F: Fn() -> (u64, u32) + Send + Sync + 'static>(
+        name: &'static str,
+        clock: F,
+        max_bytes: Option<u64>,
+    ) -> RamFs
+        requires
+            clock.requires(()),
+    {
+        let mut nodes = BTreeMap::new();
+        let (now, raw_ns) = clock();
+        let now_ns = if raw_ns < 1_000_000_000u32 { raw_ns } else { 0u32 };
+        nodes.insert(1, Node {
+            attr: make_attr(1, S_IFDIR | 0o755, 2, 0, 0, now),
+            atime_ns: now_ns,
+            mtime_ns: now_ns,
+            ctime_ns: now_ns,
+            btime: now,
+            btime_ns: now_ns,
+            iflags: 0,
+            xattrs: BTreeMap::new(),
+            parent: 1,
+            open_refs: 0,
+            body: Body::Dir(BTreeMap::new()),
+        });
+        let max_pages = max_pages_from_bytes(max_bytes);
+        RamFs {
+            sb_id: alloc_sb_id(),
+            name,
+            st: RwSem::new(&RAMFS_CLASS, State { nodes, next: 2, open_total: 0, max_pages, used_pages: 0 }),
+            clock: Arc::new(FnRamFsNsClock { f: clock }),
+            mount_refs: AtomicUsizeCell::new(0),
+        }
+    }
+
     fn add(&self, dir: Ino, name: &str, mode: u32, rdev: u32, body: Body) -> Result<Ino> {
         let mut st_guard = self.st.write();
         let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
-        let now = self.clock.now_secs();
+        let (now, now_ns) = self.clock.now_timespec();
         let ino = st.next;
         {
             let d = match st.nodes.get_mut(&dir) {
@@ -1228,8 +1283,8 @@ impl RamFs {
             ents.insert(String::from(name), (ino, dtype_of(mode)));
             d.attr.mtime = now;
             d.attr.ctime = now;
-            d.mtime_ns = 0;
-            d.ctime_ns = 0;
+            d.mtime_ns = now_ns;
+            d.ctime_ns = now_ns;
             d.attr.nlink = nlink_dir_add(d.attr.nlink, is_dir(mode));
         }
         st.next = st.next.wrapping_add(1);
@@ -1239,11 +1294,11 @@ impl RamFs {
         };
         st.nodes.insert(ino, Node {
             attr: make_attr(ino, mode, nlink_for_new_node(mode, false), rdev, size, now),
-            atime_ns: 0,
-            mtime_ns: 0,
-            ctime_ns: 0,
+            atime_ns: now_ns,
+            mtime_ns: now_ns,
+            ctime_ns: now_ns,
             btime: now,
-            btime_ns: 0,
+            btime_ns: now_ns,
             iflags: 0,
             xattrs: BTreeMap::new(),
             parent: dir,
@@ -1667,7 +1722,7 @@ impl FileSystem for RamFs {
         let mut st_guard = self.st.write();
         let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
-        let now = self.clock.now_secs();
+        let (now, now_ns) = self.clock.now_timespec();
         let max_p = st.max_pages;
         let mut used = st.used_pages;
         {
@@ -1851,8 +1906,8 @@ impl FileSystem for RamFs {
             n.attr.size = d.len as u64;
             n.attr.mtime = now;
             n.attr.ctime = now;
-            n.mtime_ns = 0;
-            n.ctime_ns = 0;
+            n.mtime_ns = now_ns;
+            n.ctime_ns = now_ns;
         }
         st.used_pages = used;
         Ok(Some(len))
@@ -1943,7 +1998,7 @@ impl FileSystem for RamFs {
         let mut st_guard = self.st.write();
         let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
-        let now = self.clock.now_secs();
+        let (now, now_ns) = self.clock.now_timespec();
         let max_p = st.max_pages;
         let mut used = st.used_pages;
         let old = {
@@ -1971,8 +2026,8 @@ impl FileSystem for RamFs {
             n.attr.size = d.len as u64;
             n.attr.mtime = now;
             n.attr.ctime = now;
-            n.mtime_ns = 0;
-            n.ctime_ns = 0;
+            n.mtime_ns = now_ns;
+            n.ctime_ns = now_ns;
             old
         };
         st.used_pages = used;
@@ -2006,7 +2061,7 @@ impl FileSystem for RamFs {
         let mut st_guard = self.st.write();
         let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
-        let now = self.clock.now_secs();
+        let (now, now_ns) = self.clock.now_timespec();
         let max_p = st.max_pages;
         let mut used = st.used_pages;
         {
@@ -2099,8 +2154,8 @@ impl FileSystem for RamFs {
             n.attr.size = d.len as u64;
             n.attr.mtime = now;
             n.attr.ctime = now;
-            n.mtime_ns = 0;
-            n.ctime_ns = 0;
+            n.mtime_ns = now_ns;
+            n.ctime_ns = now_ns;
         }
         st.used_pages = used;
         Ok(true)
@@ -2125,7 +2180,7 @@ impl FileSystem for RamFs {
         let mut st_guard = self.st.write();
         let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
-        let now = self.clock.now_secs();
+        let (now, now_ns) = self.clock.now_timespec();
         let n = match st.nodes.get_mut(&ino) {
             Some(n) => n,
             None => return Err(ENOENT),
@@ -2143,8 +2198,8 @@ impl FileSystem for RamFs {
                 n.attr.size = d.len as u64;
                 n.attr.mtime = now;
                 n.attr.ctime = now;
-                n.mtime_ns = 0;
-                n.ctime_ns = 0;
+                n.mtime_ns = now_ns;
+                n.ctime_ns = now_ns;
                 return Ok(Some(len));
             }
         }
@@ -2294,7 +2349,7 @@ impl FileSystem for RamFs {
         let mut st_guard = self.st.write();
         let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
-        let now = self.clock.now_secs();
+        let (now, now_ns) = self.clock.now_timespec();
         let max_p = st.max_pages;
         let mut used = st.used_pages;
         let written = {
@@ -2310,8 +2365,8 @@ impl FileSystem for RamFs {
             n.attr.size = d.len as u64;
             n.attr.mtime = now;
             n.attr.ctime = now;
-            n.mtime_ns = 0;
-            n.ctime_ns = 0;
+            n.mtime_ns = now_ns;
+            n.ctime_ns = now_ns;
             w
         };
         st.used_pages = used;
@@ -2357,7 +2412,7 @@ impl FileSystem for RamFs {
         let mut st_guard = self.st.write();
         let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
-        let now = self.clock.now_secs();
+        let (now, now_ns) = self.clock.now_timespec();
         {
             let d = match st.nodes.get(&dir) {
                 Some(d) => d,
@@ -2372,11 +2427,11 @@ impl FileSystem for RamFs {
         let norm_mode = merge_mode_perms(S_IFREG, mode);
         st.nodes.insert(ino, Node {
             attr: make_attr(ino, norm_mode, nlink_for_new_node(norm_mode, true), 0, 0, now),
-            atime_ns: 0,
-            mtime_ns: 0,
-            ctime_ns: 0,
+            atime_ns: now_ns,
+            mtime_ns: now_ns,
+            ctime_ns: now_ns,
             btime: now,
-            btime_ns: 0,
+            btime_ns: now_ns,
             iflags: 0,
             xattrs: BTreeMap::new(),
             parent: dir,
@@ -2398,7 +2453,7 @@ impl FileSystem for RamFs {
         let mut st_guard = self.st.write();
         let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
-        let now = self.clock.now_secs();
+        let (now, now_ns) = self.clock.now_timespec();
         let child_ino = {
             let d = match st.nodes.get(&dir) {
                 Some(d) => d,
@@ -2433,11 +2488,14 @@ impl FileSystem for RamFs {
             };
             d.attr.mtime = now;
             d.attr.ctime = now;
+            d.mtime_ns = now_ns;
+            d.ctime_ns = now_ns;
             ino
         };
         if let Some(n) = st.nodes.get_mut(&ino) {
             n.attr.nlink = nlink_unlink(n.attr.nlink);
             n.attr.ctime = now;
+            n.ctime_ns = now_ns;
         }
         maybe_free(st, ino);
         Ok(Some(ino))
@@ -2529,6 +2587,7 @@ impl FileSystem for RamFs {
         let mut st_guard = self.st.write();
         let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
+        let (now, now_ns) = self.clock.now_timespec();
         let old_nlink = match st.nodes.get(&odir) {
             Some(d) => d.attr.nlink,
             None => 0u32,
@@ -2543,6 +2602,10 @@ impl FileSystem for RamFs {
                 let _ = vops::btree_str_remove(e, oname);
             }
             d.attr.nlink = upd_old;
+            d.attr.mtime = now;
+            d.attr.ctime = now;
+            d.mtime_ns = now_ns;
+            d.ctime_ns = now_ns;
         }
         if let Some(d) = st.nodes.get_mut(&ndir) {
             if let Body::Dir(e) = &mut d.body {
@@ -2551,9 +2614,15 @@ impl FileSystem for RamFs {
             if odir != ndir {
                 d.attr.nlink = upd_new;
             }
+            d.attr.mtime = now;
+            d.attr.ctime = now;
+            d.mtime_ns = now_ns;
+            d.ctime_ns = now_ns;
         }
         if let Some(n) = st.nodes.get_mut(&ino) {
             n.parent = ndir;
+            n.attr.ctime = now;
+            n.ctime_ns = now_ns;
         }
         Ok(())
     }
@@ -2565,7 +2634,7 @@ impl FileSystem for RamFs {
         let mut st_guard = self.st.write();
         let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
-        let now = self.clock.now_secs();
+        let (now, now_ns) = self.clock.now_timespec();
         let ino1 = {
             let d = match st.nodes.get(&odir) {
                 Some(d) => d,
@@ -2620,6 +2689,8 @@ impl FileSystem for RamFs {
             d.attr.nlink = upd_old;
             d.attr.mtime = now;
             d.attr.ctime = now;
+            d.mtime_ns = now_ns;
+            d.ctime_ns = now_ns;
         }
         if let Some(d) = st.nodes.get_mut(&ndir) {
             if let Body::Dir(e) = &mut d.body {
@@ -2630,6 +2701,8 @@ impl FileSystem for RamFs {
             }
             d.attr.mtime = now;
             d.attr.ctime = now;
+            d.mtime_ns = now_ns;
+            d.ctime_ns = now_ns;
         }
         if odir != ndir {
             if let Some(n) = st.nodes.get_mut(&ino1) {
@@ -2693,7 +2766,7 @@ impl FileSystem for RamFs {
         let mut st_guard = self.st.write();
         let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
-        let now = self.clock.now_secs();
+        let (now, now_ns) = self.clock.now_timespec();
         let mut used = st.used_pages;
         {
             let n = match st.nodes.get_mut(&ino) {
@@ -2707,11 +2780,13 @@ impl FileSystem for RamFs {
             if a.atime.is_some() {
                 n.atime_ns = 0;
             }
-            if a.mtime.is_some() || a.size.is_some() {
+            if a.mtime.is_some() {
                 n.mtime_ns = 0;
+            } else if a.size.is_some() {
+                n.mtime_ns = now_ns;
             }
             if a.mode.is_some() || a.uid.is_some() || a.gid.is_some() || a.atime.is_some() || a.mtime.is_some() || a.size.is_some() {
-                n.ctime_ns = 0;
+                n.ctime_ns = now_ns;
             }
             if let Some(s) = a.size {
                 if let Body::File(d) = &mut n.body {
@@ -2735,7 +2810,7 @@ impl FileSystem for RamFs {
             let mut st_guard = self.st.write();
             let _mut_guard = ramfs_begin_mut();
             let st = &mut *st_guard;
-            let now = self.clock.now_secs();
+            let (now, now_ns) = self.clock.now_timespec();
             let freed = {
                 let n = match st.nodes.get_mut(&ino) {
                     Some(n) => n,
@@ -2749,8 +2824,8 @@ impl FileSystem for RamFs {
                 let freed = d.punch_hole(off as usize, end);
                 n.attr.mtime = now;
                 n.attr.ctime = now;
-                n.mtime_ns = 0;
-                n.ctime_ns = 0;
+                n.mtime_ns = now_ns;
+                n.ctime_ns = now_ns;
                 freed
             };
             st.used_pages = sub_used_pages(st.used_pages, freed);
@@ -2760,7 +2835,7 @@ impl FileSystem for RamFs {
         let mut st_guard = self.st.write();
         let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
-        let now = self.clock.now_secs();
+        let (now, now_ns) = self.clock.now_timespec();
         let missing = {
             let n = match st.nodes.get(&ino) {
                 Some(n) => n,
@@ -2841,8 +2916,8 @@ impl FileSystem for RamFs {
                 n.attr.size = end as u64;
                 n.attr.mtime = now;
                 n.attr.ctime = now;
-                n.mtime_ns = 0;
-                n.ctime_ns = 0;
+                n.mtime_ns = now_ns;
+                n.ctime_ns = now_ns;
             }
         }
         st.used_pages = st.used_pages.saturating_add(added);
@@ -3090,7 +3165,7 @@ impl FileSystem for RamFs {
                 let mut st_guard = self.st.write();
                 let _mut_guard = ramfs_begin_mut();
                 let st = &mut *st_guard;
-                let now = self.clock.now_secs();
+                let (now, now_ns) = self.clock.now_timespec();
                 let n = match st.nodes.get_mut(&ino) {
                     Some(n) => n,
                     None => return Err(ENOENT),
@@ -3098,7 +3173,7 @@ impl FileSystem for RamFs {
                 validate_xattr_set(name.len(), val.len(), flags, vops::btree_str_contains_key(&n.xattrs, name))?;
                 n.xattrs.insert(String::from(name), vops::vec_from_slice(val));
                 n.attr.ctime = now;
-                n.ctime_ns = 0;
+                n.ctime_ns = now_ns;
                 Ok(FsOpReply::Ok)
             }
             FsOp::ListXattr => {
@@ -3127,7 +3202,7 @@ impl FileSystem for RamFs {
                 let mut st_guard = self.st.write();
                 let _mut_guard = ramfs_begin_mut();
                 let st = &mut *st_guard;
-                let now = self.clock.now_secs();
+                let (now, now_ns) = self.clock.now_timespec();
                 let n = match st.nodes.get_mut(&ino) {
                     Some(n) => n,
                     None => return Err(ENOENT),
@@ -3136,7 +3211,7 @@ impl FileSystem for RamFs {
                     return Err(ENODATA);
                 }
                 n.attr.ctime = now;
-                n.ctime_ns = 0;
+                n.ctime_ns = now_ns;
                 Ok(FsOpReply::Ok)
             }
             FsOp::GetIflags => {
@@ -3151,14 +3226,14 @@ impl FileSystem for RamFs {
                 let mut st_guard = self.st.write();
                 let _mut_guard = ramfs_begin_mut();
                 let st = &mut *st_guard;
-                let now = self.clock.now_secs();
+                let (now, now_ns) = self.clock.now_timespec();
                 let n = match st.nodes.get_mut(&ino) {
                     Some(n) => n,
                     None => return Err(ENOENT),
                 };
                 n.iflags = flags;
                 n.attr.ctime = now;
-                n.ctime_ns = 0;
+                n.ctime_ns = now_ns;
                 Ok(FsOpReply::Ok)
             }
             FsOp::GetAttrExt => {

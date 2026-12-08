@@ -510,6 +510,7 @@ pub(crate) const EXT_MAGIC: u16 = EXT4_EH_MAGIC;
 pub const EXT4_MAX_EXTENT_DEPTH: u16 = 5;
 
 pub(crate) const CACHE_BLOCKS: usize = 8192;
+pub(crate) const CACHE_BLOCKS_MIN: usize = 256;
 pub(crate) const DIRTY_DATA_MAX: usize = 32768;
 pub(crate) const INODE_CACHE_MAX: usize = 32768;
 

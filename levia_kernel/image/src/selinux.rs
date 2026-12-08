@@ -46,6 +46,7 @@ const INO_INIT_KERNEL: Ino = 17;
 const INO_INIT_FILE: Ino = 18;
 const INO_INIT_UNLABELED: Ino = 19;
 const INO_CLASS_DIR: Ino = 20;
+const INO_NULL: Ino = 21;
 const INO_CLASS_BASE: Ino = 1000;
 const INO_CLASS_STRIDE: Ino = 100;
 
@@ -62,7 +63,7 @@ exec static SEQ_NO: AtomicU32Cell = AtomicU32Cell::new(0);
 
 exec static STATUS_FRAMES: Mutex<Option<Arc<Vec<Shared<Frame>>>>> =
     Mutex::new(&SE_STATUS_CLASS, None);
-exec static SE_POLICY: Mutex<Option<SePolicy>> =
+exec static SE_POLICY: Mutex<Option<Arc<SePolicy>>> =
     Mutex::new(&SE_POLICY_CLASS, None);
 
 use sync::shared::Shared;
@@ -98,31 +99,43 @@ pub fn is_status_ino(ino: Ino) -> bool {
     ino == INO_STATUS
 }
 
-fn ensure_policy_loaded() -> SePolicy {
-    let g = SE_POLICY.lock();
-    match &*g {
-        Some(p) => p.clone(),
-        None => empty_policy(),
+fn ensure_policy_loaded() -> Arc<SePolicy> {
+    let existing = {
+        let g = SE_POLICY.lock();
+        match &*g {
+            Some(p) => Some(p.clone()),
+            None => None,
+        }
+    };
+    match existing {
+        Some(p) => p,
+        None => Arc::new(empty_policy()),
     }
 }
 
 pub fn init() {
-    let mut g = STATUS_FRAMES.lock();
-    if g.is_none() {
-        if let Some(fr) = Frame::new_zeroed() {
-            fr.store_u32_release(0, 1); // version = SELINUX_STATUS_VERSION (1)
-            fr.store_u32_release(4, 0); // sequence = 0
-            fr.store_u32_release(8, ENFORCING.load());
-            fr.store_u32_release(12, POLICYLOAD.load());
-            fr.store_u32_release(16, DENY_UNKNOWN.load());
-            let mut v = Vec::with_capacity(1);
-            v.push(Shared::new(fr));
-            *g = Some(Arc::new(v));
+    {
+        let mut g = STATUS_FRAMES.lock();
+        if g.is_none() {
+            if let Some(fr) = Frame::new_zeroed() {
+                fr.store_u32_release(0, 1); // version = SELINUX_STATUS_VERSION (1)
+                fr.store_u32_release(4, 0); // sequence = 0
+                fr.store_u32_release(8, ENFORCING.load());
+                fr.store_u32_release(12, POLICYLOAD.load());
+                fr.store_u32_release(16, DENY_UNKNOWN.load());
+                let mut v = Vec::with_capacity(1);
+                v.push(Shared::new(fr));
+                *g = Some(Arc::new(v));
+            }
         }
     }
-    let mut pg = SE_POLICY.lock();
-    if pg.is_none() {
-        *pg = Some(empty_policy());
+    let need_pol = SE_POLICY.lock().is_none();
+    if need_pol {
+        let ep = Arc::new(empty_policy());
+        let mut pg = SE_POLICY.lock();
+        if pg.is_none() {
+            *pg = Some(ep);
+        }
     }
 }
 
@@ -221,11 +234,9 @@ exec static GENFS_ACTIVE: sync::hooks::AtomicBoolCell = sync::hooks::AtomicBoolC
 pub fn genfs_ctx(fs_name: &str, rel_path: Option<&str>) -> String {
     if GENFS_ACTIVE.load_relaxed() {
         if let Some(rp) = rel_path {
-            let g = SE_POLICY.lock();
-            if let Some(ref pol) = *g {
-                if let Some(ctx) = image_sec::selinux::lookup_genfs(pol, fs_name, rp) {
-                    return ctx;
-                }
+            let pol = ensure_policy_loaded();
+            if let Some(ctx) = image_sec::selinux::lookup_genfs(&*pol, fs_name, rp) {
+                return ctx;
             }
         }
     }
@@ -279,11 +290,11 @@ pub fn check_access_ctx(src_ctx: &str, dst_ctx: &str, class_id: u16, perm_bit: u
     if pol.rules.is_empty() && DENY_UNKNOWN.load() == 0 {
         return Ok(());
     }
-    if !policy_regulates_domain(&pol, s.ty.as_str(), class_id) {
+    if !policy_regulates_domain(&*pol, s.ty.as_str(), class_id) {
         return Ok(());
     }
     let av = compute_access(
-        &pol,
+        &*pol,
         true,
         DENY_UNKNOWN.load() != 0,
         s.ty.as_str(),
@@ -439,7 +450,7 @@ impl SelinuxTx {
                 };
                 let pol = ensure_policy_loaded();
                 let av = compute_access(
-                    &pol,
+                    &*pol,
                     is_enforcing(),
                     DENY_UNKNOWN.load() != 0,
                     src.ty.as_str(),
@@ -474,7 +485,7 @@ impl SelinuxTx {
                     _ => return Err(EINVAL),
                 };
                 let pol = ensure_policy_loaded();
-                let newc = compute_create_context(&pol, toks[0].as_str(), toks[1].as_str(), cls_id)?;
+                let newc = compute_create_context(&*pol, toks[0].as_str(), toks[1].as_str(), cls_id)?;
                 let mut v = vfs::vops::vec_from_slice(newc.as_str().as_bytes());
                 v.push(0);
                 v
@@ -631,10 +642,6 @@ fn se_read_static_bytes(ino: Ino) -> Option<Vec<u8>> {
             }
             return Some(vfs::vops::vec_from_slice(&b));
         }
-        INO_POLICY => {
-            let pol = ensure_policy_loaded();
-            return Some(pol.raw_blob);
-        }
         _ => {
             if let Some((ci, sub)) = dec_class_ino(ino) {
                 let cid = SE_CLASSES[ci].1;
@@ -701,6 +708,7 @@ impl FileSystem for SelinuxFs {
                 else if vfs::vops::str_eq(name, "relabel") { Ok(INO_RELABEL) }
                 else if vfs::vops::str_eq(name, "initial_contexts") { Ok(INO_INIT_CTX_DIR) }
                 else if vfs::vops::str_eq(name, "class") { Ok(INO_CLASS_DIR) }
+                else if vfs::vops::str_eq(name, "null") { Ok(INO_NULL) }
                 else { Err(ENOENT) }
             }
             INO_INIT_CTX_DIR => {
@@ -769,21 +777,37 @@ impl FileSystem for SelinuxFs {
         let mode = match ino {
             INO_ENFORCE | INO_CHECKREQPROT => S_IFREG | 0o644,
             INO_LOAD => S_IFREG | 0o600,
-            INO_ACCESS | INO_CREATE | INO_CONTEXT | INO_MEMBER | INO_RELABEL => S_IFREG | 0o666,
+            INO_ACCESS | INO_CREATE | INO_CONTEXT | INO_MEMBER | INO_RELABEL | INO_NULL => S_IFREG | 0o666,
             INO_MLS | INO_POLICYVERS | INO_DENY_UNKNOWN | INO_REJECT_UNKNOWN
             | INO_STATUS | INO_POLICY | INO_INIT_KERNEL | INO_INIT_FILE | INO_INIT_UNLABELED => S_IFREG | 0o444,
             _ => return Err(ENOENT),
         };
-        let sz = match se_read_static_bytes(ino) {
-            Some(v) => v.len() as u64,
-            None => 0,
+        let sz = if ino == INO_POLICY {
+            ensure_policy_loaded().raw_blob.len() as u64
+        } else {
+            match se_read_static_bytes(ino) {
+                Some(v) => v.len() as u64,
+                None => 0,
+            }
         };
         Ok(se_attr(ino, mode, 1, sz))
     }
 
     fn read(&self, ino: Ino, off: u64, buf: &mut [u8]) -> VfsResult<usize> {
+        if ino == INO_POLICY {
+            let pol = ensure_policy_loaded();
+            let bytes = pol.raw_blob.as_slice();
+            if off >= bytes.len() as u64 || buf.is_empty() {
+                return Ok(0);
+            }
+            let s = off as usize;
+            let avail = bytes.len() - s;
+            let n = if buf.len() < avail { buf.len() } else { avail };
+            vfs::vops::slice_copy(&mut buf[..n], &bytes[s..s + n]);
+            return Ok(n);
+        }
         let Some(bytes) = se_read_static_bytes(ino) else {
-            if ino == INO_LOAD {
+            if ino == INO_LOAD || ino == INO_NULL {
                 return Ok(0);
             }
             return Err(EINVAL);
@@ -799,6 +823,9 @@ impl FileSystem for SelinuxFs {
     }
 
     fn write(&self, ino: Ino, _off: u64, buf: &[u8]) -> VfsResult<usize> {
+        if ino == INO_NULL {
+            return Ok(buf.len());
+        }
         if ino == INO_ENFORCE {
             if !crate::perm::has(crate::perm::CAP_MAC_ADMIN) && !crate::perm::has(crate::perm::CAP_SYS_ADMIN) {
                 return Err(EACCES);
@@ -827,9 +854,17 @@ impl FileSystem for SelinuxFs {
             if !crate::perm::has(crate::perm::CAP_MAC_ADMIN) && !crate::perm::has(crate::perm::CAP_SYS_ADMIN) {
                 return Err(EACCES);
             }
-            let pol = parse_policy_load(buf)?;
+            let pol = Arc::new(parse_policy_load(buf)?);
             GENFS_ACTIVE.store(!pol.genfs.is_empty());
-            *SE_POLICY.lock() = Some(pol);
+            let _old = {
+                let mut g = SE_POLICY.lock();
+                let prev = match &*g {
+                    Some(p) => Some(p.clone()),
+                    None => None,
+                };
+                *g = Some(pol);
+                prev
+            };
             let _ = POLICYLOAD.fetch_add(1);
             bump_status_page();
             return Ok(buf.len());
@@ -842,7 +877,7 @@ impl FileSystem for SelinuxFs {
         v.push(DirEntry { ino: dir, name: String::from("."), dtype: 4 });
         v.push(DirEntry { ino: INO_ROOT, name: String::from(".."), dtype: 4 });
         if dir == INO_ROOT {
-            let items: [(&str, Ino, u8); 15] = [
+            let items: [(&str, Ino, u8); 16] = [
                 ("enforce", INO_ENFORCE, 8),
                 ("mls", INO_MLS, 8),
                 ("policyvers", INO_POLICYVERS, 8),
@@ -857,6 +892,7 @@ impl FileSystem for SelinuxFs {
                 ("context", INO_CONTEXT, 8),
                 ("member", INO_MEMBER, 8),
                 ("relabel", INO_RELABEL, 8),
+                ("null", INO_NULL, 8),
                 ("initial_contexts", INO_INIT_CTX_DIR, 4),
             ];
             let mut i: usize = 0;

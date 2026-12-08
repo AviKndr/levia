@@ -40,6 +40,8 @@ pub const IORING_ENTER_EXT_ARG: u32 = 1 << 3;
 pub const IORING_SETUP_SQPOLL: u32 = 1 << 1;
 pub const IORING_SETUP_CQSIZE: u32 = 1 << 3;
 pub const IORING_SETUP_CLAMP: u32 = 1 << 4;
+pub const IORING_SETUP_SINGLE_ISSUER: u32 = 1 << 12;
+pub const IORING_SETUP_DEFER_TASKRUN: u32 = 1 << 13;
 pub const IORING_SETUP_NO_MMAP: u32 = 1 << 14;
 
 pub const IORING_SQ_NEED_WAKEUP: u32 = 1 << 0;
@@ -145,7 +147,7 @@ pub open spec fn spec_ring_mask(entries: u32) -> u32 {
 }
 
 pub open spec fn spec_valid_setup_flags(flags: u32) -> bool {
-    (flags & !(IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP | IORING_SETUP_NO_MMAP | 0xfffu32)) == 0u32
+    (flags & !(IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_NO_MMAP | 0xfffu32)) == 0u32
 }
 
 pub open spec fn spec_valid_enter_flags(flags: u32) -> bool {
@@ -448,7 +450,7 @@ pub fn validate_setup_flags(flags: u32) -> (ok: bool)
     ensures
         ok == spec_valid_setup_flags(flags),
 {
-    let allowed = IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP | IORING_SETUP_NO_MMAP | 0xfff;
+    let allowed = IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_NO_MMAP | 0xfff;
     (flags & !allowed) == 0
 }
 

@@ -616,3 +616,90 @@ fn erofs_mount_lz4_dir_and_xattr() {
     let xv = fs.fs_ctl(ino, vfs::FsOp::GetXattr("user.avos")).unwrap();
     assert_eq!(xv, vfs::FsOpReply::Bytes(b"ok".to_vec()));
 }
+
+#[test]
+fn erofs_compacted_big_pcluster_lz4_spillover() {
+    use vfs::FileSystem;
+    // Build a minimal EROFS image with:
+    // - feature_incompat = ZERO_PADDING (0x1)
+    // - compressed file (FLAT_COMPRESSION = 3) with 8-byte-aligned z_erofs_map_header
+    //   and advise = COMPACTED_2B | BIG_PCLUSTER_1 | BIG_PCLUSTER_2 (0x7),
+    //   spanning a 2-block big pcluster starting at blk 2 (8192 bytes output)
+    //   followed by a 1-block plain tail at blk 4 (100 bytes).
+    let bsz = 4096usize;
+    let mut img = vec![0u8; 6 * bsz];
+    img[1024..1028].copy_from_slice(&(crate::erofs::EROFS_SUPER_MAGIC as u32).to_le_bytes());
+    img[1024 + 12] = 12; // 4096
+    img[1024 + 14..1024 + 16].copy_from_slice(&36u16.to_le_bytes());
+    img[1024 + 36..1024 + 40].copy_from_slice(&6u32.to_le_bytes());
+    img[1024 + 80..1024 + 84].copy_from_slice(&1u32.to_le_bytes()); // ZERO_PADDING
+
+    // Root dir at nid 36 (off 1152), data at blk 1
+    let r_off = 36 * 32;
+    img[r_off..r_off + 2].copy_from_slice(&0u16.to_le_bytes());
+    img[r_off + 4..r_off + 6].copy_from_slice(&((vfs::S_IFDIR | 0o755) as u16).to_le_bytes());
+    img[r_off + 6..r_off + 8].copy_from_slice(&2u16.to_le_bytes());
+    img[r_off + 8..r_off + 12].copy_from_slice(&64u32.to_le_bytes());
+    img[r_off + 16..r_off + 20].copy_from_slice(&1u32.to_le_bytes());
+    let d0 = bsz;
+    img[d0..d0 + 8].copy_from_slice(&36u64.to_le_bytes());
+    img[d0 + 8..d0 + 10].copy_from_slice(&36u16.to_le_bytes());
+    img[d0 + 10] = 2;
+    img[d0 + 12..d0 + 20].copy_from_slice(&36u64.to_le_bytes());
+    img[d0 + 20..d0 + 22].copy_from_slice(&37u16.to_le_bytes());
+    img[d0 + 22] = 2;
+    img[d0 + 24..d0 + 32].copy_from_slice(&40u64.to_le_bytes());
+    img[d0 + 32..d0 + 34].copy_from_slice(&39u16.to_le_bytes());
+    img[d0 + 34] = 1;
+    img[d0 + 36] = b'.';
+    img[d0 + 37] = b'.';
+    img[d0 + 38] = b'.';
+    img[d0 + 39..d0 + 42].copy_from_slice(b"big");
+
+    // Compressed file inode at nid 40 (off 1280): compact (is_ext=0), datalayout=3 (FLAT_COMPRESSION)
+    // size = 8292 (3 lclusters: lcn0 HEAD1 blk=2, lcn1 NONHEAD CBLKCNT=2, lcn2 PLAIN blk=4)
+    let f_off = 40 * 32; // 1280
+    let fmt: u16 = 3 << 1;
+    img[f_off..f_off + 2].copy_from_slice(&fmt.to_le_bytes());
+    img[f_off + 4..f_off + 6].copy_from_slice(&((vfs::S_IFREG | 0o644) as u16).to_le_bytes());
+    img[f_off + 6..f_off + 8].copy_from_slice(&1u16.to_le_bytes());
+    img[f_off + 8..f_off + 12].copy_from_slice(&8292u32.to_le_bytes());
+    // z_erofs_map_header at off 1280 + 32 = 1312 (8-byte aligned)
+    let moff = f_off + 32;
+    img[moff + 4..moff + 6].copy_from_slice(&0x0007u16.to_le_bytes()); // COMPACTED_2B | BIG_PCLUSTER_1 | BIG_PCLUSTER_2
+    // estart = 1320 (mod 32 == 8 -> initial = (32 - 8)/4 = 6 >= n_lc=3 -> two 4B packs)
+    let p0 = moff + 8;
+    // Pack 0 (lcn 0, 1): lo0 = HEAD1(1)<<12 | 0, lo1 = NONHEAD(2)<<12 | (0x800 | 2), startblk = 2
+    img[p0..p0 + 2].copy_from_slice(&((1u16 << 12) | 0u16).to_le_bytes());
+    img[p0 + 2..p0 + 4].copy_from_slice(&((2u16 << 12) | 0x802u16).to_le_bytes());
+    img[p0 + 4..p0 + 8].copy_from_slice(&2u32.to_le_bytes());
+    // Pack 1 (lcn 2): lo0 = PLAIN(0)<<12 | 0, startblk = 4
+    let p1 = p0 + 8;
+    img[p1..p1 + 2].copy_from_slice(&0u16.to_le_bytes());
+    img[p1 + 4..p1 + 8].copy_from_slice(&4u32.to_le_bytes());
+
+    // Build a valid LZ4 stream in blk 2..4 (8192 bytes of 'Z' via 1 literal + 8191 match at offset 1)
+    let mut lz4 = vec![0u8; 8]; // zero padding
+    lz4.push(0x1f); // lit=1, match_base=15 (+4 = 19)
+    lz4.push(b'Z');
+    lz4.extend_from_slice(&1u16.to_le_bytes()); // offset 1
+    let mut rem_m = 8191usize - 19;
+    while rem_m >= 255 {
+        lz4.push(255);
+        rem_m -= 255;
+    }
+    lz4.push(rem_m as u8);
+    img[2 * bsz..2 * bsz + lz4.len()].copy_from_slice(&lz4);
+    // Plain tail at blk 4: 100 bytes of 'T'
+    for b in &mut img[4 * bsz..4 * bsz + 100] {
+        *b = b'T';
+    }
+
+    let fs = crate::erofs::ErofsFs::mount(alloc::sync::Arc::new(MemErofsReader { data: img })).unwrap();
+    let ino = fs.lookup(fs.root(), "big").unwrap();
+    let mut out = vec![0u8; 8292];
+    let n = fs.read(ino, 0, &mut out).unwrap();
+    assert_eq!(n, 8292);
+    assert!(out[..8192].iter().all(|&c| c == b'Z'));
+    assert!(out[8192..].iter().all(|&c| c == b'T'));
+}

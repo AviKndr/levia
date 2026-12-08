@@ -22,7 +22,7 @@ use verus_erase::verus;
 verus! {
 
 const DM_IOCTL_SIZE: usize = 312;
-const DM_MAX_MINORS: u32 = 64;
+const DM_MAX_MINORS: u32 = 128;
 
 const DM_READONLY_FLAG: u32 = 1 << 0;
 const DM_SUSPEND_FLAG: u32 = 1 << 1;
@@ -87,9 +87,14 @@ pub struct DmSlotState {
     pub inactive: Option<DmVerityTable>,
 }
 
+const DM_HASH_CACHE_MAX: usize = 64;
+
+exec static DM_HASH_CACHE_CLASS: LockClass = LockClass::new("dm_hash_cache");
+
 pub struct DmDevice {
     pub minor: u32,
     pub st: Mutex<DmSlotState>,
+    pub hash_cache: Mutex<BTreeMap<u64, Arc<Vec<u8>>>>,
 }
 
 impl DmDevice {
@@ -109,7 +114,12 @@ impl DmDevice {
                     inactive: None,
                 },
             ),
+            hash_cache: Mutex::new(&DM_HASH_CACHE_CLASS, BTreeMap::new()),
         })
+    }
+
+    fn clear_hash_cache(&self) {
+        self.hash_cache.lock().clear();
     }
 
     pub fn size_bytes(&self) -> u64 {
@@ -172,39 +182,88 @@ impl DmDevice {
             return Err(EIO);
         }
         let bsz64 = bsz as u64;
+        let max_batch_blks: usize = if bsz <= 4096 { 16usize } else { 4usize };
         let mut done: usize = 0;
         while done < to_read
             invariant
                 0 <= done <= to_read <= out@.len(),
                 bsz >= 512 && bsz <= 65536,
                 bsz64 == bsz as u64,
+                max_batch_blks >= 1 && max_batch_blks <= 16usize,
             decreases to_read - done,
         {
             let cur = off.saturating_add(done as u64);
-            let blk_idx = cur / bsz64;
-            if blk_idx >= tbl.num_data_blocks {
+            let first_blk = cur / bsz64;
+            if first_blk >= tbl.num_data_blocks {
                 break;
             }
-            let in_blk = (cur % bsz64) as usize;
-            let rem_blk = bsz - in_blk;
+            let in_first = (cur % bsz64) as usize;
             let rem_todo = to_read - done;
-            let take = if rem_blk < rem_todo { rem_blk } else { rem_todo };
-
-            let mut blk = vec_zeroed(bsz);
-            let disk_off = blk_idx.saturating_mul(bsz64);
-            match read_raw_rdev(tbl.data_rdev, disk_off, blk.as_mut_slice()) {
+            let end_byte = (in_first as u64).saturating_add(rem_todo as u64);
+            let need_blks_u64 = end_byte.saturating_add(bsz64 - 1) / bsz64;
+            let avail_blks_u64 = tbl.num_data_blocks - first_blk;
+            let mut batch_blks: usize = if need_blks_u64 < avail_blks_u64 {
+                if need_blks_u64 > (max_batch_blks as u64) { max_batch_blks } else { need_blks_u64 as usize }
+            } else if avail_blks_u64 > (max_batch_blks as u64) {
+                max_batch_blks
+            } else {
+                avail_blks_u64 as usize
+            };
+            if batch_blks == 0 {
+                batch_blks = 1;
+            }
+            if batch_blks > max_batch_blks {
+                batch_blks = max_batch_blks;
+            }
+            let batch_bytes = batch_blks.saturating_mul(bsz);
+            let mut buf = vec_zeroed(batch_bytes);
+            let disk_off = first_blk.saturating_mul(bsz64);
+            match read_raw_rdev(tbl.data_rdev, disk_off, buf.as_mut_slice()) {
                 Ok(()) => {}
                 Err(e) => return Err(e),
             }
-            if !verify_data_block_merkle(&tbl, blk_idx, blk.as_slice()) {
-                self.st.lock().corrupted = true;
+            if buf.len() != batch_bytes {
                 return Err(EIO);
             }
-            if in_blk + take > blk.len() {
-                return Err(EIO);
+            let buf_s = buf.as_slice();
+            let done_before = done;
+            let mut bi: usize = 0;
+            while bi < batch_blks && done < to_read
+                invariant
+                    0 <= bi <= batch_blks <= 16usize,
+                    0 <= done_before <= done <= to_read <= out@.len(),
+                    bi > 0 ==> done > done_before,
+                    in_first < bsz,
+                    bsz >= 512 && bsz <= 65536,
+                    bsz64 == bsz as u64,
+                    buf_s@.len() == batch_bytes,
+                    first_blk + (batch_blks as u64) <= tbl.num_data_blocks,
+                decreases batch_blks - bi,
+            {
+                let blk_off = bi * bsz;
+                if blk_off > batch_bytes || bsz > batch_bytes - blk_off {
+                    return Err(EIO);
+                }
+                let blk_slice = &buf_s[blk_off..blk_off + bsz];
+                let blk_idx = first_blk + (bi as u64);
+                if !verify_data_block_merkle(&tbl, &self.hash_cache, blk_idx, blk_slice) {
+                    self.st.lock().corrupted = true;
+                    return Err(EIO);
+                }
+                let in_blk = if bi == 0 { in_first } else { 0usize };
+                let rem_blk = bsz - in_blk;
+                let rem_now = to_read - done;
+                let take = if rem_blk < rem_now { rem_blk } else { rem_now };
+                if take == 0 || in_blk > blk_slice.len() || take > blk_slice.len() - in_blk {
+                    return Err(EIO);
+                }
+                slice_copy_range(out, done, blk_slice, in_blk, take);
+                done += take;
+                bi += 1;
             }
-            slice_copy_range(out, done, blk.as_slice(), in_blk, take);
-            done += take;
+            if done <= done_before {
+                break;
+            }
         }
         Ok(done)
     }
@@ -441,7 +500,61 @@ pub fn read_raw_rdev(rdev: u32, off: u64, out: &mut [u8]) -> vfs::Result<()> {
     }
 }
 
-fn verify_data_block_merkle(tbl: &DmVerityTable, data_blk: u64, data: &[u8]) -> bool {
+fn dm_verity_verify_block_hw(version: u32, salt: &[u8], block: &[u8], expected: &[u8; 32]) -> bool {
+    if !crate::mmu::has_sha256_ce() {
+        return image_fs::verity::dm_verity_verify_block(version, salt, block, expected);
+    }
+    let slen = salt.len();
+    let blen = block.len();
+    let mut buf = Vec::with_capacity(slen.saturating_add(blen));
+    if version == 0 {
+        vfs::vops::vec_extend_from_slice(&mut buf, block);
+        vfs::vops::vec_extend_from_slice(&mut buf, salt);
+    } else {
+        vfs::vops::vec_extend_from_slice(&mut buf, salt);
+        vfs::vops::vec_extend_from_slice(&mut buf, block);
+    }
+    let got = crate::crypto::hw_sha256(buf.as_slice());
+    if got.len() != 32 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 32
+        invariant 0 <= i <= 32, got@.len() == 32,
+        decreases 32 - i,
+    {
+        if got[i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn extract_digest_at(hbuf: &[u8], slot_in_blk: usize) -> Option<[u8; 32]> {
+    let hoff = slot_in_blk.saturating_mul(32);
+    let _hmax = hbuf.len();
+    if 32 > _hmax || hoff > _hmax - 32 {
+        return None;
+    }
+    let mut nxt = [0u8; 32];
+    let mut k: usize = 0;
+    while k < 32
+        invariant 0 <= k <= 32, hoff + 32 <= hbuf@.len() == _hmax,
+        decreases 32 - k,
+    {
+        nxt[k] = hbuf[hoff + k];
+        k += 1;
+    }
+    Some(nxt)
+}
+
+fn verify_data_block_merkle(
+    tbl: &DmVerityTable,
+    hash_cache: &Mutex<BTreeMap<u64, Arc<Vec<u8>>>>,
+    data_blk: u64,
+    data: &[u8],
+) -> bool {
     if data_blk >= tbl.num_data_blocks {
         return false;
     }
@@ -455,14 +568,31 @@ fn verify_data_block_merkle(tbl: &DmVerityTable, data_blk: u64, data: &[u8]) -> 
     }
     let levels = tbl.levels.len();
     if levels == 0 {
-        return image_fs::verity::dm_verity_verify_block(
-            tbl.version,
-            tbl.salt.as_slice(),
-            data,
-            &tbl.root_hash,
-        );
+        return dm_verity_verify_block_hw(tbl.version, tbl.salt.as_slice(), data, &tbl.root_hash);
     }
-    // Verify chain from root_hash down to leaf block, checking every level's hash block
+    // Fast path: check whether the leaf Merkle hash block (already cryptographically verified
+    // up to `tbl.root_hash` on a previous read) is cached in `hash_cache`.
+    let leaf_hblk_in_lvl = data_blk / hpb;
+    let (leaf_start_blk, leaf_cnt) = tbl.levels[0];
+    if leaf_hblk_in_lvl >= leaf_cnt {
+        return false;
+    }
+    let leaf_disk_hblk = leaf_start_blk.saturating_add(leaf_hblk_in_lvl);
+    let cached_leaf: Option<Arc<Vec<u8>>> = {
+        let g = hash_cache.lock();
+        match g.get(&leaf_disk_hblk) {
+            Some(v) => Some(v.clone()),
+            None => None,
+        }
+    };
+    if let Some(leaf_buf) = cached_leaf {
+        let slot_in_blk = (data_blk % hpb) as usize;
+        if let Some(exp) = extract_digest_at(leaf_buf.as_slice(), slot_in_blk) {
+            return dm_verity_verify_block_hw(tbl.version, tbl.salt.as_slice(), data, &exp);
+        }
+        return false;
+    }
+    // Slow path: verify chain from root_hash down to leaf block, caching each verified hash block.
     let mut cur_expected = tbl.root_hash;
     let mut lvl_from_top = levels;
     while lvl_from_top > 0
@@ -473,7 +603,7 @@ fn verify_data_block_merkle(tbl: &DmVerityTable, data_blk: u64, data: &[u8]) -> 
         decreases lvl_from_top,
     {
         lvl_from_top -= 1;
-        // Divide data_blk by hpb^lvl_from_top to get index in this level
+        // Divide data_blk by hpb^(lvl_from_top + 1) to get index in this level
         let mut pow_idx = data_blk;
         let steps = lvl_from_top.saturating_add(1);
         let mut s: usize = 0;
@@ -490,18 +620,32 @@ fn verify_data_block_merkle(tbl: &DmVerityTable, data_blk: u64, data: &[u8]) -> 
             return false;
         }
         let disk_hblk = lvl_start_blk.saturating_add(hash_blk_in_lvl);
-        let mut hbuf = vec_zeroed(hbsz);
-        if read_raw_rdev(tbl.hash_rdev, disk_hblk.saturating_mul(hbsz as u64), hbuf.as_mut_slice()).is_err() {
-            return false;
-        }
-        if !image_fs::verity::dm_verity_verify_block(
-            tbl.version,
-            tbl.salt.as_slice(),
-            hbuf.as_slice(),
-            &cur_expected,
-        ) {
-            return false;
-        }
+        let cached_opt: Option<Arc<Vec<u8>>> = {
+            let g = hash_cache.lock();
+            match g.get(&disk_hblk) {
+                Some(v) => Some(v.clone()),
+                None => None,
+            }
+        };
+        let hbuf_arc: Arc<Vec<u8>> = match cached_opt {
+            Some(v) => v,
+            None => {
+                let mut hbuf = vec_zeroed(hbsz);
+                if read_raw_rdev(tbl.hash_rdev, disk_hblk.saturating_mul(hbsz as u64), hbuf.as_mut_slice()).is_err() {
+                    return false;
+                }
+                if !dm_verity_verify_block_hw(tbl.version, tbl.salt.as_slice(), hbuf.as_slice(), &cur_expected) {
+                    return false;
+                }
+                let arc_v = Arc::new(hbuf);
+                let mut g = hash_cache.lock();
+                if g.len() >= DM_HASH_CACHE_MAX {
+                    g.clear();
+                }
+                g.insert(disk_hblk, arc_v.clone());
+                arc_v
+            }
+        };
         // Extract expected digest for the child at (lvl_from_top)
         let mut child_idx = data_blk;
         let mut cs: usize = 0;
@@ -513,28 +657,12 @@ fn verify_data_block_merkle(tbl: &DmVerityTable, data_blk: u64, data: &[u8]) -> 
             cs += 1;
         }
         let slot_in_blk = (child_idx % hpb) as usize;
-        let hoff = slot_in_blk.saturating_mul(32);
-        let _hmax = hbuf.len();
-        if 32 > _hmax || hoff > _hmax - 32 {
-            return false;
+        match extract_digest_at(hbuf_arc.as_slice(), slot_in_blk) {
+            Some(nxt) => cur_expected = nxt,
+            None => return false,
         }
-        let mut nxt = [0u8; 32];
-        let mut k: usize = 0;
-        while k < 32
-            invariant 0 <= k <= 32, hoff + 32 <= hbuf@.len() == _hmax,
-            decreases 32 - k,
-        {
-            nxt[k] = hbuf[hoff + k];
-            k += 1;
-        }
-        cur_expected = nxt;
     }
-    image_fs::verity::dm_verity_verify_block(
-        tbl.version,
-        tbl.salt.as_slice(),
-        data,
-        &cur_expected,
-    )
+    dm_verity_verify_block_hw(tbl.version, tbl.salt.as_slice(), data, &cur_expected)
 }
 
 fn split_ws_tokens(s: &[u8]) -> Vec<String> {
@@ -658,34 +786,84 @@ fn parse_verity_target(
     })
 }
 
-fn ensure_dm_dev_nodes(dev: &Arc<DmDevice>, name: &str) {
+fn dm_block_path(minor: u32) -> String {
+    let mut s = String::from("/dev/block/dm-");
+    vfs::vops::push_dec_u64(&mut s, minor as u64);
+    s
+}
+
+fn ensure_dm_dev_nodes(dev: &Arc<DmDevice>, name: &str, uuid: &str) {
     let ns = crate::storage::ns();
+    let rdev = mkdev(253, dev.minor);
     ns.register_chrdev(
-        mkdev(253, dev.minor) | 0x8000_0000,
+        rdev | 0x8000_0000,
         vfs::CharDeviceNodeHandle::new(Arc::new(DmNode(dev.clone()))),
     );
     if let Ok(dl) = ns.resolve(ns.root(), "/dev", true) {
         let fs = ns.fs(dl);
         let dm_nm = dm_minor_name(dev.minor);
         if fs.lookup(dl.ino, &dm_nm).is_err() {
-            let _ = fs.create(dl.ino, &dm_nm, S_IFBLK | 0o660, mkdev(253, dev.minor));
+            let _ = fs.create(dl.ino, &dm_nm, S_IFBLK | 0o660, rdev);
         }
         let mapper_ino = match fs.lookup(dl.ino, "mapper") {
-            Ok(i) => i,
+            Ok(i) => Some(i),
             Err(_) => match fs.mkdir(dl.ino, "mapper", 0o755) {
-                Ok(i) => i,
-                Err(_) => return,
+                Ok(i) => Some(i),
+                Err(_) => None,
             },
         };
-        if !name.is_empty() {
-            if fs.lookup(mapper_ino, name).is_err() {
-                let _ = fs.create(mapper_ino, name, S_IFBLK | 0o660, mkdev(253, dev.minor));
+        if let Some(mi) = mapper_ino {
+            if !name.is_empty() {
+                if fs.lookup(mi, name).is_err() {
+                    let _ = fs.create(mi, name, S_IFBLK | 0o660, rdev);
+                }
+            }
+        }
+        // Android libdm / apexd paths: /dev/block/dm-<minor>, /dev/block/mapper/<name>,
+        // and /dev/block/mapper/by-uuid/<uuid> (symlinks to /dev/block/dm-<minor>).
+        let blk_ino = match fs.lookup(dl.ino, "block") {
+            Ok(i) => Some(i),
+            Err(_) => match fs.mkdir(dl.ino, "block", 0o755) {
+                Ok(i) => Some(i),
+                Err(_) => None,
+            },
+        };
+        if let Some(bi) = blk_ino {
+            if fs.lookup(bi, &dm_nm).is_err() {
+                let _ = fs.create(bi, &dm_nm, S_IFBLK | 0o660, rdev);
+            }
+            let bmap_ino = match fs.lookup(bi, "mapper") {
+                Ok(i) => Some(i),
+                Err(_) => match fs.mkdir(bi, "mapper", 0o755) {
+                    Ok(i) => Some(i),
+                    Err(_) => None,
+                },
+            };
+            if let Some(bmi) = bmap_ino {
+                let target = dm_block_path(dev.minor);
+                if !name.is_empty() {
+                    let _ = fs.unlink(bmi, name);
+                    let _ = fs.symlink(bmi, name, target.as_str());
+                }
+                if !uuid.is_empty() {
+                    let uuid_ino = match fs.lookup(bmi, "by-uuid") {
+                        Ok(i) => Some(i),
+                        Err(_) => match fs.mkdir(bmi, "by-uuid", 0o755) {
+                            Ok(i) => Some(i),
+                            Err(_) => None,
+                        },
+                    };
+                    if let Some(ui) = uuid_ino {
+                        let _ = fs.unlink(ui, uuid);
+                        let _ = fs.symlink(ui, uuid, target.as_str());
+                    }
+                }
             }
         }
     }
 }
 
-fn remove_dm_dev_nodes(minor: u32, name: &str) {
+fn remove_dm_dev_nodes(minor: u32, name: &str, uuid: &str) {
     let ns = crate::storage::ns();
     ns.unregister_chrdev(mkdev(253, minor) | 0x8000_0000);
     if let Ok(dl) = ns.resolve(ns.root(), "/dev", true) {
@@ -695,6 +873,19 @@ fn remove_dm_dev_nodes(minor: u32, name: &str) {
         if !name.is_empty() {
             if let Ok(mi) = fs.lookup(dl.ino, "mapper") {
                 let _ = fs.unlink(mi, name);
+            }
+        }
+        if let Ok(bi) = fs.lookup(dl.ino, "block") {
+            let _ = fs.unlink(bi, &dm_nm);
+            if let Ok(bmi) = fs.lookup(bi, "mapper") {
+                if !name.is_empty() {
+                    let _ = fs.unlink(bmi, name);
+                }
+                if !uuid.is_empty() {
+                    if let Ok(ui) = fs.lookup(bmi, "by-uuid") {
+                        let _ = fs.unlink(ui, uuid);
+                    }
+                }
             }
         }
     }
@@ -962,7 +1153,7 @@ impl CharDevice for DmControl {
                     tbl.insert(minor, d.clone());
                     d
                 };
-                ensure_dm_dev_nodes(&dev, in_name.as_str());
+                ensure_dm_dev_nodes(&dev, in_name.as_str(), in_uuid.as_str());
                 fill_header_from_device(&mut out_buf, &dev);
             }
             DM_DEV_REMOVE_CMD => {
@@ -970,9 +1161,9 @@ impl CharDevice for DmControl {
                     return Err(EPERM);
                 }
                 let dev = find_device(in_name.as_str(), in_uuid.as_str(), in_dev).ok_or(ENXIO)?;
-                let (minor, name) = {
+                let (minor, name, uuid) = {
                     let st = dev.st.lock();
-                    (st.minor, st.name.clone())
+                    (st.minor, st.name.clone(), st.uuid.clone())
                 };
                 fill_header_from_device(&mut out_buf, &dev);
                 let removed = DM_DEVS.lock_irqsave().remove(&minor);
@@ -981,7 +1172,7 @@ impl CharDevice for DmControl {
                     let mut st = dev.st.lock();
                     (st.active.take(), st.inactive.take())
                 };
-                remove_dm_dev_nodes(minor, name.as_str());
+                remove_dm_dev_nodes(minor, name.as_str(), uuid.as_str());
                 if let Some(t) = old_act {
                     release_table_loops(&t);
                 }
@@ -1009,7 +1200,7 @@ impl CharDevice for DmControl {
                     }
                     list
                 };
-                let mut all: Vec<(u32, String)> = Vec::with_capacity(removed.len());
+                let mut all: Vec<(u32, String, String)> = Vec::with_capacity(removed.len());
                 let mut released: Vec<DmVerityTable> = Vec::new();
                 let mut ri: usize = 0;
                 while ri < removed.len()
@@ -1017,7 +1208,7 @@ impl CharDevice for DmControl {
                     decreases removed@.len() - ri,
                 {
                     let mut st = removed[ri].st.lock();
-                    all.push((st.minor, st.name.clone()));
+                    all.push((st.minor, st.name.clone(), st.uuid.clone()));
                     if let Some(t) = st.active.take() {
                         released.push(t);
                     }
@@ -1031,7 +1222,7 @@ impl CharDevice for DmControl {
                     invariant 0 <= ai <= all@.len(),
                     decreases all@.len() - ai,
                 {
-                    remove_dm_dev_nodes(all[ai].0, all[ai].1.as_str());
+                    remove_dm_dev_nodes(all[ai].0, all[ai].1.as_str(), all[ai].2.as_str());
                     ai += 1;
                 }
                 let mut rti: usize = 0;
@@ -1068,6 +1259,13 @@ impl CharDevice for DmControl {
                     let _ = fs.unlink(mi.ino, old_name.as_str());
                     let _ = fs.create(mi.ino, new_name.as_str(), S_IFBLK | 0o660, mkdev(253, minor));
                 }
+                if let Ok(bmi) = ns.resolve(ns.root(), "/dev/block/mapper", true) {
+                    let fs = ns.fs(bmi);
+                    let target = dm_block_path(minor);
+                    let _ = fs.unlink(bmi.ino, old_name.as_str());
+                    let _ = fs.unlink(bmi.ino, new_name.as_str());
+                    let _ = fs.symlink(bmi.ino, new_name.as_str(), target.as_str());
+                }
                 fill_header_from_device(&mut out_buf, &dev);
             }
             DM_DEV_SUSPEND_CMD => {
@@ -1091,6 +1289,7 @@ impl CharDevice for DmControl {
                     }
                     prev
                 };
+                dev.clear_hash_cache();
                 if let Some(t) = old_act {
                     release_table_loops(&t);
                 }
@@ -1343,6 +1542,39 @@ pub fn register(ns: &Vfs) {
 
 pub fn get(minor: u32) -> Option<Arc<DmDevice>> {
     DM_DEVS.lock_irqsave().get(&minor).cloned()
+}
+
+/// Non-blocking shrink of dm-verity Merkle hash block caches under memory pressure.
+pub fn shrink_caches(target_pages: usize) -> usize {
+    if target_pages == 0 {
+        return 0;
+    }
+    let mut freed: usize = 0;
+    let mut minor: u32 = 0;
+    while minor < DM_MAX_MINORS && freed < target_pages
+        invariant 0 <= minor <= DM_MAX_MINORS,
+        decreases DM_MAX_MINORS - minor,
+    {
+        let dev_opt = if let Some(tbl) = DM_DEVS.try_lock_irqsave() {
+            match tbl.get(&minor) {
+                Some(d) => Some(d.clone()),
+                None => None,
+            }
+        } else {
+            break;
+        };
+        if let Some(dev) = dev_opt {
+            if let Some(mut g) = dev.hash_cache.try_lock() {
+                let n = g.len();
+                if n > 0 {
+                    g.clear();
+                    freed = freed.saturating_add(n);
+                }
+            }
+        }
+        minor += 1;
+    }
+    freed
 }
 
 } // verus!

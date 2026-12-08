@@ -124,6 +124,9 @@ pub fn set_trace_bpf_hook(h: &'static dyn TraceBpfHook) {
 }
 
 pub fn dispatch_trace_bpf_hooks(attach_kind: u32, target_id: u64, ctx: &mut [u8]) {
+    if !crate::bpf::has_trace_bpf_hooks() {
+        return;
+    }
     let h = *TRACE_BPF_HOOK.lock_irqsave();
     if let Some(f) = h {
         f.run(attach_kind, target_id, ctx);
@@ -700,6 +703,24 @@ exec static EV_ENABLED: [AtomicU32Cell; NUM_EVENTS] = [
     AtomicU32Cell::new(0), AtomicU32Cell::new(0),
 ];
 
+exec static INST_EV_ACTIVE: [AtomicU32Cell; NUM_EVENTS] = [
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+    AtomicU32Cell::new(0), AtomicU32Cell::new(0),
+];
+exec static INST_FUNC_ACTIVE: AtomicU32Cell = AtomicU32Cell::new(0);
+
 struct Probe {
     name: String,
     target: String,
@@ -1225,35 +1246,77 @@ fn inst_clear_cpu_ring(inst: u8, c: usize) {
 
 fn trace_recompute_mask() {
     let on = TRACING_ON.load() != 0 && FTRACE_ENABLED.load() != 0;
-    let mut m: u32 = 0;
-    let inst_on = HAS_INSTANCES.load() != 0;
-    if on {
-        if TRACER_MODE.load() != TRACER_NOP || FUNC_PROFILE_EN.load() != 0 || inst_on {
-            m |= BIT_FUNC;
-        }
-        if EV_ENABLED[0].load() != 0 || inst_on {
-            m |= BIT_SYSCALL_OPENAT;
-        }
-        if EV_ENABLED[8].load() != 0 || inst_on {
-            m |= BIT_SCHED_SWITCH;
-        }
-        let mut any_ev = inst_on;
-        if !any_ev {
-            let mut i: usize = 0;
-            while i < NUM_EVENTS
-                invariant i <= NUM_EVENTS,
-                decreases NUM_EVENTS - i,
+    let mut inst_ev = [0u32; NUM_EVENTS];
+    let mut inst_func: u32 = 0;
+    let mut any_inst_ev = false;
+    if HAS_INSTANCES.load() != 0 {
+        if let Some(insts) = INSTANCES.try_lock_irqsave() {
+            let r: &Vec<Option<Box<TraceInstance>>> = &*insts;
+            let mut ii: usize = 0;
+            while ii < r.len()
+                invariant ii <= r@.len(),
+                decreases r@.len() - ii,
             {
-                if EV_ENABLED[i].load() != 0 {
-                    any_ev = true;
-                    break;
+                if let Some(ref ti) = r[ii] {
+                    if ti.tracing_on.load() != 0 {
+                        if ti.tracer_mode.load() != TRACER_NOP {
+                            inst_func = 1;
+                        }
+                        let mut ei: usize = 0;
+                        while ei < NUM_EVENTS
+                            invariant ei <= NUM_EVENTS,
+                            decreases NUM_EVENTS - ei,
+                        {
+                            if ti.ev_en[ei].load() != 0 {
+                                inst_ev[ei] = 1;
+                                any_inst_ev = true;
+                            }
+                            ei += 1;
+                        }
+                    }
                 }
-                i += 1;
+                ii += 1;
             }
         }
-        if any_ev {
-            m |= BIT_EVENT_ANY;
+    }
+    INST_FUNC_ACTIVE.store(inst_func);
+    let mut si: usize = 0;
+    while si < NUM_EVENTS
+        invariant si <= NUM_EVENTS,
+        decreases NUM_EVENTS - si,
+    {
+        INST_EV_ACTIVE[si].store(inst_ev[si]);
+        si += 1;
+    }
+
+    let mut m: u32 = 0;
+    if (on && (TRACER_MODE.load() != TRACER_NOP || FUNC_PROFILE_EN.load() != 0)) || inst_func != 0 {
+        m |= BIT_FUNC;
+    }
+    if (on && EV_ENABLED[0].load() != 0) || inst_ev[0] != 0 {
+        m |= BIT_SYSCALL_OPENAT;
+    }
+    if (on && EV_ENABLED[8].load() != 0) || inst_ev[8] != 0 {
+        m |= BIT_SCHED_SWITCH;
+    }
+    let mut any_ev = any_inst_ev;
+    if !any_ev && on {
+        let mut i: usize = 0;
+        while i < NUM_EVENTS
+            invariant i <= NUM_EVENTS,
+            decreases NUM_EVENTS - i,
+        {
+            if EV_ENABLED[i].load() != 0 {
+                any_ev = true;
+                break;
+            }
+            i += 1;
         }
+    }
+    if any_ev {
+        m |= BIT_EVENT_ANY;
+    }
+    if on {
         if let Some(cfg_g) = CFG.try_lock_irqsave() {
             let cfg = &*cfg_g;
             let klen = cfg.kprobes.len();
@@ -1271,10 +1334,10 @@ fn trace_recompute_mask() {
                 ki += 1;
             }
         }
-    } else if inst_on {
-        m |= BIT_FUNC | BIT_SYSCALL_OPENAT | BIT_SCHED_SWITCH | BIT_EVENT_ANY;
     }
-    let lock_on = on && (inst_on || EV_ENABLED[49].load() != 0 || EV_ENABLED[50].load() != 0);
+    let lock_on = (on && (EV_ENABLED[49].load() != 0 || EV_ENABLED[50].load() != 0))
+        || inst_ev[49] != 0
+        || inst_ev[50] != 0;
     sync::lockdep::lock_trace_set_enabled(lock_on);
     TRACE_HOT.mask.store(m);
 }
@@ -1551,7 +1614,7 @@ fn trace_emit_func(name: &str, mode_override: Option<bool>) {
                     trace_emit_root_and_wake(c, seq, &buf[..len]);
                 }
             }
-            if HAS_INSTANCES.load() != 0 {
+            if INST_FUNC_ACTIVE.load_relaxed() != 0 {
                 if let Some(insts) = INSTANCES.try_lock_irqsave() {
                     let insts_ref: &Vec<Option<Box<TraceInstance>>> = &*insts;
                     let mut ii: usize = 0;
@@ -1939,7 +2002,7 @@ fn prepare_trace_line(
         res matches Some((p, _, _, _)) ==> p <= ENTRY_CAP,
 {
     let root_en = EV_ENABLED[ev_idx].load() != 0 && TRACING_ON.load() != 0;
-    let has_inst = HAS_INSTANCES.load() != 0;
+    let has_inst = INST_EV_ACTIVE[ev_idx].load_relaxed() != 0;
     if !root_en && !has_inst {
         return None;
     }
@@ -2205,7 +2268,7 @@ pub fn on_sched_switch(prev_name: &str, prev_pid: u32, next_name: &str, next_pid
         if EV_ENABLED[8].load() != 0 && TRACING_ON.load() != 0 && l <= ENTRY_CAP {
             trace_emit_root_and_wake(cpu, seq, &buf[..l]);
         }
-        if HAS_INSTANCES.load() != 0 && l <= ENTRY_CAP {
+        if INST_EV_ACTIVE[8].load_relaxed() != 0 && l <= ENTRY_CAP {
             let c = cpu % MAX_CPUS;
             if let Some(insts) = INSTANCES.try_lock_irqsave() {
                 let insts_ref: &Vec<Option<Box<TraceInstance>>> = &*insts;
@@ -2282,10 +2345,14 @@ pub(crate) fn fast_ev_active(idx: usize) -> bool {
     if (TRACE_HOT.mask.load_relaxed() & BIT_EVENT_ANY) == 0 {
         return false;
     }
-    if idx < NUM_EVENTS && EV_ENABLED[idx].load_relaxed() != 0 {
-        return true;
+    if idx < NUM_EVENTS {
+        if (EV_ENABLED[idx].load_relaxed() != 0 && TRACING_ON.load_relaxed() != 0)
+            || INST_EV_ACTIVE[idx].load_relaxed() != 0
+        {
+            return true;
+        }
     }
-    HAS_INSTANCES.load_relaxed() != 0
+    false
 }
 
 #[inline(always)]
@@ -4898,58 +4965,62 @@ impl FileSystem for TraceFs {
         if name.is_empty() || str_eq(name, ".") || str_eq(name, "..") || find_bytes_sub(name.as_bytes(), b"/").is_some() {
             return Err(EINVAL);
         }
-        let mut insts = INSTANCES.lock_irqsave();
-        let insts_mut: &mut Vec<Option<Box<TraceInstance>>> = &mut *insts;
-        if find_inst_by_name(insts_mut, name).is_some() { return Err(EEXIST); }
-        let mut slot_opt: Option<usize> = None;
-        let mut i: usize = 0;
-        while i < insts_mut.len()
-            invariant
-                i <= insts_mut@.len(),
-                slot_opt matches Some(k) ==> k < insts_mut@.len(),
-            decreases insts_mut@.len() - i,
-        {
-            if insts_mut[i].is_none() {
-                slot_opt = Some(i);
-                break;
-            }
-            i += 1;
-        }
-        let slot = match slot_opt {
-            Some(idx) => idx,
-            None => {
-                if insts_mut.len() >= TRACEFS_MAX_INSTANCES {
-                    return Err(ENOSPC);
+        let slot = {
+            let mut insts = INSTANCES.lock_irqsave();
+            let insts_mut: &mut Vec<Option<Box<TraceInstance>>> = &mut *insts;
+            if find_inst_by_name(insts_mut, name).is_some() { return Err(EEXIST); }
+            let mut slot_opt: Option<usize> = None;
+            let mut i: usize = 0;
+            while i < insts_mut.len()
+                invariant
+                    i <= insts_mut@.len(),
+                    slot_opt matches Some(k) ==> k < insts_mut@.len(),
+                decreases insts_mut@.len() - i,
+            {
+                if insts_mut[i].is_none() {
+                    slot_opt = Some(i);
+                    break;
                 }
-                insts_mut.push(None);
-                insts_mut.len() - 1
+                i += 1;
             }
+            let slot = match slot_opt {
+                Some(idx) => idx,
+                None => {
+                    if insts_mut.len() >= TRACEFS_MAX_INSTANCES {
+                        return Err(ENOSPC);
+                    }
+                    insts_mut.push(None);
+                    insts_mut.len() - 1
+                }
+            };
+            if slot >= 254 { return Err(ENOSPC); }
+            let mut rings_vec: Vec<SpinLock<TraceRing>> = Vec::new();
+            let mut ci: usize = 0;
+            while ci < MAX_CPUS
+                invariant ci <= MAX_CPUS,
+                decreases MAX_CPUS - ci,
+            {
+                rings_vec.push(SpinLock::new(&INST_RING_CLASS, trace_ring_init()));
+                ci += 1;
+            }
+            let boxed = Box::new(TraceInstance {
+                name: String::from(name),
+                tracing_on: AtomicU32Cell::new(1),
+                tracer_mode: AtomicU32Cell::new(TRACER_NOP),
+                buffer_kb: AtomicU32Cell::new(1408),
+                clock_mode: AtomicU32Cell::new(0),
+                options_bits: AtomicU32Cell::new(0x00da_a301),
+                cpumask: AtomicU64Cell::new(0xff),
+                max_graph_depth: AtomicU32Cell::new(0),
+                max_latency: AtomicU64Cell::new(0),
+                ev_en: make_ev_en_arr(),
+                rings: rings_vec,
+            });
+            vfs::vops::vec_set(insts_mut, slot, Some(boxed));
+            slot
         };
-        if slot >= 254 { return Err(ENOSPC); }
-        let mut rings_vec: Vec<SpinLock<TraceRing>> = Vec::new();
-        let mut ci: usize = 0;
-        while ci < MAX_CPUS
-            invariant ci <= MAX_CPUS,
-            decreases MAX_CPUS - ci,
-        {
-            rings_vec.push(SpinLock::new(&INST_RING_CLASS, trace_ring_init()));
-            ci += 1;
-        }
-        let boxed = Box::new(TraceInstance {
-            name: String::from(name),
-            tracing_on: AtomicU32Cell::new(1),
-            tracer_mode: AtomicU32Cell::new(TRACER_NOP),
-            buffer_kb: AtomicU32Cell::new(1408),
-            clock_mode: AtomicU32Cell::new(0),
-            options_bits: AtomicU32Cell::new(0x00da_a301),
-            cpumask: AtomicU64Cell::new(0xff),
-            max_graph_depth: AtomicU32Cell::new(0),
-            max_latency: AtomicU64Cell::new(0),
-            ev_en: make_ev_en_arr(),
-            rings: rings_vec,
-        });
-        vfs::vops::vec_set(insts_mut, slot, Some(boxed));
         let _ = HAS_INSTANCES.fetch_add(1);
+        trace_recompute_mask();
         Ok(pack_tfs_ino((slot + 1) as u8, KIND_ROOT, 0, 0))
     }
 

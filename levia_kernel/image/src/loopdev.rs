@@ -508,6 +508,7 @@ impl crate::uaccess::UserBytes for HdGeometry {
 struct LoopInner {
     backing: Option<Shared<File>>,
     backing_path: String,
+    backing_size_ro: u64,
     offset: u64,
     sizelimit: u64,
     flags: u32,
@@ -529,6 +530,7 @@ impl LoopInner {
         Self {
             backing: None,
             backing_path: String::new(),
+            backing_size_ro: 0,
             offset: 0,
             sizelimit: 0,
             flags: 0,
@@ -549,6 +551,7 @@ impl LoopInner {
     fn reset(&mut self) -> Option<Shared<File>> {
         let old = self.backing.take();
         self.backing_path.clear();
+        self.backing_size_ro = 0;
         self.offset = 0;
         self.sizelimit = 0;
         self.flags = 0;
@@ -672,15 +675,19 @@ impl LoopDev {
             final(buf)@.len() == old(buf)@.len(),
             res.is_ok() ==> res.unwrap() <= old(buf)@.len(),
     {
-        let (backing, base_off, sizelimit) = {
+        let (backing, base_off, sizelimit, flags, cached_bsz) = {
             let g = self.inner.lock_irqsave();
-            (g.backing.clone(), g.offset, g.sizelimit)
+            (g.backing.clone(), g.offset, g.sizelimit, g.flags, g.backing_size_ro)
         };
         let Some(f) = backing else { return Err(ENXIO) };
-        let Some((boff, want)) = loop_io_plan(backing_size(&*f), base_off, sizelimit, off, buf.len()) else {
+        let bsz = if (flags & LO_FLAGS_READ_ONLY) != 0 && cached_bsz > 0 {
+            cached_bsz
+        } else {
+            backing_size(&*f)
+        };
+        let Some((boff, want)) = loop_io_plan(bsz, base_off, sizelimit, off, buf.len()) else {
             return Ok(0);
         };
-        vfs::vops::slice_fill(&mut buf[..want], 0);
         match &f.kind {
             Kind::Inode { fs, loc, .. } => {
                 let mut done = 0usize;
@@ -702,9 +709,13 @@ impl LoopDev {
                     }
                     done += n;
                 }
+                if done < want {
+                    vfs::vops::slice_fill(&mut buf[done..want], 0);
+                }
                 Ok(want)
             }
             Kind::Chr { dev, .. } => {
+                vfs::vops::slice_fill(&mut buf[..want], 0);
                 let n = dev.read(boff, &mut buf[..want], false)?;
                 if n > want { Err(EIO) } else { Ok(n) }
             }
@@ -777,7 +788,7 @@ impl LoopDev {
         if !f.readable() {
             return Err(EBADF);
         }
-        let (fs_dev, ino, rdev, path) = match &f.kind {
+        let (fs_dev, ino, rdev, path, init_sz) = match &f.kind {
             Kind::Inode { ns, fs, loc } => {
                 let a = fs.getattr(loc.ino)?;
                 if vfs::is_dir(a.mode) || a.mode & vfs::S_IFMT != vfs::S_IFREG {
@@ -790,7 +801,7 @@ impl LoopDev {
                         Err(_) => String::new(),
                     },
                 };
-                (ns.mount_dev(*loc), a.ino, a.rdev as u64, p)
+                (ns.mount_dev(*loc), a.ino, a.rdev as u64, p, a.size)
             }
             Kind::Chr { ns, loc, .. } => {
                 let a = ns.stat(*loc)?;
@@ -801,7 +812,7 @@ impl LoopDev {
                         Err(_) => String::new(),
                     },
                 };
-                (ns.mount_dev(*loc), a.ino, a.rdev as u64, p)
+                (ns.mount_dev(*loc), a.ino, a.rdev as u64, p, 0u64)
             }
             _ => return Err(EINVAL),
         };
@@ -823,6 +834,7 @@ impl LoopDev {
         g.sizelimit = match cfg { Some(c) => c.lo_sizelimit, None => 0 };
         let cfg_flags = match cfg { Some(c) => c.lo_flags, None => 0 };
         g.flags = filter_bind_flags(f.writable(), cfg_flags);
+        g.backing_size_ro = if (g.flags & LO_FLAGS_READ_ONLY) != 0 { init_sz } else { 0 };
         g.block_size = match block_size {
             Some(b) if b != 0 => b,
             _ => LOOP_MIN_BSZ,
@@ -1056,6 +1068,7 @@ fn loop_ioctl(dev: &Arc<LoopDev>, cmd: u32, arg: u64) -> vfs::Result<i64> {
                     return Err(EINVAL);
                 }
                 g.backing_path = p;
+                g.backing_size_ro = a.size;
                 g.ino = a.ino;
                 g.device = dev_id;
                 vfs::vops::option_replace(&mut g.backing, f)
@@ -1064,7 +1077,9 @@ fn loop_ioctl(dev: &Arc<LoopDev>, cmd: u32, arg: u64) -> vfs::Result<i64> {
             Ok(0)
         }
         LOOP_SET_CAPACITY => {
-            if !dev.is_bound() { return Err(ENXIO); }
+            let mut g = dev.inner.lock_irqsave();
+            if g.backing.is_none() { return Err(ENXIO); }
+            g.backing_size_ro = 0;
             Ok(0)
         }
         LOOP_SET_DIRECT_IO => {

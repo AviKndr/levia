@@ -1002,6 +1002,7 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         vfs::vops::slice_copy(&mut sbuf.as_mut_slice()[cursor..cursor + 7], b"aarch64");
         cursor += 8;
     }
+    let arg_start = random.saturating_add(cursor as u64);
     let mut argv_ptrs = Vec::with_capacity(argv_slice.len());
     let mut ai_f: usize = 0;
     while ai_f < argv_slice.len()
@@ -1017,6 +1018,7 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         }
         ai_f += 1;
     }
+    let arg_end = random.saturating_add(cursor as u64);
     let mut envp_ptrs = Vec::with_capacity(envp.len());
     let mut ei_f: usize = 0;
     while ei_f < envp.len()
@@ -1041,6 +1043,8 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
     if uaccess::copy_to_user(random, sbuf.as_slice()).is_err() {
         return Err(EFAULT);
     }
+    p.arg_start.store(arg_start);
+    p.arg_end.store(arg_end);
     let mut sp = random;
     let vdso = match crate::process::current_mm() {
         Some(m) => match m.lock().map_vdso() {

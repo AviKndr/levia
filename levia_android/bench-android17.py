@@ -577,8 +577,19 @@ def med(vals: list[float | int]) -> float | None:
     return round(float(statistics.median(vals)), 2) if vals else None
 
 
+def resolve_target(target: str) -> tuple[str, str | None, str | None]:
+    if target == "levia-on-lineage24":
+        return (
+            "lineage24-android17",
+            os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image"),
+            os.path.join(REPO_ROOT, ".build", "android17", "distros", "_shared", "stage1-initrd-levia.cpio.gz"),
+        )
+    return (target, None, None)
+
+
 def benchmark_distro(distro: str, boot_runs: int, ui_trials: int, binder_bin: str, app_c_bin: str) -> dict:
     print(f"\n==================== BENCHMARKING {distro} ====================")
+    base_distro, kernel_override, initrd_override = resolve_target(distro)
     boot_times: list[float] = []
     stage1_phases: dict[str, float] = {}
     vm: AndroidVM | None = None
@@ -586,7 +597,13 @@ def benchmark_distro(distro: str, boot_runs: int, ui_trials: int, binder_bin: st
     # Suite 1: Boots (keep final boot VM open)
     for r_idx in range(1, boot_runs + 1):
         log_path = f"/tmp/levia_a17_bench_{distro}_boot{r_idx}.log"
-        vm = AndroidVM(distro, log_path, snapshot_rw=True)
+        vm = AndroidVM(
+            base_distro,
+            log_path,
+            kernel_override=kernel_override,
+            initrd_override=initrd_override,
+            snapshot_rw=True,
+        )
         try:
             dt = vm.wait_adb_boot(timeout_s=120.0)
             boot_times.append(round(dt, 3))
@@ -693,12 +710,17 @@ def benchmark_distro(distro: str, boot_runs: int, ui_trials: int, binder_bin: st
             if isinstance(p.get("TotalTime"), int):
                 cocoon_cold.append(int(p["TotalTime"]))
         for _ in range(ui_trials):
-            safe_adb(vm, ["shell", "am start -W -a android.settings.SETTINGS"], timeout=20.0)
+            r_set = safe_adb(vm, ["shell", "am start -W -a android.settings.SETTINGS"], timeout=20.0)
             time.sleep(0.6)
             r = safe_adb(vm, ["shell", "am start -W -n rip.moth.cocoonshell/rip.moth.cocoonshell.MainActivity"], timeout=25.0)
             p = parse_am_start(r.stdout)
             if isinstance(p.get("TotalTime"), int):
                 cocoon_warm.append(int(p["TotalTime"]))
+            else:
+                print(f"  [{distro}] WARM_MISS: set_rc={r_set.returncode} coc_rc={r.returncode} coc_out={r.stdout[:120]!r}")
+                dl = safe_adb(vm, ["shell", "logcat -b main -b system -b crash -d -t 4000 | grep -iE 'ANR in|Watchdog|SWT|Blocked| F |Abort|RefBase|libbinder.*dead|SurfaceFlinger.*died|ActivityTaskManager.*Timeout' | grep -vi bluetooth | tail -n 35"], timeout=15.0).stdout
+                for dln in dl.splitlines():
+                    print(f"  [{distro}] WARM_LOG: {dln.strip()}")
 
         safe_adb(vm, ["shell", "am start -W -n rip.moth.cocoonshell/rip.moth.cocoonshell.MainActivity"], timeout=20.0)
         time.sleep(0.3)
@@ -898,14 +920,26 @@ def benchmark_distro(distro: str, boot_runs: int, ui_trials: int, binder_bin: st
 
         final_mem = parse_meminfo(safe_adb(vm, ["shell", "cat /proc/meminfo"], timeout=10.0).stdout)
         cpuinfo_top = safe_adb(vm, ["shell", "dumpsys cpuinfo | head -n 12"], timeout=15.0).stdout.splitlines()
-        crash_txt = safe_adb(vm, ["shell", "logcat -b crash -d -t 200"], timeout=15.0).stdout
+        crash_txt = safe_adb(vm, ["shell", "logcat -b crash -d -t 1500"], timeout=15.0).stdout
         bad_n, bad_lines = check_bad_crash_lines(crash_txt)
         tombstone_sample = ""
         if bad_n > 0:
-            ts_cmd = "su 0 sh -c 'for f in $(ls -t /data/tombstones/tombstone_* 2>/dev/null); do grep -qi bluetooth \"$f\" || { echo \"=== $f ===\"; head -n 45 \"$f\"; break; }; done'"
+            shown = 0
+            for cl in crash_txt.splitlines():
+                cls = cl.strip()
+                if cls and not any(k in cls.lower() for k in ("bluetooth", "android.hardwar")):
+                    if any(tok in cls for tok in (" F ", "Abort message:", "FORTIFY", "Fatal", "FATAL", "Cmdline:", "pid:", "Cause:", "backtrace:", "#00 ", "#01 ", "#02 ", "#03 ", "#04 ")):
+                        print(f"  [{distro}] CRASH_CTX: {cls}")
+                        shown += 1
+                        if shown >= 90:
+                            break
+            main_f = safe_adb(vm, ["shell", "logcat -b main -b system -d -t 8000 | grep -E ' F |Check failed|Watchdog|HWComposer|AidlComposer|SurfaceFlinger.*(died|crash|abort|fail)|OutOfMemory|EMFILE|Too many open files|Failed to dup|RenderThread|HeapTaskDaemon' | grep -vi bluetooth | head -n 60"], timeout=15.0).stdout
+            for ml in main_f.splitlines():
+                print(f"  [{distro}] MAIN_FATAL: {ml.strip()}")
+            ts_cmd = "for f in $(ls -tr /data/tombstones/tombstone_* 2>/dev/null); do grep -qi bluetooth \"$f\" || { echo \"=== $f ===\"; head -n 45 \"$f\"; break; }; done"
             tombstone_sample = safe_adb(vm, ["shell", ts_cmd], timeout=15.0).stdout
             for tl in tombstone_sample.splitlines():
-                if "Abort message:" in tl or "signal " in tl:
+                if "Abort message:" in tl or "signal " in tl or "Cmdline:" in tl or "#00 " in tl:
                     print(f"  [{distro}] TOMBSTONE: {tl.strip()}")
         danger = vm.has_kernel_danger()
         suite5 = {
@@ -947,11 +981,11 @@ def extract_metric(res: dict, path: tuple[str, ...]) -> float | None:
     return float(cur) if isinstance(cur, (int, float)) else None
 
 
-def print_comparison(results: dict[str, dict]) -> list[dict]:
-    if "levia-android17-cocoon" not in results or "lineage24-android17" not in results:
+def print_comparison_pair(results: dict[str, dict], left_key: str, right_key: str, left_hdr: str, right_hdr: str) -> list[dict]:
+    if left_key not in results or right_key not in results:
         return []
-    a = results["levia-android17-cocoon"]
-    b = results["lineage24-android17"]
+    a = results[left_key]
+    b = results[right_key]
     # (label, path, lower_is_better)
     rows_spec = [
         ("boot_median_s", ("suite1_boot_mem", "boot_median_s"), True),
@@ -992,8 +1026,8 @@ def print_comparison(results: dict[str, dict]) -> list[dict]:
         ("sustained_app_c_p50_us", ("suite5_sustained", "app_c_p50_median_us"), True),
         ("sustained_app_c_p99_us", ("suite5_sustained", "app_c_p99_median_us"), True),
     ]
-    print("\n================ TRACK 2 COMPARISON: levia-android17-cocoon vs lineage24-android17 ================")
-    print(f"{'Metric':<28} {'Levia-A17':>12} {'Lineage-GKI':>12} {'Win%':>9}  {'Outcome'}")
+    print(f"\n================ TRACK 2 COMPARISON: {left_key} vs {right_key} ================")
+    print(f"{'Metric':<28} {left_hdr:>12} {right_hdr:>12} {'Win%':>9}  {'Outcome'}")
     print("-" * 76)
     summary = []
     wins = losses = 0
@@ -1018,7 +1052,7 @@ def print_comparison(results: dict[str, dict]) -> list[dict]:
         summary.append({"metric": name, "levia": va, "lineage": vb, "adv_pct": round(adv_pct, 2), "win": win})
     print("-" * 76)
     print(f"SUMMARY: {wins}/{wins + losses} wins ({losses} losses)")
-    for dname, dres in (("levia-android17-cocoon", a), ("lineage24-android17", b)):
+    for dname, dres in ((left_key, a), (right_key, b)):
         cb = dres.get("suite4b_cromite", {})
         bm = cb.get("beacon_medians", {})
         print(
@@ -1027,6 +1061,10 @@ def print_comparison(results: dict[str, dict]) -> list[dict]:
             f"total_js={bm.get('total_js_ms')}ms"
         )
     return summary
+
+
+def print_comparison(results: dict[str, dict]) -> list[dict]:
+    return print_comparison_pair(results, "levia-android17-cocoon", "lineage24-android17", "Levia-A17", "Lineage-GKI")
 
 
 def main() -> int:
@@ -1044,10 +1082,14 @@ def main() -> int:
         results[d] = benchmark_distro(d, args.boot_runs, args.ui_trials, binder_bin, app_c_bin)
 
     comparison = print_comparison(results)
+    comparison_pure_kernel = print_comparison_pair(
+        results, "levia-on-lineage24", "lineage24-android17", "Levia-Lin24", "Lineage-GKI"
+    )
     payload = {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "distros": results,
         "comparison": comparison,
+        "comparison_pure_kernel": comparison_pure_kernel,
     }
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:

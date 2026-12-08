@@ -747,7 +747,8 @@ pub fn allocated_pages_count(start: u64, end: u64, file_size: u64) -> (pages: u6
 
 pub const OVERFLOW_ID: u32 = 65534;
 pub const MAX_IDMAP_EXTENTS: usize = 340;
-pub const DCACHE_CAP: usize = 256;
+pub const DCACHE_CAP: usize = 4096;
+pub const DCACHE_BUCKETS: usize = 512;
 
 pub const FS_KIND_EXT4: u8 = 1;
 pub const FS_KIND_TMPFS: u8 = 2;
@@ -1798,13 +1799,16 @@ pub struct DcacheEntry {
     pub dir_ino: Ino,
     pub name: Vec<u8>,
     pub hash: u64,
-    pub state: DcacheState,
-    pub stamp: u64,
 }
 
 pub struct Dcache {
     pub entries: Vec<DcacheEntry>,
+    pub states: Vec<DcacheState>,
+    pub stamps: Vec<u64>,
+    pub nexts: Vec<usize>,
+    pub heads: Vec<usize>,
     pub cap: usize,
+    pub evict_cursor: usize,
     pub tick: u64,
     pub gen: u64,
     pub hits: u64,
@@ -1846,9 +1850,30 @@ fn dcache_hash(fs_id: usize, dir_ino: Ino, name: &[u8]) -> u64 {
     h
 }
 
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn dcache_bucket(h: u64) -> (b: usize)
+    ensures
+        b < DCACHE_BUCKETS,
+{
+    let b = ((h ^ (h >> 16u64)) & 511u64) as usize;
+    proof {
+        assert((((h ^ (h >> 16u64)) & 511u64) as usize) < 512usize) by (bit_vector);
+    }
+    b
+}
+
 impl Dcache {
     pub open spec fn wf(&self) -> bool {
-        self.cap > 0usize && self.entries@.len() <= self.cap
+        self.cap > 0usize
+            && self.entries@.len() <= self.cap
+            && self.states@.len() == self.entries@.len()
+            && self.stamps@.len() == self.entries@.len()
+            && self.nexts@.len() == self.entries@.len()
+            && self.heads@.len() == DCACHE_BUCKETS
+            && (forall|b: int| 0 <= b < DCACHE_BUCKETS ==>
+                (#[trigger] self.heads@[b]) == usize::MAX || self.heads@[b] < self.entries@.len())
+            && (forall|i: int| 0 <= i < self.entries@.len() ==>
+                (#[trigger] self.nexts@[i]) == usize::MAX || self.nexts@[i] < self.entries@.len())
     }
 
     pub fn new(cap: usize) -> (c: Self)
@@ -1859,9 +1884,26 @@ impl Dcache {
             c.cap == cap,
             c.entries@.len() == 0usize,
     {
+        let mut heads: Vec<usize> = Vec::with_capacity(DCACHE_BUCKETS);
+        let mut bi: usize = 0;
+        while bi < DCACHE_BUCKETS
+            invariant
+                0 <= bi <= DCACHE_BUCKETS,
+                heads@.len() == bi,
+                forall|b: int| 0 <= b < bi ==> (#[trigger] heads@[b]) == usize::MAX,
+            decreases DCACHE_BUCKETS - bi,
+        {
+            heads.push(usize::MAX);
+            bi += 1;
+        }
         Dcache {
             entries: Vec::new(),
+            states: Vec::new(),
+            stamps: Vec::new(),
+            nexts: Vec::new(),
+            heads,
             cap,
+            evict_cursor: 0,
             tick: 1,
             gen: 0,
             hits: 0,
@@ -1881,6 +1923,108 @@ impl Dcache {
         (self.entries.len(), self.hits, self.neg_hits, self.misses)
     }
 
+    fn unlink_from_bucket(&mut self, b: usize, target: usize)
+        requires
+            old(self).wf(),
+            b < DCACHE_BUCKETS,
+            target < old(self).entries@.len(),
+        ensures
+            final(self).wf(),
+            final(self).cap == old(self).cap,
+            final(self).entries@ == old(self).entries@,
+            final(self).states@ == old(self).states@,
+            final(self).stamps@ == old(self).stamps@,
+    {
+        let n = self.entries.len();
+        let mut cur = self.heads[b];
+        let mut prev: usize = usize::MAX;
+        let mut steps: usize = 0;
+        while cur != usize::MAX && steps < n
+            invariant
+                self.wf(),
+                self.cap == old(self).cap,
+                self.entries@ == old(self).entries@,
+                self.states@ == old(self).states@,
+                self.stamps@ == old(self).stamps@,
+                n == self.entries@.len(),
+                b < DCACHE_BUCKETS,
+                target < n,
+                cur == usize::MAX || cur < n,
+                prev == usize::MAX || prev < n,
+                0 <= steps <= n,
+            decreases n - steps,
+        {
+            let nxt = self.nexts[cur];
+            if cur == target {
+                if prev == usize::MAX {
+                    crate::vops::vec_set(&mut self.heads, b, nxt);
+                } else {
+                    crate::vops::vec_set(&mut self.nexts, prev, nxt);
+                }
+                crate::vops::vec_set(&mut self.nexts, cur, usize::MAX);
+                return;
+            }
+            prev = cur;
+            cur = nxt;
+            steps += 1;
+        }
+    }
+
+    fn rebuild_buckets(&mut self)
+        requires
+            old(self).cap > 0usize,
+            old(self).entries@.len() <= old(self).cap,
+            old(self).states@.len() == old(self).entries@.len(),
+            old(self).stamps@.len() == old(self).entries@.len(),
+            old(self).nexts@.len() == old(self).entries@.len(),
+            old(self).heads@.len() == DCACHE_BUCKETS,
+        ensures
+            final(self).wf(),
+            final(self).cap == old(self).cap,
+            final(self).entries@ == old(self).entries@,
+    {
+        let mut bi: usize = 0;
+        while bi < DCACHE_BUCKETS
+            invariant
+                0 <= bi <= DCACHE_BUCKETS,
+                self.cap == old(self).cap,
+                self.entries@ == old(self).entries@,
+                self.states@.len() == self.entries@.len(),
+                self.stamps@.len() == self.entries@.len(),
+                self.nexts@.len() == self.entries@.len(),
+                self.heads@.len() == DCACHE_BUCKETS,
+                forall|j: int| 0 <= j < bi ==> (#[trigger] self.heads@[j]) == usize::MAX,
+            decreases DCACHE_BUCKETS - bi,
+        {
+            crate::vops::vec_set(&mut self.heads, bi, usize::MAX);
+            bi += 1;
+        }
+        let n = self.entries.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                0 <= i <= n,
+                n == self.entries@.len(),
+                self.cap == old(self).cap,
+                self.entries@ == old(self).entries@,
+                self.states@.len() == n,
+                self.stamps@.len() == n,
+                self.nexts@.len() == n,
+                self.heads@.len() == DCACHE_BUCKETS,
+                forall|b: int| 0 <= b < DCACHE_BUCKETS ==>
+                    (#[trigger] self.heads@[b]) == usize::MAX || self.heads@[b] < n,
+                forall|k: int| 0 <= k < i ==>
+                    (#[trigger] self.nexts@[k]) == usize::MAX || self.nexts@[k] < n,
+            decreases n - i,
+        {
+            let b = dcache_bucket(self.entries[i].hash);
+            let old_h = self.heads[b];
+            crate::vops::vec_set(&mut self.nexts, i, old_h);
+            crate::vops::vec_set(&mut self.heads, b, i);
+            i += 1;
+        }
+    }
+
     pub fn lookup(&mut self, fs_id: usize, dir_ino: Ino, name: &[u8]) -> (res: DcacheLookup)
         requires
             old(self).wf(),
@@ -1890,26 +2034,28 @@ impl Dcache {
             final(self).entries@.len() == old(self).entries@.len(),
     {
         let h = dcache_hash(fs_id, dir_ino, name);
-        let mut i: usize = 0;
-        while i < self.entries.len()
+        let b = dcache_bucket(h);
+        let n = self.entries.len();
+        let mut cur = self.heads[b];
+        let mut steps: usize = 0;
+        while cur != usize::MAX && steps < n
             invariant
-                0 <= i <= self.entries@.len(),
                 self.wf(),
-                self.entries@.len() == old(self).entries@.len(),
-            decreases self.entries@.len() - i,
+                self.cap == old(self).cap,
+                n == self.entries@.len() == old(self).entries@.len(),
+                cur == usize::MAX || cur < n,
+                0 <= steps <= n,
+            decreases n - steps,
         {
-            if self.entries[i].hash == h
-                && self.entries[i].fs_id == fs_id
-                && self.entries[i].dir_ino == dir_ino
-                && bytes_eq(&self.entries[i].name, name)
+            if self.entries[cur].hash == h
+                && self.entries[cur].fs_id == fs_id
+                && self.entries[cur].dir_ino == dir_ino
+                && bytes_eq(&self.entries[cur].name, name)
             {
                 let stamp = self.tick;
                 self.tick = self.tick.wrapping_add(1);
-                let st = self.entries[i].state;
-                let mut entry = self.entries[i].clone();
-                entry.stamp = stamp;
-                self.entries[i] = entry;
-                match st {
+                crate::vops::vec_set(&mut self.stamps, cur, stamp);
+                match self.states[cur] {
                     DcacheState::Positive(ino) => {
                         self.hits = self.hits.wrapping_add(1);
                         return DcacheLookup::Positive(ino);
@@ -1920,7 +2066,8 @@ impl Dcache {
                     }
                 }
             }
-            i += 1;
+            cur = self.nexts[cur];
+            steps += 1;
         }
         self.misses = self.misses.wrapping_add(1);
         DcacheLookup::Miss
@@ -1934,58 +2081,103 @@ impl Dcache {
             final(self).cap == old(self).cap,
     {
         let h = dcache_hash(fs_id, dir_ino, name);
+        let b = dcache_bucket(h);
         let stamp = self.tick;
         self.tick = self.tick.wrapping_add(1);
-        let mut i: usize = 0;
-        while i < self.entries.len()
+        let n = self.entries.len();
+        let mut cur = self.heads[b];
+        let mut steps: usize = 0;
+        while cur != usize::MAX && steps < n
             invariant
-                0 <= i <= self.entries@.len(),
                 self.wf(),
-                self.entries@.len() == old(self).entries@.len(),
-            decreases self.entries@.len() - i,
+                self.cap == old(self).cap,
+                n == self.entries@.len() == old(self).entries@.len(),
+                b < DCACHE_BUCKETS,
+                cur == usize::MAX || cur < n,
+                0 <= steps <= n,
+            decreases n - steps,
         {
-            if self.entries[i].hash == h
-                && self.entries[i].fs_id == fs_id
-                && self.entries[i].dir_ino == dir_ino
-                && bytes_eq(&self.entries[i].name, name)
+            if self.entries[cur].hash == h
+                && self.entries[cur].fs_id == fs_id
+                && self.entries[cur].dir_ino == dir_ino
+                && bytes_eq(&self.entries[cur].name, name)
             {
-                let mut e = self.entries[i].clone();
-                e.state = state;
-                e.stamp = stamp;
-                self.entries[i] = e;
+                crate::vops::vec_set(&mut self.states, cur, state);
+                crate::vops::vec_set(&mut self.stamps, cur, stamp);
                 return;
             }
-            i += 1;
+            cur = self.nexts[cur];
+            steps += 1;
         }
         let fresh = DcacheEntry {
             fs_id,
             dir_ino,
             name: clone_bytes(name),
             hash: h,
-            state,
-            stamp,
         };
-        if self.entries.len() < self.cap {
+        if n < self.cap {
+            let old_h = self.heads[b];
             self.entries.push(fresh);
+            self.states.push(state);
+            self.stamps.push(stamp);
+            self.nexts.push(old_h);
+            crate::vops::vec_set(&mut self.heads, b, n);
             return;
         }
-        let mut victim: usize = 0;
-        let mut min_stamp = self.entries[0].stamp;
-        let mut k: usize = 1;
-        while k < self.entries.len()
-            invariant
-                1 <= k <= self.entries@.len(),
-                0 <= victim < self.entries@.len(),
-                self.wf(),
-            decreases self.entries@.len() - k,
-        {
-            if self.entries[k].stamp < min_stamp {
-                min_stamp = self.entries[k].stamp;
-                victim = k;
+        let victim = if n <= 64usize {
+            let mut v: usize = 0;
+            let mut min_stamp = self.stamps[0];
+            let mut k: usize = 1;
+            while k < n
+                invariant
+                    1 <= k <= n,
+                    0 <= v < n,
+                    n == self.entries@.len(),
+                    self.wf(),
+                decreases n - k,
+            {
+                if self.stamps[k] < min_stamp {
+                    min_stamp = self.stamps[k];
+                    v = k;
+                }
+                k += 1;
             }
-            k += 1;
-        }
-        self.entries[victim] = fresh;
+            v
+        } else {
+            let start = self.evict_cursor % n;
+            let mut v: usize = start;
+            let mut min_stamp = self.stamps[start];
+            let mut s: usize = 1;
+            while s < 16usize
+                invariant
+                    1 <= s <= 16usize,
+                    0 <= start < n,
+                    0 <= v < n,
+                    n == self.entries@.len(),
+                    n > 64usize,
+                    self.wf(),
+                decreases 16usize - s,
+            {
+                let rem = n - start;
+                let idx = if s < rem { start + s } else { s - rem };
+                if self.stamps[idx] < min_stamp {
+                    min_stamp = self.stamps[idx];
+                    v = idx;
+                }
+                s += 1;
+            }
+            let rem16 = n - start;
+            self.evict_cursor = if 16usize < rem16 { start + 16usize } else { 16usize - rem16 };
+            v
+        };
+        let old_b = dcache_bucket(self.entries[victim].hash);
+        self.unlink_from_bucket(old_b, victim);
+        crate::vops::vec_set(&mut self.entries, victim, fresh);
+        crate::vops::vec_set(&mut self.states, victim, state);
+        crate::vops::vec_set(&mut self.stamps, victim, stamp);
+        let old_h = self.heads[b];
+        crate::vops::vec_set(&mut self.nexts, victim, old_h);
+        crate::vops::vec_set(&mut self.heads, b, victim);
     }
 
     pub fn insert_positive(&mut self, fs_id: usize, dir_ino: Ino, name: &[u8], child_ino: Ino)
@@ -2008,28 +2200,46 @@ impl Dcache {
     {
         self.gen = self.gen.wrapping_add(1);
         let h = dcache_hash(fs_id, dir_ino, name);
-        let mut i: usize = 0;
-        while i < self.entries.len()
+        let b = dcache_bucket(h);
+        let n = self.entries.len();
+        let mut cur = self.heads[b];
+        let mut found: Option<usize> = None;
+        let mut steps: usize = 0;
+        while cur != usize::MAX && steps < n
             invariant
-                0 <= i <= self.entries@.len(),
                 self.wf(),
-            decreases self.entries@.len() - i,
+                n == self.entries@.len(),
+                cur == usize::MAX || cur < n,
+                found.is_some() ==> found.unwrap() < n,
+                0 <= steps <= n,
+            decreases n - steps,
         {
-            if self.entries[i].hash == h
-                && self.entries[i].fs_id == fs_id
-                && self.entries[i].dir_ino == dir_ino
-                && bytes_eq(&self.entries[i].name, name)
+            if self.entries[cur].hash == h
+                && self.entries[cur].fs_id == fs_id
+                && self.entries[cur].dir_ino == dir_ino
+                && bytes_eq(&self.entries[cur].name, name)
             {
-                let last = self.entries.len() - 1;
-                if i != last {
-                    let tail = self.entries[last].clone();
-                    self.entries[i] = tail;
-                }
-                self.entries.pop();
-                return;
+                found = Some(cur);
+                break;
             }
-            i += 1;
+            cur = self.nexts[cur];
+            steps += 1;
         }
+        let Some(idx) = found else { return; };
+        let last = n - 1;
+        if idx != last {
+            let tail_e = self.entries[last].clone();
+            let tail_st = self.states[last];
+            let tail_sp = self.stamps[last];
+            crate::vops::vec_set(&mut self.entries, idx, tail_e);
+            crate::vops::vec_set(&mut self.states, idx, tail_st);
+            crate::vops::vec_set(&mut self.stamps, idx, tail_sp);
+        }
+        self.entries.pop();
+        self.states.pop();
+        self.stamps.pop();
+        self.nexts.pop();
+        self.rebuild_buckets();
     }
 
     pub fn invalidate_dir(&mut self, fs_id: usize, dir_ino: Ino)
@@ -2037,23 +2247,41 @@ impl Dcache {
         ensures final(self).wf(),
     {
         self.gen = self.gen.wrapping_add(1);
+        let mut removed = false;
         let mut i: usize = 0;
         while i < self.entries.len()
             invariant
                 0 <= i <= self.entries@.len(),
-                self.wf(),
+                self.cap > 0usize,
+                self.entries@.len() <= self.cap,
+                self.states@.len() == self.entries@.len(),
+                self.stamps@.len() == self.entries@.len(),
+                self.nexts@.len() == self.entries@.len(),
+                self.heads@.len() == DCACHE_BUCKETS,
+                !removed ==> self.wf(),
             decreases self.entries@.len() - i,
         {
             if self.entries[i].fs_id == fs_id && self.entries[i].dir_ino == dir_ino {
                 let last = self.entries.len() - 1;
                 if i != last {
-                    let tail = self.entries[last].clone();
-                    self.entries[i] = tail;
+                    let tail_e = self.entries[last].clone();
+                    let tail_st = self.states[last];
+                    let tail_sp = self.stamps[last];
+                    crate::vops::vec_set(&mut self.entries, i, tail_e);
+                    crate::vops::vec_set(&mut self.states, i, tail_st);
+                    crate::vops::vec_set(&mut self.stamps, i, tail_sp);
                 }
                 self.entries.pop();
+                self.states.pop();
+                self.stamps.pop();
+                self.nexts.pop();
+                removed = true;
             } else {
                 i += 1;
             }
+        }
+        if removed {
+            self.rebuild_buckets();
         }
     }
 
@@ -2062,23 +2290,41 @@ impl Dcache {
         ensures final(self).wf(),
     {
         self.gen = self.gen.wrapping_add(1);
+        let mut removed = false;
         let mut i: usize = 0;
         while i < self.entries.len()
             invariant
                 0 <= i <= self.entries@.len(),
-                self.wf(),
+                self.cap > 0usize,
+                self.entries@.len() <= self.cap,
+                self.states@.len() == self.entries@.len(),
+                self.stamps@.len() == self.entries@.len(),
+                self.nexts@.len() == self.entries@.len(),
+                self.heads@.len() == DCACHE_BUCKETS,
+                !removed ==> self.wf(),
             decreases self.entries@.len() - i,
         {
             if self.entries[i].fs_id == fs_id {
                 let last = self.entries.len() - 1;
                 if i != last {
-                    let tail = self.entries[last].clone();
-                    self.entries[i] = tail;
+                    let tail_e = self.entries[last].clone();
+                    let tail_st = self.states[last];
+                    let tail_sp = self.stamps[last];
+                    crate::vops::vec_set(&mut self.entries, i, tail_e);
+                    crate::vops::vec_set(&mut self.states, i, tail_st);
+                    crate::vops::vec_set(&mut self.stamps, i, tail_sp);
                 }
                 self.entries.pop();
+                self.states.pop();
+                self.stamps.pop();
+                self.nexts.pop();
+                removed = true;
             } else {
                 i += 1;
             }
+        }
+        if removed {
+            self.rebuild_buckets();
         }
     }
 
@@ -2088,6 +2334,25 @@ impl Dcache {
     {
         self.gen = self.gen.wrapping_add(1);
         self.entries.clear();
+        self.states.clear();
+        self.stamps.clear();
+        self.nexts.clear();
+        let mut bi: usize = 0;
+        while bi < DCACHE_BUCKETS
+            invariant
+                0 <= bi <= DCACHE_BUCKETS,
+                self.cap > 0usize,
+                self.entries@.len() == 0usize,
+                self.states@.len() == 0usize,
+                self.stamps@.len() == 0usize,
+                self.nexts@.len() == 0usize,
+                self.heads@.len() == DCACHE_BUCKETS,
+                forall|j: int| 0 <= j < bi ==> (#[trigger] self.heads@[j]) == usize::MAX,
+            decreases DCACHE_BUCKETS - bi,
+        {
+            crate::vops::vec_set(&mut self.heads, bi, usize::MAX);
+            bi += 1;
+        }
     }
 }
 

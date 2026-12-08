@@ -90,7 +90,7 @@ pub(crate) use inode::{encode_rdev_into, init_raw_inode, Inode};
 #[allow(unused_imports)]
 pub(crate) use raw::{
     set16, set32, slice_to_vec,
-    BG_BLOCK_UNINIT, BG_INODE_UNINIT, BG_INODE_ZEROED, CACHE_BLOCKS, COMPAT_ORPHAN_FILE,
+    BG_BLOCK_UNINIT, BG_INODE_UNINIT, BG_INODE_ZEROED, CACHE_BLOCKS, CACHE_BLOCKS_MIN, COMPAT_ORPHAN_FILE,
     COMPAT_SPARSE_SUPER2, EXT4_ORPHAN_BLOCK_MAGIC, EXT_MAGIC, GD_BLOCK_BITMAP_CSUM_HI,
     GD_BLOCK_BITMAP_CSUM_LO, GD_BLOCK_BITMAP_HI, GD_BLOCK_BITMAP_LO, GD_CHECKSUM, GD_FLAGS,
     GD_FREE_BLOCKS_HI, GD_FREE_BLOCKS_LO, GD_FREE_INODES_HI, GD_FREE_INODES_LO,
@@ -349,7 +349,7 @@ impl<D: Disk> Ext4<D> {
             && (self.gdt@.len() as int) + (self.bs as int) <= (usize::MAX as int)
             && self.groups <= usize::MAX / 32usize
             && self.cache.wf()
-            && self.cache_max_blocks >= CACHE_BLOCKS
+            && self.cache_max_blocks >= CACHE_BLOCKS_MIN
             && crate::block_io::spec_dirty_cache_wf(
                 &self.dirty_data,
                 &self.datasync_meta_dirty,

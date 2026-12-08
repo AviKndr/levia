@@ -109,6 +109,10 @@ pub trait FileSystem: Send + Sync {
     fn sb_id(&self) -> usize { 0 }
     /// Whether this filesystem tracks `atime` updates on read (false for virtual filesystems like procfs/sysfs).
     fn has_atime(&self) -> bool { true }
+    /// Whether the kernel enforces generic POSIX DAC checks on this filesystem.
+    /// FUSE mounts without `-o default_permissions` delegate permission enforcement
+    /// to the userspace FUSE daemon (required by Android scoped storage `/sdcard`).
+    fn default_permissions(&self) -> bool { true }
     fn lookup(&self, _dir: Ino, _name: &str) -> Result<Ino> { Err(ENOENT) }
     fn getattr(&self, ino: Ino) -> Result<Attr>;
     fn read(&self, ino: Ino, off: u64, buf: &mut [u8]) -> Result<usize>;
@@ -325,6 +329,7 @@ impl FsHandle {
     pub fn root(&self) -> Ino { self.inner.get().inner.root() }
     pub fn sb_id(&self) -> usize { self.inner.get().inner.sb_id() }
     pub fn has_atime(&self) -> bool { self.inner.get().inner.has_atime() }
+    pub fn default_permissions(&self) -> bool { self.inner.get().inner.default_permissions() }
     pub fn lookup(&self, dir: Ino, name: &str) -> Result<Ino> { self.inner.get().inner.lookup(dir, name) }
     pub fn getattr(&self, ino: Ino) -> Result<Attr> { self.inner.get().inner.getattr(ino) }
     pub fn read(&self, ino: Ino, off: u64, buf: &mut [u8]) -> Result<usize> { self.inner.get().inner.read(ino, off, buf) }
@@ -425,6 +430,7 @@ impl FileSystem for FsHandle {
     fn root(&self) -> Ino { self.inner.get().inner.root() }
     fn sb_id(&self) -> usize { self.inner.get().inner.sb_id() }
     fn has_atime(&self) -> bool { self.inner.get().inner.has_atime() }
+    fn default_permissions(&self) -> bool { self.inner.get().inner.default_permissions() }
     fn lookup(&self, dir: Ino, name: &str) -> Result<Ino> { self.inner.get().inner.lookup(dir, name) }
     fn getattr(&self, ino: Ino) -> Result<Attr> { self.inner.get().inner.getattr(ino) }
     fn read(&self, ino: Ino, off: u64, buf: &mut [u8]) -> Result<usize> { self.inner.get().inner.read(ino, off, buf) }
@@ -1131,7 +1137,7 @@ impl Vfs {
         if dir_attr.nlink == 0 {
             return (Err(ENOENT), Some(dir_attr));
         }
-        if perm().is_some() && is_dir(dir_attr.mode) {
+        if perm().is_some() && is_dir(dir_attr.mode) && fs.default_permissions() {
             if let Err(e) = may(&dir_attr, MAY_EXEC) {
                 return (Err(e), Some(dir_attr));
             }
@@ -3500,13 +3506,21 @@ impl Vfs {
 
     pub fn remount_flags(&self, l: Loc, flags: u32) -> Result<()> {
         if (flags & MNT_SYNCHRONOUS) != 0 { SYNC_MOUNTS_ANY.store(true); }
-        let mut tbl = self.table.write();
-        let m = tbl.ns_mut(self.ns_id);
-        if l.mnt >= m.metas.len() || l.mnt >= m.aux.len() { return Err(EINVAL); }
-        if m.metas[l.mnt].root != l.ino { return Err(EINVAL); }
-        let x = &mut m.aux[l.mnt];
-        x.flags = flags;
-        x.ro = (flags & MNT_RDONLY) != 0;
+        let flush_ro: Option<FsHandle> = {
+            let mut tbl = self.table.write();
+            let m = tbl.ns_mut(self.ns_id);
+            if l.mnt >= m.metas.len() || l.mnt >= m.aux.len() { return Err(EINVAL); }
+            if m.metas[l.mnt].root != l.ino { return Err(EINVAL); }
+            let x = &mut m.aux[l.mnt];
+            let was_ro = x.ro;
+            let now_ro = (flags & MNT_RDONLY) != 0;
+            x.flags = flags;
+            x.ro = now_ro;
+            if now_ro && !was_ro { Some(x.fs.clone()) } else { None }
+        };
+        if let Some(fs) = flush_ro {
+            let _ = fs.unmount();
+        }
         Ok(())
     }
 
@@ -4726,7 +4740,9 @@ impl Vfs {
     fn may_create_with_attr(&self, d: Loc, a: Attr) -> Result<Attr> {
         if self.is_ro(d) { return Err(EROFS); }
         if a.nlink == 0 { return Err(ENOENT); }
-        may(&a, MAY_WRITE | MAY_EXEC)?;
+        if self.fs(d).default_permissions() {
+            may(&a, MAY_WRITE | MAY_EXEC)?;
+        }
         if HAS_ANY_IDMAP.load_relaxed() {
             if let Some(p) = perm() {
                 let (uid, gid) = p.fsids();
@@ -4744,6 +4760,9 @@ impl Vfs {
     }
 
     fn own_new(&self, d_attr: &Attr, l: Loc, dir: bool) -> Result<()> {
+        if !self.fs(l).default_permissions() {
+            return Ok(());
+        }
         let p = match perm() { Some(v) => v, None => return Ok(()) };
         let (uid, caller_gid) = p.fsids();
         let child_mode = if dir && has_sgid(d_attr.mode) { self.stat(l)?.mode } else { 0 };
@@ -4767,6 +4786,7 @@ impl Vfs {
 
     fn may_delete(&self, d: Loc, victim: Loc) -> Result<()> {
         if self.is_ro(d) { return Err(EROFS); }
+        if !self.fs(d).default_permissions() { return Ok(()); }
         let p = match perm() { Some(v) => v, None => return Ok(()) };
         let da = self.stat(d)?;
         may(&da, MAY_WRITE | MAY_EXEC)?;
@@ -4779,6 +4799,7 @@ impl Vfs {
 
     fn may_delete_with_attr(&self, d: Loc, da: &Attr, va: &Attr) -> Result<()> {
         if self.is_ro(d) { return Err(EROFS); }
+        if !self.fs(d).default_permissions() { return Ok(()); }
         let p = match perm() { Some(v) => v, None => return Ok(()) };
         may(da, MAY_WRITE | MAY_EXEC)?;
         if has_sticky(da.mode) {

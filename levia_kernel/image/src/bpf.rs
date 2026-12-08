@@ -13,7 +13,7 @@ use crate::usermm::Frame;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicU64Cell};
+use sync::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicU64Cell, AtomicUsizeCell};
 use sync::lockdep::LockClass;
 use sync::shared::{Shared, WeakShared};
 use sync::spin::SpinLock;
@@ -1157,6 +1157,24 @@ exec static CGROUP_BPF_CACHE: crate::percpu::PerCpu<SpinLock<Vec<(u64, u32, u64,
 /// Attached kprobe/uprobe/tracepoint/perf programs: `(attach_kind, target_id, Vec<prog_id>)`.
 exec static TRACE_ATTACH: SpinLock<Vec<(u32, u64, Vec<u32>)>> =
     SpinLock::new(&ATTACH_CLASS, Vec::new());
+exec static TRACE_ATTACH_COUNT: AtomicUsizeCell = AtomicUsizeCell::new(0);
+
+fn trace_count_progs(list: &Vec<(u32, u64, Vec<u32>)>) -> usize {
+    let mut total: usize = 0;
+    let mut i: usize = 0;
+    while i < list.len()
+        invariant 0usize <= i <= list@.len(),
+        decreases list@.len() - i,
+    {
+        total = total.saturating_add(list[i].2.len());
+        i += 1;
+    }
+    total
+}
+
+pub(crate) fn has_trace_bpf_hooks() -> bool {
+    TRACE_ATTACH_COUNT.load_relaxed() != 0
+}
 
 pub enum BpfAnon {
     Map(Arc<BpfMap>),
@@ -1287,6 +1305,7 @@ impl BpfAnon {
                     {
                         let mut tg = TRACE_ATTACH.lock_irqsave();
                         trace_remove_prog(&mut tg, lr.attach_type, lr.target_id, pid);
+                        TRACE_ATTACH_COUNT.store(trace_count_progs(&tg));
                     }
                 }
             }
@@ -6149,6 +6168,7 @@ fn bpf_set_attach(
         {
             let mut tg = TRACE_ATTACH.lock_irqsave();
             trace_remove_prog(&mut tg, attach_type, target_id, prog_id);
+            TRACE_ATTACH_COUNT.store(trace_count_progs(&tg));
         }
         Ok(())
     } else if link_type == BPF_LINK_TYPE_CGROUP || is_cgroup_attach_type(attach_type) {
@@ -6162,6 +6182,7 @@ fn bpf_set_attach(
     } else {
         let mut tg = TRACE_ATTACH.lock_irqsave();
         trace_insert_prog(&mut tg, attach_type, target_id, prog_id);
+        TRACE_ATTACH_COUNT.store(trace_count_progs(&tg));
         Ok(())
     }
 }
@@ -6715,6 +6736,9 @@ pub fn attach_trace_prog(attach_kind: u32, target_id: u64, prog_id: u32) -> Resu
 }
 
 pub fn run_trace_bpf_hooks(attach_kind: u32, target_id: u64, ctx: &mut [u8]) {
+    if TRACE_ATTACH_COUNT.load_relaxed() == 0 {
+        return;
+    }
     let prog_ids = {
         let g = TRACE_ATTACH.lock_irqsave();
         trace_get_progs(&g, attach_kind, target_id)

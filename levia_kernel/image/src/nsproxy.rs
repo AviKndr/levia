@@ -960,8 +960,11 @@ pub fn sys_unshare(flags: u64) -> Result<i64, i32> {
     if (f & clone_files) != 0 {
         process::unshare_files(&p)?;
     }
-    if (f & clone_fs) != 0 {
+    if (f & (clone_fs | CLONE_NEWNS)) != 0 {
         p.fs_id.store(process::alloc_kcmp_id());
+        if let Some(th) = process::current_thread() {
+            th.fs_unshared.store(true);
+        }
     }
     if (f & CLONE_SYSVSEM) != 0 {
         p.sysvsem_id.store(process::alloc_kcmp_id());
@@ -1038,7 +1041,11 @@ pub fn sys_setns(fd: i32, nstype: u64) -> (res: Result<i64, i32>)
             let old = me.ns.lock_irqsave().clone();
             let tgt = tp.ns.lock_irqsave().clone();
             let multi = me.threads.lock_irqsave().len() > 1;
-            if (nstype & (CLONE_NEWNS | CLONE_NEWUSER)) != 0 && multi {
+            let fs_shared = multi && match process::current_thread() {
+                Some(th) => !th.fs_unshared.load(),
+                None => true,
+            };
+            if ((nstype & CLONE_NEWUSER) != 0 && multi) || ((nstype & CLONE_NEWNS) != 0 && fs_shared) {
                 return Err(EINVAL);
             }
             if (nstype & CLONE_NEWTIME) != 0 && multi {
@@ -1190,7 +1197,11 @@ pub fn sys_setns(fd: i32, nstype: u64) -> (res: Result<i64, i32>)
         if !ns_capable(&old.user, perm::CAP_SYS_ADMIN) || !ns_capable(&owner, perm::CAP_SYS_ADMIN) {
             return Err(EPERM);
         }
-        if me.threads.lock_irqsave().len() > 1 {
+        let fs_shared = me.threads.lock_irqsave().len() > 1 && match process::current_thread() {
+            Some(th) => !th.fs_unshared.load(),
+            None => true,
+        };
+        if fs_shared {
             return Err(EINVAL);
         }
         me.ns_is_init_mnt.store(target.is_none());
@@ -1278,7 +1289,11 @@ pub fn sys_setns(fd: i32, nstype: u64) -> (res: Result<i64, i32>)
         }
         me.ns.lock_irqsave().cgroup = target;
     } else if vfs::vops::str_eq(kind, "user") {
-        if me.threads.lock_irqsave().len() > 1 {
+        let fs_shared = me.threads.lock_irqsave().len() > 1 && match process::current_thread() {
+            Some(th) => !th.fs_unshared.load(),
+            None => true,
+        };
+        if fs_shared {
             return Err(EINVAL);
         }
         let target = if let Some(PinnedNs::User(ref u)) = f.pinned_ns {

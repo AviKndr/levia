@@ -467,6 +467,11 @@ pub fn populate_devtmpfs(fs: &vfs::FsHandle) {
 
 pub fn clock() -> u64 { crate::time::realtime_sec_fast() }
 
+pub fn clock_ns() -> (u64, u32) {
+    let ns = crate::time::realtime_ns();
+    (ns / 1_000_000_000u64, (ns % 1_000_000_000u64) as u32)
+}
+
 pub struct Report {
     pub initramfs: Option<vfs::cpio::Unpacked>,
     pub initramfs_note: Option<&'static str>,
@@ -593,6 +598,7 @@ impl FileSystem for WrapperFs {
     fn name(&self) -> &'static str { self.inner.name() }
     fn sb_id(&self) -> usize { self.inner.sb_id() }
     fn root(&self) -> Ino { self.inner.root() }
+    fn default_permissions(&self) -> bool { self.inner.default_permissions() }
     fn lookup(&self, dir: Ino, name: &str) -> vfs::Result<Ino> { self.inner.lookup(dir, name) }
     fn getattr(&self, ino: Ino) -> vfs::Result<Attr> { self.inner.getattr(ino) }
     fn read(&self, ino: Ino, off: u64, buf: &mut [u8]) -> vfs::Result<usize> { self.inner.read(ino, off, buf) }
@@ -899,8 +905,7 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
                 if !ro && fs.is_read_only() {
                     return Err(vfs::errno::EROFS);
                 }
-                let q = (crate::memory::total_kb() / 4) / 12;
-                fs.set_cache_max_blocks(if q < 65_536usize { q } else { 65_536usize });
+                fs.set_cache_max_blocks(ext4_cache_max_blocks(ro, false));
                 fs.set_env(env);
                 vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new(fs)))
             } else {
@@ -936,8 +941,7 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
                 if !ro && fs.is_read_only() {
                     return Err(vfs::errno::EROFS);
                 }
-                let q = (crate::memory::total_kb() / 4) / 12;
-                fs.set_cache_max_blocks(if q < 65_536usize { q } else { 65_536usize });
+                fs.set_cache_max_blocks(ext4_cache_max_blocks(ro, false));
                 fs.set_env(env);
                 vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new(fs)))
             };
@@ -961,8 +965,7 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
             if !ro && fs.is_read_only() {
                 return Err(vfs::errno::EROFS);
             }
-            let q = (crate::memory::total_kb() / 4) / 12;
-            fs.set_cache_max_blocks(if q < 65_536usize { q } else { 65_536usize });
+            fs.set_cache_max_blocks(ext4_cache_max_blocks(ro, true));
             fs.set_env(env);
             Ok(vfs::FsHandle::new(Arc::new(WrapperFs {
                 inner: vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new_nested(fs))),
@@ -983,8 +986,7 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
                 Ok(fs) => fs,
                 Err(_) => return Err(vfs::errno::EINVAL),
             };
-            let q = (crate::memory::total_kb() / 4) / 12;
-            fs.set_cache_max_blocks(if q < 65_536usize { q } else { 65_536usize });
+            fs.set_cache_max_blocks(ext4_cache_max_blocks(ro, true));
             fs.set_env(env);
             Ok(vfs::FsHandle::new(Arc::new(WrapperFs {
                 inner: vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new_nested(fs))),
@@ -993,6 +995,23 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
             })))
         }
         _ => Err(vfs::errno::ENXIO),
+    }
+}
+
+/// Size each ext4 mount's private block cache sensibly: read-write block devices
+/// keep a generous writeback/metadata cache, while read-only partitions and nested
+/// loop/dm-verity APEX mounts keep a compact metadata cache so file data is not
+/// double-cached alongside the global VFS `PAGE_CACHE`.
+fn ext4_cache_max_blocks(ro: bool, nested: bool) -> usize {
+    if nested && ro {
+        512usize
+    } else if ro {
+        2048usize
+    } else if nested {
+        4096usize
+    } else {
+        let q = (crate::memory::total_kb() / 4) / 12;
+        if q < 65_536usize { q } else { 65_536usize }
     }
 }
 
@@ -1008,6 +1027,13 @@ impl image_fs::erofs::ErofsReader for BlkdevErofsReader {
         }
         let rem = self.bytes - off;
         let take = if (out.len() as u64) < rem { out.len() } else { rem as usize };
+        if vfs::dev_major(self.rdev) == 253 {
+            let d = match crate::dm::get(vfs::dev_minor(self.rdev)) {
+                Some(d) => d,
+                None => return Err(vfs::errno::ENXIO),
+            };
+            return d.read_verified(off, &mut out[..take]);
+        }
         crate::dm::read_raw_rdev(self.rdev, off, &mut out[..take])?;
         Ok(take)
     }
@@ -1587,13 +1613,13 @@ pub fn init(mount_disk_at_boot: bool, root_dev: Option<&str>, root_ro: bool) -> 
         log_mount_ext4_root(root_ro, idx);
         let _ = v.mkdir(v.root(), "/dev", 0o755);
         if let Ok(da) = v.resolve(v.root(), "/dev", true) {
-            let devfs = vfs::FsHandle::new(Arc::new(RamFs::with_clock("devtmpfs", clock)));
+            let devfs = vfs::FsHandle::new(Arc::new(RamFs::with_ns_clock_limit("devtmpfs", clock_ns, None)));
             let _ = v.mount(da, devfs.clone(), "devtmpfs");
             populate_devtmpfs(&devfs);
         }
         v
     } else {
-        let v = Arc::new(Vfs::new(vfs::FsHandle::new(Arc::new(RamFs::with_clock("rootfs", clock)))));
+        let v = Arc::new(Vfs::new(vfs::FsHandle::new(Arc::new(RamFs::with_ns_clock_limit("rootfs", clock_ns, None)))));
         let r = v.root();
 
         // The initramfs, if the loader gave us one: uncompressed newc cpio or gzip-compressed.
@@ -2082,7 +2108,7 @@ pub fn init(mount_disk_at_boot: bool, root_dev: Option<&str>, root_ro: bool) -> 
         let _ = v.mount(sla, vfs::FsHandle::new(crate::selinux::new_selinuxfs()), "selinuxfs");
     }
     let mlim = (crate::memory::total_kb() as u64).saturating_mul(512).max(16 * 1024 * 1024);
-    let memfd = Arc::new(RamFs::with_clock_limit("memfd", clock, Some(mlim)));
+    let memfd = Arc::new(RamFs::with_ns_clock_limit("memfd", clock_ns, Some(mlim)));
     let mloc = v.mount_detached(vfs::FsHandle::new(memfd.clone()), memfd.root(), "memfd:", false);
     *MEMFD_RAM.lock_irqsave() = Some(memfd);
     MEMFD_MNT.store(mloc.mnt);
