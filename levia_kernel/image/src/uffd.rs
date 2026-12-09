@@ -134,6 +134,38 @@ impl UserfaultFd {
         ok
     }
 
+    pub fn overlaps_range(&self, start: u64, end: u64) -> bool {
+        if end <= start {
+            return false;
+        }
+        let g = self.st.lock_irqsave_inv();
+        if !g.borrow().api_ready {
+            g.unlock();
+            return false;
+        }
+        let mut hit = false;
+        {
+            let ranges = &g.borrow().ranges;
+            let n = ranges.len();
+            let mut i: usize = 0;
+            while i < n
+                invariant
+                    0 <= i <= n,
+                    n == ranges@.len(),
+                decreases n - i,
+            {
+                let r = ranges[i];
+                if !(r.end <= start || r.start >= end) {
+                    hit = true;
+                    break;
+                }
+                i += 1;
+            }
+        }
+        g.unlock();
+        hit
+    }
+
     pub fn is_rwp_async(&self) -> bool {
         let g = self.st.lock_irqsave_inv();
         let async_on = g.borrow().api_ready && (g.borrow().features & UFFD_FEATURE_RWP_ASYNC) != 0;
@@ -293,10 +325,25 @@ impl UserfaultFd {
         if g.has_page(dst) {
             return Err(EEXIST);
         }
+        let backup = frame.clone();
         if !g.install_uffd_page(dst, frame) {
-            return Err(ENOMEM);
+            vfs::vops::drop_val(g);
+            let _ = crate::usermm::reclaim_pages(4096);
+            let mut g2 = mm.lock();
+            if g2.find(dst).is_none() {
+                return Err(EFAULT);
+            }
+            if g2.has_page(dst) {
+                return Err(EEXIST);
+            }
+            if !g2.install_uffd_page(dst, backup) {
+                return Err(ENOMEM);
+            }
+            vfs::vops::drop_val(g2);
+        } else {
+            vfs::vops::drop_val(backup);
+            vfs::vops::drop_val(g);
         }
-        vfs::vops::drop_val(g);
         if wake {
             self.wake_faults();
         }
@@ -403,15 +450,15 @@ impl AnonFile for UffdAnon {
                         return Err(ENOMEM);
                     }
                     mg.uffd = Some(Shared::downgrade(&self.0));
-                }
-                let mut g = self.0.st.lock_irqsave_inv();
-                if !g.borrow().api_ready {
+                    let mut g = self.0.st.lock_irqsave_inv();
+                    if !g.borrow().api_ready {
+                        g.unlock();
+                        return Err(EINVAL);
+                    }
+                    let _ = uffd_unregister_range(&mut g.borrow_mut().ranges, start, len);
+                    g.borrow_mut().ranges.push(UffdRange { start, end, mode });
                     g.unlock();
-                    return Err(EINVAL);
                 }
-                let _ = uffd_unregister_range(&mut g.borrow_mut().ranges, start, len);
-                g.borrow_mut().ranges.push(UffdRange { start, end, mode });
-                g.unlock();
                 let ioctls: u64 =
                     (1u64 << 2) | (1u64 << 3) | (1u64 << 4) | (1u64 << 5)
                         | (1u64 << 6) | (1u64 << 7) | (1u64 << 8) | (1u64 << 9);
@@ -421,9 +468,18 @@ impl AnonFile for UffdAnon {
             UFFDIO_UNREGISTER => {
                 let start = read_u64_off(arg, 0)?;
                 let len = read_u64_off(arg, 8)?;
-                let mut g = self.0.st.lock_irqsave_inv();
-                let res = uffd_unregister_range(&mut g.borrow_mut().ranges, start, len);
-                g.unlock();
+                let res = if let Some(mm) = self.0.mm.upgrade() {
+                    let _mg = mm.lock();
+                    let mut g = self.0.st.lock_irqsave_inv();
+                    let r = uffd_unregister_range(&mut g.borrow_mut().ranges, start, len);
+                    g.unlock();
+                    r
+                } else {
+                    let mut g = self.0.st.lock_irqsave_inv();
+                    let r = uffd_unregister_range(&mut g.borrow_mut().ranges, start, len);
+                    g.unlock();
+                    r
+                };
                 let _end = res?;
                 self.0.wake_faults();
                 Ok(0)
@@ -455,7 +511,22 @@ impl AnonFile for UffdAnon {
                         kbuf@.len() == PAGE as usize,
                     decreases len - copied,
                 {
-                    let frame = Frame::new_zeroed().ok_or(ENOMEM)?;
+                    let frame = match Frame::new_zeroed() {
+                        Some(f) => f,
+                        None => {
+                            let _ = crate::usermm::reclaim_pages(4096);
+                            match Frame::new_zeroed() {
+                                Some(f) => f,
+                                None => {
+                                    if copied > 0 {
+                                        break;
+                                    }
+                                    write_off(arg, 32, &(-(ENOMEM as i64)))?;
+                                    return Err(ENOMEM);
+                                }
+                            }
+                        }
+                    };
                     if copy_from_user(kbuf.as_mut_slice(), src + copied).is_err() {
                         if copied > 0 {
                             break;
@@ -500,7 +571,22 @@ impl AnonFile for UffdAnon {
                         (start as int) + (len as int) <= (TASK_SIZE as int),
                     decreases len - done,
                 {
-                    let frame = Frame::new_zeroed().ok_or(ENOMEM)?;
+                    let frame = match Frame::new_zeroed() {
+                        Some(f) => f,
+                        None => {
+                            let _ = crate::usermm::reclaim_pages(4096);
+                            match Frame::new_zeroed() {
+                                Some(f) => f,
+                                None => {
+                                    if done > 0 {
+                                        break;
+                                    }
+                                    write_off(arg, 24, &(-(ENOMEM as i64)))?;
+                                    return Err(ENOMEM);
+                                }
+                            }
+                        }
+                    };
                     match self.0.resolve_copy(&mm, start + done, Shared::new(frame), false) {
                         Ok(()) => {
                             proof { lemma_page_step(done, len); }
@@ -530,7 +616,7 @@ impl AnonFile for UffdAnon {
                 let allow_src_holes = (mode & UFFD_MOVE_MODE_ALLOW_SRC_HOLES) != 0;
                 let mm = self.0.mm.upgrade().ok_or(ESRCH)?;
                 let mut moved = 0u64;
-                let mut kbuf = vfs::vops::vec_zeroed(PAGE as usize);
+                let mut fallback: Option<Shared<Frame>> = None;
                 while moved < len
                     invariant
                         0 <= moved <= len,
@@ -539,45 +625,40 @@ impl AnonFile for UffdAnon {
                         len <= TASK_SIZE,
                         (dst as int) + (len as int) <= (TASK_SIZE as int),
                         (src as int) + (len as int) <= (TASK_SIZE as int),
-                        kbuf@.len() == PAGE as usize,
                     decreases len - moved,
                 {
-                    let (src_vma, src_present) = {
-                        let mg = mm.lock();
-                        (mg.find(src + moved).is_some(), mg.has_page(src + moved))
+                    let r0 = mm.lock().move_uffd_page(dst + moved, src + moved, allow_src_holes, &mut fallback);
+                    let r1 = if r0 == Err(EAGAIN) {
+                        let frame = match Frame::new_zeroed() {
+                            Some(f) => f,
+                            None => {
+                                let _ = crate::usermm::reclaim_pages(4096);
+                                match Frame::new_zeroed() {
+                                    Some(f) => f,
+                                    None => {
+                                        if moved > 0 {
+                                            break;
+                                        }
+                                        write_off(arg, 32, &(-(ENOMEM as i64)))?;
+                                        return Err(ENOMEM);
+                                    }
+                                }
+                            }
+                        };
+                        fallback = Some(Shared::new(frame));
+                        mm.lock().move_uffd_page(dst + moved, src + moved, allow_src_holes, &mut fallback)
+                    } else {
+                        r0
                     };
-                    if !src_vma {
-                        if moved > 0 {
-                            break;
-                        }
-                        write_off(arg, 32, &(-(EFAULT as i64)))?;
-                        return Err(EFAULT);
-                    }
-                    if !src_present {
-                        if allow_src_holes {
-                            proof { lemma_page_step(moved, len); }
-                            moved += PAGE;
-                            continue;
-                        }
-                        if moved > 0 {
-                            break;
-                        }
-                        write_off(arg, 32, &(-(ENOENT as i64)))?;
-                        return Err(ENOENT);
-                    }
-                    let frame = Frame::new_zeroed().ok_or(ENOMEM)?;
-                    if copy_from_user(kbuf.as_mut_slice(), src + moved).is_err() {
-                        if moved > 0 {
-                            break;
-                        }
-                        write_off(arg, 32, &(-(EFAULT as i64)))?;
-                        return Err(EFAULT);
-                    }
-                    frame.write_bytes(0, kbuf.as_slice());
-                    match self.0.resolve_copy(&mm, dst + moved, Shared::new(frame), false) {
+                    let res = if r1 == Err(ENOMEM) {
+                        let _ = crate::usermm::reclaim_pages(4096);
+                        mm.lock().move_uffd_page(dst + moved, src + moved, allow_src_holes, &mut fallback)
+                    } else {
+                        r1
+                    };
+                    match res {
                         Ok(()) => {
                             proof { lemma_page_step(moved, len); }
-                            mm.lock().discard(src + moved, src + moved + PAGE);
                             moved += PAGE;
                         }
                         Err(e) => {
@@ -589,6 +670,7 @@ impl AnonFile for UffdAnon {
                         }
                     }
                 }
+                vfs::vops::drop_val(fallback);
                 if mode & UFFD_MOVE_MODE_DONTWAKE == 0 {
                     self.0.wake_faults();
                 }
@@ -625,7 +707,14 @@ impl AnonFile for UffdAnon {
                         (start as int) + (len as int) <= (TASK_SIZE as int),
                     decreases len - done,
                 {
-                    match mm.lock().continue_uffd_page(start + done) {
+                    let r0 = mm.lock().continue_uffd_page(start + done);
+                    let res = if r0 == Err(ENOMEM) {
+                        let _ = crate::usermm::reclaim_pages(4096);
+                        mm.lock().continue_uffd_page(start + done)
+                    } else {
+                        r0
+                    };
+                    match res {
                         Ok(()) => {
                             proof { lemma_page_step(done, len); }
                             done += PAGE;

@@ -546,7 +546,10 @@ pub fn apply_filecaps_on_exec(
         let sb = match pr.get(&28) { Some(&v) => trunc_u32(v), None => 0u32 };
         (nnp, amb, sb)
     };
-    let tpid = p.ptracer_pid.load();
+    let tpid = match crate::process::current_thread() {
+        Some(th) => th.ptracer_pid.load(),
+        None => 0,
+    };
     let unsafe_ptrace = tpid != 0;
     let ptracer_capable = if unsafe_ptrace {
         match crate::process::find_process(tpid) {

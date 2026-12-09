@@ -610,11 +610,32 @@ fn erofs_mount_lz4_dir_and_xattr() {
 
     let fs = crate::erofs::ErofsFs::mount(alloc::sync::Arc::new(MemErofsReader { data: img })).unwrap();
     let ino = fs.lookup(fs.root(), "hello").unwrap();
+    assert_eq!(fs.lookup(fs.root(), "hello").unwrap(), ino);
     let mut rbuf = [0u8; 16];
     let rn = fs.read(ino, 0, &mut rbuf).unwrap();
     assert_eq!(&rbuf[..rn], b"HELLO_EROFS");
     let xv = fs.fs_ctl(ino, vfs::FsOp::GetXattr("user.avos")).unwrap();
     assert_eq!(xv, vfs::FsOpReply::Bytes(b"ok".to_vec()));
+    let xv2 = fs.fs_ctl(ino, vfs::FsOp::GetXattr("user.avos")).unwrap();
+    assert_eq!(xv2, vfs::FsOpReply::Bytes(b"ok".to_vec()));
+
+    // Verify m_off >= 8 chunked LZ4 match copy path (repeated 12-byte pattern)
+    let mut long_lz4 = vec![0xC0u8]; // lit_len = 12, match_len = 0 + 4 => then let's make longer
+    long_lz4.extend_from_slice(b"ABCDEFGHIJKL");
+    long_lz4.extend_from_slice(&12u16.to_le_bytes()); // offset 12, match 4 (or extended)
+    let mut lout = vec![0u8; 16];
+    let ln = crate::erofs::erofs_lz4_decompress(&long_lz4, &mut lout, 16, false).unwrap();
+    assert_eq!(ln, 16);
+    assert_eq!(&lout, b"ABCDEFGHIJKLABCD");
+
+    let mut long2 = vec![0xCFu8]; // lit_len = 12, match_len base = 15 + 4 + ext
+    long2.extend_from_slice(b"0123456789AB");
+    long2.extend_from_slice(&12u16.to_le_bytes()); // offset 12 >= 8
+    long2.push(5); // total match = 19 + 5 = 24
+    let mut lout2 = vec![0u8; 36];
+    let ln2 = crate::erofs::erofs_lz4_decompress(&long2, &mut lout2, 36, false).unwrap();
+    assert_eq!(ln2, 36);
+    assert_eq!(&lout2, b"0123456789AB0123456789AB0123456789AB");
 }
 
 #[test]

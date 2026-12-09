@@ -5632,14 +5632,16 @@ pub(crate) fn sys_fallocate(fd: i32, mode: u32, off: i64, len: i64) -> R {
     }
     fs.fs_ctl(loc.ino, vfs::FsOp::Fallocate { mode, off: off as u64, len: len as u64 })?;
     if mode & 0x08 != 0 {
-        usermm::evict_file_cache(fs, loc.ino, off as u64, u64::MAX);
+        usermm::punch_file_cache_and_unmap(fs, loc.ino, off as u64, u64::MAX);
         if let Ok(na) = fs.getattr(loc.ino) {
             usermm::page_cache_truncate(fs, loc.ino, na.size);
         }
     } else if mode & 0x20 != 0 {
-        usermm::evict_file_cache(fs, loc.ino, off as u64, u64::MAX);
+        usermm::punch_file_cache_and_unmap(fs, loc.ino, off as u64, u64::MAX);
     } else if mode & (0x02 | 0x10) != 0 {
-        usermm::evict_file_cache(fs, loc.ino, off as u64, end_i64 as u64);
+        usermm::punch_file_cache_and_unmap(fs, loc.ino, off as u64, end_i64 as u64);
+    } else if (mode & 0x01) == 0 {
+        usermm::page_cache_clear_cached_size(fs, loc.ino);
     }
     Ok(0)
 }

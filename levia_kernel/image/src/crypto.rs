@@ -214,6 +214,161 @@ pub fn hw_sha256(data: &[u8]) -> (out: Vec<u8>) {
     out
 }
 
+/// Zero-allocation two-slice SHA-256 over `a || b` using ARMv8 SHA-256 CE when available.
+pub fn hw_sha256_two(a: &[u8], b: &[u8]) -> [u8; 32] {
+    if !crate::mmu::has_sha256_ce() || !CRYPTO_FP_READY.load_relaxed() {
+        let mut combined = Vec::with_capacity(a.len().saturating_add(b.len()));
+        vec_extend_from_slice(&mut combined, a);
+        vec_extend_from_slice(&mut combined, b);
+        let h = sec::sha256(combined.as_slice());
+        let mut out = [0u8; 32];
+        if h.len() == 32 {
+            let mut i: usize = 0;
+            while i < 32
+                invariant 0 <= i <= 32, h@.len() == 32,
+                decreases 32 - i,
+            {
+                out[i] = h[i];
+                i += 1;
+            }
+        }
+        return out;
+    }
+    let mut st: [u32; 8] = [
+        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+    ];
+    let alen = a.len();
+    let full_a = alen / 64;
+    if full_a > 0 {
+        let _ = crate::sched::arch_sched_op(crate::sched::ArchSchedOp::Sha256CeBlocks {
+            state: &mut st,
+            data: a,
+            off: 0,
+            nblocks: full_a,
+        });
+    }
+    let a_rem_off = full_a * 64;
+    let a_rem = alen - a_rem_off;
+    let mut blk = [0u8; 64];
+    let mut ai: usize = 0;
+    while ai < a_rem
+        invariant 0 <= ai <= a_rem < 64, a_rem_off + a_rem == alen == a@.len(),
+        decreases a_rem - ai,
+    {
+        blk[ai] = a[a_rem_off + ai];
+        ai += 1;
+    }
+    let mut blk_len: usize = a_rem;
+
+    let blen = b.len();
+    let mut b_pos: usize = 0;
+    if blk_len > 0 {
+        let need = 64 - blk_len;
+        if blen >= need {
+            let mut ci: usize = 0;
+            while ci < need
+                invariant
+                    0 <= ci <= need,
+                    blk_len + need == 64,
+                    need <= blen == b@.len(),
+                decreases need - ci,
+            {
+                blk[blk_len + ci] = b[ci];
+                ci += 1;
+            }
+            let _ = crate::sched::arch_sched_op(crate::sched::ArchSchedOp::Sha256CeBlocks {
+                state: &mut st,
+                data: &blk,
+                off: 0,
+                nblocks: 1,
+            });
+            blk_len = 0;
+            b_pos = need;
+        } else {
+            let mut ci: usize = 0;
+            while ci < blen
+                invariant
+                    0 <= ci <= blen,
+                    blk_len + blen < 64,
+                    blen == b@.len(),
+                decreases blen - ci,
+            {
+                blk[blk_len + ci] = b[ci];
+                ci += 1;
+            }
+            blk_len += blen;
+            b_pos = blen;
+        }
+    }
+    if b_pos < blen {
+        let b_tail = blen - b_pos;
+        let full_b = b_tail / 64;
+        if full_b > 0 {
+            let _ = crate::sched::arch_sched_op(crate::sched::ArchSchedOp::Sha256CeBlocks {
+                state: &mut st,
+                data: b,
+                off: b_pos,
+                nblocks: full_b,
+            });
+            b_pos += full_b * 64;
+        }
+        let b_rem = blen - b_pos;
+        let mut ri: usize = 0;
+        while ri < b_rem
+            invariant 0 <= ri <= b_rem < 64, b_pos + b_rem == blen == b@.len(),
+            decreases b_rem - ri,
+        {
+            blk[ri] = b[b_pos + ri];
+            ri += 1;
+        }
+        blk_len = b_rem;
+    }
+
+    let mut pad = [0u8; 128];
+    let mut pi: usize = 0;
+    while pi < blk_len
+        invariant 0 <= pi <= blk_len < 64,
+        decreases blk_len - pi,
+    {
+        pad[pi] = blk[pi];
+        pi += 1;
+    }
+    pad[blk_len] = 0x80;
+    let pad_blocks: usize = if blk_len < 56 { 1 } else { 2 };
+    let len_off: usize = if blk_len < 56 { 56 } else { 120 };
+    let bit_len = ((alen as u64).wrapping_add(blen as u64)).wrapping_mul(8);
+    let lb = u64_to_be(bit_len);
+    let mut bi: usize = 0;
+    while bi < 8
+        invariant 0 <= bi <= 8, len_off + 8 <= 128,
+        decreases 8 - bi,
+    {
+        pad[len_off + bi] = lb[bi];
+        bi += 1;
+    }
+    let _ = crate::sched::arch_sched_op(crate::sched::ArchSchedOp::Sha256CeBlocks {
+        state: &mut st,
+        data: &pad,
+        off: 0,
+        nblocks: pad_blocks,
+    });
+    let mut out = [0u8; 32];
+    let mut wi: usize = 0;
+    while wi < 8
+        invariant 0 <= wi <= 8,
+        decreases 8 - wi,
+    {
+        let wb = u32_to_be(st[wi]);
+        out[wi * 4] = wb[0];
+        out[wi * 4 + 1] = wb[1];
+        out[wi * 4 + 2] = wb[2];
+        out[wi * 4 + 3] = wb[3];
+        wi += 1;
+    }
+    out
+}
+
 /// Hardware-accelerated HMAC-SHA256 using `hw_sha256`.
 pub fn hw_hmac_sha256(key: &[u8], data: &[u8]) -> (out: Vec<u8>) {
     if !crate::mmu::has_sha256_ce() || !CRYPTO_FP_READY.load_relaxed() {

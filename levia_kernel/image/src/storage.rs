@@ -6,12 +6,13 @@
 extern crate alloc;
 use crate::console::KLine;
 use crate::virtio_blk::VirtioBlk;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use sync::hooks::{AtomicBoolCell, AtomicI32Cell, AtomicU32Cell, AtomicU64Cell, AtomicUsizeCell};
 use sync::lockdep::LockClass;
+use sync::mutex::Mutex;
 use sync::shared::Shared;
 use sync::spin::SpinLock;
 use vfs::{ramfs::RamFs, synthfs::SynthFs, Attr, DirEntry, FileSystem, Ino, SetAttr, StatFs, Vfs, S_IFDIR, S_IFLNK, S_IFREG};
@@ -678,7 +679,11 @@ impl FileSystem for WrapperFs {
     }
     fn rmdir(&self, dir: Ino, name: &str) -> vfs::Result<()> { self.inner.rmdir(dir, name) }
     fn rename(&self, odir: Ino, oname: &str, ndir: Ino, nname: &str) -> vfs::Result<()> {
-        let victim = if self.is_hugetlb && (odir != ndir || !vfs::vops::str_eq(oname, nname)) {
+        let need_pc_evict = crate::usermm::PAGE_CACHE_TOTAL_SPACES.load_relaxed() > 0
+            && crate::usermm::fs_may_have_page_cache(self.inner.name());
+        let victim = if (self.is_hugetlb || need_pc_evict)
+            && (odir != ndir || !vfs::vops::str_eq(oname, nname))
+        {
             match self.inner.lookup(ndir, nname) {
                 Ok(x) => Some(x),
                 Err(_) => None,
@@ -688,8 +693,21 @@ impl FileSystem for WrapperFs {
         };
         self.inner.rename(odir, oname, ndir, nname)?;
         if let Some(ino) = victim {
-            if self.inner.getattr(ino).is_err() {
-                let _ = crate::usermm::hugetlb_op(crate::usermm::HugetlbOp::TruncateInode(self.sb_id(), ino, 0, u64::MAX));
+            if self.is_hugetlb {
+                if self.inner.getattr(ino).is_err() {
+                    let _ = crate::usermm::hugetlb_op(crate::usermm::HugetlbOp::TruncateInode(self.sb_id(), ino, 0, u64::MAX));
+                }
+            } else if crate::usermm::PAGE_CACHE_TOTAL_SPACES.load_relaxed() > 0
+                && crate::usermm::pc_inode_maybe_cached(self.sb_id(), ino)
+                && crate::usermm::fs_may_have_page_cache(self.inner.name())
+            {
+                let evicted = match self.inner.getattr(ino) {
+                    Err(_) => true,
+                    Ok(a) => a.nlink == 0 && a.size == 0,
+                };
+                if evicted {
+                    crate::usermm::evict_file_cache(&self.inner, ino, 0, u64::MAX);
+                }
             }
         }
         Ok(())
@@ -816,6 +834,18 @@ impl FileSystem for WrapperFs {
         self.inner.release(ino);
         if self.is_hugetlb && self.inner.getattr(ino).is_err() {
             let _ = crate::usermm::hugetlb_op(crate::usermm::HugetlbOp::TruncateInode(self.sb_id(), ino, 0, u64::MAX));
+        } else if !self.is_hugetlb
+            && crate::usermm::PAGE_CACHE_TOTAL_SPACES.load_relaxed() > 0
+            && crate::usermm::pc_inode_maybe_cached(self.sb_id(), ino)
+            && crate::usermm::fs_may_have_page_cache(self.inner.name())
+        {
+            let evicted = match self.inner.getattr(ino) {
+                Err(_) => true,
+                Ok(a) => a.nlink == 0 && a.size == 0,
+            };
+            if evicted {
+                crate::usermm::evict_file_cache(&self.inner, ino, 0, u64::MAX);
+            }
         }
         if self._guard.is_some() && self.inner.mount_refs() == 0 && !self.inner.has_open_refs() {
             crate::usermm::page_cache_flush_evict_fs(self.sb_id(), Some(&self.inner), true);
@@ -1003,21 +1033,55 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
 /// loop/dm-verity APEX mounts keep a compact metadata cache so file data is not
 /// double-cached alongside the global VFS `PAGE_CACHE`.
 fn ext4_cache_max_blocks(ro: bool, nested: bool) -> usize {
+    let total_pages = crate::memory::total_kb() / 4;
     if nested && ro {
         512usize
     } else if ro {
-        2048usize
+        if total_pages >= 524_288usize { 4096usize } else { 2048usize }
     } else if nested {
         4096usize
     } else {
-        let q = (crate::memory::total_kb() / 4) / 12;
+        let q = total_pages / 12;
         if q < 65_536usize { q } else { 65_536usize }
+    }
+}
+
+const EROFS_BLK_CACHE_MAX: usize = 2048;
+exec static EROFS_BLK_CACHE_CLASS: LockClass = LockClass::new("erofs_blk_cache");
+
+struct ErofsBlkCache {
+    map: BTreeMap<u64, Arc<Vec<u8>>>,
+    order: VecDeque<u64>,
+}
+
+fn erofs_slice_copy(dst: &mut [u8], d_off: usize, src: &[u8], s_off: usize, len: usize)
+    requires
+        d_off + len <= old(dst)@.len(),
+        s_off + len <= src@.len(),
+    ensures
+        final(dst)@.len() == old(dst)@.len(),
+{
+    let _dmax = dst.len();
+    let _smax = src.len();
+    let mut i: usize = 0;
+    while i < len
+        invariant
+            0 <= i <= len,
+            d_off + len <= dst@.len() == old(dst)@.len() == _dmax,
+            s_off + len <= src@.len() == _smax,
+        decreases len - i,
+    {
+        dst[d_off + i] = src[s_off + i];
+        i += 1;
     }
 }
 
 struct BlkdevErofsReader {
     rdev: u32,
     bytes: u64,
+    blk_dev: Option<(Arc<crate::virtio_blk::VirtioBlk>, u64)>,
+    dm_dev: Option<Arc<crate::dm::DmDevice>>,
+    blk_cache: Mutex<ErofsBlkCache>,
 }
 
 impl image_fs::erofs::ErofsReader for BlkdevErofsReader {
@@ -1025,14 +1089,134 @@ impl image_fs::erofs::ErofsReader for BlkdevErofsReader {
         if off >= self.bytes || out.is_empty() {
             return Ok(0);
         }
-        let rem = self.bytes - off;
-        let take = if (out.len() as u64) < rem { out.len() } else { rem as usize };
-        if vfs::dev_major(self.rdev) == 253 {
-            let d = match crate::dm::get(vfs::dev_minor(self.rdev)) {
-                Some(d) => d,
-                None => return Err(vfs::errno::ENXIO),
-            };
-            return d.read_verified(off, &mut out[..take]);
+        let rem_avail = self.bytes - off;
+        let take = if (out.len() as u64) < rem_avail { out.len() } else { rem_avail as usize };
+        if let Some(ref dm) = self.dm_dev {
+            return dm.read_verified(off, &mut out[..take]);
+        }
+        if let Some((ref disk, part_off)) = self.blk_dev {
+            let full_blks = self.bytes / 4096u64;
+            let mut done: usize = 0;
+            while done < take
+                invariant 0 <= done <= take <= out@.len(),
+                decreases take - done,
+            {
+                let cur = off.saturating_add(done as u64);
+                let blk_idx = cur / 4096u64;
+                if blk_idx >= full_blks {
+                    crate::dm::read_virtio_disk_bytes(disk, part_off.saturating_add(cur), &mut out[done..take])?;
+                    return Ok(take);
+                }
+                let in_blk = (cur % 4096u64) as usize;
+                let rem = take - done;
+                let step = if rem < 4096usize - in_blk { rem } else { 4096usize - in_blk };
+                let (cached_hit, n_blks) = {
+                    let g = self.blk_cache.lock();
+                    if let Some(v) = g.map.get(&blk_idx) {
+                        (Some(v.clone()), 0usize)
+                    } else {
+                        let rem_blks_u64 = ((rem as u64).saturating_add(in_blk as u64).saturating_add(4095u64)) / 4096u64;
+                        let want_u64 = if rem_blks_u64 <= 8u64 {
+                            8u64
+                        } else if rem_blks_u64 >= 16u64 {
+                            16u64
+                        } else {
+                            rem_blks_u64
+                        };
+                        let avail_blks = full_blks - blk_idx;
+                        let mut max_blks = if avail_blks < want_u64 { avail_blks as usize } else { want_u64 as usize };
+                        if max_blks == 0 {
+                            max_blks = 1usize;
+                        }
+                        if max_blks > 16usize {
+                            max_blks = 16usize;
+                        }
+                        let mut k: usize = 1;
+                        while k < max_blks
+                            invariant 1usize <= k <= max_blks <= 16usize,
+                            decreases max_blks - k,
+                        {
+                            if g.map.contains_key(&(blk_idx.saturating_add(k as u64))) {
+                                break;
+                            }
+                            k += 1;
+                        }
+                        (None, k)
+                    }
+                };
+                if let Some(cblk) = cached_hit {
+                    if cblk.len() == 4096usize && step > 0 && in_blk <= 4096usize && step <= 4096usize - in_blk {
+                        erofs_slice_copy(out, done, cblk.as_slice(), in_blk, step);
+                        done += step;
+                        continue;
+                    }
+                    crate::dm::read_virtio_disk_bytes(disk, part_off.saturating_add(cur), &mut out[done..done + step])?;
+                    done += step;
+                    continue;
+                }
+                let batch_bytes = n_blks.saturating_mul(4096usize);
+                let mut raw = vfs::vops::vec_zeroed(batch_bytes);
+                crate::dm::read_virtio_disk_bytes(
+                    disk,
+                    part_off.saturating_add(blk_idx.saturating_mul(4096u64)),
+                    raw.as_mut_slice(),
+                )?;
+                if raw.len() != batch_bytes || raw.len() < 4096usize {
+                    return Err(vfs::errno::EIO);
+                }
+                let raw_s = raw.as_slice();
+                if step == 0 || in_blk > 4096usize || step > 4096usize - in_blk {
+                    return Err(vfs::errno::EIO);
+                }
+                erofs_slice_copy(out, done, raw_s, in_blk, step);
+                let mut ins_blocks: Vec<(u64, Arc<Vec<u8>>)> = Vec::with_capacity(n_blks);
+                let mut bi: usize = 0;
+                while bi < n_blks
+                    invariant
+                        0 <= bi <= n_blks,
+                        n_blks >= 1 && n_blks <= 16usize,
+                        raw_s@.len() == n_blks * 4096usize,
+                    decreases n_blks - bi,
+                {
+                    let boff = bi * 4096usize;
+                    let mut cvec = Vec::with_capacity(4096usize);
+                    vfs::vops::vec_extend_from_slice(&mut cvec, &raw_s[boff..boff + 4096usize]);
+                    ins_blocks.push((blk_idx.saturating_add(bi as u64), Arc::new(cvec)));
+                    bi += 1;
+                }
+                if !ins_blocks.is_empty() {
+                    let mut g = self.blk_cache.lock();
+                    let mut ii: usize = 0;
+                    while ii < ins_blocks.len()
+                        invariant 0 <= ii <= ins_blocks@.len(),
+                        decreases ins_blocks@.len() - ii,
+                    {
+                        let (iblk, ref arc_blk) = ins_blocks[ii];
+                        if !g.map.contains_key(&iblk) {
+                            let mut ev_lim: usize = EROFS_BLK_CACHE_MAX + 4;
+                            while ev_lim > 0 && g.map.len() >= EROFS_BLK_CACHE_MAX
+                                decreases ev_lim,
+                            {
+                                ev_lim -= 1;
+                                let Some(old_k) = g.order.pop_front() else {
+                                    g.map.clear();
+                                    break;
+                                };
+                                g.map.remove(&old_k);
+                            }
+                            if g.map.len() >= EROFS_BLK_CACHE_MAX {
+                                g.map.clear();
+                                g.order.clear();
+                            }
+                            g.order.push_back(iblk);
+                            g.map.insert(iblk, arc_blk.clone());
+                        }
+                        ii += 1;
+                    }
+                }
+                done += step;
+            }
+            return Ok(take);
         }
         crate::dm::read_raw_rdev(self.rdev, off, &mut out[..take])?;
         Ok(take)
@@ -1041,11 +1225,41 @@ impl image_fs::erofs::ErofsReader for BlkdevErofsReader {
     fn size(&self) -> u64 {
         self.bytes
     }
+
+    fn shrink(&self, target_pages: usize) -> usize {
+        if target_pages == 0 {
+            return 0;
+        }
+        let Some(mut g) = self.blk_cache.try_lock() else {
+            return 0;
+        };
+        let mut freed: usize = 0;
+        let mut lim: usize = target_pages;
+        while lim > 0 && freed < target_pages && !g.map.is_empty()
+            invariant 0usize <= freed,
+            decreases lim,
+        {
+            lim -= 1;
+            if let Some(old_k) = g.order.pop_front() {
+                if g.map.remove(&old_k).is_some() {
+                    freed = freed.saturating_add(1);
+                }
+            } else {
+                let n = g.map.len();
+                g.map.clear();
+                freed = freed.saturating_add(n);
+                break;
+            }
+        }
+        freed
+    }
 }
 
 pub fn open_erofs_for_blockdev(rdev: u32) -> Result<vfs::FsHandle, i32> {
     let maj = vfs::dev_major(rdev);
     let min = vfs::dev_minor(rdev);
+    let mut blk_dev: Option<(Arc<crate::virtio_blk::VirtioBlk>, u64)> = None;
+    let mut dm_dev: Option<Arc<crate::dm::DmDevice>> = None;
     let total_bytes = match maj {
         254 => {
             let idx = (min / 16) as usize;
@@ -1053,9 +1267,12 @@ pub fn open_erofs_for_blockdev(rdev: u32) -> Result<vfs::FsHandle, i32> {
             let disks = crate::virtio_blk::disks();
             let d = if idx < disks.len() { disks[idx].clone() } else { return Err(vfs::errno::ENXIO); };
             if part == 0 {
-                d.capacity.saturating_mul(512)
+                let sz = d.capacity.saturating_mul(512);
+                blk_dev = Some((d, 0u64));
+                sz
             } else {
                 let parts = crate::blk::scan_partitions(&crate::virtio_blk::BlkDisk(d.clone()), d.capacity);
+                let mut p_off: u64 = 0;
                 let mut sz: u64 = 0;
                 let mut found = false;
                 let mut pi: usize = 0;
@@ -1064,6 +1281,7 @@ pub fn open_erofs_for_blockdev(rdev: u32) -> Result<vfs::FsHandle, i32> {
                     decreases parts@.len() - pi,
                 {
                     if parts[pi].index == part {
+                        p_off = parts[pi].start_lba.saturating_mul(512);
                         sz = parts[pi].sector_count.saturating_mul(512);
                         found = true;
                         break;
@@ -1071,6 +1289,7 @@ pub fn open_erofs_for_blockdev(rdev: u32) -> Result<vfs::FsHandle, i32> {
                     pi += 1;
                 }
                 if !found { return Err(vfs::errno::ENXIO); }
+                blk_dev = Some((d, p_off));
                 sz
             }
         }
@@ -1080,7 +1299,11 @@ pub fn open_erofs_for_blockdev(rdev: u32) -> Result<vfs::FsHandle, i32> {
             None => return Err(vfs::errno::ENXIO),
         },
         253 => match crate::dm::get(min) {
-            Some(d) => d.size_bytes(),
+            Some(d) => {
+                let sz = d.size_bytes();
+                dm_dev = Some(d);
+                sz
+            }
             None => return Err(vfs::errno::ENXIO),
         },
         _ => return Err(vfs::errno::ENXIO),
@@ -1089,6 +1312,15 @@ pub fn open_erofs_for_blockdev(rdev: u32) -> Result<vfs::FsHandle, i32> {
     let erofs_fs = image_fs::erofs::ErofsFs::mount_reader(Arc::new(BlkdevErofsReader {
         rdev,
         bytes: total_bytes,
+        blk_dev,
+        dm_dev,
+        blk_cache: Mutex::new(
+            &EROFS_BLK_CACHE_CLASS,
+            ErofsBlkCache {
+                map: BTreeMap::new(),
+                order: VecDeque::new(),
+            },
+        ),
     }))?;
     Ok(vfs::FsHandle::new(Arc::new(WrapperFs {
         inner: vfs::FsHandle::new(erofs_fs),
@@ -3658,6 +3890,12 @@ const SYS_LOOP_ATTRS: [&str; 15] = [
     "stat", "subsystem", "uevent",
 ];
 const SYS_LOOP_SUB_ATTRS: [&str; 6] = ["autoclear", "backing_file", "dio", "offset", "partscan", "sizelimit"];
+const SYS_DM_ATTRS: [&str; 16] = [
+    "alignment_offset", "dev", "discard_alignment", "diskseq", "dm", "hidden",
+    "inflight", "partscan", "queue", "removable", "ro", "size",
+    "slaves", "stat", "subsystem", "uevent",
+];
+const SYS_DM_SUB_ATTRS: [&str; 3] = ["name", "suspended_state", "uuid"];
 const SYS_BQL_ATTRS: [&str; 8] = [
     "hold_time", "inflight", "limit", "limit_max", "limit_min",
     "stall_cnt", "stall_max", "stall_thrs",
@@ -3673,6 +3911,8 @@ const SYS_LIST_ZRAM_ATTRS: u8 = 6;
 const SYS_LIST_LOOP_ATTRS: u8 = 7;
 const SYS_LIST_LOOP_SUB_ATTRS: u8 = 8;
 const SYS_LIST_BQL_ATTRS: u8 = 9;
+const SYS_LIST_DM_ATTRS: u8 = 10;
+const SYS_LIST_DM_SUB_ATTRS: u8 = 11;
 
 fn sys_list_len(id: u8) -> usize {
     match id {
@@ -3686,6 +3926,8 @@ fn sys_list_len(id: u8) -> usize {
         SYS_LIST_LOOP_ATTRS => SYS_LOOP_ATTRS.len(),
         SYS_LIST_LOOP_SUB_ATTRS => SYS_LOOP_SUB_ATTRS.len(),
         SYS_LIST_BQL_ATTRS => SYS_BQL_ATTRS.len(),
+        SYS_LIST_DM_ATTRS => SYS_DM_ATTRS.len(),
+        SYS_LIST_DM_SUB_ATTRS => SYS_DM_SUB_ATTRS.len(),
         _ => 0,
     }
 }
@@ -3702,6 +3944,8 @@ fn sys_list_get(id: u8, idx: usize) -> Option<&'static str> {
         SYS_LIST_LOOP_ATTRS => if idx < SYS_LOOP_ATTRS.len() { Some(SYS_LOOP_ATTRS[idx]) } else { None },
         SYS_LIST_LOOP_SUB_ATTRS => if idx < SYS_LOOP_SUB_ATTRS.len() { Some(SYS_LOOP_SUB_ATTRS[idx]) } else { None },
         SYS_LIST_BQL_ATTRS => if idx < SYS_BQL_ATTRS.len() { Some(SYS_BQL_ATTRS[idx]) } else { None },
+        SYS_LIST_DM_ATTRS => if idx < SYS_DM_ATTRS.len() { Some(SYS_DM_ATTRS[idx]) } else { None },
+        SYS_LIST_DM_SUB_ATTRS => if idx < SYS_DM_SUB_ATTRS.len() { Some(SYS_DM_SUB_ATTRS[idx]) } else { None },
         _ => None,
     }
 }
@@ -3948,23 +4192,30 @@ fn parse_colon_u32_pair(s: &str) -> Option<(u32, u32)> {
     }
 }
 
-fn match_virt_disk_name(disk: &str) -> (bool, bool, u32) {
+fn match_virt_disk_name(disk: &str) -> (u8, u32) {
     if let Some(id_s) = str_strip_prefix(disk, "zram") {
         if let Some(id) = parse_str_u32(id_s.as_str()) {
             let ids = crate::zram::ids();
             if u32_vec_contains(ids.as_slice(), id) {
-                return (true, false, id);
+                return (1u8, id);
             }
         }
     }
     if let Some(idx_s) = str_strip_prefix(disk, "loop") {
         if let Some(idx) = parse_str_u32(idx_s.as_str()) {
             if crate::loopdev::get(idx).is_some() {
-                return (false, true, idx);
+                return (2u8, idx);
             }
         }
     }
-    (false, false, 0)
+    if let Some(min_s) = str_strip_prefix(disk, "dm-") {
+        if let Some(minor) = parse_str_u32(min_s.as_str()) {
+            if crate::dm::get(minor).is_some() {
+                return (3u8, minor);
+            }
+        }
+    }
+    (0u8, 0)
 }
 
 fn is_net_sub_dir(sub: &str) -> bool {
@@ -4316,6 +4567,9 @@ impl FileSystem for SysFs {
         if dir == self.block_ino {
             if vfs::vops::str_eq(name, ".") { return Ok(dir); }
             if vfs::vops::str_eq(name, "..") { return Ok(self.base.root()); }
+            if match_virt_disk_name(name).0 == 3 {
+                return Ok(self.intern(fmt_concat2("w:", name).as_str()));
+            }
             let (devs, _, _, _) = crate::devmodel::snapshot_state();
             if devmodel_find_block_named(devs.as_slice(), name).is_some() {
                 return Ok(self.intern(fmt_concat2("w:", name).as_str()));
@@ -4326,8 +4580,11 @@ impl FileSystem for SysFs {
             if vfs::vops::str_eq(name, ".") { return Ok(dir); }
             if vfs::vops::str_eq(name, "..") { return self.base.lookup(dir, ".."); }
             let want_blk = dir == self.dev_block_ino;
-            let (devs, _, _, _) = crate::devmodel::snapshot_state();
             if let Some((maj, min)) = parse_colon_u32_pair(name) {
+                if want_blk && maj == 253 && crate::dm::sysfs_info(min).is_some() {
+                    return Ok(self.intern(fmt_concat2("y:b/", name).as_str()));
+                }
+                let (devs, _, _, _) = crate::devmodel::snapshot_state();
                 if devmodel_find_devnum(devs.as_slice(), want_blk, maj, min).is_some() {
                     let prefix = if want_blk { "y:b/" } else { "y:c/" };
                     return Ok(self.intern(fmt_concat2(prefix, name).as_str()));
@@ -4338,16 +4595,15 @@ impl FileSystem for SysFs {
         if dir == self.dev_virt_blk_ino {
             if vfs::vops::str_eq(name, ".") { return Ok(dir); }
             if vfs::vops::str_eq(name, "..") { return self.base.lookup(dir, ".."); }
-            let (is_zram, is_loop, _) = match_virt_disk_name(name);
-            if is_zram || is_loop {
+            let (kind, _) = match_virt_disk_name(name);
+            if kind != 0 {
                 return Ok(self.intern(fmt_concat2("v:", name).as_str()));
             }
-            if str_strip_prefix(name, "zram").is_some() || str_strip_prefix(name, "loop").is_some() {
-                if str_strip_prefix(name, "zram").and_then(|s| parse_str_u32(s.as_str())).is_some()
-                    || str_strip_prefix(name, "loop").and_then(|s| parse_str_u32(s.as_str())).is_some()
-                {
-                    return Err(ENOENT);
-                }
+            if str_strip_prefix(name, "zram").and_then(|s| parse_str_u32(s.as_str())).is_some()
+                || str_strip_prefix(name, "loop").and_then(|s| parse_str_u32(s.as_str())).is_some()
+                || str_strip_prefix(name, "dm-").and_then(|s| parse_str_u32(s.as_str())).is_some()
+            {
+                return Err(ENOENT);
             }
             return self.base.lookup(dir, name);
         }
@@ -4589,12 +4845,18 @@ impl FileSystem for SysFs {
             if let Some(rest) = str_strip_prefix(ks, "v:") {
                 let parts = str_split_byte(rest.as_str(), b'/');
                 let disk = parts[0].as_str();
-                let (is_zram, is_loop, _) = match_virt_disk_name(disk);
-                if !is_zram && !is_loop { return Err(ENOENT); }
+                let (kind, d_id) = match_virt_disk_name(disk);
+                if kind == 0 { return Err(ENOENT); }
                 if parts.len() == 1 {
                     if vfs::vops::str_eq(name, ".") { return Ok(dir); }
                     if vfs::vops::str_eq(name, "..") { return Ok(self.dev_virt_blk_ino); }
-                    let lid = if is_zram { SYS_LIST_ZRAM_ATTRS } else { SYS_LIST_LOOP_ATTRS };
+                    let lid = if kind == 1 {
+                        SYS_LIST_ZRAM_ATTRS
+                    } else if kind == 2 {
+                        SYS_LIST_LOOP_ATTRS
+                    } else {
+                        SYS_LIST_DM_ATTRS
+                    };
                     if sys_list_contains(lid, name) {
                         return Ok(self.intern(fmt_concat4("v:", disk, "/", name).as_str()));
                     }
@@ -4606,11 +4868,27 @@ impl FileSystem for SysFs {
                         return Ok(self.intern(fmt_concat4("v:", disk, "/queue/", name).as_str()));
                     }
                     return Err(ENOENT);
-                } else if parts.len() == 2 && vfs::vops::str_eq(parts[1].as_str(), "loop") && is_loop {
+                } else if parts.len() == 2 && vfs::vops::str_eq(parts[1].as_str(), "loop") && kind == 2 {
                     if vfs::vops::str_eq(name, ".") { return Ok(dir); }
                     if vfs::vops::str_eq(name, "..") { return Ok(self.intern(fmt_concat2("v:", disk).as_str())); }
                     if sys_list_contains(SYS_LIST_LOOP_SUB_ATTRS, name) {
                         return Ok(self.intern(fmt_concat4("v:", disk, "/loop/", name).as_str()));
+                    }
+                    return Err(ENOENT);
+                } else if parts.len() == 2 && vfs::vops::str_eq(parts[1].as_str(), "dm") && kind == 3 {
+                    if vfs::vops::str_eq(name, ".") { return Ok(dir); }
+                    if vfs::vops::str_eq(name, "..") { return Ok(self.intern(fmt_concat2("v:", disk).as_str())); }
+                    if sys_list_contains(SYS_LIST_DM_SUB_ATTRS, name) {
+                        return Ok(self.intern(fmt_concat4("v:", disk, "/dm/", name).as_str()));
+                    }
+                    return Err(ENOENT);
+                } else if parts.len() == 2 && vfs::vops::str_eq(parts[1].as_str(), "slaves") && kind == 3 {
+                    if vfs::vops::str_eq(name, ".") { return Ok(dir); }
+                    if vfs::vops::str_eq(name, "..") { return Ok(self.intern(fmt_concat2("v:", disk).as_str())); }
+                    if let Some((_, _, _, slaves)) = crate::dm::sysfs_info(d_id) {
+                        if vec_contains_str(slaves.as_slice(), name) {
+                            return Ok(self.intern(fmt_concat4("v:", disk, "/slaves/", name).as_str()));
+                        }
                     }
                     return Err(ENOENT);
                 } else {
@@ -4692,11 +4970,17 @@ impl FileSystem for SysFs {
             if let Some(rest) = str_strip_prefix(ks, "v:") {
                 let parts = str_split_byte(rest.as_str(), b'/');
                 if parts.len() == 1
-                    || (parts.len() == 2 && (vfs::vops::str_eq(parts[1].as_str(), "queue") || vfs::vops::str_eq(parts[1].as_str(), "loop")))
+                    || (parts.len() == 2
+                        && (vfs::vops::str_eq(parts[1].as_str(), "queue")
+                            || vfs::vops::str_eq(parts[1].as_str(), "loop")
+                            || vfs::vops::str_eq(parts[1].as_str(), "dm")
+                            || vfs::vops::str_eq(parts[1].as_str(), "slaves")))
                 {
                     return Ok(sysfs_attr(ino, S_IFDIR | 0o755, 2, 0));
                 }
-                if parts.len() == 2 && vfs::vops::str_eq(parts[1].as_str(), "subsystem") {
+                if (parts.len() == 2 && vfs::vops::str_eq(parts[1].as_str(), "subsystem"))
+                    || (parts.len() == 3 && vfs::vops::str_eq(parts[1].as_str(), "slaves"))
+                {
                     return Ok(sysfs_attr(ino, S_IFLNK | 0o777, 1, 22));
                 }
                 let attr = if parts.len() > 0 { parts[parts.len() - 1].as_str() } else { "" };
@@ -4848,8 +5132,8 @@ impl FileSystem for SysFs {
                     return Err(EINVAL);
                 }
                 let disk = parts[0].as_str();
-                let (is_zram, is_loop, d_id) = match_virt_disk_name(disk);
-                if is_zram {
+                let (kind, d_id) = match_virt_disk_name(disk);
+                if kind == 1 {
                     if parts.len() == 3 && vfs::vops::str_eq(parts[1].as_str(), "queue") {
                         let dg = crate::zram::PAGE_SZ_U64;
                         match Self::queue_attr_text(true, 4096, 4096, dg, 2u64 << 30, 1, parts[2].as_str()) {
@@ -4911,7 +5195,7 @@ impl FileSystem for SysFs {
                             return Err(ENOENT);
                         }
                     }
-                } else if is_loop {
+                } else if kind == 2 {
                     if parts.len() == 3 && vfs::vops::str_eq(parts[1].as_str(), "queue") {
                         let bs = match crate::loopdev::sysfs_attr(d_id, "block_size") {
                             Some(s) => match parse_str_u32(s.as_str()) {
@@ -4955,6 +5239,60 @@ impl FileSystem for SysFs {
                             s
                         } else if vfs::vops::str_eq(a1, "hidden")
                             || vfs::vops::str_eq(a1, "removable")
+                            || vfs::vops::str_eq(a1, "alignment_offset")
+                            || vfs::vops::str_eq(a1, "discard_alignment")
+                        {
+                            String::from("0\n")
+                        } else {
+                            return Err(ENOENT);
+                        }
+                    }
+                } else if kind == 3 {
+                    let Some((dm_name, dm_uuid, sectors, _)) = crate::dm::sysfs_info(d_id) else {
+                        return Err(ENOENT);
+                    };
+                    if parts.len() == 3 && vfs::vops::str_eq(parts[1].as_str(), "queue") {
+                        match Self::queue_attr_text(false, 4096, 4096, 4096, 0, 0, parts[2].as_str()) {
+                            Some(s) => s,
+                            None => return Err(ENOENT),
+                        }
+                    } else if parts.len() == 3 && vfs::vops::str_eq(parts[1].as_str(), "dm") {
+                        let a2 = parts[2].as_str();
+                        if vfs::vops::str_eq(a2, "name") {
+                            fmt_str_nl(dm_name.as_str())
+                        } else if vfs::vops::str_eq(a2, "uuid") {
+                            fmt_str_nl(dm_uuid.as_str())
+                        } else if vfs::vops::str_eq(a2, "suspended_state") {
+                            String::from("0\n")
+                        } else {
+                            return Err(ENOENT);
+                        }
+                    } else if parts.len() == 3 && vfs::vops::str_eq(parts[1].as_str(), "slaves") {
+                        return Err(EINVAL);
+                    } else {
+                        let a1 = parts[1].as_str();
+                        if vfs::vops::str_eq(a1, "size") {
+                            fmt_u64_nl(sectors)
+                        } else if vfs::vops::str_eq(a1, "ro") {
+                            String::from("1\n")
+                        } else if vfs::vops::str_eq(a1, "dev") {
+                            fmt_dev_colon_nl(253, d_id)
+                        } else if vfs::vops::str_eq(a1, "diskseq") {
+                            fmt_u64_nl(160u32.saturating_add(d_id) as u64)
+                        } else if vfs::vops::str_eq(a1, "inflight") {
+                            String::from("0 0\n")
+                        } else if vfs::vops::str_eq(a1, "stat") {
+                            String::from("0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n")
+                        } else if vfs::vops::str_eq(a1, "uevent") {
+                            let mut s = String::new();
+                            push_kv_u64_nl(&mut s, "MAJOR", 253);
+                            push_kv_u64_nl(&mut s, "MINOR", d_id as u64);
+                            push_kv_str_nl(&mut s, "DEVNAME", fmt_prefix_u64("dm-", d_id as u64).as_str());
+                            push_kv_str_nl(&mut s, "DEVTYPE", "disk");
+                            s
+                        } else if vfs::vops::str_eq(a1, "hidden")
+                            || vfs::vops::str_eq(a1, "removable")
+                            || vfs::vops::str_eq(a1, "partscan")
                             || vfs::vops::str_eq(a1, "alignment_offset")
                             || vfs::vops::str_eq(a1, "discard_alignment")
                         {
@@ -5212,8 +5550,8 @@ impl FileSystem for SysFs {
             }
             if let Some(rest) = str_strip_prefix(ks, "v:") {
                 let parts = str_split_byte(rest.as_str(), b'/');
-                let (is_zram, is_loop, d_id) = match_virt_disk_name(parts[0].as_str());
-                if is_zram {
+                let (kind, d_id) = match_virt_disk_name(parts[0].as_str());
+                if kind == 1 {
                     if parts.len() != 2 {
                         return Err(EACCES);
                     }
@@ -5242,12 +5580,14 @@ impl FileSystem for SysFs {
                         return Err(EACCES);
                     }
                 }
-                if is_loop {
+                if kind == 2 || kind == 3 {
+                    let maj = if kind == 2 { 7u32 } else { 253u32 };
+                    let pfx = if kind == 2 { "loop" } else { "dm-" };
                     if parts.len() == 2 && vfs::vops::str_eq(parts[1].as_str(), "uevent") {
                         let act = parse_uevent_action(b);
-                        let dn = fmt_prefix_u64("loop", d_id as u64);
+                        let dn = fmt_prefix_u64(pfx, d_id as u64);
                         let dp = fmt_concat2("devices/virtual/block/", dn.as_str());
-                        crate::devmodel::emit_uevent_event(act.as_str(), dp.as_str(), "block", Some(dn.as_str()), Some((7, d_id)), &[]);
+                        crate::devmodel::emit_uevent_event(act.as_str(), dp.as_str(), "block", Some(dn.as_str()), Some((maj, d_id)), &[]);
                         return Ok(b.len());
                     }
                     if parts.len() == 3
@@ -5463,6 +5803,17 @@ impl FileSystem for SysFs {
                 }
                 di += 1;
             }
+            let dms = crate::dm::minors();
+            let mut dmi: usize = 0;
+            while dmi < dms.len()
+                invariant 0 <= dmi <= dms@.len(),
+                decreases dms@.len() - dmi,
+            {
+                let nm = fmt_prefix_u64("dm-", dms[dmi] as u64);
+                let ino = self.intern(fmt_concat2("w:", nm.as_str()).as_str());
+                v.push(sysfs_ent(ino, nm, 10));
+                dmi += 1;
+            }
             return Ok(v);
         }
         if dir == self.dev_block_ino || dir == self.dev_char_ino {
@@ -5487,6 +5838,19 @@ impl FileSystem for SysFs {
                     }
                 }
                 di += 1;
+            }
+            if want_blk {
+                let dms = crate::dm::minors();
+                let mut dmi: usize = 0;
+                while dmi < dms.len()
+                    invariant 0 <= dmi <= dms@.len(),
+                    decreases dms@.len() - dmi,
+                {
+                    let mm = fmt_dev_colon(253, dms[dmi]);
+                    let ino = self.intern(fmt_concat2("y:b/", mm.as_str()).as_str());
+                    v.push(sysfs_ent(ino, mm, 10));
+                    dmi += 1;
+                }
             }
             return Ok(v);
         }
@@ -5518,6 +5882,17 @@ impl FileSystem for SysFs {
                 v.push(sysfs_ent(ino, nm, 4));
                 li += 1;
             }
+            let dms = crate::dm::minors();
+            let mut dmi: usize = 0;
+            while dmi < dms.len()
+                invariant 0 <= dmi <= dms@.len(),
+                decreases dms@.len() - dmi,
+            {
+                let nm = fmt_prefix_u64("dm-", dms[dmi] as u64);
+                let ino = self.intern(fmt_concat2("v:", nm.as_str()).as_str());
+                v.push(sysfs_ent(ino, nm, 4));
+                dmi += 1;
+            }
             if let Ok(base_e) = self.base.readdir(dir) {
                 let mut bi: usize = 0;
                 while bi < base_e.len()
@@ -5530,6 +5905,7 @@ impl FileSystem for SysFs {
                         && !vfs::vops::str_eq(es, "..")
                         && !vfs::vops::str_starts_with(es, "zram")
                         && !vfs::vops::str_starts_with(es, "loop")
+                        && !vfs::vops::str_starts_with(es, "dm-")
                     {
                         v.push(e.clone());
                     }
@@ -5919,10 +6295,17 @@ impl FileSystem for SysFs {
             if let Some(rest) = str_strip_prefix(ks, "v:") {
                 let parts = str_split_byte(rest.as_str(), b'/');
                 let disk = parts[0].as_str();
-                let is_zram = vfs::vops::str_starts_with(disk, "zram");
+                let (kind, d_id) = match_virt_disk_name(disk);
+                if kind == 0 { return Err(ENOENT); }
                 if parts.len() == 1 {
                     let mut v = sysfs_dir_dots(dir, self.dev_virt_blk_ino);
-                    let lid = if is_zram { SYS_LIST_ZRAM_ATTRS } else { SYS_LIST_LOOP_ATTRS };
+                    let lid = if kind == 1 {
+                        SYS_LIST_ZRAM_ATTRS
+                    } else if kind == 2 {
+                        SYS_LIST_LOOP_ATTRS
+                    } else {
+                        SYS_LIST_DM_ATTRS
+                    };
                     let n_attrs = sys_list_len(lid);
                     let mut ai: usize = 0;
                     while ai < n_attrs
@@ -5930,7 +6313,11 @@ impl FileSystem for SysFs {
                         decreases n_attrs - ai,
                     {
                         if let Some(a) = sys_list_get(lid, ai) {
-                            let dtype = if vfs::vops::str_eq(a, "queue") || vfs::vops::str_eq(a, "loop") {
+                            let dtype = if vfs::vops::str_eq(a, "queue")
+                                || vfs::vops::str_eq(a, "loop")
+                                || vfs::vops::str_eq(a, "dm")
+                                || vfs::vops::str_eq(a, "slaves")
+                            {
                                 4u8
                             } else if vfs::vops::str_eq(a, "subsystem") {
                                 10u8
@@ -5954,7 +6341,7 @@ impl FileSystem for SysFs {
                         qi += 1;
                     }
                     return Ok(v);
-                } else if parts.len() == 2 && vfs::vops::str_eq(parts[1].as_str(), "loop") {
+                } else if parts.len() == 2 && vfs::vops::str_eq(parts[1].as_str(), "loop") && kind == 2 {
                     let mut v = sysfs_dir_dots(dir, self.intern(fmt_concat2("v:", disk).as_str()));
                     let mut li: usize = 0;
                     while li < SYS_LOOP_SUB_ATTRS.len()
@@ -5964,6 +6351,32 @@ impl FileSystem for SysFs {
                         let l = SYS_LOOP_SUB_ATTRS[li];
                         v.push(sysfs_ent(self.intern(fmt_concat4("v:", disk, "/loop/", l).as_str()), String::from(l), 8));
                         li += 1;
+                    }
+                    return Ok(v);
+                } else if parts.len() == 2 && vfs::vops::str_eq(parts[1].as_str(), "dm") && kind == 3 {
+                    let mut v = sysfs_dir_dots(dir, self.intern(fmt_concat2("v:", disk).as_str()));
+                    let mut di: usize = 0;
+                    while di < SYS_DM_SUB_ATTRS.len()
+                        invariant 0 <= di <= SYS_DM_SUB_ATTRS@.len(),
+                        decreases SYS_DM_SUB_ATTRS@.len() - di,
+                    {
+                        let a = SYS_DM_SUB_ATTRS[di];
+                        v.push(sysfs_ent(self.intern(fmt_concat4("v:", disk, "/dm/", a).as_str()), String::from(a), 8));
+                        di += 1;
+                    }
+                    return Ok(v);
+                } else if parts.len() == 2 && vfs::vops::str_eq(parts[1].as_str(), "slaves") && kind == 3 {
+                    let mut v = sysfs_dir_dots(dir, self.intern(fmt_concat2("v:", disk).as_str()));
+                    if let Some((_, _, _, slaves)) = crate::dm::sysfs_info(d_id) {
+                        let mut si: usize = 0;
+                        while si < slaves.len()
+                            invariant 0 <= si <= slaves@.len(),
+                            decreases slaves@.len() - si,
+                        {
+                            let s = slaves[si].as_str();
+                            v.push(sysfs_ent(self.intern(fmt_concat4("v:", disk, "/slaves/", s).as_str()), String::from(s), 10));
+                            si += 1;
+                        }
                     }
                     return Ok(v);
                 } else {
@@ -6021,6 +6434,9 @@ impl FileSystem for SysFs {
                 }
             }
             if let Some(disk) = str_strip_prefix(ks, "w:") {
+                if match_virt_disk_name(disk.as_str()).0 == 3 {
+                    return Ok(fmt_concat2("../devices/virtual/block/", disk.as_str()));
+                }
                 let (devs, _, _, _) = crate::devmodel::snapshot_state();
                 let idx = match devmodel_find_block_named(devs.as_slice(), disk.as_str()) {
                     Some(i) => i,
@@ -6032,6 +6448,9 @@ impl FileSystem for SysFs {
                 if let Some((kind, mm)) = str_split_once_byte(rest.as_str(), b'/') {
                     let want_blk = vfs::vops::str_eq(kind.as_str(), "b");
                     if let Some((maj, min)) = parse_colon_u32_pair(mm.as_str()) {
+                        if want_blk && maj == 253 && crate::dm::sysfs_info(min).is_some() {
+                            return Ok(fmt_prefix_u64("../../devices/virtual/block/dm-", min as u64));
+                        }
                         let (devs, _, _, _) = crate::devmodel::snapshot_state();
                         let idx = match devmodel_find_devnum(devs.as_slice(), want_blk, maj, min) {
                             Some(i) => i,
@@ -6044,6 +6463,15 @@ impl FileSystem for SysFs {
             if let Some(rest) = str_strip_prefix(ks, "v:") {
                 if vfs::vops::str_ends_with(rest.as_str(), "/subsystem") {
                     return Ok(String::from("../../../../class/block"));
+                }
+                let parts = str_split_byte(rest.as_str(), b'/');
+                if parts.len() == 3 && vfs::vops::str_eq(parts[1].as_str(), "slaves") {
+                    let slave = parts[2].as_str();
+                    let (devs, _, _, _) = crate::devmodel::snapshot_state();
+                    if let Some(idx) = devmodel_find_block_named(devs.as_slice(), slave) {
+                        return Ok(fmt_concat2("../../../../../", devs[idx].devpath.as_str()));
+                    }
+                    return Ok(fmt_concat2("../../", slave));
                 }
             }
             if let Some(rest) = str_strip_prefix(ks, "x:") {

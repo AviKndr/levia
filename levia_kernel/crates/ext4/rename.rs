@@ -52,7 +52,14 @@ impl<D: Disk> Ext4<D> {
         Ok(())
     }
 
-    fn rename_evict_victim(&mut self, ind: &Inode, ino: u32, ndir: u32, nname: &str) -> (res: Result<bool>)
+    fn rename_evict_victim(
+        &mut self,
+        ind: &Inode,
+        ino: u32,
+        ndir: u32,
+        nname: &str,
+        evict_victim: bool,
+    ) -> (res: Result<(bool, Option<u32>)>)
         requires
             old(self).wf(),
             ind.valid(),
@@ -69,7 +76,7 @@ impl<D: Disk> Ext4<D> {
             final(self).inodes_count == old(self).inodes_count,
     {
         if let Ok(victim) = self.lookup_bytes(ndir, nname.as_bytes()) {
-            if victim == ino { return Ok(true); }
+            if victim == ino { return Ok((true, None)); }
             let v = match self.read_inode(victim) {
                 Ok(i) => i,
                 Err(e) => return Err(e),
@@ -82,10 +89,18 @@ impl<D: Disk> Ext4<D> {
                     Err(e) => return Err(e),
                 };
                 if !empty { return Err(Error::NotEmpty); }
-                match self.rmdir_inner(ndir, nname) {
-                    Ok(()) => {}
+                let rino = match self.rmdir_noevict_inner(ndir, nname) {
+                    Ok(i) => i,
                     Err(e) => return Err(e),
+                };
+                if evict_victim {
+                    match self.destroy(rino) {
+                        Ok(()) => {}
+                        Err(e) => return Err(e),
+                    }
+                    return Ok((false, None));
                 }
+                return Ok((false, Some(rino)));
             } else {
                 if ind.is_dir() { return Err(Error::NotDir); }
                 match self.unlink_inner_ex(ndir, nname, false) {
@@ -97,14 +112,18 @@ impl<D: Disk> Ext4<D> {
                     Err(e) => return Err(e),
                 };
                 if vind.links() == 0u16 {
-                    match self.destroy(victim) {
-                        Ok(()) => {}
-                        Err(e) => return Err(e),
+                    if evict_victim {
+                        match self.destroy(victim) {
+                            Ok(()) => {}
+                            Err(e) => return Err(e),
+                        }
+                        return Ok((false, None));
                     }
+                    return Ok((false, Some(victim)));
                 }
             }
         }
-        Ok(false)
+        Ok((false, None))
     }
 
     fn rename_remove_source(
@@ -165,7 +184,14 @@ impl<D: Disk> Ext4<D> {
         self.write_inode(ind)
     }
 
-    pub(crate) fn rename_inner(&mut self, odir: u32, oname: &str, ndir: u32, nname: &str) -> (res: Result<()>)
+    pub(crate) fn rename_inner(
+        &mut self,
+        odir: u32,
+        oname: &str,
+        ndir: u32,
+        nname: &str,
+        evict_victim: bool,
+    ) -> (res: Result<Option<u32>>)
         requires old(self).wf(),
         ensures
             final(self).wf(),
@@ -202,13 +228,13 @@ impl<D: Disk> Ext4<D> {
             return Err(Error::Invalid);
         }
         if odir == ndir && slice_eq_bytes(oname.as_bytes(), nname.as_bytes()) {
-            return Ok(());
+            return Ok(None);
         }
-        match self.rename_evict_victim(&ind, ino, ndir, nname) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
+        let orphan = match self.rename_evict_victim(&ind, ino, ndir, nname, evict_victim) {
+            Ok((true, _)) => return Ok(None),
+            Ok((false, orph)) => orph,
             Err(e) => return Err(e),
-        }
+        };
         let ro = le32(self.sb.as_slice(), SB_FEATURE_RO_COMPAT);
         let mut nd = match self.read_inode(ndir) {
             Ok(i) => i,
@@ -233,10 +259,20 @@ impl<D: Disk> Ext4<D> {
             Ok(()) => {}
             Err(e) => return Err(e),
         }
-        self.rename_remove_source(odir, oname, ndir, ino, &mut ind, ro, sec, nsec)
+        match self.rename_remove_source(odir, oname, ndir, ino, &mut ind, ro, sec, nsec) {
+            Ok(()) => Ok(orphan),
+            Err(e) => Err(e),
+        }
     }
 
-    pub fn rename(&mut self, odir: u32, oname: &str, ndir: u32, nname: &str) -> (res: Result<()>)
+    pub fn rename_ex(
+        &mut self,
+        odir: u32,
+        oname: &str,
+        ndir: u32,
+        nname: &str,
+        evict_victim: bool,
+    ) -> (res: Result<Option<u32>>)
         requires old(self).wf(),
         ensures final(self).wf(),
     {
@@ -244,7 +280,7 @@ impl<D: Disk> Ext4<D> {
             Ok(s) => s,
             Err(e) => return self.check_err(Err(e)),
         };
-        let r = self.rename_inner(odir, oname, ndir, nname);
+        let r = self.rename_inner(odir, oname, ndir, nname, evict_victim);
         self.txn_finish(started, r)
     }
 

@@ -1579,7 +1579,6 @@ impl ProcFs {
 
     fn state(p: &Process, tid: u32) -> char {
         if p.zombie.load() { return 'Z'; }
-        if p.ptrace_stopped.load() { return 't'; }
         if p.stopped.load() { return 'T'; }
         let target = if tid != 0 { tid } else { p.pid };
         let thsg = p.threads.lock_irqsave();
@@ -1604,6 +1603,9 @@ impl ProcFs {
             Some(i) => Some(i),
             None => if tlen == 0 { None } else { Some(0) },
         };
+        if let Some(i) = idx {
+            if ths[i].ptrace_stopped.load() { return 't'; }
+        }
         let running = match idx {
             Some(i) => {
                 let opt_task = ths[i].task_get();
@@ -1800,7 +1802,11 @@ impl ProcFs {
                 let vpid = self.pid_ns.vpid_of(if idx != 0 { idx } else { pid });
                 let vppid = self.pid_ns.vpid_of(ppid);
                 let hwm = proc_u64_max(p.maxrss_kb.load(), rss.saturating_mul(4));
-                let tpid = p.ptracer_pid.load();
+                let target_tid = if idx != 0 { idx } else { pid };
+                let tpid = match process::find_thread(target_tid) {
+                    Some(th) => th.ptracer_pid.load(),
+                    None => 0,
+                };
                 let vtpid = if tpid != 0 { self.pid_ns.vpid_of(tpid) } else { 0 };
                 let umask = p.fs.lock_irqsave().umask;
                 let mut s = String::new();

@@ -201,6 +201,7 @@ struct CgNode {
     hugetlb_max_bytes: Option<u64>,
     uclamp_min: u32,
     uclamp_max: u32,
+    pid_count: u32,
     events_gen: u64,
     file_attr: BTreeMap<u8, (u32, u32, u32)>,
 }
@@ -812,6 +813,7 @@ fn default_cg_node(
         uclamp_min: 0,
         uclamp_max: crate::sched::UCLAMP_MAX_VAL,
         bpf_types: 0,
+        pid_count: 0,
         events_gen: 0,
         file_attr: BTreeMap::new(),
     }
@@ -1016,6 +1018,35 @@ impl Hierarchy {
             step += 1;
         }
     }
+
+    fn track_pid_insert(&mut self, pid: u32, cg: u64) -> Option<u64> {
+        let prev = self.pid_to_cg.insert(pid, cg);
+        let changed = match prev {
+            Some(old_cg) => old_cg != cg,
+            None => true,
+        };
+        if changed {
+            if let Some(old_cg) = prev {
+                if let Some(on) = self.nodes.get_mut(&old_cg) {
+                    on.pid_count = on.pid_count.saturating_sub(1);
+                }
+            }
+            if let Some(nn) = self.nodes.get_mut(&cg) {
+                nn.pid_count = nn.pid_count.saturating_add(1);
+            }
+        }
+        prev
+    }
+
+    fn track_pid_remove(&mut self, pid: u32) -> Option<u64> {
+        let prev = self.pid_to_cg.remove(&pid);
+        if let Some(old_cg) = prev {
+            if let Some(on) = self.nodes.get_mut(&old_cg) {
+                on.pid_count = on.pid_count.saturating_sub(1);
+            }
+        }
+        prev
+    }
 }
 
 struct State {
@@ -1047,21 +1078,159 @@ exec static PROC_ANON_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static V1_HIERS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static V1_CPU_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static CPU_QUOTA_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
-exec static CG_CPU_QUOTA_BITS: [AtomicU64Cell; 4] = [
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+const CG_FAST_BITS_WORDS: usize = 128;
+const CG_FAST_BITS_CAP: usize = 8192;
+
+exec static CG_CPU_QUOTA_BITS: [AtomicU64Cell; 128] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
 ];
 exec static CG_CPU_QUOTA_OVERFLOW: AtomicBoolCell = AtomicBoolCell::new(false);
-exec static CG_MEM_LIMIT_BITS: [AtomicU64Cell; 4] = [
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+exec static CG_MEM_LIMIT_BITS: [AtomicU64Cell; 128] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
 ];
 exec static CG_MEM_LIMIT_OVERFLOW: AtomicBoolCell = AtomicBoolCell::new(false);
-exec static CG_UCLAMP_BITS: [AtomicU64Cell; 4] = [
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+exec static CG_UCLAMP_BITS: [AtomicU64Cell; 128] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
 ];
 exec static CG_UCLAMP_OVERFLOW: AtomicBoolCell = AtomicBoolCell::new(false);
 
+fn set_cg_fast_bit(bits: &[AtomicU64Cell; 128], overflow: &AtomicBoolCell, id: u64) {
+    if (id as usize) < CG_FAST_BITS_CAP {
+        let nu = id as usize;
+        let wi = nu >> 6usize;
+        let bi = (nu & 63usize) as u64;
+        proof {
+            assert((nu >> 6usize) < 128usize && (nu & 63usize) < 64usize) by (bit_vector)
+                requires nu < 8192usize;
+        }
+        let cur = bits[wi].load_relaxed();
+        bits[wi].store(cur | (1u64 << bi));
+    } else {
+        overflow.store(true);
+    }
+}
+
+fn clear_cg_fast_bit(bits: &[AtomicU64Cell; 128], id: u64) {
+    if (id as usize) < CG_FAST_BITS_CAP {
+        let nu = id as usize;
+        let wi = nu >> 6usize;
+        let bi = (nu & 63usize) as u64;
+        proof {
+            assert((nu >> 6usize) < 128usize && (nu & 63usize) < 64usize) by (bit_vector)
+                requires nu < 8192usize;
+        }
+        let cur = bits[wi].load_relaxed();
+        bits[wi].store(cur & !(1u64 << bi));
+    }
+}
+
+fn ancestor_has_cpu_quota(v2: &Hierarchy, start_cg: u64) -> bool {
+    let mut cur = start_cg;
+    let mut step: usize = 0;
+    while step < CG_MAX_DEPTH
+        invariant 0 <= step <= CG_MAX_DEPTH,
+        decreases CG_MAX_DEPTH - step,
+    {
+        let Some(n) = v2.nodes.get(&cur) else { return false; };
+        if n.cpu_max_quota_us.is_some() {
+            return true;
+        }
+        if cur == 0 || n.parent == cur {
+            return false;
+        }
+        cur = n.parent;
+        step += 1;
+    }
+    false
+}
+
+fn ancestor_has_mem_limit(v2: &Hierarchy, start_cg: u64) -> bool {
+    let mut cur = start_cg;
+    let mut step: usize = 0;
+    while step < CG_MAX_DEPTH
+        invariant 0 <= step <= CG_MAX_DEPTH,
+        decreases CG_MAX_DEPTH - step,
+    {
+        let Some(n) = v2.nodes.get(&cur) else { return false; };
+        if n.memory_max_bytes.is_some() || n.memory_high_bytes.is_some() {
+            return true;
+        }
+        if cur == 0 || n.parent == cur {
+            return false;
+        }
+        cur = n.parent;
+        step += 1;
+    }
+    false
+}
+
+fn ancestor_has_uclamp(v2: &Hierarchy, start_cg: u64) -> bool {
+    let mut cur = start_cg;
+    let mut step: usize = 0;
+    while step < CG_MAX_DEPTH
+        invariant 0 <= step <= CG_MAX_DEPTH,
+        decreases CG_MAX_DEPTH - step,
+    {
+        let Some(n) = v2.nodes.get(&cur) else { return false; };
+        if n.uclamp_min > 0 || n.uclamp_max < crate::sched::UCLAMP_MAX_VAL {
+            return true;
+        }
+        if cur == 0 || n.parent == cur {
+            return false;
+        }
+        cur = n.parent;
+        step += 1;
+    }
+    false
+}
+
 fn rebuild_cpu_quota_bits(v2: &Hierarchy) {
-    let mut tmp = [0u64; 4];
+    let mut tmp = [0u64; 128];
     let mut overflow = false;
     let mut any_quota = false;
     let nids = vfs::vops::btree_keys(&v2.nodes);
@@ -1069,37 +1238,20 @@ fn rebuild_cpu_quota_bits(v2: &Hierarchy) {
     while ni < nids.len()
         invariant
             0 <= ni <= nids@.len(),
-            tmp@.len() == 4,
+            tmp@.len() == 128,
         decreases nids@.len() - ni,
     {
         let nid = nids[ni];
-        let mut has_q = false;
-        let mut cur = nid;
-        let mut step: usize = 0;
-        while step < CG_MAX_DEPTH
-            invariant 0 <= step <= CG_MAX_DEPTH,
-            decreases CG_MAX_DEPTH - step,
-        {
-            let Some(n) = v2.nodes.get(&cur) else { break };
-            if n.cpu_max_quota_us.is_some() {
-                has_q = true;
-                break;
-            }
-            if cur == 0 || n.parent == cur {
-                break;
-            }
-            cur = n.parent;
-            step += 1;
-        }
+        let has_q = ancestor_has_cpu_quota(v2, nid);
         if has_q {
             any_quota = true;
-            if (nid as usize) < 256usize {
+            if (nid as usize) < CG_FAST_BITS_CAP {
                 let nu = nid as usize;
                 let wi = nu >> 6usize;
                 let bi = (nu & 63usize) as u64;
                 proof {
-                    assert((nu >> 6usize) < 4usize && (nu & 63usize) < 64usize) by (bit_vector)
-                        requires nu < 256usize;
+                    assert((nu >> 6usize) < 128usize && (nu & 63usize) < 64usize) by (bit_vector)
+                        requires nu < 8192usize;
                 }
                 tmp[wi] = tmp[wi] | (1u64 << bi);
             } else {
@@ -1109,9 +1261,9 @@ fn rebuild_cpu_quota_bits(v2: &Hierarchy) {
         ni += 1;
     }
     let mut k: usize = 0;
-    while k < 4usize
-        invariant 0 <= k <= 4usize,
-        decreases 4usize - k,
+    while k < CG_FAST_BITS_WORDS
+        invariant 0 <= k <= 128usize,
+        decreases 128usize - k,
     {
         CG_CPU_QUOTA_BITS[k].store(tmp[k]);
         k += 1;
@@ -1125,59 +1277,40 @@ fn cg_has_cpu_quota(cg: u64) -> bool {
     if !CPU_QUOTA_ACTIVE.load_relaxed() {
         return false;
     }
-    if CG_CPU_QUOTA_OVERFLOW.load_relaxed() || (cg as usize) >= 256usize {
-        return true;
+    if (cg as usize) >= CG_FAST_BITS_CAP {
+        return CG_CPU_QUOTA_OVERFLOW.load_relaxed();
     }
     let cu = cg as usize;
     let wi = cu >> 6usize;
     let bi = (cu & 63usize) as u64;
     proof {
-        assert((cu >> 6usize) < 4usize && (cu & 63usize) < 64usize) by (bit_vector)
-            requires cu < 256usize;
+        assert((cu >> 6usize) < 128usize && (cu & 63usize) < 64usize) by (bit_vector)
+            requires cu < 8192usize;
     }
     (CG_CPU_QUOTA_BITS[wi].load_relaxed() & (1u64 << bi)) != 0
 }
 
 fn rebuild_mem_limit_bits(v2: &Hierarchy) {
-    let mut tmp = [0u64; 4];
+    let mut tmp = [0u64; 128];
     let mut overflow = false;
     let nids = vfs::vops::btree_keys(&v2.nodes);
     let mut ni: usize = 0;
     while ni < nids.len()
         invariant
             0 <= ni <= nids@.len(),
-            tmp@.len() == 4,
+            tmp@.len() == 128,
         decreases nids@.len() - ni,
     {
         let nid = nids[ni];
-        let mut has_m = false;
-        let mut cur = nid;
-        let mut step: usize = 0;
-        while step < CG_MAX_DEPTH
-            invariant 0 <= step <= CG_MAX_DEPTH,
-            decreases CG_MAX_DEPTH - step,
-        {
-            let Some(n) = v2.nodes.get(&cur) else { break };
-            if n.memory_max_bytes.is_some()
-                || n.memory_high_bytes.is_some()
-            {
-                has_m = true;
-                break;
-            }
-            if cur == 0 || n.parent == cur {
-                break;
-            }
-            cur = n.parent;
-            step += 1;
-        }
+        let has_m = ancestor_has_mem_limit(v2, nid);
         if has_m {
-            if (nid as usize) < 256usize {
+            if (nid as usize) < CG_FAST_BITS_CAP {
                 let nu = nid as usize;
                 let wi = nu >> 6usize;
                 let bi = (nu & 63usize) as u64;
                 proof {
-                    assert((nu >> 6usize) < 4usize && (nu & 63usize) < 64usize) by (bit_vector)
-                        requires nu < 256usize;
+                    assert((nu >> 6usize) < 128usize && (nu & 63usize) < 64usize) by (bit_vector)
+                        requires nu < 8192usize;
                 }
                 tmp[wi] = tmp[wi] | (1u64 << bi);
             } else {
@@ -1187,9 +1320,9 @@ fn rebuild_mem_limit_bits(v2: &Hierarchy) {
         ni += 1;
     }
     let mut k: usize = 0;
-    while k < 4usize
-        invariant 0 <= k <= 4usize,
-        decreases 4usize - k,
+    while k < CG_FAST_BITS_WORDS
+        invariant 0 <= k <= 128usize,
+        decreases 128usize - k,
     {
         CG_MEM_LIMIT_BITS[k].store(tmp[k]);
         k += 1;
@@ -1202,21 +1335,21 @@ fn cg_has_mem_limit(cg: u64) -> bool {
     if MEM_LIMIT_COUNT.load_relaxed() == 0 && !MEM_SLOW_PATH.load_relaxed() {
         return false;
     }
-    if CG_MEM_LIMIT_OVERFLOW.load_relaxed() || (cg as usize) >= 256usize {
-        return true;
+    if (cg as usize) >= CG_FAST_BITS_CAP {
+        return CG_MEM_LIMIT_OVERFLOW.load_relaxed();
     }
     let cu = cg as usize;
     let wi = cu >> 6usize;
     let bi = (cu & 63usize) as u64;
     proof {
-        assert((cu >> 6usize) < 4usize && (cu & 63usize) < 64usize) by (bit_vector)
-            requires cu < 256usize;
+        assert((cu >> 6usize) < 128usize && (cu & 63usize) < 64usize) by (bit_vector)
+            requires cu < 8192usize;
     }
     (CG_MEM_LIMIT_BITS[wi].load_relaxed() & (1u64 << bi)) != 0
 }
 
 fn rebuild_uclamp_bits(v2: &Hierarchy) {
-    let mut tmp = [0u64; 4];
+    let mut tmp = [0u64; 128];
     let mut overflow = false;
     let mut any_uc = false;
     let nids = vfs::vops::btree_keys(&v2.nodes);
@@ -1224,37 +1357,20 @@ fn rebuild_uclamp_bits(v2: &Hierarchy) {
     while ni < nids.len()
         invariant
             0 <= ni <= nids@.len(),
-            tmp@.len() == 4,
+            tmp@.len() == 128,
         decreases nids@.len() - ni,
     {
         let nid = nids[ni];
-        let mut has_u = false;
-        let mut cur = nid;
-        let mut step: usize = 0;
-        while step < CG_MAX_DEPTH
-            invariant 0 <= step <= CG_MAX_DEPTH,
-            decreases CG_MAX_DEPTH - step,
-        {
-            let Some(n) = v2.nodes.get(&cur) else { break };
-            if n.uclamp_min > 0 || n.uclamp_max < crate::sched::UCLAMP_MAX_VAL {
-                has_u = true;
-                break;
-            }
-            if cur == 0 || n.parent == cur {
-                break;
-            }
-            cur = n.parent;
-            step += 1;
-        }
+        let has_u = ancestor_has_uclamp(v2, nid);
         if has_u {
             any_uc = true;
-            if (nid as usize) < 256usize {
+            if (nid as usize) < CG_FAST_BITS_CAP {
                 let nu = nid as usize;
                 let wi = nu >> 6usize;
                 let bi = (nu & 63usize) as u64;
                 proof {
-                    assert((nu >> 6usize) < 4usize && (nu & 63usize) < 64usize) by (bit_vector)
-                        requires nu < 256usize;
+                    assert((nu >> 6usize) < 128usize && (nu & 63usize) < 64usize) by (bit_vector)
+                        requires nu < 8192usize;
                 }
                 tmp[wi] = tmp[wi] | (1u64 << bi);
             } else {
@@ -1264,9 +1380,9 @@ fn rebuild_uclamp_bits(v2: &Hierarchy) {
         ni += 1;
     }
     let mut k: usize = 0;
-    while k < 4usize
-        invariant 0 <= k <= 4usize,
-        decreases 4usize - k,
+    while k < CG_FAST_BITS_WORDS
+        invariant 0 <= k <= 128usize,
+        decreases 128usize - k,
     {
         CG_UCLAMP_BITS[k].store(tmp[k]);
         k += 1;
@@ -1280,15 +1396,15 @@ pub(crate) fn cg_has_uclamp(cg: u64) -> bool {
     if !UCLAMP_ACTIVE.load_relaxed() {
         return false;
     }
-    if CG_UCLAMP_OVERFLOW.load_relaxed() || (cg as usize) >= 256usize {
-        return true;
+    if (cg as usize) >= CG_FAST_BITS_CAP {
+        return CG_UCLAMP_OVERFLOW.load_relaxed();
     }
     let cu = cg as usize;
     let wi = cu >> 6usize;
     let bi = (cu & 63usize) as u64;
     proof {
-        assert((cu >> 6usize) < 4usize && (cu & 63usize) < 64usize) by (bit_vector)
-            requires cu < 256usize;
+        assert((cu >> 6usize) < 128usize && (cu & 63usize) < 64usize) by (bit_vector)
+            requires cu < 8192usize;
     }
     (CG_UCLAMP_BITS[wi].load_relaxed() & (1u64 << bi)) != 0
 }
@@ -1986,7 +2102,7 @@ pub fn on_fork(parent_pid: u32, child_pid: u32) {
             None => 0,
         };
         let dst = if st.v2.nodes.contains_key(&cg) { cg } else { 0 };
-        match st.v2.pid_to_cg.insert(child_pid, dst) {
+        match st.v2.track_pid_insert(child_pid, dst) {
             Some(old_cg) => {
                 if old_cg != dst {
                     st.v2.add_subtree_pids(old_cg, -1, &mut notify_cgs, true);
@@ -2009,7 +2125,7 @@ pub fn on_fork(parent_pid: u32, child_pid: u32) {
                     None => 0,
                 };
                 let vdst = if h.nodes.contains_key(&vcg) { vcg } else { 0 };
-                match h.pid_to_cg.insert(child_pid, vdst) {
+                match h.track_pid_insert(child_pid, vdst) {
                     Some(vold) => {
                         if vold != vdst {
                             h.add_subtree_pids(vold, -1, &mut dummy_v1, false);
@@ -2061,7 +2177,7 @@ pub fn on_exit(pid: u32) {
             Some(v) => v,
             None => 0,
         };
-        if let Some(cg) = st.v2.pid_to_cg.remove(&pid) {
+        if let Some(cg) = st.v2.track_pid_remove(pid) {
             if let Some(n) = st.v2.nodes.get_mut(&cg) {
                 let (_, _, new_cg) = uncharge_anon_step(anon, n.charged_bytes, anon);
                 n.charged_bytes = new_cg;
@@ -2082,7 +2198,7 @@ pub fn on_exit(pid: u32) {
                 decreases hids.len() - hi,
             {
                 if let Some(h) = st.v1_hiers.get_mut(&hids[hi]) {
-                    if let Some(vcg) = h.pid_to_cg.remove(&pid) {
+                    if let Some(vcg) = h.track_pid_remove(pid) {
                         if let Some(n) = h.nodes.get_mut(&vcg) {
                             let (_, _, new_cg) = uncharge_anon_step(anon, n.charged_bytes, anon);
                             n.charged_bytes = new_cg;
@@ -2133,7 +2249,7 @@ pub fn move_pid(pid: u32, cg: u64) {
                 Some(&v) => v,
                 None => 0,
             };
-            if let Some(old) = st.v2.pid_to_cg.insert(pid, cg) {
+            if let Some(old) = st.v2.track_pid_insert(pid, cg) {
                 if old != cg {
                     hier_move_pid_charge(&mut st.v2, old, cg, anon);
                     st.v2.collect_ancestors(old, &mut peak_ancs);
@@ -4640,7 +4756,7 @@ impl FileSystem for CgroupFs {
                                 cti += 1;
                             }
                         }
-                        if let Some(old) = h.pid_to_cg.insert(pid, cg) {
+                        if let Some(old) = h.track_pid_insert(pid, cg) {
                             if old != cg {
                                 if anon > 0 {
                                     hier_move_pid_charge(h, old, cg, anon);
@@ -5260,14 +5376,14 @@ impl FileSystem for CgroupFs {
             }
             let _ = CGROUP_BPF_TYPE_BUCKETS[bidx].fetch_or(p_bpf_types);
         }
-        if !self.is_v1 && CPU_QUOTA_ACTIVE.load_relaxed() {
-            rebuild_cpu_quota_bits(h);
+        if !self.is_v1 && CPU_QUOTA_ACTIVE.load_relaxed() && ancestor_has_cpu_quota(h, cg) {
+            set_cg_fast_bit(&CG_CPU_QUOTA_BITS, &CG_CPU_QUOTA_OVERFLOW, id);
         }
-        if !self.is_v1 && (MEM_LIMIT_COUNT.load_relaxed() > 0 || MEM_SLOW_PATH.load_relaxed()) {
-            rebuild_mem_limit_bits(h);
+        if !self.is_v1 && (MEM_LIMIT_COUNT.load_relaxed() > 0 || MEM_SLOW_PATH.load_relaxed()) && ancestor_has_mem_limit(h, cg) {
+            set_cg_fast_bit(&CG_MEM_LIMIT_BITS, &CG_MEM_LIMIT_OVERFLOW, id);
         }
-        if !self.is_v1 && UCLAMP_ACTIVE.load_relaxed() {
-            rebuild_uclamp_bits(h);
+        if !self.is_v1 && UCLAMP_ACTIVE.load_relaxed() && ancestor_has_uclamp(h, cg) {
+            set_cg_fast_bit(&CG_UCLAMP_BITS, &CG_UCLAMP_OVERFLOW, id);
         }
         IO_MULTI_CG.store(true);
         if self.is_v1 && (self.subsys_mask & CTRL_CPUSET) != 0 {
@@ -5302,20 +5418,7 @@ impl FileSystem for CgroupFs {
             None => return Err(ENOENT),
         };
         let node = h.nodes.get(&ch).ok_or(ENOENT)?;
-        let mut has_pids = false;
-        let p_ents = vfs::vops::btree_entries(&h.pid_to_cg);
-        let mut pei: usize = 0;
-        while pei < p_ents.len()
-            invariant 0 <= pei <= p_ents@.len(),
-            decreases p_ents@.len() - pei,
-        {
-            if p_ents[pei].1 == ch {
-                has_pids = true;
-                break;
-            }
-            pei += 1;
-        }
-        if !node.children.is_empty() || has_pids {
+        if !node.children.is_empty() || node.pid_count > 0 {
             return Err(EBUSY);
         }
         let _ = h.nodes.get_mut(&cg).ok_or(ENOENT)?.children.remove(&name_k);
@@ -5326,6 +5429,9 @@ impl FileSystem for CgroupFs {
             }
         }
         if self.hier_id == 0 {
+            clear_cg_fast_bit(&CG_CPU_QUOTA_BITS, ch);
+            clear_cg_fast_bit(&CG_MEM_LIMIT_BITS, ch);
+            clear_cg_fast_bit(&CG_UCLAMP_BITS, ch);
             if let Some(rn) = removed {
                 if rn.memory_max_bytes.is_some() {
                     MEM_LIMIT_COUNT.fetch_sub(1);
@@ -5333,11 +5439,25 @@ impl FileSystem for CgroupFs {
                 if rn.pids_max_val.is_some() {
                     PIDS_LIMIT_COUNT.fetch_sub(1);
                 }
-                if MEM_LIMIT_COUNT.load_relaxed() > 0 || MEM_SLOW_PATH.load_relaxed() {
+                if (MEM_LIMIT_COUNT.load_relaxed() > 0 || MEM_SLOW_PATH.load_relaxed())
+                    && (rn.memory_max_bytes.is_some()
+                        || rn.memory_high_bytes.is_some()
+                        || ((ch as usize) >= CG_FAST_BITS_CAP && CG_MEM_LIMIT_OVERFLOW.load_relaxed()))
+                {
                     rebuild_mem_limit_bits(&st.v2);
                 }
-                if UCLAMP_ACTIVE.load_relaxed() {
+                if UCLAMP_ACTIVE.load_relaxed()
+                    && (rn.uclamp_min > 0
+                        || rn.uclamp_max < crate::sched::UCLAMP_MAX_VAL
+                        || ((ch as usize) >= CG_FAST_BITS_CAP && CG_UCLAMP_OVERFLOW.load_relaxed()))
+                {
                     rebuild_uclamp_bits(&st.v2);
+                }
+                if CPU_QUOTA_ACTIVE.load_relaxed()
+                    && (rn.cpu_max_quota_us.is_some()
+                        || ((ch as usize) >= CG_FAST_BITS_CAP && CG_CPU_QUOTA_OVERFLOW.load_relaxed()))
+                {
+                    rebuild_cpu_quota_bits(&st.v2);
                 }
             }
         }

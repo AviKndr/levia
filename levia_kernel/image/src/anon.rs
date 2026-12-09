@@ -701,7 +701,7 @@ pub fn poll_wait_event_driven_files(
             break;
         }
         if crate::signal::pending_for_current() {
-            r = Err(crate::signal::EINTR);
+            r = Err(crate::signal::ERESTARTNOHAND);
             break;
         }
         // All pollable non-hubbed FD types notify `global_poll_hub()` on state
@@ -2349,7 +2349,7 @@ pub fn sys_epoll_pwait(epfd: i32, evs: u64, max: i32, timeout_ms: i32, sigmask: 
                         break;
                     }
                     if crate::signal::pending_for_current() {
-                        res = Err(crate::signal::EINTR);
+                        res = Err(crate::signal::ERESTARTNOHAND);
                         break;
                     }
                     if ep.always_poll_count.load_relaxed() != 0 {
@@ -2389,7 +2389,7 @@ pub fn sys_epoll_pwait(epfd: i32, evs: u64, max: i32, timeout_ms: i32, sigmask: 
                         break;
                     }
                     if crate::signal::pending_for_current() {
-                        res = Err(crate::signal::EINTR);
+                        res = Err(crate::signal::ERESTARTNOHAND);
                         break;
                     }
                     // All non-hubbed pollable FD types (signalfd, DRM, evdev, tty, snd,

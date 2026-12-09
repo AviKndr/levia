@@ -1590,6 +1590,10 @@ impl FilesTable {
         let _ = self.owners.fetch_add(1);
     }
 
+    pub fn is_shared(&self) -> bool {
+        self.owners.load() > 1
+    }
+
     fn stripe_swap(&self, idx: usize, val: Option<Shared<File>>) -> Option<Shared<File>> {
         let s = fd_stripe_idx(idx);
         let sub = idx >> 4usize;
@@ -2404,6 +2408,21 @@ pub struct Thread {
     pub cur_syscall_a1: AtomicU64Cell,
     pub cur_syscall_sp: AtomicU64Cell,
     pub cur_syscall_pc: AtomicU64Cell,
+    pub fault_addr: AtomicU64Cell,
+    pub fault_esr: AtomicU64Cell,
+    pub ptracer_pid: AtomicU32Cell,
+    pub ptrace_opts: AtomicU32Cell,
+    pub ptrace_stopped: AtomicBoolCell,
+    pub ptrace_interrupt: AtomicBoolCell,
+    pub ptrace_stop_sig: AtomicU32Cell,
+    pub ptrace_stop_reported: AtomicBoolCell,
+    pub ptrace_resume_sig: AtomicU32Cell,
+    pub ptrace_syscall: AtomicBoolCell,
+    pub ptrace_siginfo: SpinLock<crate::signal::Info>,
+    pub ptrace_wq: WaitQueue,
+    pub ptrace_seized: AtomicBoolCell,
+    pub files_override: SpinLock<Option<Shared<FilesTable>>>,
+    pub has_files_override: AtomicBoolCell,
     pub rchar: AtomicU64Cell,
     pub wchar: AtomicU64Cell,
     pub syscr: AtomicU64Cell,
@@ -2470,16 +2489,6 @@ pub struct Process {
     pub stop_reported: AtomicBoolCell,
     pub continued: AtomicBoolCell,
     pub stop_wq: WaitQueue,
-    pub ptracer_pid: AtomicU32Cell,
-    pub ptrace_opts: AtomicU32Cell,
-    pub ptrace_stopped: AtomicBoolCell,
-    pub ptrace_interrupt: AtomicBoolCell,
-    pub ptrace_stop_sig: AtomicU32Cell,
-    pub ptrace_stop_reported: AtomicBoolCell,
-    pub ptrace_resume_sig: AtomicU32Cell,
-    pub ptrace_syscall: AtomicBoolCell,
-    pub ptrace_siginfo: SpinLock<crate::signal::Info>,
-    pub ptrace_wq: WaitQueue,
     pub ptraced: SpinLock<Vec<u32>>,
     pub cred: SpinLock<crate::perm::Cred>,
     /// setitimer(): per kind (real, virtual, prof) the expiry, interval and a
@@ -2608,6 +2617,7 @@ exec static T_ALTSTACK: LockClass = LockClass::new("thread.altstack");
 exec static T_SIGQ: LockClass = LockClass::new("thread.sigq");
 exec static T_SAVED_MASK: LockClass = LockClass::new("thread.saved_mask");
 exec static T_COMM: LockClass = LockClass::new("thread.comm");
+exec static T_FILES_OVR: LockClass = LockClass::new("thread.files_override");
 exec static PROCS_CLASS: LockClass = LockClass::new("proc_table");
 exec static TIDS_CLASS: LockClass = LockClass::new("tid_table");
 exec static FILES_CLASS: LockClass = LockClass::new("files_struct");
@@ -2823,6 +2833,22 @@ pub fn find_process(pid: u32) -> Option<Arc<Process>> {
     }
 }
 
+pub fn find_thread(tid: u32) -> Option<Arc<Thread>> {
+    match TIDS.lock_irqsave().get(&tid) {
+        Some(t) => Some(t.clone()),
+        None => None,
+    }
+}
+
+pub fn thread_files(t: &Thread) -> Shared<FilesTable> {
+    if t.has_files_override.load_relaxed() {
+        if let Some(ref f) = *t.files_override.lock_irqsave() {
+            return f.clone();
+        }
+    }
+    t.process.files.lock_irqsave().clone()
+}
+
 pub fn all_processes() -> Vec<Arc<Process>> {
     let g = PROCS.lock_irqsave();
     let mut out: Vec<Arc<Process>> = Vec::new();
@@ -2902,16 +2928,6 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         vfork_done: SpinLock::new(&P_VFORK_DONE, None), stopped: AtomicBoolCell::new(false),
         stop_sig: AtomicU32Cell::new(0), stop_reported: AtomicBoolCell::new(false), continued: AtomicBoolCell::new(false),
         stop_wq: WaitQueue::with_class(&P_STOP_WQ),
-        ptracer_pid: AtomicU32Cell::new(0),
-        ptrace_opts: AtomicU32Cell::new(0),
-        ptrace_stopped: AtomicBoolCell::new(false),
-        ptrace_interrupt: AtomicBoolCell::new(false),
-        ptrace_stop_sig: AtomicU32Cell::new(0),
-        ptrace_stop_reported: AtomicBoolCell::new(false),
-        ptrace_resume_sig: AtomicU32Cell::new(0),
-        ptrace_syscall: AtomicBoolCell::new(false),
-        ptrace_siginfo: SpinLock::new(&P_PTRACE_SI, [0u8; 128]),
-        ptrace_wq: WaitQueue::with_class(&P_PTRACE_WQ),
         ptraced: SpinLock::new(&P_PTRACED, Vec::new()),
         cred: SpinLock::new(&P_CRED, cred),
         cred_uid: AtomicU32Cell::new(cred.uid),
@@ -3009,6 +3025,21 @@ fn new_thread(tid: u32, p: Arc<Process>, sigmask: u64) -> Arc<Thread> {
         cur_syscall_a1: AtomicU64Cell::new(0),
         cur_syscall_sp: AtomicU64Cell::new(0),
         cur_syscall_pc: AtomicU64Cell::new(0),
+        fault_addr: AtomicU64Cell::new(0),
+        fault_esr: AtomicU64Cell::new(0),
+        ptracer_pid: AtomicU32Cell::new(0),
+        ptrace_opts: AtomicU32Cell::new(0),
+        ptrace_stopped: AtomicBoolCell::new(false),
+        ptrace_interrupt: AtomicBoolCell::new(false),
+        ptrace_stop_sig: AtomicU32Cell::new(0),
+        ptrace_stop_reported: AtomicBoolCell::new(false),
+        ptrace_resume_sig: AtomicU32Cell::new(0),
+        ptrace_syscall: AtomicBoolCell::new(false),
+        ptrace_siginfo: SpinLock::new(&P_PTRACE_SI, [0u8; 128]),
+        ptrace_wq: WaitQueue::with_class(&P_PTRACE_WQ),
+        ptrace_seized: AtomicBoolCell::new(false),
+        files_override: SpinLock::new(&T_FILES_OVR, None),
+        has_files_override: AtomicBoolCell::new(false),
         rchar: AtomicU64Cell::new(0),
         wchar: AtomicU64Cell::new(0),
         syscr: AtomicU64Cell::new(0),
@@ -3100,18 +3131,56 @@ pub const CLONE_VM: u64 = 0x100;
 pub const CLONE_FS: u64 = 0x200;
 pub const CLONE_FILES: u64 = 0x400;
 pub const CLONE_SIGHAND: u64 = 0x800;
+pub const CLONE_PTRACE: u64 = 0x2000;
 pub const CLONE_VFORK: u64 = 0x4000;
 pub const CLONE_PARENT: u64 = 0x8000;
 pub const CLONE_THREAD: u64 = 0x10000;
 pub const CLONE_SETTLS: u64 = 0x80000;
 pub const CLONE_PARENT_SETTID: u64 = 0x100000;
 pub const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+pub const CLONE_UNTRACED: u64 = 0x0080_0000;
 pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
 
 /// unshare(CLONE_FILES): a private copy of the descriptor table.
 pub fn unshare_files(p: &Arc<Process>) -> Result<(), i32> {
-    let cur = p.files.lock_irqsave().clone();
     let nr_open = crate::storage::NR_OPEN.load() as usize;
+    if let Some(me) = current_thread() {
+        if me.process.pid == p.pid {
+            if p.thread_count.load() > 1 {
+                let cur = thread_files(&me);
+                let next = cur.clone_table_unshare(nr_open)?;
+                let old_ovr = vops::mem_replace(&mut *me.files_override.lock_irqsave(), Some(next));
+                me.has_files_override.store(true);
+                if let Some(oft) = old_ovr {
+                    let (dropped, _) = oft.release_owner_and_clear();
+                    vops::drop_val(dropped);
+                }
+                return Ok(());
+            } else if me.has_files_override.swap(false) {
+                let old_ovr = vops::mem_replace(&mut *me.files_override.lock_irqsave(), None);
+                let src = match old_ovr {
+                    Some(ref oft) => oft.clone(),
+                    None => p.files.lock_irqsave().clone(),
+                };
+                let next = src.clone_table_unshare(nr_open)?;
+                p.files_unshared.store(true);
+                let old = {
+                    let mut pf = p.files.lock_irqsave();
+                    let prev = pf.clone();
+                    *pf = next;
+                    prev
+                };
+                let (dropped, _) = old.release_owner_and_clear();
+                vops::drop_val(dropped);
+                if let Some(oft) = old_ovr {
+                    let (d2, _) = oft.release_owner_and_clear();
+                    vops::drop_val(d2);
+                }
+                return Ok(());
+            }
+        }
+    }
+    let cur = p.files.lock_irqsave().clone();
     let next = cur.clone_table_unshare(nr_open)?;
     p.files_unshared.store(true);
     let old = {
@@ -3198,13 +3267,12 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
                 }
             }
         };
+        let cur_files = thread_files(&me);
         let files = if flags & CLONE_FILES != 0 {
-            let f = p.files.lock_irqsave().clone();
-            f.add_owner();
-            f
+            cur_files.add_owner();
+            cur_files
         } else {
-            let cur = p.files.lock_irqsave().clone();
-            cur.clone_table()
+            cur_files.clone_table()
         };
         let fs = {
             let f = p.fs.lock_irqsave();
@@ -3335,6 +3403,16 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     *t.comm.lock_irqsave() = cur_comm;
     if !new_proc {
         t.nice.store(me.nice.load());
+        if (flags & CLONE_FILES) == 0 {
+            let priv_ft = thread_files(&me).clone_table();
+            *t.files_override.lock_irqsave() = Some(priv_ft);
+            t.has_files_override.store(true);
+        } else if me.has_files_override.load_relaxed() {
+            let shared_ovr = thread_files(&me);
+            shared_ovr.add_owner();
+            *t.files_override.lock_irqsave() = Some(shared_ovr);
+            t.has_files_override.store(true);
+        }
     }
     crate::sched::save_fp_now(&me);
     t.fp_restore(&me.fp_snapshot());
@@ -3374,12 +3452,69 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         *proc_.vfork_done.lock_irqsave() = Some(c.clone());
         Some(c)
     } else { None };
+    let tracer_pid = me.ptracer_pid.load();
+    let ptrace_opts = me.ptrace_opts.load();
+    let is_vfork_ev = (flags & CLONE_VFORK) != 0;
+    let is_clone_ev = !is_vfork_ev && ((flags & CLONE_THREAD) != 0 || (flags & 0xff) != (crate::signal::SIGCHLD as u64));
+    let ptrace_ev: u32 = if tracer_pid != 0 && (flags & CLONE_UNTRACED) == 0 {
+        if is_vfork_ev {
+            if (ptrace_opts & crate::ptrace::PTRACE_O_TRACEVFORK) != 0 { crate::ptrace::PTRACE_EVENT_VFORK } else { 0 }
+        } else if is_clone_ev {
+            if (ptrace_opts & crate::ptrace::PTRACE_O_TRACECLONE) != 0 { crate::ptrace::PTRACE_EVENT_CLONE } else { 0 }
+        } else {
+            if (ptrace_opts & crate::ptrace::PTRACE_O_TRACEFORK) != 0 { crate::ptrace::PTRACE_EVENT_FORK } else { 0 }
+        }
+    } else {
+        0
+    };
+    let auto_trace = tracer_pid != 0
+        && (flags & CLONE_UNTRACED) == 0
+        && (ptrace_ev != 0 || (flags & CLONE_PTRACE) != 0);
+    if auto_trace {
+        if let Some(tracer) = find_process(tracer_pid) {
+            let seized = me.ptrace_seized.load();
+            t.ptracer_pid.store(tracer_pid);
+            t.ptrace_opts.store(ptrace_opts);
+            t.ptrace_seized.store(seized);
+            {
+                let mut pts_g = tracer.ptraced.lock_irqsave();
+                let pts = pts_g.borrow_mut();
+                let mut has_t = false;
+                let mut pi: usize = 0;
+                while pi < pts.len()
+                    invariant 0 <= pi <= pts@.len(),
+                    decreases pts@.len() - pi,
+                {
+                    if pts[pi] == t.tid {
+                        has_t = true;
+                        break;
+                    }
+                    pi += 1;
+                }
+                if !has_t {
+                    pts.push(t.tid);
+                }
+            }
+            if seized {
+                t.ptrace_interrupt.store(true);
+            } else {
+                crate::signal::send_thread(&t, crate::signal::SIGSTOP);
+            }
+        }
+    }
     let task = sched::spawn_user(t.clone(), cregs);
     t.task_id.store(task.id);
     if !new_proc && proc_.exiting.load() {
         crate::signal::send_thread(&t, crate::signal::SIGKILL);
     }
     let _ = new_proc;
+    if ptrace_ev == crate::ptrace::PTRACE_EVENT_VFORK {
+        let ev_vpid = match find_process(tracer_pid) {
+            Some(tr) => tr.ns.lock_irqsave().pid.vpid_of(tid),
+            None => child_vpid,
+        };
+        crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_VFORK, ev_vpid as u64, None);
+    }
     if let Some(c) = vfork { c.wait(); }
     Ok(tid)
 }
@@ -3397,6 +3532,20 @@ pub fn promote_to_leader(p: &Arc<Process>, me: &Arc<Thread>) -> Arc<Thread> {
     *leader.sigq.lock_irqsave() = sigq;
     leader.nice.store(me.nice.load());
     leader.ioprio.store(me.ioprio.load());
+    let tpid = me.ptracer_pid.swap(0);
+    if tpid != 0 {
+        leader.ptracer_pid.store(tpid);
+        leader.ptrace_opts.store(me.ptrace_opts.load());
+        leader.ptrace_syscall.store(me.ptrace_syscall.load());
+        leader.ptrace_seized.store(me.ptrace_seized.swap(false));
+    }
+    if me.has_files_override.swap(false) {
+        let ovr = vops::mem_replace(&mut *me.files_override.lock_irqsave(), None);
+        if let Some(oft) = ovr {
+            *leader.files_override.lock_irqsave() = Some(oft);
+            leader.has_files_override.store(true);
+        }
+    }
     {
         let mut tids = TIDS.lock_irqsave();
         tids.borrow_mut().insert(p.pid, leader.clone());
@@ -3412,6 +3561,22 @@ pub fn promote_to_leader(p: &Arc<Process>, me: &Arc<Thread>) -> Arc<Thread> {
     sched::preempt_disable();
     sched::current_arc().set_thread(Some(leader.clone()));
     sched::preempt_enable();
+    if tpid != 0 {
+        if let Some(tracer) = find_process(tpid) {
+            let mut pts = tracer.ptraced.lock_irqsave();
+            let pv = pts.borrow_mut();
+            let mut idx: usize = 0;
+            while idx < pv.len()
+                invariant 0 <= idx <= pv@.len(),
+                decreases pv@.len() - idx,
+            {
+                if pv[idx] == old_tid {
+                    pv[idx] = p.pid;
+                }
+                idx += 1;
+            }
+        }
+    }
     let pns = p.ns.lock_irqsave().pid.clone();
     pns.unregister_host_id(old_tid);
     leader
@@ -3560,6 +3725,21 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
         }
     };
     TIDS.lock_irqsave().remove(&t.tid);
+    let old_tracer = t.ptracer_pid.swap(0);
+    if old_tracer != 0 {
+        if let Some(tracer) = find_process(old_tracer) {
+            vec_remove_u32(&mut *tracer.ptraced.lock_irqsave(), t.tid);
+            tracer.child_wq.wake_all();
+        }
+    }
+    crate::ptrace::clear_thread_meta(t.tid);
+    if t.has_files_override.swap(false) {
+        let ovr = vops::mem_replace(&mut *t.files_override.lock_irqsave(), None);
+        if let Some(oft) = ovr {
+            let (dropped_ovr, _) = oft.release_owner_and_clear();
+            vops::drop_val(dropped_ovr);
+        }
+    }
     vfork_release(&p);
     let pns = p.ns.lock_irqsave().pid.clone();
     if !last {
@@ -3618,7 +3798,8 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
         let (dropped_fds, was_last_owner) = files.release_owner_and_clear();
         vfs::vops::drop_val(dropped_fds);
         if !was_last_owner {
-            *p.files.lock_irqsave() = Shared::new(FilesTable::new());
+            let old_ft = vops::mem_replace(&mut *p.files.lock_irqsave(), Shared::new(FilesTable::new()));
+            vfs::vops::drop_val(old_ft);
         }
         vfs::vops::drop_val(files);
         // children go to nearest live subreaper ancestor, or namespace/host init
@@ -3645,8 +3826,8 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             }
         }
         // Release any tracees if this exiting process was tracing others.
-        let to_release: Vec<Arc<Process>> = {
-            let pt_pids: Vec<u32> = {
+        let to_release: Vec<Arc<Thread>> = {
+            let pt_tids: Vec<u32> = {
                 let mut pt = p.ptraced.lock_irqsave();
                 if pt.is_empty() {
                     Vec::new()
@@ -3654,22 +3835,51 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
                     vops::mem_replace(&mut *pt, Vec::new())
                 }
             };
-            if pt_pids.is_empty() && kids.is_empty() {
+            if pt_tids.is_empty() && kids.is_empty() {
                 Vec::new()
             } else {
-                let mut v: Vec<Arc<Process>> = Vec::new();
+                let mut v: Vec<Arc<Thread>> = Vec::new();
                 let mut pi: usize = 0;
-                while pi < pt_pids.len() {
-                    if let Some(tr) = find_process(pt_pids[pi]) {
+                while pi < pt_tids.len()
+                    invariant 0 <= pi <= pt_tids@.len(),
+                    decreases pt_tids@.len() - pi,
+                {
+                    if let Some(tr) = find_thread(pt_tids[pi]) {
                         v.push(tr);
                     }
                     pi += 1;
                 }
                 let mut kci: usize = 0;
-                while kci < kids.len() {
+                while kci < kids.len()
+                    invariant 0 <= kci <= kids@.len(),
+                    decreases kids@.len() - kci,
+                {
                     let k = &kids[kci];
-                    if k.ptracer_pid.load() == p.pid && !vec_has_proc_pid(&v, k.pid) {
-                        v.push(k.clone());
+                    let kths = k.threads.lock_irqsave().clone();
+                    let mut kth_i: usize = 0;
+                    while kth_i < kths.len()
+                        invariant 0 <= kth_i <= kths@.len(),
+                        decreases kths@.len() - kth_i,
+                    {
+                        let kth = &kths[kth_i];
+                        if kth.ptracer_pid.load() == p.pid {
+                            let mut seen = false;
+                            let mut vi: usize = 0;
+                            while vi < v.len()
+                                invariant 0 <= vi <= v@.len(),
+                                decreases v@.len() - vi,
+                            {
+                                if v[vi].tid == kth.tid {
+                                    seen = true;
+                                    break;
+                                }
+                                vi += 1;
+                            }
+                            if !seen {
+                                v.push(kth.clone());
+                            }
+                        }
+                        kth_i += 1;
                     }
                     kci += 1;
                 }
@@ -3677,25 +3887,23 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             }
         };
         let mut tri: usize = 0;
-        while tri < to_release.len() {
+        while tri < to_release.len()
+            invariant 0 <= tri <= to_release@.len(),
+            decreases to_release@.len() - tri,
+        {
             let tr = &to_release[tri];
             if tr.ptracer_pid.compare_exchange(p.pid, 0).is_ok() {
                 if tr.ptrace_opts.load() & 0x10_0000 != 0 {
-                    crate::signal::send_process(tr, crate::signal::SIGKILL);
+                    crate::signal::send_process(&tr.process, crate::signal::SIGKILL);
                 }
                 tr.ptrace_syscall.store(false);
+                tr.ptrace_interrupt.store(false);
                 tr.ptrace_stopped.store(false);
                 tr.ptrace_stop_reported.store(false);
+                tr.ptrace_seized.store(false);
                 tr.ptrace_wq.wake_all();
             }
             tri += 1;
-        }
-        let old_tracer = p.ptracer_pid.swap(0);
-        if old_tracer != 0 {
-            if let Some(tracer) = find_process(old_tracer) {
-                vec_remove_u32(&mut *tracer.ptraced.lock_irqsave(), p.pid);
-                tracer.child_wq.wake_all();
-            }
         }
         if !kids.is_empty() {
             let mut subreaper = None;
@@ -3864,7 +4072,6 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
             let mut ch = me.children.lock_irqsave();
             let ch_len: usize;
             let mut any_match = false;
-            let mut has_ptrace_stop = false;
             let mut zombie_pid: u32 = 0;
             let mut found_z: Option<Arc<Process>> = None;
             {
@@ -3883,13 +4090,6 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                         if k.zombie.load() {
                             zombie_pid = k.pid;
                             found_z = Some(k.clone());
-                            break;
-                        }
-                        if k.ptracer_pid.load_relaxed() == me.pid
-                            && k.ptrace_stopped.load()
-                            && !k.ptrace_stop_reported.load()
-                        {
-                            has_ptrace_stop = true;
                             break;
                         }
                     }
@@ -3918,102 +4118,116 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                 return Ok((vpid, z.exit_status.load(), z_ut, z_st, z.cred().uid, z_ru));
             }
             vfs::vops::drop_val(ch);
-            if !has_ptrace_stop {
-                if !any_match {
-                    return Err(ECHILD);
-                }
-                if options & WNOHANG != 0 {
-                    return Ok((0, 0, 0, 0, 0, ChildRusage::zero()));
-                }
-                if crate::signal::pending_for_current() {
-                    return Err(crate::signal::ERESTARTSYS);
-                }
-                me.child_wq.wait_until(|| -> bool {
-                    let ch_hit = {
-                        let ch = me.children.lock_irqsave();
-                        let chr = ch.borrow();
-                        let mut hit = chr.len() != ch_len;
-                        if !hit {
-                            let mut j: usize = 0;
-                            while j < chr.len()
-                                invariant
-                                    0 <= j <= chr@.len(),
-                                decreases chr@.len() - j,
-                            {
-                                let k = &chr[j];
-                                if k.zombie.load()
-                                    || (k.ptracer_pid.load() == me.pid
-                                        && k.ptrace_stopped.load()
-                                        && !k.ptrace_stop_reported.load())
-                                {
-                                    hit = true;
-                                    break;
-                                }
-                                j += 1;
-                            }
-                        }
-                        hit
-                    };
-                    let pt_hit = if ch_hit {
-                        false
-                    } else {
-                        !me.ptraced.lock_irqsave().borrow().is_empty()
-                    };
-                    ch_hit || pt_hit || crate::signal::pending_for_current()
-                });
-                continue;
+            if !any_match {
+                return Err(ECHILD);
             }
+            if options & WNOHANG != 0 {
+                return Ok((0, 0, 0, 0, 0, ChildRusage::zero()));
+            }
+            if crate::signal::pending_for_current() {
+                return Err(crate::signal::ERESTARTSYS);
+            }
+            me.child_wq.wait_until(|| -> bool {
+                let ch_hit = {
+                    let ch = me.children.lock_irqsave();
+                    let chr = ch.borrow();
+                    let mut hit = chr.len() != ch_len;
+                    if !hit {
+                        let mut j: usize = 0;
+                        while j < chr.len()
+                            invariant
+                                0 <= j <= chr@.len(),
+                            decreases chr@.len() - j,
+                        {
+                            if chr[j].zombie.load() {
+                                hit = true;
+                                break;
+                            }
+                            j += 1;
+                        }
+                    }
+                    hit
+                };
+                let pt_hit = if ch_hit {
+                    false
+                } else {
+                    !me.ptraced.lock_irqsave().borrow().is_empty()
+                };
+                ch_hit || pt_hit || crate::signal::pending_for_current()
+            });
+            continue;
         }
         let ch_list: Vec<Arc<Process>> = me.children.lock_irqsave().clone();
         let ch_len = ch_list.len();
-        let (pt_list, pt_len): (Vec<Arc<Process>>, usize) = {
-            let mut pts = me.ptraced.lock_irqsave();
-            let mut kept: Vec<u32> = Vec::new();
-            let mut list: Vec<Arc<Process>> = Vec::new();
+        let (pt_list, pt_len): (Vec<Arc<Thread>>, usize) = {
+            let raw_pts: Vec<u32> = me.ptraced.lock_irqsave().clone();
+            let mut dead_tids: Vec<u32> = Vec::new();
+            let mut list: Vec<Arc<Thread>> = Vec::new();
+            let mut pi: usize = 0;
+            while pi < raw_pts.len()
+                invariant
+                    0 <= pi <= raw_pts@.len(),
+                decreases raw_pts@.len() - pi,
             {
-                let ptsr = pts.borrow();
-                let mut pi: usize = 0;
-                while pi < ptsr.len()
-                    invariant
-                        0 <= pi <= ptsr@.len(),
-                {
-                    let pt_pid = ptsr[pi];
-                    if let Some(p) = find_process(pt_pid) {
-                        if p.ptracer_pid.load() == me.pid {
-                            kept.push(pt_pid);
-                            list.push(p);
-                        }
+                let pt_tid = raw_pts[pi];
+                let mut alive = false;
+                if let Some(th) = find_thread(pt_tid) {
+                    if th.ptracer_pid.load() == me.pid {
+                        list.push(th);
+                        alive = true;
                     }
-                    pi += 1;
+                }
+                if !alive {
+                    dead_tids.push(pt_tid);
+                }
+                pi += 1;
+            }
+            if !dead_tids.is_empty() {
+                let mut pts = me.ptraced.lock_irqsave();
+                let mut di: usize = 0;
+                while di < dead_tids.len()
+                    invariant 0 <= di <= dead_tids@.len(),
+                    decreases dead_tids@.len() - di,
+                {
+                    vec_remove_u32(&mut *pts, dead_tids[di]);
+                    di += 1;
                 }
             }
-            let len = kept.len();
-            *pts.borrow_mut() = kept;
+            let len = list.len();
             (list, len)
         };
-        let mut kids = ch_list.clone();
-        let mut pti: usize = 0;
-        while pti < pt_list.len() {
-            let tp = &pt_list[pti];
-            if !vec_has_proc_pid(&kids, tp.pid) {
-                kids.push(tp.clone());
-            }
-            pti += 1;
-        }
         let me_pgid = me.pgid.load();
         let mut matching: Vec<Arc<Process>> = Vec::new();
         let mut mi: usize = 0;
-        while mi < kids.len() {
-            let k = &kids[mi];
+        while mi < ch_list.len()
+            invariant 0 <= mi <= ch_list@.len(),
+            decreases ch_list@.len() - mi,
+        {
+            let k = &ch_list[mi];
             if wait_pid_matches(pid, k.pid, k.pgid.load(), me_pgid) {
                 matching.push(k.clone());
             }
             mi += 1;
         }
-        if matching.is_empty() { return Err(ECHILD); }
+        let mut matching_pt: Vec<Arc<Thread>> = Vec::new();
+        let mut pmi: usize = 0;
+        while pmi < pt_list.len()
+            invariant 0 <= pmi <= pt_list@.len(),
+            decreases pt_list@.len() - pmi,
+        {
+            let th = &pt_list[pmi];
+            if wait_pid_matches(pid, th.tid, th.process.pgid.load(), me_pgid) {
+                matching_pt.push(th.clone());
+            }
+            pmi += 1;
+        }
+        if matching.is_empty() && matching_pt.is_empty() { return Err(ECHILD); }
         if options & WEXITED != 0 {
             let mut zi: usize = 0;
-            while zi < matching.len() {
+            while zi < matching.len()
+                invariant 0 <= zi <= matching@.len(),
+                decreases matching@.len() - zi,
+            {
                 let k = &matching[zi];
                 if k.zombie.load() && vec_has_proc_pid(&ch_list, k.pid) {
                     let z = k.clone();
@@ -4042,27 +4256,34 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
             }
         }
         let mut si: usize = 0;
-        while si < matching.len() {
-            let k = &matching[si];
-            if k.ptracer_pid.load() == me.pid
-                && k.ptrace_stopped.load()
-                && !k.ptrace_stop_reported.load()
+        while si < matching_pt.len()
+            invariant 0 <= si <= matching_pt@.len(),
+            decreases matching_pt@.len() - si,
+        {
+            let th = &matching_pt[si];
+            if th.ptracer_pid.load() == me.pid
+                && th.ptrace_stopped.load()
+                && !th.ptrace_stop_reported.load()
             {
-                let k = k.clone();
-                let vpid = me.ns.lock_irqsave().pid.vpid_of(k.pid);
-                let sig = k.ptrace_stop_sig.load();
-                let st = encode_wait_stop(sig);
-                if !nowait { k.ptrace_stop_reported.store(true); }
+                let th = th.clone();
+                let k = th.process.clone();
+                let vtid = me.ns.lock_irqsave().pid.vpid_of(th.tid);
+                let sig = th.ptrace_stop_sig.load();
+                let st = (((sig as i32) & 0xffffi32) << 8i32) | 0x7fi32;
+                if !nowait { th.ptrace_stop_reported.store(true); }
                 let k_ut = k.cpu_ns();
                 let k_st_raw = k.stime_ns.load();
                 let k_st = if k_st_raw < k_ut { k_st_raw } else { k_ut };
-                return Ok((vpid, st, k_ut, k_st, k.cred().uid, proc_child_rusage(&k)));
+                return Ok((vtid, st, k_ut, k_st, k.cred().uid, proc_child_rusage(&k)));
             }
             si += 1;
         }
         if options & WSTOPPED != 0 {
             let mut wi: usize = 0;
-            while wi < matching.len() {
+            while wi < matching.len()
+                invariant 0 <= wi <= matching@.len(),
+                decreases matching@.len() - wi,
+            {
                 let k = &matching[wi];
                 if k.stopped.load() && !k.stop_reported.load() {
                     let k = k.clone();
@@ -4080,7 +4301,10 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
         }
         if options & WCONTINUED != 0 {
             let mut ci: usize = 0;
-            while ci < matching.len() {
+            while ci < matching.len()
+                invariant 0 <= ci <= matching@.len(),
+                decreases matching@.len() - ci,
+            {
                 let k = &matching[ci];
                 if k.continued.load() {
                     let k = k.clone();
@@ -4106,12 +4330,10 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                     while j < chr.len()
                         invariant
                             0 <= j <= chr@.len(),
+                        decreases chr@.len() - j,
                     {
                         let k = &chr[j];
                         if (options & WEXITED != 0 && k.zombie.load())
-                            || (k.ptracer_pid.load() == me.pid
-                                && k.ptrace_stopped.load()
-                                && !k.ptrace_stop_reported.load())
                             || (options & WSTOPPED != 0 && k.stopped.load() && !k.stop_reported.load())
                             || (options & WCONTINUED != 0 && k.continued.load())
                         {
@@ -4126,16 +4348,16 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
             let pt_hit = if ch_hit {
                 false
             } else {
-                let pts = me.ptraced.lock_irqsave();
-                let ptsr = pts.borrow();
-                let mut hit = ptsr.len() != pt_len;
+                let pt_snap: Vec<u32> = me.ptraced.lock_irqsave().clone();
+                let mut hit = pt_snap.len() != pt_len;
                 if !hit {
                     let mut j: usize = 0;
-                    while j < ptsr.len()
+                    while j < pt_snap.len()
                         invariant
-                            0 <= j <= ptsr@.len(),
+                            0 <= j <= pt_snap@.len(),
+                        decreases pt_snap@.len() - j,
                     {
-                        if let Some(k) = find_process(ptsr[j]) {
+                        if let Some(k) = find_thread(pt_snap[j]) {
                             if k.ptracer_pid.load() == me.pid
                                 && k.ptrace_stopped.load()
                                 && !k.ptrace_stop_reported.load()

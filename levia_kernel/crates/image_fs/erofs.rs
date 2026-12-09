@@ -3,7 +3,7 @@
 //! chunk-based, and LZ4-compressed files, directories, symlinks, and short/long xattrs.
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -57,6 +57,9 @@ pub const EROFS_NULL_ADDR: u32 = 0xffff_ffff;
 pub trait ErofsReader: Send + Sync {
     fn read_at(&self, off: u64, out: &mut [u8]) -> Result<usize, i32>;
     fn size(&self) -> u64;
+    fn shrink(&self, _target_pages: usize) -> usize {
+        0
+    }
 }
 
 #[derive(Clone)]
@@ -301,6 +304,30 @@ pub fn erofs_lz4_decompress(
         let rem_di = expected_out - di;
         let copy_len = if match_len > rem_di { rem_di } else { match_len };
         let mut mi: usize = 0;
+        if m_off >= 8 && copy_len >= 8 {
+            let fast_end = copy_len - 8;
+            while mi <= fast_end
+                invariant
+                    0 <= mi <= copy_len,
+                    fast_end + 8 == copy_len,
+                    di + copy_len <= expected_out <= dst@.len(),
+                    m_off >= 8,
+                    m_off <= di,
+                decreases copy_len - mi,
+            {
+                let pos_dst = di + mi;
+                let src_base = pos_dst - m_off;
+                dst[pos_dst] = dst[src_base];
+                dst[pos_dst + 1] = dst[src_base + 1];
+                dst[pos_dst + 2] = dst[src_base + 2];
+                dst[pos_dst + 3] = dst[src_base + 3];
+                dst[pos_dst + 4] = dst[src_base + 4];
+                dst[pos_dst + 5] = dst[src_base + 5];
+                dst[pos_dst + 6] = dst[src_base + 6];
+                dst[pos_dst + 7] = dst[src_base + 7];
+                mi += 8;
+            }
+        }
         while mi < copy_len
             invariant
                 0 <= mi <= copy_len,
@@ -382,10 +409,40 @@ fn read_bits_le(buf: &[u8], bit_pos: usize, width: usize) -> u16 {
 pub exec static EROFS_CACHE_CLASS: LockClass = LockClass::new("erofs_cache");
 pub exec static EROFS_LC_CACHE_CLASS: LockClass = LockClass::new("erofs_lc_cache");
 pub exec static EROFS_PC_CACHE_CLASS: LockClass = LockClass::new("erofs_pc_cache");
+pub exec static EROFS_DIR_CACHE_CLASS: LockClass = LockClass::new("erofs_dir_cache");
+pub exec static EROFS_XATTR_CACHE_CLASS: LockClass = LockClass::new("erofs_xattr_cache");
 
-const EROFS_LCLUSTER_CACHE_MAX: usize = 16;
+const EROFS_LCLUSTER_CACHE_MAX: usize = 64;
 const EROFS_LCLUSTER_ENTRY_MAX: usize = 8192;
-const EROFS_PCLUSTER_CACHE_MAX: usize = 8;
+const EROFS_PCLUSTER_CACHE_MAX: usize = 64;
+const EROFS_DIR_CACHE_MAX: usize = 64;
+const EROFS_XATTR_CACHE_MAX: usize = 256;
+
+struct LclusterCached {
+    idata_sz: usize,
+    advise: u16,
+    lcbits: u8,
+    clusters: Vec<LclusterInfo>,
+}
+
+struct ErofsFifoCache<K: Ord + Clone, V> {
+    map: BTreeMap<K, V>,
+    order: VecDeque<K>,
+}
+
+impl<K: Ord + Clone, V> ErofsFifoCache<K, V> {
+    fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
 
 pub struct ErofsFs {
     sb_id: usize,
@@ -400,8 +457,10 @@ pub struct ErofsFs {
     feature_incompat: u32,
     long_prefixes: Vec<XattrLongPrefix>,
     inode_cache: Mutex<BTreeMap<u64, ErofsInodeMeta>>,
-    lcluster_cache: Mutex<BTreeMap<u64, Arc<Vec<LclusterInfo>>>>,
-    pcluster_cache: Mutex<BTreeMap<(u64, usize), Arc<Vec<u8>>>>,
+    lcluster_cache: Mutex<ErofsFifoCache<u64, Arc<LclusterCached>>>,
+    pcluster_cache: Mutex<ErofsFifoCache<(u64, usize), Arc<Vec<u8>>>>,
+    dir_cache: Mutex<ErofsFifoCache<Ino, Arc<Vec<DirEntry>>>>,
+    xattr_cache: Mutex<ErofsFifoCache<Ino, Arc<Vec<(String, Vec<u8>)>>>>,
 }
 
 impl ErofsFs {
@@ -480,8 +539,10 @@ impl ErofsFs {
             feature_incompat,
             long_prefixes,
             inode_cache: Mutex::new(&EROFS_CACHE_CLASS, BTreeMap::new()),
-            lcluster_cache: Mutex::new(&EROFS_LC_CACHE_CLASS, BTreeMap::new()),
-            pcluster_cache: Mutex::new(&EROFS_PC_CACHE_CLASS, BTreeMap::new()),
+            lcluster_cache: Mutex::new(&EROFS_LC_CACHE_CLASS, ErofsFifoCache::new()),
+            pcluster_cache: Mutex::new(&EROFS_PC_CACHE_CLASS, ErofsFifoCache::new()),
+            dir_cache: Mutex::new(&EROFS_DIR_CACHE_CLASS, ErofsFifoCache::new()),
+            xattr_cache: Mutex::new(&EROFS_XATTR_CACHE_CLASS, ErofsFifoCache::new()),
         }))
     }
 
@@ -760,50 +821,78 @@ impl ErofsFs {
         let to_read = if (dst.len() as u64) < rem_file { dst.len() } else { rem_file as usize };
         let zero_pad = (self.feature_incompat & EROFS_FEATURE_INCOMPAT_ZERO_PADDING) != 0;
         let map_off = round_up_u64(self.inline_data_off(meta), 8);
-        let mut mhdr = [0u8; 8];
-        read_exact_reader(&*self.reader, map_off, &mut mhdr)?;
-        let idata_sz = le16(&mhdr, 0) as usize;
-        let advise = le16(&mhdr, 4);
-        let alg = mhdr[6] & 0x0f;
-        let lcbits = self.effective_blkszbits().saturating_add(mhdr[7] & 0x07);
-        if lcbits < 9 || lcbits > 20 || alg != 0 {
+        let estart = map_off.saturating_add(8);
+
+        let cached_lc: Option<Arc<LclusterCached>> = {
+            let g = self.lcluster_cache.lock();
+            match g.map.get(&meta.inode_off) {
+                Some(v) => Some(v.clone()),
+                None => None,
+            }
+        };
+        let lc_arc: Arc<LclusterCached> = match cached_lc {
+            Some(v) => v,
+            None => {
+                let mut mhdr = [0u8; 8];
+                read_exact_reader(&*self.reader, map_off, &mut mhdr)?;
+                let idata_sz = le16(&mhdr, 0) as usize;
+                let advise = le16(&mhdr, 4);
+                let alg = mhdr[6] & 0x0f;
+                let lcbits = self.effective_blkszbits().saturating_add(mhdr[7] & 0x07);
+                if lcbits < 9 || lcbits > 20 || alg != 0 {
+                    return Err(EOPNOTSUPP);
+                }
+                let lcluster_sz = 1u64 << (lcbits as u64);
+                if lcluster_sz < 512 {
+                    return Err(EIO);
+                }
+                let n_lc_u64 = meta.size.saturating_add(lcluster_sz - 1) / lcluster_sz;
+                if n_lc_u64 == 0 || n_lc_u64 > 1_000_000 {
+                    return Ok(0);
+                }
+                let n_lclusters = n_lc_u64 as usize;
+                let decoded = self.decode_lclusters(meta.datalayout, advise, estart, n_lclusters)?;
+                let arc_lc = Arc::new(LclusterCached {
+                    idata_sz,
+                    advise,
+                    lcbits,
+                    clusters: decoded,
+                });
+                if n_lclusters <= EROFS_LCLUSTER_ENTRY_MAX {
+                    let mut g = self.lcluster_cache.lock();
+                    if !g.map.contains_key(&meta.inode_off) {
+                        let mut ev_lim: usize = EROFS_LCLUSTER_CACHE_MAX + 4;
+                        while ev_lim > 0 && g.map.len() >= EROFS_LCLUSTER_CACHE_MAX
+                            decreases ev_lim,
+                        {
+                            ev_lim -= 1;
+                            let Some(old_k) = g.order.pop_front() else {
+                                g.map.clear();
+                                break;
+                            };
+                            g.map.remove(&old_k);
+                        }
+                        if g.map.len() >= EROFS_LCLUSTER_CACHE_MAX {
+                            g.clear();
+                        }
+                        g.order.push_back(meta.inode_off);
+                        g.map.insert(meta.inode_off, arc_lc.clone());
+                    }
+                }
+                arc_lc
+            }
+        };
+        let idata_sz = lc_arc.idata_sz;
+        let advise = lc_arc.advise;
+        let lcbits = lc_arc.lcbits;
+        if lcbits < 9 || lcbits > 20 {
             return Err(EOPNOTSUPP);
         }
         let lcluster_sz = 1u64 << (lcbits as u64);
         if lcluster_sz < 512 {
             return Err(EIO);
         }
-        let n_lc_u64 = meta.size.saturating_add(lcluster_sz - 1) / lcluster_sz;
-        if n_lc_u64 == 0 || n_lc_u64 > 1_000_000 {
-            return Ok(0);
-        }
-        let n_lclusters = n_lc_u64 as usize;
-        let estart = map_off.saturating_add(8);
-        let clusters_arc: Arc<Vec<LclusterInfo>> = {
-            let cached_lc: Option<Arc<Vec<LclusterInfo>>> = {
-                let g = self.lcluster_cache.lock();
-                match g.get(&meta.inode_off) {
-                    Some(v) => Some(v.clone()),
-                    None => None,
-                }
-            };
-            match cached_lc {
-                Some(v) => v,
-                None => {
-                    let decoded = self.decode_lclusters(meta.datalayout, advise, estart, n_lclusters)?;
-                    let arc_lc = Arc::new(decoded);
-                    if n_lclusters <= EROFS_LCLUSTER_ENTRY_MAX {
-                        let mut g = self.lcluster_cache.lock();
-                        if g.len() >= EROFS_LCLUSTER_CACHE_MAX {
-                            g.clear();
-                        }
-                        g.insert(meta.inode_off, arc_lc.clone());
-                    }
-                    arc_lc
-                }
-            }
-        };
-        let clusters: &Vec<LclusterInfo> = &*clusters_arc;
+        let clusters: &Vec<LclusterInfo> = &lc_arc.clusters;
         let total_lc = clusters.len();
         if total_lc == 0 {
             return Ok(0);
@@ -878,7 +967,7 @@ impl ErofsFs {
             let pc_key = (meta.inode_off, head_lcn);
             let cached_pc: Option<Arc<Vec<u8>>> = {
                 let g = self.pcluster_cache.lock();
-                match g.get(&pc_key) {
+                match g.map.get(&pc_key) {
                     Some(v) => Some(v.clone()),
                     None => None,
                 }
@@ -909,10 +998,24 @@ impl ErofsFs {
                     let arc_d = Arc::new(decomp);
                     if pcluster_out_len <= 262_144 {
                         let mut g = self.pcluster_cache.lock();
-                        if g.len() >= EROFS_PCLUSTER_CACHE_MAX {
-                            g.clear();
+                        if !g.map.contains_key(&pc_key) {
+                            let mut ev_lim: usize = EROFS_PCLUSTER_CACHE_MAX + 4;
+                            while ev_lim > 0 && g.map.len() >= EROFS_PCLUSTER_CACHE_MAX
+                                decreases ev_lim,
+                            {
+                                ev_lim -= 1;
+                                let Some(old_k) = g.order.pop_front() else {
+                                    g.map.clear();
+                                    break;
+                                };
+                                g.map.remove(&old_k);
+                            }
+                            if g.map.len() >= EROFS_PCLUSTER_CACHE_MAX {
+                                g.clear();
+                            }
+                            g.order.push_back(pc_key);
+                            g.map.insert(pc_key, arc_d.clone());
                         }
-                        g.insert(pc_key, arc_d.clone());
                     }
                     arc_d
                 }
@@ -1184,63 +1287,20 @@ impl ErofsFs {
         }
         Ok(out)
     }
-}
-
-impl FileSystem for ErofsFs {
-    fn sb_id(&self) -> usize {
-        self.sb_id
-    }
-
-    fn name(&self) -> &'static str {
-        "erofs"
-    }
-
-    fn root(&self) -> Ino {
-        self.root_nid
-    }
-
-    fn getattr(&self, ino: Ino) -> vfs::Result<Attr> {
-        let m = self.read_inode(ino)?;
-        Ok(Attr {
-            ino,
-            mode: m.mode,
-            nlink: m.nlink,
-            uid: m.uid,
-            gid: m.gid,
-            size: m.size,
-            blksize: self.effective_blksize() as u32,
-            blocks: m.size.saturating_add(511) / 512,
-            atime: m.mtime,
-            mtime: m.mtime,
-            ctime: m.mtime,
-            rdev: m.raw_blkaddr,
-        })
-    }
-
-    fn lookup(&self, dir: Ino, name: &str) -> vfs::Result<Ino> {
-        let ents = self.readdir(dir)?;
-        let nb = name.as_bytes();
-        let mut i: usize = 0;
-        while i < ents.len()
-            invariant 0 <= i <= ents@.len(),
-            decreases ents@.len() - i,
+    fn readdir_cached_arc(&self, dir: Ino) -> vfs::Result<Arc<Vec<DirEntry>>> {
         {
-            if bytes_eq(ents[i].name.as_str().as_bytes(), nb) {
-                return Ok(ents[i].ino);
+            let g = self.dir_cache.lock();
+            if let Some(ents) = g.map.get(&dir) {
+                return Ok(ents.clone());
             }
-            i += 1;
         }
-        Err(ENOENT)
-    }
-
-    fn readdir(&self, dir: Ino) -> vfs::Result<Vec<DirEntry>> {
         let m = self.read_inode(dir)?;
         if (m.mode & S_IFMT) != S_IFDIR {
             return Err(ENOTDIR);
         }
         let sz = m.size;
         if sz == 0 || sz > 16_777_216 {
-            return Ok(Vec::new());
+            return Ok(Arc::new(Vec::new()));
         }
         let mut data = vec_zeroed(sz as usize);
         let got = self.read(dir, 0, data.as_mut_slice())?;
@@ -1306,7 +1366,112 @@ impl FileSystem for ErofsFs {
             }
             blk_off += bsz;
         }
-        Ok(out)
+        let arc_out = Arc::new(out);
+        if arc_out.len() <= 4096 {
+            let mut g = self.dir_cache.lock();
+            if !g.map.contains_key(&dir) {
+                let mut ev_lim: usize = EROFS_DIR_CACHE_MAX + 4;
+                while ev_lim > 0 && g.map.len() >= EROFS_DIR_CACHE_MAX
+                    decreases ev_lim,
+                {
+                    ev_lim -= 1;
+                    let Some(old_k) = g.order.pop_front() else {
+                        g.map.clear();
+                        break;
+                    };
+                    g.map.remove(&old_k);
+                }
+                if g.map.len() >= EROFS_DIR_CACHE_MAX {
+                    g.clear();
+                }
+                g.order.push_back(dir);
+                g.map.insert(dir, arc_out.clone());
+            }
+        }
+        Ok(arc_out)
+    }
+
+    fn collect_xattrs_cached_arc(&self, ino: Ino, meta: &ErofsInodeMeta) -> Result<Arc<Vec<(String, Vec<u8>)>>, i32> {
+        {
+            let g = self.xattr_cache.lock();
+            if let Some(xs) = g.map.get(&ino) {
+                return Ok(xs.clone());
+            }
+        }
+        let arc_xs = Arc::new(self.collect_xattrs(meta)?);
+        let mut g = self.xattr_cache.lock();
+        if !g.map.contains_key(&ino) {
+            let mut ev_lim: usize = EROFS_XATTR_CACHE_MAX + 4;
+            while ev_lim > 0 && g.map.len() >= EROFS_XATTR_CACHE_MAX
+                decreases ev_lim,
+            {
+                ev_lim -= 1;
+                let Some(old_k) = g.order.pop_front() else {
+                    g.map.clear();
+                    break;
+                };
+                g.map.remove(&old_k);
+            }
+            if g.map.len() >= EROFS_XATTR_CACHE_MAX {
+                g.clear();
+            }
+            g.order.push_back(ino);
+            g.map.insert(ino, arc_xs.clone());
+        }
+        Ok(arc_xs)
+    }
+}
+
+impl FileSystem for ErofsFs {
+    fn sb_id(&self) -> usize {
+        self.sb_id
+    }
+
+    fn name(&self) -> &'static str {
+        "erofs"
+    }
+
+    fn root(&self) -> Ino {
+        self.root_nid
+    }
+
+    fn getattr(&self, ino: Ino) -> vfs::Result<Attr> {
+        let m = self.read_inode(ino)?;
+        Ok(Attr {
+            ino,
+            mode: m.mode,
+            nlink: m.nlink,
+            uid: m.uid,
+            gid: m.gid,
+            size: m.size,
+            blksize: self.effective_blksize() as u32,
+            blocks: m.size.saturating_add(511) / 512,
+            atime: m.mtime,
+            mtime: m.mtime,
+            ctime: m.mtime,
+            rdev: m.raw_blkaddr,
+        })
+    }
+
+    fn lookup(&self, dir: Ino, name: &str) -> vfs::Result<Ino> {
+        let ents = self.readdir_cached_arc(dir)?;
+        let nb = name.as_bytes();
+        let mut i: usize = 0;
+        while i < ents.len()
+            invariant 0 <= i <= ents@.len(),
+            decreases ents@.len() - i,
+        {
+            if bytes_eq(ents[i].name.as_str().as_bytes(), nb) {
+                return Ok(ents[i].ino);
+            }
+            i += 1;
+        }
+        Err(ENOENT)
+    }
+
+    fn readdir(&self, dir: Ino) -> vfs::Result<Vec<DirEntry>> {
+        let ents = self.readdir_cached_arc(dir)?;
+        Ok((*ents).clone())
     }
 
     fn read(&self, ino: Ino, off: u64, buf: &mut [u8]) -> vfs::Result<usize> {
@@ -1368,7 +1533,7 @@ impl FileSystem for ErofsFs {
         }
         let mut freed: usize = 0;
         if let Some(mut g) = self.pcluster_cache.try_lock() {
-            let n = g.len();
+            let n = g.map.len();
             if n > 0 {
                 g.clear();
                 freed = freed.saturating_add(n.saturating_mul(4));
@@ -1376,12 +1541,33 @@ impl FileSystem for ErofsFs {
         }
         if freed < target_pages {
             if let Some(mut g) = self.lcluster_cache.try_lock() {
-                let n = g.len();
+                let n = g.map.len();
                 if n > 0 {
                     g.clear();
                     freed = freed.saturating_add(n);
                 }
             }
+        }
+        if freed < target_pages {
+            if let Some(mut g) = self.dir_cache.try_lock() {
+                let n = g.map.len();
+                if n > 0 {
+                    g.clear();
+                    freed = freed.saturating_add(n);
+                }
+            }
+        }
+        if freed < target_pages {
+            if let Some(mut g) = self.xattr_cache.try_lock() {
+                let n = g.map.len();
+                if n > 0 {
+                    g.clear();
+                    freed = freed.saturating_add(n);
+                }
+            }
+        }
+        if freed < target_pages {
+            freed = freed.saturating_add(self.reader.shrink(target_pages - freed));
         }
         freed
     }
@@ -1390,7 +1576,7 @@ impl FileSystem for ErofsFs {
         let m = self.read_inode(ino)?;
         match op {
             FsOp::GetXattr(name) => {
-                let xattrs = self.collect_xattrs(&m)?;
+                let xattrs = self.collect_xattrs_cached_arc(ino, &m)?;
                 let nb = name.as_bytes();
                 let mut i: usize = 0;
                 while i < xattrs.len()
@@ -1405,7 +1591,7 @@ impl FileSystem for ErofsFs {
                 Err(ENODATA)
             }
             FsOp::ListXattr => {
-                let xattrs = self.collect_xattrs(&m)?;
+                let xattrs = self.collect_xattrs_cached_arc(ino, &m)?;
                 let mut names: Vec<String> = Vec::with_capacity(xattrs.len());
                 let mut i: usize = 0;
                 while i < xattrs.len()

@@ -94,6 +94,7 @@
 #define BC_TRANSACTION              0x40406300U
 #define BC_REPLY                    0x40406301U
 #define BC_FREE_BUFFER              0x40086303U
+#define BC_ACQUIRE                  0x40046305U
 #define BC_ENTER_LOOPER             0x0000630cU
 #define BC_REQUEST_DEATH_NOTIF      0x400c630eU
 #define BC_DEAD_BINDER_DONE         0x40086310U
@@ -282,6 +283,14 @@ static int binder_free_buf(int fd, uint64_t ptr) {
     uint32_t cmd = BC_FREE_BUFFER;
     memcpy(wb, &cmd, 4);
     memcpy(wb + 4, &ptr, 8);
+    return binder_tx_write(fd, wb, sizeof(wb), NULL, 0, NULL);
+}
+
+static int binder_acquire_handle(int fd, uint32_t handle) {
+    uint8_t wb[8];
+    uint32_t cmd = BC_ACQUIRE;
+    memcpy(wb, &cmd, 4);
+    memcpy(wb + 4, &handle, 4);
     return binder_tx_write(fd, wb, sizeof(wb), NULL, 0, NULL);
 }
 
@@ -607,6 +616,7 @@ static void test_binder_servicemanager_ipc_and_fds(void) {
                 const uint64_t *offs = (const uint64_t *)(uintptr_t)tr.transaction_data.offsets_ptr;
                 const struct flat_binder_object *fbo = (const struct flat_binder_object *)((const uint8_t *)(uintptr_t)tr.transaction_data.data_ptr + offs[0]);
                 svc_handle = fbo->binder_or_handle;
+                binder_acquire_handle(bfd, (uint32_t)svc_handle);
                 uint32_t ok_code = 0x4F4B;
                 binder_send_txn_or_reply(bfd, 1, 0, 0, 0, &ok_code, 4, NULL, 0, NULL, 0, NULL);
                 binder_free_buf(bfd, tr.transaction_data.data_ptr);
@@ -711,6 +721,7 @@ static void test_binder_servicemanager_ipc_and_fds(void) {
     const uint64_t *offs = (const uint64_t *)(uintptr_t)rep.transaction_data.offsets_ptr;
     const struct flat_binder_object *got_h = (const struct flat_binder_object *)((const uint8_t *)(uintptr_t)rep.transaction_data.data_ptr + offs[0]);
     uint64_t shandle = got_h->binder_or_handle;
+    binder_acquire_handle(bfd, (uint32_t)shandle);
     binder_free_buf(bfd, rep.transaction_data.data_ptr);
 
     /* Allocate dma_heap fd, pass to service via BINDER_TYPE_FD */
@@ -798,6 +809,7 @@ static void test_binder_death_notification(void) {
     const uint64_t *offs = (const uint64_t *)(uintptr_t)tr.transaction_data.offsets_ptr;
     const struct flat_binder_object *fbo = (const struct flat_binder_object *)((const uint8_t *)(uintptr_t)tr.transaction_data.data_ptr + offs[0]);
     uint32_t h = (uint32_t)fbo->binder_or_handle;
+    binder_acquire_handle(bfd, h);
     binder_send_txn_or_reply(bfd, 1, 0, 0, 0, &zero, 4, NULL, 0, NULL, 0, NULL);
     binder_free_buf(bfd, tr.transaction_data.data_ptr);
 

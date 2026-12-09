@@ -988,14 +988,16 @@ impl IoUringCore {
                 if a.mode & vfs::S_IFMT != vfs::S_IFREG { return Err(ENODEV); }
                 fs.fs_ctl(loc.ino, vfs::FsOp::Fallocate { mode, off: off_i as u64, len: len_i as u64 })?;
                 if mode & 0x08 != 0 {
-                    crate::usermm::evict_file_cache(fs, loc.ino, off_i as u64, u64::MAX);
+                    crate::usermm::punch_file_cache_and_unmap(fs, loc.ino, off_i as u64, u64::MAX);
                     if let Ok(na) = fs.getattr(loc.ino) {
                         crate::usermm::page_cache_truncate(fs, loc.ino, na.size);
                     }
                 } else if mode & 0x20 != 0 {
-                    crate::usermm::evict_file_cache(fs, loc.ino, off_i as u64, u64::MAX);
+                    crate::usermm::punch_file_cache_and_unmap(fs, loc.ino, off_i as u64, u64::MAX);
                 } else if mode & (0x02 | 0x10) != 0 {
-                    crate::usermm::evict_file_cache(fs, loc.ino, off_i as u64, end_i64 as u64);
+                    crate::usermm::punch_file_cache_and_unmap(fs, loc.ino, off_i as u64, end_i64 as u64);
+                } else if (mode & 0x01) == 0 {
+                    crate::usermm::page_cache_clear_cached_size(fs, loc.ino);
                 }
                 Ok(0)
             }

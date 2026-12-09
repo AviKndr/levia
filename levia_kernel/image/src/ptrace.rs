@@ -2,7 +2,7 @@
 //! ptrace(2) (`kernel/ptrace.c` and `arch/arm64/kernel/ptrace.c`).
 extern crate alloc;
 use crate::perm::{PTRACE_MODE_ATTACH, SUID_DUMP_DISABLE, SUID_DUMP_USER};
-use crate::process::{self, Process, Thread};
+use crate::process::{self, Process};
 use crate::uaccess::{copy_from_user, copy_to_user, read_val, write_val};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -131,31 +131,8 @@ fn ptrace_read_prefix_from_user(addr: u64, len: usize) -> (res: Result<alloc::ve
     Ok(buf)
 }
 
-fn find_thread_in_proc(p: &Arc<Process>, tid: u32) -> Option<Arc<Thread>> {
-    let ts_g = p.threads.lock_irqsave();
-    let ts = ts_g.borrow();
-    let mut i: usize = 0;
-    while i < ts.len()
-        invariant
-            0 <= i <= ts@.len(),
-        decreases ts@.len() - i,
-    {
-        if ts[i].tid == tid {
-            return Some(ts[i].clone());
-        }
-        i += 1;
-    }
-    None
-}
-
-fn first_thread_in_proc(p: &Arc<Process>) -> Option<Arc<Thread>> {
-    let ts_g = p.threads.lock_irqsave();
-    let ts = ts_g.borrow();
-    if ts.len() > 0 {
-        Some(ts[0].clone())
-    } else {
-        None
-    }
+pub fn clear_thread_meta(tid: u32) {
+    let _ = PTRACE_META.lock_irqsave().remove(&tid);
 }
 
 pub(crate) fn ptrace_may_access(me: &Arc<Process>, target: &Arc<Process>) -> Result<(), i32> {
@@ -206,7 +183,7 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
     if event == PTRACE_NOTIFY_PREPARE_ERET {
         let cpu = crate::percpu::this_cpu();
         let cpu_bit = if cpu < 64 { 1u64 << (cpu as u64) } else { 0 };
-        let traced = p.ptracer_pid.load() != 0;
+        let traced = th.ptracer_pid.load() != 0;
         let cpu_ss = cpu_bit != 0 && (SS_CPU_MASK.val.load() & cpu_bit) != 0;
         if !traced && !cpu_ss {
             return;
@@ -246,17 +223,17 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
         return;
     }
 
-    let tpid = p.ptracer_pid.load();
+    let tpid = th.ptracer_pid.load();
     if tpid == 0 {
         return;
     }
-    let opts = p.ptrace_opts.load();
+    let opts = th.ptrace_opts.load();
     let stop_sig = if event == PTRACE_NOTIFY_SYSCALL_ENTER || event == PTRACE_NOTIFY_SYSCALL_EXIT {
         let meta_sys = match PTRACE_META.lock_irqsave().get(&th.tid) {
             Some(m) => m.syscall_trace,
             None => false,
         };
-        if !meta_sys && !p.ptrace_syscall.load() {
+        if !meta_sys && !th.ptrace_syscall.load() {
             return;
         }
         ptrace_syscall_stop_sig(opts)
@@ -264,7 +241,6 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
         let opt_bit = ptrace_event_opt_bit(event);
         if (opts & opt_bit) != 0 {
             ptrace_set_event_msg(th.tid, msg);
-            ptrace_set_event_msg(p.pid, msg);
             crate::signal::SIGTRAP | (event << 8)
         } else {
             // Classic PTRACE_TRACEME / PTRACE_ATTACH without O_TRACEEXEC still stops on execve with SIGTRAP.
@@ -279,16 +255,15 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
             return;
         }
         ptrace_set_event_msg(th.tid, msg);
-        ptrace_set_event_msg(p.pid, msg);
         crate::signal::SIGTRAP | (event << 8)
     };
 
     let si = crate::signal::info(crate::signal::SIGTRAP, ((stop_sig as i32) << 8) | 0x7f);
-    *p.ptrace_siginfo.lock_irqsave() = si;
-    p.ptrace_stop_sig.store(stop_sig);
-    p.ptrace_stop_reported.store(false);
-    p.ptrace_resume_sig.store(0);
-    p.ptrace_stopped.store(true);
+    *th.ptrace_siginfo.lock_irqsave() = si;
+    th.ptrace_stop_sig.store(stop_sig);
+    th.ptrace_stop_reported.store(false);
+    th.ptrace_resume_sig.store(0);
+    th.ptrace_stopped.store(true);
 
     if let Some(tracer) = process::find_process(tpid) {
         let (ign, nocldstop) = {
@@ -297,7 +272,7 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
             (act.sa_handler == 1, (act.sa_flags & 1) != 0)
         };
         if !ign && !nocldstop {
-            let vpid = tracer.ns.lock_irqsave().pid.vpid_of(p.pid);
+            let vpid = tracer.ns.lock_irqsave().pid.vpid_of(th.tid);
             let mut cinfo = crate::signal::info(crate::signal::SIGCHLD, 4); // CLD_TRAPPED = 4
             ptrace_put_u32_le(&mut cinfo, 16, vpid);
             ptrace_put_u32_le(&mut cinfo, 20, p.cred().uid);
@@ -307,17 +282,18 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
         tracer.child_wq.wake_all();
     }
 
-    while p.ptrace_stopped.load()
-        && (p.pending.load() & (1u64 << (crate::signal::SIGKILL - 1))) == 0
+    while th.ptrace_stopped.load()
+        && ((p.pending.load() | th.pending.load()) & (1u64 << (crate::signal::SIGKILL - 1))) == 0
     {
         let p_ref = &p;
+        let th_ref = &th;
         let pred = || -> bool {
-            !p_ref.ptrace_stopped.load()
-                || (p_ref.pending.load() & (1u64 << (crate::signal::SIGKILL - 1))) != 0
+            !th_ref.ptrace_stopped.load()
+                || ((p_ref.pending.load() | th_ref.pending.load()) & (1u64 << (crate::signal::SIGKILL - 1))) != 0
         };
-        p.ptrace_wq.wait_until(pred);
+        th.ptrace_wq.wait_until(pred);
     }
-    let rsig = p.ptrace_resume_sig.swap(0);
+    let rsig = th.ptrace_resume_sig.swap(0);
     if rsig > 0 && rsig <= 64 && rsig != crate::signal::SIGKILL {
         crate::signal::send_thread(&th, rsig);
     }
@@ -327,12 +303,33 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
     let me = process::current_process().ok_or(ESRCH)?;
 
     if request == PTRACE_TRACEME {
-        if me.ptracer_pid.load() != 0 {
+        let me_th = process::current_thread().ok_or(ESRCH)?;
+        if me_th.ptracer_pid.load() != 0 {
             return Err(EPERM);
         }
         let parent = me.parent_proc().ok_or(EPERM)?;
-        if me.ptracer_pid.compare_exchange(0, parent.pid).is_err() {
+        if me_th.ptracer_pid.compare_exchange(0, parent.pid).is_err() {
             return Err(EPERM);
+        }
+        me_th.ptrace_seized.store(false);
+        {
+            let mut pts_g = parent.ptraced.lock_irqsave();
+            let pts = pts_g.borrow_mut();
+            let mut has_me = false;
+            let mut i: usize = 0;
+            while i < pts.len()
+                invariant 0 <= i <= pts@.len(),
+                decreases pts@.len() - i,
+            {
+                if pts[i] == me_th.tid {
+                    has_me = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !has_me {
+                pts.push(me_th.tid);
+            }
         }
         return Ok(0);
     }
@@ -341,46 +338,30 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
         return Err(ESRCH);
     }
     let hpid = crate::nsproxy::host_pid_for_current(pid as u32).ok_or(ESRCH)?;
-    let (target, target_th): (Arc<Process>, Option<Arc<Thread>>) =
-        if let Some(p) = process::find_process(hpid) {
-            let th = match find_thread_in_proc(&p, hpid) {
-                Some(t) => Some(t),
-                None => first_thread_in_proc(&p),
-            };
-            (p, th)
-        } else {
-            let procs = process::all_processes();
-            let mut found: Option<(Arc<Process>, Option<Arc<Thread>>)> = None;
-            let mut pi: usize = 0;
-            while pi < procs.len()
-                decreases procs.len() - pi,
-            {
-                let p = procs[pi].clone();
-                if let Some(th) = find_thread_in_proc(&p, hpid) {
-                    found = Some((p, Some(th)));
-                    break;
-                }
-                pi += 1;
-            }
-            found.ok_or(ESRCH)?
-        };
+    let target_th = process::find_thread(hpid).ok_or(ESRCH)?;
+    let target = target_th.process.clone();
+    let th_id = target_th.tid;
 
     if request == PTRACE_ATTACH || request == PTRACE_SEIZE {
+        let seize_opts = if request == PTRACE_SEIZE {
+            ptrace_validate_options(data)?
+        } else {
+            0
+        };
         validate_attach_preconditions(
             request == PTRACE_SEIZE,
             addr,
             target.pid == me.pid,
             target.zombie.load(),
-            target.ptracer_pid.load(),
+            target_th.ptracer_pid.load(),
         )?;
         ptrace_may_access(&me, &target)?;
-        if target.ptracer_pid.compare_exchange(0, me.pid).is_err() {
+        if target_th.ptracer_pid.compare_exchange(0, me.pid).is_err() {
             return Err(EPERM);
         }
         {
             let mut pts_g = me.ptraced.lock_irqsave();
             let pts = pts_g.borrow_mut();
-            let mut next_pts: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
             let mut has_target = false;
             let mut i: usize = 0;
             while i < pts.len()
@@ -388,61 +369,60 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
                     0 <= i <= pts@.len(),
                 decreases pts@.len() - i,
             {
-                let cpid = pts[i];
-                let keep = match process::find_process(cpid) {
-                    Some(cp) => cp.ptracer_pid.load() == me.pid,
-                    None => false,
-                };
-                if keep {
-                    if cpid == target.pid {
-                        has_target = true;
-                    }
-                    next_pts.push(cpid);
+                if pts[i] == th_id {
+                    has_target = true;
+                    break;
                 }
                 i += 1;
             }
             if !has_target {
-                next_pts.push(target.pid);
+                pts.push(th_id);
             }
-            *pts = next_pts;
         }
         if request == PTRACE_ATTACH {
+            target_th.ptrace_seized.store(false);
             let si = crate::signal::info_from_current(crate::signal::SIGSTOP, crate::signal::SI_USER);
-            crate::signal::send_process_info(&target, crate::signal::SIGSTOP, si);
+            crate::signal::send_thread_info(&target_th, crate::signal::SIGSTOP, si);
         } else {
-            let opts = ptrace_validate_options(data)?;
-            target.ptrace_opts.store(opts);
+            target_th.ptrace_seized.store(true);
+            target_th.ptrace_opts.store(seize_opts);
         }
         return Ok(0);
     }
 
-    if target.ptracer_pid.load() != me.pid {
+    if target_th.ptracer_pid.load() != me.pid {
         return Err(ESRCH);
     }
 
     if request == PTRACE_KILL {
         crate::signal::send_process(&target, crate::signal::SIGKILL);
-        target.ptrace_interrupt.store(false);
-        target.ptrace_resume_sig.store(0);
-        target.ptrace_stopped.store(false);
-        target.ptrace_wq.wake_all();
+        target_th.ptrace_interrupt.store(false);
+        target_th.ptrace_resume_sig.store(0);
+        target_th.ptrace_stopped.store(false);
+        target_th.ptrace_wq.wake_all();
         return Ok(0);
     }
 
     if request == PTRACE_INTERRUPT {
-        target.ptrace_interrupt.store(true);
-        crate::signal::wake_process_threads(&target);
+        if !target_th.ptrace_stopped.load() {
+            target_th.ptrace_interrupt.store(true);
+            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
+            if let Some(task) = target_th.task_get() {
+                crate::sched::wake_up(&task);
+                if task.on_cpu.load_relaxed() {
+                    let tcpu = task.cpu.load_relaxed();
+                    if tcpu < crate::percpu::MAX_CPUS {
+                        crate::sched::resched_cpu(tcpu);
+                    }
+                }
+            }
+        }
         return Ok(0);
     }
 
-    if !target.ptrace_stopped.load() {
+    if !target_th.ptrace_stopped.load() {
         return Err(ESRCH);
     }
-
-    let th_id = match &target_th {
-        Some(t) => t.tid,
-        None => target.pid,
-    };
 
     match request {
         PTRACE_PEEKTEXT | PTRACE_PEEKDATA => {
@@ -461,45 +441,43 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
         }
         PTRACE_PEEKUSR | PTRACE_POKEUSR => Err(EIO),
         PTRACE_GETSIGINFO => {
-            let si = *target.ptrace_siginfo.lock_irqsave();
+            let si = *target_th.ptrace_siginfo.lock_irqsave();
             copy_to_user(data, &si).map_err(|_| EFAULT)?;
             Ok(0)
         }
         PTRACE_SETSIGINFO => {
             let mut si = [0u8; 128];
             copy_from_user(&mut si, data).map_err(|_| EFAULT)?;
-            *target.ptrace_siginfo.lock_irqsave() = si;
+            *target_th.ptrace_siginfo.lock_irqsave() = si;
             Ok(0)
         }
         PTRACE_CONT | PTRACE_SYSCALL | PTRACE_SINGLESTEP => {
             let rsig = ptrace_validate_resume_sig(data)?;
             let is_syscall = request == PTRACE_SYSCALL;
             let is_step = request == PTRACE_SINGLESTEP;
-            target.ptrace_syscall.store(is_syscall);
+            target_th.ptrace_syscall.store(is_syscall);
             ptrace_set_trace(th_id, is_step, is_syscall);
-            if let Some(ref th) = target_th {
-                if let Some(task) = th.task_get() {
-                    let frame = task.user_frame();
-                    let mut pt_regs = uapi::PtRegs::default();
-                    crate::sched::arch_sched_op(crate::sched::ArchSchedOp::ReadPtRegs {
-                        frame,
-                        out: &mut pt_regs,
-                    });
-                    if is_step {
-                        pt_regs.user_regs.pstate = pt_regs.user_regs.pstate | DBG_SPSR_SS;
-                    } else {
-                        pt_regs.user_regs.pstate = pt_regs.user_regs.pstate & !DBG_SPSR_SS;
-                    }
-                    crate::sched::arch_sched_op(crate::sched::ArchSchedOp::WritePtRegs {
-                        frame,
-                        regs: &pt_regs,
-                    });
+            if let Some(task) = target_th.task_get() {
+                let frame = task.user_frame();
+                let mut pt_regs = uapi::PtRegs::default();
+                crate::sched::arch_sched_op(crate::sched::ArchSchedOp::ReadPtRegs {
+                    frame,
+                    out: &mut pt_regs,
+                });
+                if is_step {
+                    pt_regs.user_regs.pstate = pt_regs.user_regs.pstate | DBG_SPSR_SS;
+                } else {
+                    pt_regs.user_regs.pstate = pt_regs.user_regs.pstate & !DBG_SPSR_SS;
                 }
+                crate::sched::arch_sched_op(crate::sched::ArchSchedOp::WritePtRegs {
+                    frame,
+                    regs: &pt_regs,
+                });
             }
-            target.ptrace_interrupt.store(false);
-            target.ptrace_resume_sig.store(rsig);
-            target.ptrace_stopped.store(false);
-            target.ptrace_wq.wake_all();
+            target_th.ptrace_interrupt.store(false);
+            target_th.ptrace_resume_sig.store(rsig);
+            target_th.ptrace_stopped.store(false);
+            target_th.ptrace_wq.wake_all();
             Ok(0)
         }
         PTRACE_DETACH => {
@@ -514,13 +492,9 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
                         0 <= i <= pts@.len(),
                     decreases pts@.len() - i,
                 {
-                    let cpid = pts[i];
-                    let keep = match process::find_process(cpid) {
-                        Some(p) => p.pid != target.pid,
-                        None => false,
-                    };
-                    if keep {
-                        filtered.push(cpid);
+                    let ctid = pts[i];
+                    if ctid != th_id {
+                        filtered.push(ctid);
                     }
                     i += 1;
                 }
@@ -529,20 +503,20 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
             {
                 let mut map = PTRACE_META.lock_irqsave();
                 let _ = map.remove(&th_id);
-                let _ = map.remove(&target.pid);
             }
-            target.ptracer_pid.store(0);
-            target.ptrace_syscall.store(false);
-            target.ptrace_interrupt.store(false);
-            target.ptrace_resume_sig.store(rsig);
-            target.ptrace_stopped.store(false);
-            target.ptrace_stop_reported.store(false);
-            target.ptrace_wq.wake_all();
+            target_th.ptracer_pid.store(0);
+            target_th.ptrace_syscall.store(false);
+            target_th.ptrace_interrupt.store(false);
+            target_th.ptrace_resume_sig.store(rsig);
+            target_th.ptrace_stopped.store(false);
+            target_th.ptrace_stop_reported.store(false);
+            target_th.ptrace_seized.store(false);
+            target_th.ptrace_wq.wake_all();
             Ok(0)
         }
         PTRACE_SETOPTIONS => {
             let opts = ptrace_validate_options(data)?;
-            target.ptrace_opts.store(opts);
+            target_th.ptrace_opts.store(opts);
             Ok(0)
         }
         PTRACE_GETEVENTMSG => {
@@ -562,13 +536,12 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
         PTRACE_GETREGSET | PTRACE_SETREGSET => {
             let mut iov: UserIov = read_val(data).map_err(|_| EFAULT)?;
             let len = validate_regset_request(addr, iov.iov_len)?;
-            let th = target_th.ok_or(ESRCH)?;
             if addr == NT_ARM_TLS {
                 if request == PTRACE_GETREGSET {
-                    let tls = vfs::vops::u64_to_le(th.tpidr.load());
+                    let tls = vfs::vops::u64_to_le(target_th.tpidr.load());
                     ptrace_copy_prefix_to_user(iov.iov_base, &tls, len)?;
                 } else {
-                    let mut tls = vfs::vops::u64_to_le(th.tpidr.load());
+                    let mut tls = vfs::vops::u64_to_le(target_th.tpidr.load());
                     let in_buf = ptrace_read_prefix_from_user(iov.iov_base, len)?;
                     let mut bi: usize = 0;
                     while bi < len
@@ -581,10 +554,10 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
                         tls[bi] = in_buf[bi];
                         bi += 1;
                     }
-                    th.tpidr.store(vfs::vops::u64_from_le(tls));
+                    target_th.tpidr.store(vfs::vops::u64_from_le(tls));
                 }
             } else {
-                let task = th.task_get().ok_or(ESRCH)?;
+                let task = target_th.task_get().ok_or(ESRCH)?;
                 let frame = task.user_frame();
                 let mut pt_regs = uapi::PtRegs::default();
                 crate::sched::arch_sched_op(crate::sched::ArchSchedOp::ReadPtRegs {
@@ -592,7 +565,7 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
                     out: &mut pt_regs,
                 });
                 let mut regs = pt_regs.user_regs;
-                let mut fp_raw = th.fp_snapshot();
+                let mut fp_raw = target_th.fp_snapshot();
                 if request == PTRACE_GETREGSET {
                     if addr == NT_PRSTATUS {
                         let raw = encode_user_pt_regs(&regs);
@@ -641,7 +614,7 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
                             regs: &pt_regs,
                         });
                     } else {
-                        th.fp_restore(&fp_raw);
+                        target_th.fp_restore(&fp_raw);
                     }
                 }
             }
@@ -651,16 +624,14 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
         }
         PTRACE_GETSIGMASK => {
             validate_sigmask_addr(addr)?;
-            let th = target_th.ok_or(ESRCH)?;
-            let mask = th.sigmask.load();
+            let mask = target_th.sigmask.load();
             write_val(data, &mask).map_err(|_| EFAULT)?;
             Ok(0)
         }
         PTRACE_SETSIGMASK => {
             validate_sigmask_addr(addr)?;
             let mask: u64 = read_val(data).map_err(|_| EFAULT)?;
-            let th = target_th.ok_or(ESRCH)?;
-            th.sigmask.store(sanitize_ptrace_sigmask(mask));
+            target_th.sigmask.store(sanitize_ptrace_sigmask(mask));
             Ok(0)
         }
         PTRACE_LISTEN => Ok(0),

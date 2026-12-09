@@ -815,6 +815,14 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         Ok(b) => b,
         Err(_) => false,
     };
+    let me_has_ovr = match current_thread() {
+        Some(t) => t.has_files_override.load_relaxed(),
+        None => false,
+    };
+    let files_shared = p.files.lock_irqsave().is_shared();
+    if !me_has_ovr && files_shared {
+        process::unshare_files(&p)?;
+    }
     if let Some(me) = current_thread() {
         match p.exec_tid.compare_exchange(0, me.tid) {
             Ok(_) => {
@@ -851,6 +859,24 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
                     crate::sched::yield_current();
                 }
                 let _ = process::promote_to_leader(&p, &me);
+                if let Some(leader) = current_thread() {
+                    if leader.has_files_override.swap(false) {
+                        if let Some(ovr) = vfs::vops::mem_replace(&mut *leader.files_override.lock_irqsave(), None) {
+                            let final_ft = if ovr.is_shared() {
+                                let next = ovr.clone_table();
+                                let (d_ovr, _) = ovr.release_owner_and_clear();
+                                vfs::vops::drop_val(d_ovr);
+                                next
+                            } else {
+                                ovr
+                            };
+                            p.files_unshared.store(true);
+                            let old_pf = vfs::vops::mem_replace(&mut *p.files.lock_irqsave(), final_ft);
+                            let (d_pf, _) = old_pf.release_owner_and_clear();
+                            vfs::vops::drop_val(d_pf);
+                        }
+                    }
+                }
                 p.exec_tid.store(0);
             }
             Err(_) => {

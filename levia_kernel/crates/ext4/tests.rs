@@ -206,8 +206,8 @@ fn directories_links_rename_unlink_truncate() {
     let f = fs.resolve("/made/sub/n007").unwrap();
     fs.link(f, d, "hardlink").unwrap();
     assert_eq!(fs.stat(f).unwrap().links, 2);
-    fs.rename(sub, "n008", d, "moved").unwrap();
-    fs.rename(d, "sub", ROOT_INO, "sub-moved").unwrap();
+    fs.rename_ex(sub, "n008", d, "moved", true).unwrap();
+    fs.rename_ex(d, "sub", ROOT_INO, "sub-moved", true).unwrap();
     let sm = fs.resolve("/sub-moved").unwrap();
     for i in 0..30 {
         if let Ok(x) = fs.unlink(sm, &format!("n{:03}", 30 + i)) { fs.evict(x).unwrap(); }
@@ -1224,7 +1224,7 @@ fn atomic_rename_rename_exchange_and_open_orphan_recovery() {
     fs.write(fb, 0, b"target-payload").unwrap();
 
     // Atomic rename overwriting existing target across directories, replayed from journal.
-    fs.rename(da, "src", db, "dst").unwrap();
+    fs.rename_ex(da, "src", db, "dst", true).unwrap();
     let sub1 = fs.mkdir(da, "s1", 0o755).unwrap();
     let sub2 = fs.mkdir(db, "s2", 0o755).unwrap();
     fs.rename_exchange(da, "s1", db, "s2").unwrap();
@@ -1612,7 +1612,7 @@ fn xattrs_inline_external_cow_nsec_timestamps_iflags_mballoc_discard() {
     assert_ne!(fs.get_iflags(f).unwrap() & FS_IMMUTABLE_FL, 0);
     assert_eq!(fs.write(f, 9, b"!"), Err(Error::Invalid));
     assert_eq!(fs.truncate(f, 0), Err(Error::Invalid));
-    assert_eq!(fs.rename(ROOT_INO, "attrs_file", ROOT_INO, "moved"), Err(Error::Invalid));
+    assert_eq!(fs.rename_ex(ROOT_INO, "attrs_file", ROOT_INO, "moved", true), Err(Error::Invalid));
     fs.set_iflags(f, 0).unwrap();
     fs.set_times_ns(f, Some((2_400_000_001, 111_222_333)), Some((2_600_000_002, 444_555_666)), None).unwrap();
 
@@ -1658,7 +1658,7 @@ fn jbd2_deferred_compound_txn_fsync_revoke_and_crash_recovery() {
     let f2 = fs.create(ROOT_INO, "temp_ren", S_IFREG | 0o644).unwrap();
     assert_eq!(fs.write(f2, 0, b"ren-payload-extra").unwrap(), 17);
     fs.truncate(f2, 11).unwrap();
-    fs.rename(ROOT_INO, "temp_ren", d1, "renamed").unwrap();
+    fs.rename_ex(ROOT_INO, "temp_ren", d1, "renamed", true).unwrap();
 
     // Failed op must roll back only itself without clobbering earlier ops in the compound txn.
     assert_eq!(fs.create(d1, "renamed", S_IFREG | 0o644), Err(Error::Exists));
@@ -2208,4 +2208,58 @@ fn ext4_single_block_dx_hash_order_and_deferred_setattr() {
     assert_eq!(st.mtime, 1_700_000_222);
     fs2.unmount().unwrap();
     e2fsck(&fs2, "single-dx-deferred-setattr");
+}
+
+#[test]
+fn rename_deferred_orphan_file_dir_and_hardlink() {
+    let mut fs = mount();
+    let payload = pattern(12_345, 73);
+    let victim = fs.create(ROOT_INO, "victim.bin", S_IFREG | 0o644).unwrap();
+    assert_eq!(fs.write(victim, 0, &payload).unwrap(), payload.len());
+    let repl = fs.create(ROOT_INO, "repl.bin", S_IFREG | 0o644).unwrap();
+    assert_eq!(fs.write(repl, 0, b"new-repl").unwrap(), 8);
+
+    // Overwriting with evict_victim=false must keep the unlinked inode readable until evicted.
+    assert_eq!(
+        fs.rename_ex(ROOT_INO, "repl.bin", ROOT_INO, "victim.bin", false).unwrap(),
+        Some(victim)
+    );
+    let stx = fs.stat_ext(victim).unwrap();
+    assert_eq!(stx.links, 0);
+    assert_eq!(stx.size, payload.len() as u64);
+    assert!(!fs.inode_is_free(victim).unwrap());
+    let mut got = vec![0u8; payload.len()];
+    assert_eq!(fs.read(victim, 0, &mut got).unwrap(), payload.len());
+    assert_eq!(got, payload);
+    assert_eq!(read_all(&mut fs, "/victim.bin"), b"new-repl");
+    fs.evict(victim).unwrap();
+    assert!(fs.inode_is_free(victim).unwrap());
+
+    // Overwriting an empty directory with evict_victim=false returns Some(dir_ino).
+    let d_src = fs.mkdir(ROOT_INO, "d_src", 0o755).unwrap();
+    let d_dst = fs.mkdir(ROOT_INO, "d_dst", 0o755).unwrap();
+    assert_eq!(
+        fs.rename_ex(ROOT_INO, "d_src", ROOT_INO, "d_dst", false).unwrap(),
+        Some(d_dst)
+    );
+    assert!(!fs.inode_is_free(d_dst).unwrap());
+    fs.evict(d_dst).unwrap();
+    assert!(fs.inode_is_free(d_dst).unwrap());
+    assert_eq!(fs.lookup(ROOT_INO, "d_dst").unwrap(), d_src);
+
+    // Overwriting one link of a hardlinked file leaves links == 1 and returns None.
+    let hl = fs.create(ROOT_INO, "hl_a", S_IFREG | 0o644).unwrap();
+    fs.write(hl, 0, b"hl-data").unwrap();
+    fs.link(hl, ROOT_INO, "hl_b").unwrap();
+    let over = fs.create(ROOT_INO, "hl_over", S_IFREG | 0o644).unwrap();
+    fs.write(over, 0, b"over").unwrap();
+    assert_eq!(
+        fs.rename_ex(ROOT_INO, "hl_over", ROOT_INO, "hl_a", false).unwrap(),
+        None
+    );
+    assert_eq!(fs.stat_ext(hl).unwrap().links, 1);
+    assert!(!fs.inode_is_free(hl).unwrap());
+
+    fs.unmount().unwrap();
+    e2fsck(&fs, "rename-deferred-orphan");
 }

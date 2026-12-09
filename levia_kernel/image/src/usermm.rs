@@ -42,11 +42,17 @@ pub const ADV_FORKED_ANON: u32 = 1 << 7;
 const SIG_OOM_RETRY: u32 = u32::MAX;
 const SIG_COLD_IO_RETRY: u32 = u32::MAX - 1;
 
-struct ColdFileIoReq {
+pub struct ColdFileIoReq {
     file: Arc<FileRef>,
     foff: u64,
     ra_pages: usize,
     need_size_check: bool,
+}
+
+pub struct WillneedSpan {
+    pub file: Arc<FileRef>,
+    pub foff: u64,
+    pub pages: usize,
 }
 
 fn user_attrs(prot: u32) -> (a: Attrs)
@@ -787,23 +793,23 @@ impl Frame {
                         && crate::time::now_ns() >= RECLAIM_BACKOFF_UNTIL_NS.load_relaxed()
                     {
                         let need0 = high_wmark.saturating_sub(cur_free);
-                        let need = if need0 < 512 { 512 } else if need0 > 4096 { 4096 } else { need0 };
+                        let need = if need0 < 1024 { 1024 } else if need0 > 8192 { 8192 } else { need0 };
                         let _ = crate::memory::invoke_reclaim_hook(need);
                     }
                 } else {
                     crate::memory::drain_all_pcp();
-                    let mut steps: usize = 0;
+                    let mut wait_steps: usize = 0;
                     let mut reclaim_tries: usize = 0;
                     let mut zero_streak: usize = 0;
-                    while steps < 80
-                        && reclaim_tries < 8
+                    while wait_steps < 2000
+                        && reclaim_tries < 16
                         && crate::memory::ZONE_FREE_PAGES.load_relaxed() <= min_rsv
                         invariant
-                            0usize <= steps <= 80usize,
-                            0usize <= reclaim_tries <= 8usize,
-                        decreases 80usize - steps,
+                            0usize <= wait_steps <= 2000usize,
+                            0usize <= reclaim_tries <= 16usize,
+                        decreases 2000usize - wait_steps,
                     {
-                        steps += 1;
+                        wait_steps += 1;
                         if RECLAIM_IN_PROGRESS.load_relaxed() {
                             if crate::sched::locks_held() == 0 {
                                 crate::time::sleep_ns(1_000_000);
@@ -815,14 +821,14 @@ impl Frame {
                         reclaim_tries += 1;
                         let cf = crate::memory::ZONE_FREE_PAGES.load_relaxed();
                         let need_r = high_wmark.saturating_sub(cf);
-                        let req = if need_r < 1024 { 1024 } else if need_r > 4096 { 4096 } else { need_r };
+                        let req = if need_r < 2048 { 2048 } else if need_r > 8192 { 8192 } else { need_r };
                         let got = crate::memory::invoke_reclaim_hook(req);
                         if crate::memory::ZONE_FREE_PAGES.load_relaxed() > min_rsv {
                             break;
                         }
                         if got == 0 {
                             zero_streak = zero_streak.saturating_add(1);
-                            if zero_streak >= 3 {
+                            if zero_streak >= 4 {
                                 break;
                             }
                             if crate::sched::locks_held() == 0 {
@@ -1121,6 +1127,7 @@ exec static OVERCOMMIT_MODE_FAST: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static OVERCOMMIT_RATIO_FAST: AtomicU64Cell = AtomicU64Cell::new(50);
 exec static OVERCOMMIT_KBYTES_FAST: AtomicU64Cell = AtomicU64Cell::new(0);
 exec static THP_SYSCTL: SpinLock<ThpSysctl> = SpinLock::new(&SYSCTL_VM_CLASS, ThpSysctl::new());
+exec static THP_ENABLED_FAST: AtomicU32Cell = AtomicU32Cell::new(THP_MADVISE);
 exec static KSM_SYSCTL: SpinLock<KsmSysctl> = SpinLock::new(&SYSCTL_VM_CLASS, KsmSysctl::new());
 exec static KSM_WQ_CLASS: LockClass = LockClass::new("ksm_wq");
 exec static KSM_WQ: crate::sched::WaitQueue = crate::sched::WaitQueue::with_class(&KSM_WQ_CLASS);
@@ -3102,6 +3109,9 @@ pub fn file_page_resident(f: &FileRef, foff: u64) -> bool {
 }
 
 pub fn evict_file_cache(fs: &vfs::FsHandle, ino: Ino, from_off: u64, end_off: u64) {
+    if from_off >= end_off {
+        return;
+    }
     invalidate_ro_runs(fs.sb_id(), ino);
     if !fs_may_have_page_cache(fs.name()) {
         return;
@@ -3114,9 +3124,8 @@ pub fn evict_file_cache(fs: &vfs::FsHandle, ino: Ino, from_off: u64, end_off: u6
     }
     let mut dropped: Vec<Shared<Frame>> = Vec::new();
     let mut had_space = false;
+    let p_from = page_down(from_off);
     if maybe_pc {
-        let p_from = page_down(from_off);
-        let p_end = page_down(end_off);
         let mut pc = PAGE_CACHE.lock_irqsave();
         let mut keys: Vec<u64> = Vec::new();
         if let Some(sp) = pc.spaces.get_mut(&(fp, ino)) {
@@ -3128,7 +3137,7 @@ pub fn evict_file_cache(fs: &vfs::FsHandle, ino: Ino, from_off: u64, end_off: u6
                 decreases ekeys@.len() - eki,
             {
                 let k = ekeys[eki];
-                if k >= p_from && k <= p_end {
+                if k >= p_from && k < end_off {
                     keys.push(k);
                 }
                 eki += 1;
@@ -3168,9 +3177,154 @@ pub fn evict_file_cache(fs: &vfs::FsHandle, ino: Ino, from_off: u64, end_off: u6
         }
     }
     if had_space || maybe_vma {
-        FILE_CACHE_RESIDENT.lock_irqsave().evict_range(fp, ino, from_off, end_off);
+        let fcr_end = if p_from == 0 && end_off == u64::MAX {
+            u64::MAX
+        } else {
+            end_off.saturating_sub(1)
+        };
+        FILE_CACHE_RESIDENT.lock_irqsave().evict_range(fp, ino, p_from, fcr_end);
     }
     vfs::vops::drop_val(dropped);
+}
+
+pub fn page_cache_clear_cached_size(fs: &vfs::FsHandle, ino: Ino) {
+    if !fs_may_have_page_cache(fs.name()) {
+        return;
+    }
+    let fp = fs.sb_id();
+    if PAGE_CACHE_TOTAL_SPACES.load_relaxed() == 0 || !pc_inode_maybe_cached(fp, ino) {
+        return;
+    }
+    let mut pc = PAGE_CACHE.lock_irqsave();
+    if let Some(sp) = pc.spaces.get_mut(&(fp, ino)) {
+        sp.cached_size = None;
+    }
+}
+
+pub fn punch_file_cache_and_unmap(fs: &vfs::FsHandle, ino: Ino, from_off: u64, end_off: u64) {
+    if from_off >= end_off {
+        return;
+    }
+    evict_file_cache(fs, ino, from_off, end_off);
+    let fp = fs.sb_id();
+    if !file_vma_inode_maybe_mapped(fp, ino) {
+        return;
+    }
+    let has_vma = FILE_VMA_INODES.lock_irqsave().contains_key(&(fp, ino));
+    if !has_vma {
+        return;
+    }
+    let mut mms: Vec<WeakShared<Mutex<Mm>>> = Vec::new();
+    let reg_opt = if crate::sched::locks_held() == 0 {
+        Some(MM_REGISTRY.lock_irqsave())
+    } else {
+        MM_REGISTRY.try_lock_irqsave()
+    };
+    if let Some(reg) = reg_opt {
+        let rkeys = vops::btree_keys(&*reg);
+        let mut rki: usize = 0;
+        while rki < rkeys.len()
+            invariant 0 <= rki <= rkeys@.len(),
+            decreases rkeys@.len() - rki,
+        {
+            if let Some(w) = reg.get(&rkeys[rki]) {
+                mms.push(w.clone());
+            }
+            rki += 1;
+        }
+    }
+    let p_from = page_down(from_off);
+    let mut mi: usize = 0;
+    while mi < mms.len()
+        invariant 0 <= mi <= mms@.len(),
+        decreases mms@.len() - mi,
+    {
+        let Some(m) = mms[mi].upgrade() else { mi += 1; continue };
+        mi += 1;
+        let g_opt = if crate::sched::locks_held() == 0 {
+            Some(m.lock())
+        } else {
+            m.try_lock()
+        };
+        let Some(mut g) = g_opt else { continue };
+        let mut doomed: Vec<u64> = Vec::new();
+        {
+            let vkeys = vops::btree_keys(&g.vmas);
+            let mut vki: usize = 0;
+            while vki < vkeys.len()
+                invariant 0 <= vki <= vkeys@.len(),
+                decreases vkeys@.len() - vki,
+            {
+                let vk = vkeys[vki];
+                vki += 1;
+                let info = match g.vmas.get(&vk) {
+                    Some(v) => match &v.file {
+                        Some((f, off)) if f.fs.sb_id() == fp && f.ino == ino => Some((v.start, v.end, *off, v.shared)),
+                        _ => None,
+                    },
+                    None => None,
+                };
+                if let Some((vs, ve, v_fstart, v_shared)) = info {
+                    if vs < ve {
+                        let v_fend = v_fstart.saturating_add(ve - vs);
+                        let io_lo = if v_fstart > p_from { v_fstart } else { p_from };
+                        let io_hi = if v_fend < end_off { v_fend } else { end_off };
+                        if io_hi > io_lo {
+                            let va_lo = page_down(vs.saturating_add(io_lo.saturating_sub(v_fstart)));
+                            let raw_hi = vs.saturating_add(io_hi.saturating_sub(v_fstart));
+                            let mut va_hi = page_down(raw_hi.saturating_add(PAGE - 1));
+                            if va_hi < raw_hi || va_hi > ve {
+                                va_hi = ve;
+                            }
+                            if va_hi > va_lo {
+                                let mut cand: Vec<u64> = Vec::new();
+                                g.pages.collect_keys_in_range(va_lo, va_hi, &mut cand);
+                                let mut ci: usize = 0;
+                                while ci < cand.len()
+                                    invariant 0 <= ci <= cand@.len(),
+                                    decreases cand@.len() - ci,
+                                {
+                                    let va = cand[ci];
+                                    ci += 1;
+                                    let drop_it = if v_shared {
+                                        true
+                                    } else {
+                                        match g.pages.get(&va) {
+                                            Some(fr) => fr.3 || fr.1.is_some(),
+                                            None => false,
+                                        }
+                                    };
+                                    if drop_it {
+                                        doomed.push(va);
+                                    }
+                                }
+                                if !g.zero_pages.is_empty() {
+                                    let mut zcand: Vec<u64> = Vec::new();
+                                    vops::btree_keys_in_range_u64(&g.zero_pages, va_lo, va_hi, &mut zcand);
+                                    let mut zi: usize = 0;
+                                    while zi < zcand.len()
+                                        invariant 0 <= zi <= zcand@.len(),
+                                        decreases zcand@.len() - zi,
+                                    {
+                                        doomed.push(zcand[zi]);
+                                        zi += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut di: usize = 0;
+        while di < doomed.len()
+            invariant 0 <= di <= doomed@.len(),
+            decreases doomed@.len() - di,
+        {
+            g.unmap_frame(doomed[di]);
+            di += 1;
+        }
+    }
 }
 
 /// Update live `AddressSpace` page-cache entries after a VFS write so cached readers
@@ -3192,10 +3346,16 @@ pub fn sync_write_to_page_cache(fs: &vfs::FsHandle, ino: Ino, off: u64, data: &[
     }
     let first_pg = page_down(off);
     let last_pg = page_down(off.saturating_add(data.len() as u64 - 1));
+    let end = off.saturating_add(data.len() as u64);
     let mut hits: Vec<(u64, Shared<Frame>)> = Vec::new();
     {
         let mut pc = PAGE_CACHE.lock_irqsave();
         let Some(sp) = pc.spaces.get_mut(&(fp, ino)) else { return };
+        if let Some(csz) = sp.cached_size {
+            if end > csz {
+                sp.cached_size = Some(end);
+            }
+        }
         let keys = sp.entries.keys_in_range(first_pg, last_pg);
         let mut ki: usize = 0;
         while ki < keys.len() {
@@ -3207,7 +3367,6 @@ pub fn sync_write_to_page_cache(fs: &vfs::FsHandle, ino: Ino, off: u64, data: &[
             }
         }
     }
-    let end = off.saturating_add(data.len() as u64);
     let mut hi_idx: usize = 0;
     while hi_idx < hits.len() {
         let pg_off = hits[hi_idx].0;
@@ -4253,9 +4412,10 @@ pub fn page_cache_reclaim(target: usize) -> usize {
                                 }
                                 if ent.active { pc.active_pages = pc.active_pages.saturating_sub(1); } else { pc.inactive_pages = pc.inactive_pages.saturating_sub(1); }
                                 pc.total_pages = pc.total_pages.saturating_sub(1);
+                                let is_buddy = ent.frame.2.is_none();
                                 freed.push(ent.frame);
                                 evicted_keys.push((fp, ino, po));
-                                reclaimed += 1;
+                                if is_buddy { reclaimed += 1; }
                             }
                             sp.entries.is_empty()
                         } else { false }
@@ -4343,9 +4503,10 @@ pub fn page_cache_reclaim(target: usize) -> usize {
                                             }
                                             if ent.active { pc.active_pages = pc.active_pages.saturating_sub(1); } else { pc.inactive_pages = pc.inactive_pages.saturating_sub(1); }
                                             pc.total_pages = pc.total_pages.saturating_sub(1);
+                                            let is_buddy = ent.frame.2.is_none();
                                             freed2.push(ent.frame);
                                             evicted_keys.push((fp, ino, po));
-                                            reclaimed += 1;
+                                            if is_buddy { reclaimed += 1; }
                                         }
                                         sp.entries.is_empty()
                                     } else { false }
@@ -4423,9 +4584,10 @@ pub fn page_cache_reclaim(target: usize) -> usize {
                                     }
                                     if ent.active { pc.active_pages = pc.active_pages.saturating_sub(1); } else { pc.inactive_pages = pc.inactive_pages.saturating_sub(1); }
                                     pc.total_pages = pc.total_pages.saturating_sub(1);
+                                    let is_buddy = ent.frame.2.is_none();
                                     freed3.push(ent.frame);
                                     evicted_keys.push((fp, ino, po));
-                                    reclaimed += 1;
+                                    if is_buddy { reclaimed += 1; }
                                 }
                                 sp.entries.is_empty()
                             } else { false }
@@ -4470,8 +4632,9 @@ pub fn page_cache_reclaim(target: usize) -> usize {
                                         if ent.dirty { sp.dirty_count = sp.dirty_count.saturating_sub(1); pc.dirty_pages = pc.dirty_pages.saturating_sub(1); }
                                         if ent.active { pc.active_pages = pc.active_pages.saturating_sub(1); } else { pc.inactive_pages = pc.inactive_pages.saturating_sub(1); }
                                         pc.total_pages = pc.total_pages.saturating_sub(1);
+                                        let is_buddy = ent.frame.2.is_none();
                                         drop_fr = Some(ent.frame);
-                                        reclaimed = reclaimed.saturating_add(1);
+                                        if is_buddy { reclaimed = reclaimed.saturating_add(1); }
                                     }
                                 } else if let Some(ent) = sp.entries.get_mut(&po) {
                                     if ent.dirty && Shared::strong_count(&ent.frame) <= 2 { ent.dirty = false; sp.dirty_count = sp.dirty_count.saturating_sub(1); pc.dirty_pages = pc.dirty_pages.saturating_sub(1); }
@@ -4503,7 +4666,7 @@ pub fn page_cache_reclaim(target: usize) -> usize {
 }
 
 fn reclaim_mm_anon_pages(g: &mut Mm, target: usize, reclaimed: &mut usize, buf: &mut [u8; PAGE as usize]) {
-    if g.mlockall_flags != 0 || *reclaimed >= target {
+    if g.mlockall_flags != 0 || g.uffd.is_some() || *reclaimed >= target {
         return;
     }
     let limit = target - *reclaimed;
@@ -4678,6 +4841,8 @@ fn reclaim_mm_clean_file_pass(
     let mut batch_fp = [0usize; 64];
     let mut batch_ino = [0u64; 64];
     let mut batch_po = [0u64; 64];
+    let mut dropped_frames: Vec<Shared<Frame>> = Vec::new();
+    let mut cg_uncharge_total: u64 = 0;
     let mut step: usize = 0;
     while step < 4096 && unmapped < max_unmap
         invariant
@@ -4765,22 +4930,62 @@ fn reclaim_mm_clean_file_pass(
                 }
             }
         }
+        let mut unmap_vas = [0u64; 64];
+        let mut unmap_n: usize = 0;
         let mut bi: usize = 0;
         while bi < bn
             invariant
                 0 <= bi <= bn <= 64,
+                0 <= unmap_n <= 64,
                 batch_va@.len() == 64,
                 batch_fp@.len() == 64,
                 batch_ino@.len() == 64,
                 batch_po@.len() == 64,
+                unmap_vas@.len() == 64,
             decreases bn - bi,
         {
-            g.unmap_frame(batch_va[bi]);
+            let bva = batch_va[bi];
+            if !g.thp_blocks.is_empty() {
+                g.thp_split_if_needed(bva);
+            }
+            if let Some(f) = g.pages_remove(bva) {
+                let sc_raw = Shared::strong_count(&f);
+                let sc = if sc_raw > 1 { sc_raw } else { 1 };
+                let _ = cow_unmap_refcount_step(sc);
+                rmap_remove_entry(f.0, g.id, bva);
+                if unmap_n < 64 {
+                    unmap_vas[unmap_n] = bva;
+                    unmap_n += 1;
+                }
+                dropped_frames.push(f);
+                if g.cg_charged_bytes >= PAGE && g.cg_owner_pid != 0 {
+                    g.cg_charged_bytes -= PAGE;
+                    cg_uncharge_total = cg_uncharge_total.saturating_add(PAGE);
+                }
+            }
             if evict_keys.len() < 16384 {
                 evict_keys.push((batch_fp[bi], batch_ino[bi], batch_po[bi]));
             }
             unmapped = unmapped.saturating_add(1);
             bi += 1;
+        }
+        if unmap_n > 0 {
+            let (_, znp_chk, _) = crate::memory::zone_geom();
+            if znp_chk > 0 {
+                pt_unmap_slice_lockless(&mut g.pt, &unmap_vas[..unmap_n]);
+            } else {
+                let mut ui: usize = 0;
+                while ui < unmap_n
+                    invariant
+                        0 <= ui <= unmap_n <= 64,
+                        unmap_vas@.len() == 64,
+                    decreases unmap_n - ui,
+                {
+                    let uva = unmap_vas[ui];
+                    crate::memory::with_zone!(|z| g.pt.unmap_page(z, uva));
+                    ui += 1;
+                }
+            }
         }
         let last_va = scan[sc_n - 1];
         if last_va >= u64::MAX - PAGE {
@@ -4791,6 +4996,13 @@ fn reclaim_mm_clean_file_pass(
             break;
         }
         cursor = next_c;
+    }
+    if unmapped > 0 {
+        tlb_flush_asid(g.pt.root_pa());
+    }
+    vfs::vops::drop_val(dropped_frames);
+    if cg_uncharge_total > 0 && g.cg_owner_pid != 0 {
+        crate::cgroup::uncharge_anon(g.cg_owner_pid, cg_uncharge_total);
     }
     unmapped
 }
@@ -4894,27 +5106,45 @@ fn reclaim_pages_inner(target: usize) -> usize {
     if total_kb > 0 && buf_kb > total_kb / 8 {
         let fs_share = target / 2;
         if fs_share > 0 {
-            reclaimed = reclaimed.saturating_add(crate::storage::shrink_mounted_fs_caches(fs_share));
-            if reclaimed < fs_share {
-                reclaimed = reclaimed.saturating_add(crate::dm::shrink_caches(fs_share - reclaimed));
+            let free_pre = crate::memory::ZONE_FREE_PAGES.load();
+            let fs_ev = crate::storage::shrink_mounted_fs_caches(fs_share);
+            let dm_ev = if fs_ev < fs_share {
+                crate::dm::shrink_caches(fs_share.saturating_sub(fs_ev))
+            } else {
+                0
+            };
+            if fs_ev > 0 || dm_ev > 0 {
+                crate::memory::drain_all_pcp();
+                let gained = crate::memory::ZONE_FREE_PAGES.load().saturating_sub(free_pre);
+                reclaimed = reclaimed.saturating_add(gained);
             }
         }
     }
     if reclaimed < target {
-        reclaimed = reclaimed.saturating_add(page_cache_reclaim(target - reclaimed));
+        reclaimed = reclaimed.saturating_add(page_cache_reclaim(target.saturating_sub(reclaimed)));
     }
     if reclaimed >= target {
         return reclaimed;
     }
-    reclaimed = reclaimed.saturating_add(crate::storage::shrink_mounted_fs_caches(target - reclaimed));
+    {
+        let rem = target.saturating_sub(reclaimed);
+        let free_pre = crate::memory::ZONE_FREE_PAGES.load();
+        let fs_ev = crate::storage::shrink_mounted_fs_caches(rem);
+        let dm_ev = if fs_ev < rem {
+            crate::dm::shrink_caches(rem.saturating_sub(fs_ev))
+        } else {
+            0
+        };
+        if fs_ev > 0 || dm_ev > 0 {
+            crate::memory::drain_all_pcp();
+            let gained = crate::memory::ZONE_FREE_PAGES.load().saturating_sub(free_pre);
+            reclaimed = reclaimed.saturating_add(gained);
+        }
+    }
     if reclaimed >= target {
         return reclaimed;
     }
-    reclaimed = reclaimed.saturating_add(crate::dm::shrink_caches(target - reclaimed));
-    if reclaimed >= target {
-        return reclaimed;
-    }
-    reclaimed = reclaimed.saturating_add(reclaim_clean_mapped_file_pages(target - reclaimed));
+    reclaimed = reclaimed.saturating_add(reclaim_clean_mapped_file_pages(target.saturating_sub(reclaimed)));
     if reclaimed >= target {
         return reclaimed;
     }
@@ -5007,15 +5237,19 @@ pub fn thp_sysctl(which: u32, write: Option<&[u8]>) -> vfs::Result<String> {
         let tb = vops::bytes_trim(raw);
         let mut st = THP_SYSCTL.lock_irqsave();
         match which {
-            0 => st.enabled = if vops::bytes_eq(tb, b"always") {
-                THP_ALWAYS
-            } else if vops::bytes_eq(tb, b"madvise") {
-                THP_MADVISE
-            } else if vops::bytes_eq(tb, b"never") {
-                THP_NEVER
-            } else {
-                return Err(vfs::errno::EINVAL);
-            },
+            0 => {
+                let nv = if vops::bytes_eq(tb, b"always") {
+                    THP_ALWAYS
+                } else if vops::bytes_eq(tb, b"madvise") {
+                    THP_MADVISE
+                } else if vops::bytes_eq(tb, b"never") {
+                    THP_NEVER
+                } else {
+                    return Err(vfs::errno::EINVAL);
+                };
+                st.enabled = nv;
+                THP_ENABLED_FAST.store_relaxed(nv);
+            }
             1 => st.defrag = if vops::bytes_eq(tb, b"always") {
                 THP_DEFRAG_ALWAYS
             } else if vops::bytes_eq(tb, b"defer") {
@@ -8357,6 +8591,7 @@ impl Mm {
         let p = page_down(va);
         if self.pages.contains_key(&p)
             || self.zero_pages.contains_key(&p)
+            || self.swap_pages.contains_key(&p)
             || self.thp_subpages.contains_key(&p)
             || self.thp_blocks.contains_key(&(p & !(HUGE_PAGE_SIZE - 1)))
         {
@@ -8473,6 +8708,102 @@ impl Mm {
         let Some(v_prot) = self.find(page).map(|v| v.prot) else { return false };
         let prot = if self.uffd_wp_pages.contains(&page) { v_prot & !PROT_WRITE } else { v_prot };
         self.map_frame_ex(page, f, prot, (prot & PROT_EXEC) != 0)
+    }
+
+    /// Atomically move a single page from `src` to `dst` under `mm.lock()` for `UFFDIO_MOVE`.
+    /// Checks `dst` occupancy (`-EEXIST`) before `src` (`-ENOENT`) to match Linux 6.8+ semantics
+    /// and avoid TOCTOU races with concurrent `UFFDIO_MOVE` callers.
+    pub fn move_uffd_page(
+        &mut self,
+        dst: u64,
+        src: u64,
+        allow_src_holes: bool,
+        fallback_frame: &mut Option<Shared<Frame>>,
+    ) -> Result<(), i32> {
+        let dst_p = page_down(dst);
+        let src_p = page_down(src);
+        let Some(dst_prot) = self.find(dst_p).map(|v| v.prot) else {
+            return Err(vfs::errno::EFAULT);
+        };
+        if self.has_page(dst_p) {
+            return Err(vfs::errno::EEXIST);
+        }
+        let (src_special, src_shared, src_prot) = match self.find(src_p) {
+            Some(v) => (v.special.is_some(), v.shared, v.prot),
+            None => return Err(vfs::errno::EFAULT),
+        };
+        if src_special {
+            return Err(vfs::errno::EINVAL);
+        }
+        if !self.has_page(src_p) {
+            return if allow_src_holes { Ok(()) } else { Err(vfs::errno::ENOENT) };
+        }
+        if !self.thp_blocks.is_empty() {
+            self.thp_split_if_needed(src_p);
+        }
+        let fast_zero_copy = !src_shared
+            && match self.pages.get_with_rc(&src_p) {
+                Some((f_ref, sc)) => sc == 1 && !f_ref.is_file_backed(),
+                None => false,
+            };
+        if fast_zero_copy {
+            if let Some(f) = self.pages_remove(src_p) {
+                rmap_remove_entry(f.0, self.id, src_p);
+                let (zb, znp, zva) = crate::memory::zone_geom();
+                if znp > 0 {
+                    if let Some(l3) = self.pt.find_l3_table_geom(zb, znp, zva, src_p) {
+                        self.pt.write_l3_entry_geom(zb, znp, zva, l3, src_p, 0);
+                    } else {
+                        crate::memory::with_zone!(|z| self.pt.unmap_page(z, src_p));
+                    }
+                } else {
+                    crate::memory::with_zone!(|z| self.pt.unmap_page(z, src_p));
+                }
+                self.tlb_flush_page_fast(src_p);
+                let f_backup = f.clone();
+                let eff = if self.uffd_wp_pages.contains(&dst_p) { dst_prot & !PROT_WRITE } else { dst_prot };
+                if !self.map_frame_ex(dst_p, f, eff, (eff & PROT_EXEC) != 0) {
+                    let src_eff = if self.uffd_wp_pages.contains(&src_p) { src_prot & !PROT_WRITE } else { src_prot };
+                    let _ = self.map_frame_ex(src_p, f_backup, src_eff, (src_eff & PROT_EXEC) != 0);
+                    return Err(vfs::errno::ENOMEM);
+                }
+                vops::drop_val(f_backup);
+                return Ok(());
+            }
+        }
+        if fallback_frame.is_none() {
+            return Err(vfs::errno::EAGAIN);
+        }
+        if !self.swap_pages.is_empty() && self.swap_pages.contains_key(&src_p) {
+            if self.fault_in(src_p, false, false).is_err() {
+                return Err(vfs::errno::EFAULT);
+            }
+        }
+        let Some(new_f) = vops::mem_replace(fallback_frame, None) else {
+            return Err(vfs::errno::EAGAIN);
+        };
+        if !(!self.zero_pages.is_empty() && self.zero_pages.contains_key(&src_p)) {
+            let mut tmp = [0u8; 4096usize];
+            if let Some(sf) = self.pages.get(&src_p) {
+                sf.read_bytes(0, &mut tmp);
+            } else if self.read_bytes(src_p, &mut tmp).is_err() {
+                *fallback_frame = Some(new_f);
+                return Err(vfs::errno::EFAULT);
+            }
+            new_f.write_bytes(0, &tmp);
+        }
+        let new_backup = new_f.clone();
+        if !self.install_uffd_page(dst_p, new_f) {
+            *fallback_frame = Some(new_backup);
+            return Err(vfs::errno::ENOMEM);
+        }
+        vops::drop_val(new_backup);
+        if !self.ro_runs.is_empty() {
+            let _ = self.discard(src_p, src_p.saturating_add(PAGE));
+        } else {
+            self.unmap_frame(src_p);
+        }
+        Ok(())
     }
 
     pub fn continue_uffd_page(&mut self, va: u64) -> Result<(), i32> {
@@ -10710,6 +11041,139 @@ impl Mm {
         Ok(ro_def)
     }
 
+    pub fn collect_willneed_spans(&mut self, start: u64, end: u64) -> Result<Vec<WillneedSpan>, i32> {
+        if !self.is_mapped(start, end) {
+            return Err(vfs::errno::ENOMEM);
+        }
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let mut spans: Vec<WillneedSpan> = Vec::new();
+        let mut swap_cnt: usize = 0;
+        let mut total_pages: usize = 0;
+        let mut va = start;
+        while va < end && spans.len() < 8usize && total_pages < 512usize
+            invariant
+                start <= va <= end,
+                spans@.len() <= 8usize,
+                total_pages <= 512usize,
+                swap_cnt <= 64usize,
+            decreases end - va,
+        {
+            let next_info = match self.find(va) {
+                Some(v) => {
+                    let v_end = if v.end < end { v.end } else { end };
+                    match &v.file {
+                        Some((ref f, voff)) if !is_memfs_rorun_fs(f.fs.name()) => {
+                            let foff = voff.saturating_add(va.saturating_sub(v.start));
+                            let mut rem_vma = v_end.saturating_sub(va);
+                            if !v.shared {
+                                if foff >= v.file_end {
+                                    rem_vma = 0;
+                                } else {
+                                    let f_rem = v.file_end - foff;
+                                    let f_rem_pg = f_rem.saturating_add(PAGE - 1) & !(PAGE - 1);
+                                    if f_rem_pg < rem_vma {
+                                        rem_vma = f_rem_pg;
+                                    }
+                                }
+                            }
+                            let max_by_rem = (rem_vma / PAGE) as usize;
+                            let budget = 512usize - total_pages;
+                            let take = if max_by_rem < budget { max_by_rem } else { budget };
+                            if take > 0 && (take as u64).saturating_mul(PAGE) <= end - va {
+                                Some((Some((f.clone(), foff, take)), v_end))
+                            } else {
+                                Some((None, v_end))
+                            }
+                        }
+                        _ => Some((None, v_end)),
+                    }
+                }
+                None => None,
+            };
+            match next_info {
+                Some((Some((f, foff, take)), _ve)) => {
+                    spans.push(WillneedSpan { file: f, foff, pages: take });
+                    total_pages += take;
+                    let step = (take as u64).saturating_mul(PAGE);
+                    if step == 0 || step > end - va {
+                        break;
+                    }
+                    va += step;
+                }
+                Some((None, ve)) => {
+                    if ve <= va { break; }
+                    if swap_cnt < 64usize && !self.swap_pages.is_empty() {
+                        let mut swkeys: Vec<u64> = Vec::new();
+                        vops::btree_keys_in_range_u64(&self.swap_pages, va, ve, &mut swkeys);
+                        let mut ski: usize = 0;
+                        while ski < swkeys.len() && swap_cnt < 64usize
+                            invariant
+                                0usize <= ski <= swkeys@.len(),
+                                swap_cnt <= 64usize,
+                            decreases swkeys@.len() - ski,
+                        {
+                            let sva = swkeys[ski];
+                            ski += 1;
+                            let _ = self.fault_in(sva, false, false);
+                            swap_cnt += 1;
+                        }
+                    }
+                    va = ve;
+                }
+                None => break,
+            }
+        }
+        Ok(spans)
+    }
+
+    pub fn collect_remove_spans(&self, start: u64, end: u64) -> Result<Vec<(Arc<FileRef>, u64, u64)>, i32> {
+        let mut spans: Vec<(Arc<FileRef>, u64, u64)> = Vec::new();
+        if start >= end {
+            return Ok(spans);
+        }
+        if !self.is_mapped(start, end) {
+            return Err(vfs::errno::ENOMEM);
+        }
+        let mut vkeys: Vec<u64> = Vec::new();
+        self.collect_overlapping_vma_keys(start, end, &mut vkeys);
+        let mut vki: usize = 0;
+        while vki < vkeys.len()
+            invariant 0 <= vki <= vkeys@.len(),
+            decreases vkeys@.len() - vki,
+        {
+            let k = vkeys[vki];
+            vki += 1;
+            if let Some(v) = self.vmas.get(&k) {
+                if v.end <= start || v.start >= end {
+                    continue;
+                }
+                if !v.shared || (v.prot & PROT_WRITE) == 0 || v.file.is_none() {
+                    return Err(vfs::errno::EINVAL);
+                }
+                if v.sealed {
+                    return Err(vfs::errno::EPERM);
+                }
+                if let Some((ref f, base_off)) = v.file {
+                    if (crate::syscall_fs::memfd_seals(&f.fs, f.ino)
+                        & (crate::syscall_fs::F_SEAL_WRITE | crate::syscall_fs::F_SEAL_FUTURE_WRITE)) != 0
+                    {
+                        return Err(vfs::errno::EPERM);
+                    }
+                    let lo = if v.start > start { v.start } else { start };
+                    let hi = if v.end < end { v.end } else { end };
+                    if hi > lo {
+                        let foff = base_off.saturating_add(lo.saturating_sub(v.start));
+                        let flen = hi - lo;
+                        spans.push((f.clone(), foff, flen));
+                    }
+                }
+            }
+        }
+        Ok(spans)
+    }
+
     pub fn madvise_deferred(&mut self, start: u64, end: u64, advice: u32) -> Result<UnmapDeferred, i32> {
         if !madvise_is_known(advice) { return Err(vfs::errno::EINVAL); }
         if start >= end { return Ok(UnmapDeferred::empty()); }
@@ -11546,6 +12010,7 @@ impl Mm {
             && self.guard_pages.is_empty()
             && self.uffd_wp_pages.is_empty()
             && self.uffd_rwp_pages.is_empty()
+            && self.uffd.is_none()
             && self.ro_runs.len() < 64usize
         {
             let mut pages_arc: [Option<Arc<Vec<u8>>>; 16] = [
@@ -12059,6 +12524,13 @@ impl Mm {
 
         // 7. File-backed VMAs: check bounds, share through unified AddressSpace page cache + fault-around.
         if let Some((f, off)) = &v.file {
+            let vma_uffd_active = match &self.uffd {
+                Some(w) => match w.upgrade() {
+                    Some(u) => u.overlaps_range(v.start, v.end),
+                    None => false,
+                },
+                None => false,
+            };
             let shm_sid = SHM_FS_SB_ID.load_relaxed();
             let is_shm_f = shm_sid != 0 && shm_sid == f.fs.sb_id();
             let foff = off.saturating_add(page.saturating_sub(v.start));
@@ -12072,7 +12544,8 @@ impl Mm {
                 || !vops::btree_has_key_in_range_u64(&self.guard_pages, page, page.saturating_add(16u64 * PAGE)))
                 && self.uffd_wp_pages.is_empty();
             // Zero-Frame / Zero-PageCache RoRun fast path for clean tmpfs/ramfs PROT_READ faults.
-            if !write && !need_private_copy && !mark_dirty
+            if !vma_uffd_active
+                && !write && !need_private_copy && !mark_dirty
                 && (eff_prot & (PROT_WRITE | PROT_EXEC)) == 0
                 && aux_empty_warm
                 && self.ro_runs.len() < 64usize
@@ -12221,7 +12694,7 @@ impl Mm {
                 let mut warm_cnt: usize = 0;
                 let mut cached_sz: Option<u64> = None;
                 let mut warm_max: usize = 1;
-                if !need_private_copy && !mark_dirty && PAGE_CACHE_TOTAL_SPACES.load_relaxed() != 0 && pc_inode_maybe_cached(fp, f.ino) {
+                if !vma_uffd_active && !need_private_copy && !mark_dirty && PAGE_CACHE_TOTAL_SPACES.load_relaxed() != 0 && pc_inode_maybe_cached(fp, f.ino) {
                     #[cfg(not(verus_keep_ghost))]
                     if aux_empty_warm {
                         let mut max_end = page.saturating_add(16u64 * PAGE).min(v.end);
@@ -12260,7 +12733,7 @@ impl Mm {
                             warm_cnt = 1;
                             // Single-lock warm fault-around: collect up to 15 contiguous cached frames
                             // directly into stack array (zero heap Vec, zero self.pages BTree probing under PC lock).
-                            if !need_private_copy && !mark_dirty {
+                            if !vma_uffd_active && !need_private_copy && !mark_dirty {
                                 #[cfg(not(verus_keep_ghost))]
                                 if aux_empty_warm {
                                     if (foff & (PAGE - 1)) == 0 {
@@ -12347,7 +12820,8 @@ impl Mm {
                 }
                 if warm_cnt > 0 {
                     if !size_checked {
-                        let sz = match cached_sz {
+                        let had_cached_sz = cached_sz.is_some();
+                        let mut sz = match cached_sz {
                             Some(s) => s,
                             None => {
                                 let s = match f.fs.getattr(f.ino) { Ok(a) => a.size, Err(_) => 0 };
@@ -12359,7 +12833,16 @@ impl Mm {
                                 s
                             }
                         };
-                        let aligned = sz.saturating_add(PAGE - 1) & !(PAGE - 1);
+                        let mut aligned = sz.saturating_add(PAGE - 1) & !(PAGE - 1);
+                        if had_cached_sz && (sz == 0 || foff >= aligned) {
+                            sz = match f.fs.getattr(f.ino) { Ok(a) => a.size, Err(_) => 0 };
+                            if sz > 0 {
+                                if let Some(sp) = PAGE_CACHE.lock_irqsave().spaces.get_mut(&(fp, f.ino)) {
+                                    sp.cached_size = Some(sz);
+                                }
+                            }
+                            aligned = sz.saturating_add(PAGE - 1) & !(PAGE - 1);
+                        }
                         if sz == 0 || foff >= aligned {
                             return Err(crate::signal::SIGBUS);
                         }
@@ -12461,7 +12944,7 @@ impl Mm {
                             && self.guard_pages.is_empty()
                             && self.uffd_wp_pages.is_empty();
                         #[cfg(not(verus_keep_ghost))]
-                        if aux_empty {
+                        if !vma_uffd_active && aux_empty {
                             let mut max_end = page.saturating_add(16u64 * PAGE).min(v.end);
                             if !v.shared && v.file_end < u64::MAX {
                                 let rem_f = v.file_end.saturating_sub(foff);
@@ -12480,7 +12963,7 @@ impl Mm {
                             }
                             let span = (max_end.saturating_sub(page) / PAGE) as usize;
                             want_pages = span.clamp(1, 16);
-                        } else {
+                        } else if !vma_uffd_active {
                             while want_pages < 16 {
                                 let nva = page.saturating_add((want_pages as u64) * PAGE);
                                 let nfoff = foff.saturating_add((want_pages as u64) * PAGE);
@@ -12501,7 +12984,7 @@ impl Mm {
                         #[cfg(verus_keep_ghost)]
                         {
                             let _ = aux_empty;
-                            while want_pages < 16
+                            while !vma_uffd_active && want_pages < 16
                                 invariant 1 <= want_pages <= 16usize,
                                 decreases 16usize - want_pages,
                             {
@@ -12543,7 +13026,7 @@ impl Mm {
                             };
                             let n_load = filled_pgs.min(want_pages).min(max_by_len).min(16usize);
                             if n_load >= 1 {
-                                let allow_zero_copy = !v.shared || (eff_prot & PROT_WRITE) == 0;
+                                let allow_zero_copy = is_memfs_rorun_fs(f.fs.name()) && (!v.shared || (eff_prot & PROT_WRITE) == 0);
                                 let mut prepared: [Option<Shared<Frame>>; 16] = [
                                     None, None, None, None, None, None, None, None,
                                     None, None, None, None, None, None, None, None,
@@ -12855,10 +13338,26 @@ impl Mm {
                         // sibling threads (WebView/ART/Chromium) never stall on mmap_lock.
                         if allow_cold_defer && !is_memfs_rorun_fs(f.fs.name()) {
                             let mut defer_ra: usize = 1;
-                            if !need_private_copy && !mark_dirty && aux_empty_warm {
-                                while defer_ra < 16usize
-                                    invariant 1 <= defer_ra <= 16usize,
-                                    decreases 16usize - defer_ra,
+                            if !vma_uffd_active && !need_private_copy && !mark_dirty && aux_empty_warm {
+                                let v_adv = if !self.vma_advice.is_empty() {
+                                    match self.vma_advice.get(&v.start) { Some(&a) => a, None => 0 }
+                                } else {
+                                    0
+                                };
+                                let max_ra: usize = if (v_adv & ADV_RANDOM) != 0 {
+                                    1usize
+                                } else if (v.prot & PROT_EXEC) != 0 || (v_adv & ADV_SEQUENTIAL) != 0 {
+                                    if crate::memory::ZONE_FREE_PAGES.load_relaxed() > 32768 {
+                                        32usize
+                                    } else {
+                                        16usize
+                                    }
+                                } else {
+                                    16usize
+                                };
+                                while defer_ra < max_ra
+                                    invariant 1 <= defer_ra <= max_ra <= 32usize,
+                                    decreases max_ra - defer_ra,
                                 {
                                     let nva = page.saturating_add((defer_ra as u64) * PAGE);
                                     let nfoff = foff.saturating_add((defer_ra as u64) * PAGE);
@@ -12890,7 +13389,7 @@ impl Mm {
                         }
                         // Cold ext4 / disk-FS readahead: read up to 16 contiguous pages (64 KiB)
                         // in one FS lock + one PAGE_CACHE lock and map all pages in a single batch.
-                        if !need_private_copy && !mark_dirty && aux_empty_warm {
+                        if !vma_uffd_active && !need_private_copy && !mark_dirty && aux_empty_warm {
                             let mut ra_pages: usize = 1;
                             let sz_limit = match cold_sz {
                                 Some(sz) => {
@@ -13155,7 +13654,7 @@ impl Mm {
                 };
                 let ok = self.map_frame_ex(page, fr, map_prot, (eff_prot & PROT_EXEC) != 0);
                 // Fault-around up to 15 adjacent pages (64 KiB, matching Linux) in one batched lock.
-                if ok {
+                if ok && !vma_uffd_active {
                     let mut adj_list: Vec<(u64, Shared<Frame>)> = Vec::new();
                     let simple_pt = !self.has_thp_in_range(page, page.saturating_add(16u64 * PAGE));
                     let adj_prot = if (eff_prot & PROT_WRITE) != 0 { cow_ro_prot(eff_prot) } else { eff_prot };
@@ -13230,69 +13729,71 @@ impl Mm {
                 if let Some(fr) = cached_fr {
                     let ok = self.map_frame_ex(page, fr, cow_ro_prot(eff_prot), (eff_prot & PROT_EXEC) != 0);
                     if ok {
-                        let mut adj_list: Vec<(u64, Shared<Frame>)> = Vec::new();
-                        let simple_pt = !self.has_thp_in_range(page, page.saturating_add(16u64 * PAGE));
-                        let adj_prot = cow_ro_prot(eff_prot);
-                        let adj_exec = (eff_prot & PROT_EXEC) != 0;
-                        {
-                            let pc = PAGE_CACHE.lock_irqsave();
-                            if let Some(sp) = pc.spaces.get(&(fp, f.ino)) {
-                                let mut ahead: u64 = 1;
-                                while ahead <= 15u64
-                                    invariant 1 <= ahead <= 16,
-                                {
-                                    let nva = page.saturating_add(ahead * PAGE);
-                                    let nfoff = foff.saturating_add(ahead * PAGE);
-                                    ahead += 1;
-                                    if nva >= v.end
-                                        || nfoff.saturating_add(PAGE) > v.file_end
-                                        || self.pages.contains_key(&nva)
-                                        || (!self.zero_pages.is_empty() && self.zero_pages.contains_key(&nva))
-                                        || (!self.thp_subpages.is_empty() && self.thp_subpages.contains_key(&nva))
-                                        || (!self.swap_pages.is_empty() && self.swap_pages.contains_key(&nva))
-                                        || (!self.guard_pages.is_empty() && self.guard_pages.contains_key(&nva))
+                        if !vma_uffd_active {
+                            let mut adj_list: Vec<(u64, Shared<Frame>)> = Vec::new();
+                            let simple_pt = !self.has_thp_in_range(page, page.saturating_add(16u64 * PAGE));
+                            let adj_prot = cow_ro_prot(eff_prot);
+                            let adj_exec = (eff_prot & PROT_EXEC) != 0;
+                            {
+                                let pc = PAGE_CACHE.lock_irqsave();
+                                if let Some(sp) = pc.spaces.get(&(fp, f.ino)) {
+                                    let mut ahead: u64 = 1;
+                                    while ahead <= 15u64
+                                        invariant 1 <= ahead <= 16,
                                     {
-                                        break;
-                                    }
-                                    if let Some(e) = sp.entries.get(&nfoff) {
-                                        adj_list.push((nva, e.frame.clone()));
-                                    } else {
-                                        break;
+                                        let nva = page.saturating_add(ahead * PAGE);
+                                        let nfoff = foff.saturating_add(ahead * PAGE);
+                                        ahead += 1;
+                                        if nva >= v.end
+                                            || nfoff.saturating_add(PAGE) > v.file_end
+                                            || self.pages.contains_key(&nva)
+                                            || (!self.zero_pages.is_empty() && self.zero_pages.contains_key(&nva))
+                                            || (!self.thp_subpages.is_empty() && self.thp_subpages.contains_key(&nva))
+                                            || (!self.swap_pages.is_empty() && self.swap_pages.contains_key(&nva))
+                                            || (!self.guard_pages.is_empty() && self.guard_pages.contains_key(&nva))
+                                        {
+                                            break;
+                                        }
+                                        if let Some(e) = sp.entries.get(&nfoff) {
+                                            adj_list.push((nva, e.frame.clone()));
+                                        } else {
+                                            break;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if !adj_list.is_empty() {
-                            if simple_pt {
-                                let adj_attrs = user_attrs(adj_prot);
-                                if adj_exec {
+                            if !adj_list.is_empty() {
+                                if simple_pt {
+                                    let adj_attrs = user_attrs(adj_prot);
+                                    if adj_exec {
+                                        let mut ai: usize = 0;
+                                        while ai < adj_list.len() {
+                                            adj_list[ai].1.sync_icache_if_needed();
+                                            ai += 1;
+                                        }
+                                    }
+                                    let mapped_n = pt_map_adj_batch_fast(&mut self.pt, &adj_list, adj_attrs);
                                     let mut ai: usize = 0;
-                                    while ai < adj_list.len() {
-                                        adj_list[ai].1.sync_icache_if_needed();
+                                    while ai < mapped_n && ai < adj_list.len()
+                                        invariant
+                                            0 <= ai <= adj_list@.len(),
+                                    {
+                                        let nva = adj_list[ai].0;
+                                        let afr = adj_list[ai].1.clone();
+                                        self.pages_insert(nva, afr);
                                         ai += 1;
                                     }
-                                }
-                                let mapped_n = pt_map_adj_batch_fast(&mut self.pt, &adj_list, adj_attrs);
-                                let mut ai: usize = 0;
-                                while ai < mapped_n && ai < adj_list.len()
-                                    invariant
-                                        0 <= ai <= adj_list@.len(),
-                                {
-                                    let nva = adj_list[ai].0;
-                                    let afr = adj_list[ai].1.clone();
-                                    self.pages_insert(nva, afr);
-                                    ai += 1;
-                                }
-                                if mapped_n > 0 {
-                                    crate::sysreg::barrier_dsb_ishst_isb();
-                                }
-                            } else {
-                                let mut ai: usize = 0;
-                                while ai < adj_list.len() {
-                                    let nva = adj_list[ai].0;
-                                    let afr = adj_list[ai].1.clone();
-                                    let _ = self.map_frame_ex(nva, afr, adj_prot, adj_exec);
-                                    ai += 1;
+                                    if mapped_n > 0 {
+                                        crate::sysreg::barrier_dsb_ishst_isb();
+                                    }
+                                } else {
+                                    let mut ai: usize = 0;
+                                    while ai < adj_list.len() {
+                                        let nva = adj_list[ai].0;
+                                        let afr = adj_list[ai].1.clone();
+                                        let _ = self.map_frame_ex(nva, afr, adj_prot, adj_exec);
+                                        ai += 1;
+                                    }
                                 }
                             }
                         }
@@ -13335,50 +13836,53 @@ impl Mm {
             return Err(SIG_OOM_RETRY);
         }
 
-        // 8. Anonymous private page fault: try 2 MiB THP when eligible, else shared ZERO_PAGE on read, else 4 KiB frame.
+        // 8. Anonymous private page fault: try 2 MiB THP when mode == always, else shared ZERO_PAGE on read, else 4 KiB frame.
+        // (`THP_MADVISE` promotes dense 2 MiB windows via `compact_mm_thp`/`MADV_COLLAPSE` so sparse MADV_HUGEPAGE arenas do not bloat RSS.)
         if write && !v.shared && !v.grows_down && v.end.saturating_sub(v.start) >= HUGE_PAGE_SIZE {
-            let thp_en = THP_SYSCTL.lock_irqsave().enabled;
-            let adv = if !self.vma_advice.is_empty() {
-                match self.vma_advice.get(&v.start) { Some(&a) => a, None => 0 }
-            } else {
-                0
-            };
-            if (adv & ADV_MERGEABLE) == 0 && thp_eligible_vma(thp_en, v.start, v.end, page, false, (adv & ADV_HUGEPAGE) != 0, (adv & ADV_NOHUGEPAGE) != 0, false) {
-                if self.is_range_empty_for_thp(base_2m) {
-                    let rsv_raw = (crate::memory::total_kb() / 4) / 16;
-                    let thp_rsv = (if rsv_raw < 2048 { rsv_raw } else { 2048 }) + 512;
-                    let va_2m_opt = if crate::memory::ZONE_FREE_PAGES.load_relaxed() > thp_rsv {
-                        crate::memory::alloc_pages(9)
-                    } else {
-                        None
-                    };
-                    if let Some(va_2m) = va_2m_opt {
-                        let mut zi: u64 = 0;
-                        while zi < 512u64 {
-                            crate::sched::zero_frame_page(mm::addr_to_ptr(va_2m.saturating_add(zi * PAGE) as usize));
-                            zi += 1;
-                        }
-                        let pa_2m = v2p(va_2m);
-                        let ok = crate::memory::with_zone!(|z| self.pt.map_huge_2m(z, base_2m, pa_2m, user_attrs(eff_prot)));
-                        if ok {
-                            tlb_flush_asid(self.pt.root_pa());
-                            if self.last_l3_2m == base_2m {
-                                self.last_l3_2m = u64::MAX;
-                                self.last_l3_pfn = 0;
-                            }
-                            self.thp_blocks.insert(base_2m, Shared::new(ThpBlock { base_pfn: (pa_2m / PAGE) as usize }));
-                            {
-                                let mut t = THP_SYSCTL.lock_irqsave();
-                                t.anon_alloc = t.anon_alloc.saturating_add(1);
-                            }
-                            self.record_maxrss(maxrss_kb_opt);
-                            return Ok(());
+            let thp_en = THP_ENABLED_FAST.load_relaxed();
+            if thp_en == THP_ALWAYS {
+                let adv = if !self.vma_advice.is_empty() {
+                    match self.vma_advice.get(&v.start) { Some(&a) => a, None => 0 }
+                } else {
+                    0
+                };
+                if (adv & ADV_MERGEABLE) == 0 && thp_eligible_vma(thp_en, v.start, v.end, page, false, (adv & ADV_HUGEPAGE) != 0, (adv & ADV_NOHUGEPAGE) != 0, false) {
+                    if self.is_range_empty_for_thp(base_2m) {
+                        let rsv_raw = (crate::memory::total_kb() / 4) / 16;
+                        let thp_rsv = (if rsv_raw < 2048 { rsv_raw } else { 2048 }) + 512;
+                        let va_2m_opt = if crate::memory::ZONE_FREE_PAGES.load_relaxed() > thp_rsv {
+                            crate::memory::alloc_pages(9)
                         } else {
-                            crate::memory::free_pages(va_2m, 9);
+                            None
+                        };
+                        if let Some(va_2m) = va_2m_opt {
+                            let mut zi: u64 = 0;
+                            while zi < 512u64 {
+                                crate::sched::zero_frame_page(mm::addr_to_ptr(va_2m.saturating_add(zi * PAGE) as usize));
+                                zi += 1;
+                            }
+                            let pa_2m = v2p(va_2m);
+                            let ok = crate::memory::with_zone!(|z| self.pt.map_huge_2m(z, base_2m, pa_2m, user_attrs(eff_prot)));
+                            if ok {
+                                crate::sysreg::barrier_dsb_ishst_isb();
+                                if self.last_l3_2m == base_2m {
+                                    self.last_l3_2m = u64::MAX;
+                                    self.last_l3_pfn = 0;
+                                }
+                                self.thp_blocks.insert(base_2m, Shared::new(ThpBlock { base_pfn: (pa_2m / PAGE) as usize }));
+                                {
+                                    let mut t = THP_SYSCTL.lock_irqsave();
+                                    t.anon_alloc = t.anon_alloc.saturating_add(1);
+                                }
+                                self.record_maxrss(maxrss_kb_opt);
+                                return Ok(());
+                            } else {
+                                crate::memory::free_pages(va_2m, 9);
+                            }
+                        } else {
+                            let mut t = THP_SYSCTL.lock_irqsave();
+                            t.anon_fallback = t.anon_fallback.saturating_add(1);
                         }
-                    } else {
-                        let mut t = THP_SYSCTL.lock_irqsave();
-                        t.anon_fallback = t.anon_fallback.saturating_add(1);
                     }
                 }
             }
@@ -14493,32 +14997,40 @@ pub fn detach_boot_ttbr0() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(never))]
-fn populate_cold_file_io(
-    req: ColdFileIoReq,
+fn populate_file_cache_chunk(
+    f: &Arc<FileRef>,
+    foff: u64,
+    req_pages: usize,
+    need_size_check: bool,
+    count_majflt: bool,
     majflt_opt: Option<&AtomicU64Cell>,
 ) -> Result<bool, u32> {
-    let f = &req.file;
     let fp = f.fs.sb_id();
-    let foff = req.foff;
     if PAGE_CACHE_TOTAL_SPACES.load_relaxed() != 0 && pc_inode_maybe_cached(fp, f.ino) {
         let pc_g = PAGE_CACHE.lock_irqsave();
         if let Some(sp) = pc_g.spaces.get(&(fp, f.ino)) {
             if sp.entries.get(&foff).is_some() {
-                return Ok(false);
+                if count_majflt || req_pages <= 1 {
+                    return Ok(false);
+                }
+                let last_foff = foff.saturating_add(((req_pages - 1) as u64).saturating_mul(4096u64));
+                if sp.entries.get(&last_foff).is_some() {
+                    return Ok(false);
+                }
             }
         }
     }
     const PG64: u64 = 4096;
     const PG: usize = 4096;
     let mut cold_sz: Option<u64> = None;
-    let mut ra_pages: usize = if req.ra_pages < 1 {
+    let mut ra_pages: usize = if req_pages < 1 {
         1usize
-    } else if req.ra_pages > 16usize {
-        16usize
+    } else if req_pages > 32usize {
+        32usize
     } else {
-        req.ra_pages
+        req_pages
     };
-    if req.need_size_check {
+    if need_size_check {
         let sz = match f.fs.getattr(f.ino) { Ok(a) => a.size, Err(_) => 0 };
         let aligned = sz.saturating_add(PG64 - 1) & !(PG64 - 1);
         if sz == 0 || foff >= aligned {
@@ -14529,8 +15041,8 @@ fn populate_cold_file_io(
         let p_rem_u64 = rem_b.saturating_add(PG64 - 1) / PG64;
         let lim = if p_rem_u64 < 1u64 {
             1usize
-        } else if p_rem_u64 > 16u64 {
-            16usize
+        } else if p_rem_u64 > 32u64 {
+            32usize
         } else {
             p_rem_u64 as usize
         };
@@ -14539,7 +15051,11 @@ fn populate_cold_file_io(
         }
     }
     if crate::memory::ZONE_FREE_PAGES.load_relaxed() <= 16384 {
-        ra_pages = 1;
+        if count_majflt {
+            ra_pages = 1;
+        } else {
+            return Ok(false);
+        }
     }
     let ra_len = ra_pages * PG;
     let mut ra_buf = vops::vec_zeroed(ra_len);
@@ -14563,20 +15079,25 @@ fn populate_cold_file_io(
             }
         }
     }
+    if !count_majflt && got_ra == 0 {
+        return Ok(false);
+    }
     let n_pg_raw = if got_ra == 0 {
         1usize
     } else {
         (got_ra + (PG - 1)) / PG
     };
     let n_pg = if n_pg_raw > ra_pages { ra_pages } else { n_pg_raw };
-    let mut ra_frames: [Option<Shared<Frame>>; 16] = [
+    let mut ra_frames: [Option<Shared<Frame>>; 32] = [
+        None, None, None, None, None, None, None, None,
+        None, None, None, None, None, None, None, None,
         None, None, None, None, None, None, None, None,
         None, None, None, None, None, None, None, None,
     ];
     let mut built: usize = 0;
     while built < n_pg
         invariant
-            0 <= built <= n_pg <= ra_pages <= 16usize,
+            0 <= built <= n_pg <= ra_pages <= 32usize,
             0 <= got_ra <= ra_len,
             ra_len == ra_pages * PG,
             ra_buf@.len() == ra_len,
@@ -14596,15 +15117,17 @@ fn populate_cold_file_io(
         built += 1;
     }
     if built == 0 {
-        return Err(SIG_OOM_RETRY);
+        return if count_majflt { Err(SIG_OOM_RETRY) } else { Ok(false) };
     }
-    let _ = VM_EVENTS.pgmajfault.fetch_add(1);
-    if let Some(m) = majflt_opt {
-        let _ = m.fetch_add_relaxed(1);
+    if count_majflt {
+        let _ = VM_EVENTS.pgmajfault.fetch_add(1);
+        if let Some(m) = majflt_opt {
+            let _ = m.fetch_add_relaxed(1);
+        }
     }
     let mut ev_frames: Vec<Shared<Frame>> = Vec::new();
     let mut ev_keys: Vec<(usize, Ino, u64)> = Vec::new();
-    let mut ins_offs: [u64; 16] = [0u64; 16];
+    let mut ins_offs: [u64; 32] = [0u64; 32];
     let mut ins_n: usize = 0;
     {
         let mut pc_g = PAGE_CACHE.lock_irqsave();
@@ -14618,7 +15141,7 @@ fn populate_cold_file_io(
         let mut qi: usize = 0;
         while qi < built
             invariant
-                0 <= qi <= built <= 16usize,
+                0 <= qi <= built <= 32usize,
                 0 <= ins_n <= qi,
             decreases built - qi,
         {
@@ -14645,7 +15168,7 @@ fn populate_cold_file_io(
         }
     }
     if !ev_frames.is_empty() {
-        vfs::vops::drop_val(ev_frames);
+        vops::drop_val(ev_frames);
     }
     if !ev_keys.is_empty() || ins_n > 0 {
         let mut fcr = FILE_CACHE_RESIDENT.lock_irqsave();
@@ -14654,7 +15177,7 @@ fn populate_cold_file_io(
         }
         let mut ii: usize = 0;
         while ii < ins_n
-            invariant 0 <= ii <= ins_n <= 16usize,
+            invariant 0 <= ii <= ins_n <= 32usize,
             decreases ins_n - ii,
         {
             fcr.insert(fp, f.ino, ins_offs[ii]);
@@ -14664,11 +15187,72 @@ fn populate_cold_file_io(
     Ok(true)
 }
 
+#[cfg_attr(not(verus_keep_ghost), inline(never))]
+fn populate_cold_file_io(
+    req: ColdFileIoReq,
+    majflt_opt: Option<&AtomicU64Cell>,
+) -> Result<bool, u32> {
+    populate_file_cache_chunk(&req.file, req.foff, req.ra_pages, req.need_size_check, true, majflt_opt)
+}
+
+pub fn populate_willneed_spans(spans: &Vec<WillneedSpan>) {
+    if spans.is_empty() || crate::memory::ZONE_FREE_PAGES.load_relaxed() <= 16384 {
+        return;
+    }
+    let mut si: usize = 0;
+    while si < spans.len()
+        invariant 0usize <= si <= spans@.len(),
+        decreases spans@.len() - si,
+    {
+        let sp = &spans[si];
+        si += 1;
+        let mut done: usize = 0;
+        let tot = sp.pages;
+        while done < tot
+            invariant 0usize <= done <= tot,
+            decreases tot - done,
+        {
+            if crate::memory::ZONE_FREE_PAGES.load_relaxed() <= 16384 {
+                return;
+            }
+            let rem = tot - done;
+            let chunk = if rem > 32usize { 32usize } else { rem };
+            let cur_foff = sp.foff.saturating_add((done as u64).saturating_mul(4096u64));
+            let _ = populate_file_cache_chunk(&sp.file, cur_foff, chunk, done == 0, false, None);
+            done += chunk;
+        }
+    }
+}
+
 enum UffdFaultAction {
     None,
     Missing(Shared<crate::uffd::UserfaultFd>, u64),
     Wp(Shared<crate::uffd::UserfaultFd>),
     Rwp(Shared<crate::uffd::UserfaultFd>, bool),
+}
+
+fn shmem_backing_page_present(f: &FileRef, foff: u64, is_hugetlb: bool) -> bool {
+    let fp = f.fs.sb_id();
+    if is_hugetlb {
+        let hp_idx = foff / HUGE_PAGE_SIZE;
+        return match HUGE_INODES.lock_irqsave().get(&(fp, f.ino)) {
+            Some(e) => e.allocated.contains_key(&hp_idx),
+            None => false,
+        };
+    }
+    if PAGE_CACHE_TOTAL_SPACES.load_relaxed() != 0 && pc_inode_maybe_cached(fp, f.ino) {
+        let in_pc = match PAGE_CACHE.lock_irqsave().spaces.get(&(fp, f.ino)) {
+            Some(sp) => sp.entries.contains_key(&foff),
+            None => false,
+        };
+        if in_pc {
+            return true;
+        }
+    }
+    match f.fs.seek_data(f.ino, foff) {
+        Ok(d_off) => d_off == foff,
+        Err(_) => false,
+    }
 }
 
 /// Handle a fault at `addr` for the current process, reclaiming or invoking badness-scored
@@ -14698,7 +15282,7 @@ pub fn handle_fault_ex(addr: u64, write: bool, exec: bool, is_perm: bool) -> Res
     } else {
         None
     };
-    // Single-lock fast path when no userfaultfd is registered (99.999% of faults).
+    // Single-lock fast path when no userfaultfd event applies (99.999% of faults).
     let mut fast_oom = false;
     let mut fast_res: Option<Result<(), u32>> = None;
     let mut cold_io_req: Option<ColdFileIoReq> = None;
@@ -14711,6 +15295,8 @@ pub fn handle_fault_ex(addr: u64, write: bool, exec: bool, is_perm: bool) -> Res
             fast_res = Some(Err(crate::signal::SIGBUS));
             UffdFaultAction::None
         } else {
+            let mut try_normal_fault = true;
+            let mut uffd_act = UffdFaultAction::None;
             let u_opt = match &g.uffd { Some(w) => w.upgrade(), None => None };
             if let Some(u) = u_opt {
                 if let Some(v) = g.find(addr) {
@@ -14719,26 +15305,62 @@ pub fn handle_fault_ex(addr: u64, write: bool, exec: bool, is_perm: bool) -> Res
                         && (write || exec || (v.prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) != 0);
                     if allow {
                         if !g.has_page(page) {
-                            if v.shared && v.file.is_some() && u.is_registered_mode(page, crate::uffd::UFFDIO_REGISTER_MODE_MINOR) {
-                                UffdFaultAction::Missing(u, crate::uffd::UFFD_PAGEFAULT_FLAG_MINOR)
+                            let minor_hit = if v.shared
+                                && u.is_registered_mode(page, crate::uffd::UFFDIO_REGISTER_MODE_MINOR)
+                            {
+                                match &v.file {
+                                    Some((ref f, off)) => shmem_backing_page_present(
+                                        f,
+                                        off.saturating_add(page.saturating_sub(v.start)),
+                                        v.hugetlb,
+                                    ),
+                                    None => false,
+                                }
+                            } else {
+                                false
+                            };
+                            if minor_hit {
+                                try_normal_fault = false;
+                                if u.has_sigbus() {
+                                    fast_res = Some(Err(crate::signal::SIGBUS));
+                                } else {
+                                    uffd_act = UffdFaultAction::Missing(u, crate::uffd::UFFD_PAGEFAULT_FLAG_MINOR);
+                                }
                             } else if u.is_registered_mode(page, crate::uffd::UFFDIO_REGISTER_MODE_MISSING) {
-                                UffdFaultAction::Missing(u, 0)
-                            } else { UffdFaultAction::None }
+                                try_normal_fault = false;
+                                if u.has_sigbus() {
+                                    fast_res = Some(Err(crate::signal::SIGBUS));
+                                } else {
+                                    uffd_act = UffdFaultAction::Missing(u, 0);
+                                }
+                            }
                         } else if !g.uffd_rwp_pages.is_empty()
                             && g.uffd_rwp_pages.contains(&page)
                             && u.is_registered_mode(page, crate::uffd::UFFDIO_REGISTER_MODE_RWP)
                         {
                             if u.is_rwp_async() {
                                 let _ = g.clear_uffd_rwp_page(page);
-                                UffdFaultAction::None
                             } else {
-                                UffdFaultAction::Rwp(u, write)
+                                try_normal_fault = false;
+                                if u.has_sigbus() {
+                                    fast_res = Some(Err(crate::signal::SIGBUS));
+                                } else {
+                                    uffd_act = UffdFaultAction::Rwp(u, write);
+                                }
                             }
                         } else if write && g.uffd_wp_pages.contains(&page) && u.is_registered_mode(page, crate::uffd::UFFDIO_REGISTER_MODE_WP) {
-                            UffdFaultAction::Wp(u)
-                        } else { UffdFaultAction::None }
-                    } else { UffdFaultAction::None }
-                } else { UffdFaultAction::None }
+                            try_normal_fault = false;
+                            if u.has_sigbus() {
+                                fast_res = Some(Err(crate::signal::SIGBUS));
+                            } else {
+                                uffd_act = UffdFaultAction::Wp(u);
+                            }
+                        }
+                    }
+                }
+            }
+            if !try_normal_fault {
+                uffd_act
             } else if (proc_cur.pending.load_relaxed() & (1u64 << (crate::signal::SIGKILL - 1))) != 0 {
                 fast_res = Some(Err(crate::signal::SIGKILL));
                 UffdFaultAction::None
@@ -14812,8 +15434,8 @@ pub fn handle_fault_ex(addr: u64, write: bool, exec: bool, is_perm: bool) -> Res
 
     let mut oom_stalls: usize = 0;
     let mut total_iters: usize = 0;
+    let mut wait_iters: usize = 0;
     while total_iters < 512 && oom_stalls < 16 {
-        total_iters += 1;
         let kill_cur = match crate::process::current_process() {
             Some(p) => (p.pending.load() & (1u64 << (crate::signal::SIGKILL - 1))) != 0,
             None => false,
@@ -14833,16 +15455,23 @@ pub fn handle_fault_ex(addr: u64, write: bool, exec: bool, is_perm: bool) -> Res
                 let raw_need = high_wmark.saturating_sub(cur_free);
                 let need = if raw_need < 1024 { 1024 } else if raw_need > 4096 { 4096 } else { raw_need };
                 if RECLAIM_IN_PROGRESS.load_relaxed() {
+                    wait_iters = wait_iters.saturating_add(1);
+                    if wait_iters > 4096 {
+                        total_iters = total_iters.saturating_add(1);
+                    }
                     crate::time::sleep_ns(1_000_000);
                     continue;
                 }
+                total_iters = total_iters.saturating_add(1);
                 let reclaimed = reclaim_pages(need);
                 let compacted = compact_zone();
                 if crate::memory::ZONE_FREE_PAGES.load() > min_rsv {
                     oom_stalls = 0;
+                    total_iters = 0;
+                    wait_iters = 0;
                     continue;
                 }
-                if reclaimed > 0 || compacted > 0 {
+                if reclaimed >= 32 || compacted > 0 {
                     oom_stalls = 0;
                     continue;
                 }
@@ -14890,11 +15519,17 @@ pub fn handle_fault_ex(addr: u64, write: bool, exec: bool, is_perm: bool) -> Res
                     }
                 }
                 if any_dying {
+                    wait_iters = wait_iters.saturating_add(1);
+                    if wait_iters > 4096 {
+                        total_iters = total_iters.saturating_add(1);
+                    }
                     crate::time::sleep_ns(2_000_000);
                     continue;
                 }
                 if crate::memory::ZONE_FREE_PAGES.load() > min_rsv {
                     oom_stalls = 0;
+                    total_iters = 0;
+                    wait_iters = 0;
                     continue;
                 }
                 oom_stalls += 1;

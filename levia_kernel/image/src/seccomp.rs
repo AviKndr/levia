@@ -960,7 +960,11 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize) -> bool {
                 regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
                 return false;
             };
-            if p.ptracer_pid.load() == 0 {
+            let traced = match current_thread() {
+                Some(th) => th.ptracer_pid.load() != 0,
+                None => false,
+            };
+            if !traced {
                 regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
                 return false;
             }

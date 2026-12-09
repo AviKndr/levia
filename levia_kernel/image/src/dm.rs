@@ -2,7 +2,7 @@
 //! Device Mapper (`/dev/mapper/control`) and `dm-verity` block target.
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -57,15 +57,17 @@ const BLKRASET: u32 = 0x1262;
 const BLKRAGET: u32 = 0x1263;
 const BLKPBSZGET: u32 = 0x127b;
 
-#[derive(Clone)]
 pub struct DmVerityTable {
     pub sector_start: u64,
     pub sector_count: u64,
     pub version: u32,
     pub is_linear: bool,
+    pub is_error: bool,
     pub linear_start_sector: u64,
     pub data_rdev: u32,
     pub hash_rdev: u32,
+    pub data_part_off: u64,
+    pub hash_part_off: u64,
     pub data_block_size: usize,
     pub hash_block_size: usize,
     pub num_data_blocks: u64,
@@ -83,18 +85,135 @@ pub struct DmSlotState {
     pub suspended: bool,
     pub event_nr: u32,
     pub corrupted: bool,
-    pub active: Option<DmVerityTable>,
-    pub inactive: Option<DmVerityTable>,
+    pub active: Option<Arc<DmVerityTable>>,
+    pub inactive: Option<Arc<DmVerityTable>>,
 }
 
-const DM_HASH_CACHE_MAX: usize = 64;
+const DM_HASH_CACHE_MAX: usize = 256;
+const DM_DATA_CACHE_MAX: usize = 4096;
 
 exec static DM_HASH_CACHE_CLASS: LockClass = LockClass::new("dm_hash_cache");
+exec static DM_DATA_CACHE_CLASS: LockClass = LockClass::new("dm_data_cache");
+
+struct DmHashCache {
+    map: BTreeMap<u64, Arc<Vec<u8>>>,
+    order: VecDeque<u64>,
+}
+
+struct DmDataCache {
+    map: BTreeMap<(u32, u64), Arc<Vec<u8>>>,
+    order: VecDeque<(u32, u64)>,
+}
+
+exec static DM_DATA_CACHE: Mutex<DmDataCache> = Mutex::new(
+    &DM_DATA_CACHE_CLASS,
+    DmDataCache {
+        map: BTreeMap::new(),
+        order: VecDeque::new(),
+    },
+);
+
+fn dm_data_cache_get(minor: u32, blk_idx: u64) -> Option<Arc<Vec<u8>>> {
+    let g = DM_DATA_CACHE.lock();
+    match g.map.get(&(minor, blk_idx)) {
+        Some(v) => Some(v.clone()),
+        None => None,
+    }
+}
+
+fn dm_data_cache_insert_batch(minor: u32, items: &[(u64, Arc<Vec<u8>>)]) {
+    if items.is_empty() {
+        return;
+    }
+    let mut g = DM_DATA_CACHE.lock();
+    let mut ii: usize = 0;
+    while ii < items.len()
+        invariant 0 <= ii <= items@.len(),
+        decreases items@.len() - ii,
+    {
+        let (blk_idx, ref blk) = items[ii];
+        let key = (minor, blk_idx);
+        if !g.map.contains_key(&key) {
+            let mut ev_lim: usize = DM_DATA_CACHE_MAX + 4;
+            while ev_lim > 0 && g.map.len() >= DM_DATA_CACHE_MAX
+                decreases ev_lim,
+            {
+                ev_lim -= 1;
+                let Some(old_k) = g.order.pop_front() else {
+                    g.map.clear();
+                    break;
+                };
+                g.map.remove(&old_k);
+            }
+            if g.map.len() >= DM_DATA_CACHE_MAX {
+                g.map.clear();
+                g.order.clear();
+            }
+            g.order.push_back(key);
+            g.map.insert(key, blk.clone());
+        }
+        ii += 1;
+    }
+}
+
+fn dm_data_cache_invalidate_minor(minor: u32) {
+    let mut g = DM_DATA_CACHE.lock();
+    let mut kept = VecDeque::new();
+    let mut lim: usize = g.order.len();
+    while lim > 0
+        decreases lim,
+    {
+        lim -= 1;
+        let Some(k) = g.order.pop_front() else {
+            break;
+        };
+        if k.0 == minor {
+            g.map.remove(&k);
+        } else {
+            kept.push_back(k);
+        }
+    }
+    g.order = kept;
+}
+
+pub fn shrink_dm_caches(target_pages: usize) -> usize {
+    if target_pages == 0 {
+        return 0;
+    }
+    let Some(mut g) = DM_DATA_CACHE.try_lock() else {
+        return 0;
+    };
+    let mut freed: usize = 0;
+    let mut lim: usize = g.order.len().saturating_add(1);
+    while lim > 0 && freed < target_pages && !g.map.is_empty()
+        invariant 0usize <= freed,
+        decreases lim,
+    {
+        lim -= 1;
+        if let Some(old_k) = g.order.pop_front() {
+            if g.map.remove(&old_k).is_some() {
+                freed = freed.saturating_add(1);
+            }
+        } else {
+            let n = g.map.len();
+            g.map.clear();
+            freed = freed.saturating_add(n);
+            break;
+        }
+    }
+    if freed < target_pages && !g.map.is_empty() {
+        let n = g.map.len();
+        g.map.clear();
+        g.order.clear();
+        freed = freed.saturating_add(n);
+    }
+    freed
+}
 
 pub struct DmDevice {
     pub minor: u32,
     pub st: Mutex<DmSlotState>,
-    pub hash_cache: Mutex<BTreeMap<u64, Arc<Vec<u8>>>>,
+    hash_cache: Mutex<DmHashCache>,
 }
 
 impl DmDevice {
@@ -114,12 +233,23 @@ impl DmDevice {
                     inactive: None,
                 },
             ),
-            hash_cache: Mutex::new(&DM_HASH_CACHE_CLASS, BTreeMap::new()),
+            hash_cache: Mutex::new(
+                &DM_HASH_CACHE_CLASS,
+                DmHashCache {
+                    map: BTreeMap::new(),
+                    order: VecDeque::new(),
+                },
+            ),
         })
     }
 
     fn clear_hash_cache(&self) {
-        self.hash_cache.lock().clear();
+        {
+            let mut g = self.hash_cache.lock();
+            g.map.clear();
+            g.order.clear();
+        }
+        dm_data_cache_invalidate_minor(self.minor);
     }
 
     pub fn size_bytes(&self) -> u64 {
@@ -159,6 +289,9 @@ impl DmDevice {
         }
         let rem_avail = total_sz - off;
         let to_read = if (out.len() as u64) < rem_avail { out.len() } else { rem_avail as usize };
+        if tbl.is_error {
+            return Err(EIO);
+        }
         if tbl.is_linear {
             let base_off = tbl.linear_start_sector.saturating_mul(512).saturating_add(off);
             let mut done: usize = 0;
@@ -169,7 +302,7 @@ impl DmDevice {
                 let rem = to_read - done;
                 let take = if rem > 4_194_304 { 4_194_304 } else { rem };
                 let end = done + take;
-                match read_raw_rdev(tbl.data_rdev, base_off.saturating_add(done as u64), &mut out[done..end]) {
+                match read_raw_rdev_part(tbl.data_rdev, tbl.data_part_off, base_off.saturating_add(done as u64), &mut out[done..end]) {
                     Ok(()) => {}
                     Err(e) => return Err(e),
                 }
@@ -182,6 +315,7 @@ impl DmDevice {
             return Err(EIO);
         }
         let bsz64 = bsz as u64;
+        let use_data_cache = bsz == 4096;
         let max_batch_blks: usize = if bsz <= 4096 { 16usize } else { 4usize };
         let mut done: usize = 0;
         while done < to_read
@@ -196,6 +330,21 @@ impl DmDevice {
             let first_blk = cur / bsz64;
             if first_blk >= tbl.num_data_blocks {
                 break;
+            }
+            if use_data_cache {
+                if let Some(cblk) = dm_data_cache_get(self.minor, first_blk) {
+                    if cblk.len() == 4096 {
+                        let in_blk = (cur % 4096u64) as usize;
+                        let rem_blk = 4096usize - in_blk;
+                        let rem_now = to_read - done;
+                        let take = if rem_blk < rem_now { rem_blk } else { rem_now };
+                        if take > 0 && in_blk <= cblk.len() && take <= cblk.len() - in_blk {
+                            slice_copy_range(out, done, cblk.as_slice(), in_blk, take);
+                            done += take;
+                            continue;
+                        }
+                    }
+                }
             }
             let in_first = (cur % bsz64) as usize;
             let rem_todo = to_read - done;
@@ -218,7 +367,7 @@ impl DmDevice {
             let batch_bytes = batch_blks.saturating_mul(bsz);
             let mut buf = vec_zeroed(batch_bytes);
             let disk_off = first_blk.saturating_mul(bsz64);
-            match read_raw_rdev(tbl.data_rdev, disk_off, buf.as_mut_slice()) {
+            match read_raw_rdev_part(tbl.data_rdev, tbl.data_part_off, disk_off, buf.as_mut_slice()) {
                 Ok(()) => {}
                 Err(e) => return Err(e),
             }
@@ -226,6 +375,11 @@ impl DmDevice {
                 return Err(EIO);
             }
             let buf_s = buf.as_slice();
+            let mut batch_ins: Vec<(u64, Arc<Vec<u8>>)> = if use_data_cache {
+                Vec::with_capacity(batch_blks)
+            } else {
+                Vec::new()
+            };
             let done_before = done;
             let mut bi: usize = 0;
             while bi < batch_blks && done < to_read
@@ -250,6 +404,11 @@ impl DmDevice {
                     self.st.lock().corrupted = true;
                     return Err(EIO);
                 }
+                if use_data_cache {
+                    let mut cvec = Vec::with_capacity(4096);
+                    vfs::vops::vec_extend_from_slice(&mut cvec, blk_slice);
+                    batch_ins.push((blk_idx, Arc::new(cvec)));
+                }
                 let in_blk = if bi == 0 { in_first } else { 0usize };
                 let rem_blk = bsz - in_blk;
                 let rem_now = to_read - done;
@@ -260,6 +419,9 @@ impl DmDevice {
                 slice_copy_range(out, done, blk_slice, in_blk, take);
                 done += take;
                 bi += 1;
+            }
+            if use_data_cache && !batch_ins.is_empty() {
+                dm_data_cache_insert_batch(self.minor, batch_ins.as_slice());
             }
             if done <= done_before {
                 break;
@@ -409,7 +571,52 @@ fn dm_minor_name(minor: u32) -> String {
     s
 }
 
-fn read_virtio_disk_bytes(d: &Arc<crate::virtio_blk::VirtioBlk>, off: u64, out: &mut [u8]) -> vfs::Result<()> {
+fn loop_dev_name(idx: u32) -> String {
+    let mut s = String::from("loop");
+    vfs::vops::push_dec_u64(&mut s, idx as u64);
+    s
+}
+
+fn push_dm_slave_name(out: &mut Vec<String>, rdev: u32) {
+    if rdev == 0 {
+        return;
+    }
+    let maj = dev_major(rdev);
+    let min = dev_minor(rdev);
+    let nm = if maj == 7 {
+        loop_dev_name(min)
+    } else if maj == 253 {
+        dm_minor_name(min)
+    } else if maj == 254 {
+        let disk_idx = (min / 16) as u8;
+        let part = min % 16;
+        let mut s = String::from("vd");
+        if disk_idx < 26 {
+            s.push((b'a' + disk_idx) as char);
+        } else {
+            s.push('?');
+        }
+        if part != 0 {
+            vfs::vops::push_dec_u64(&mut s, part as u64);
+        }
+        s
+    } else {
+        return;
+    };
+    let mut i: usize = 0;
+    while i < out.len()
+        invariant 0 <= i <= out@.len(),
+        decreases out@.len() - i,
+    {
+        if vfs::vops::str_eq(out[i].as_str(), nm.as_str()) {
+            return;
+        }
+        i += 1;
+    }
+    out.push(nm);
+}
+
+pub(crate) fn read_virtio_disk_bytes(d: &Arc<crate::virtio_blk::VirtioBlk>, off: u64, out: &mut [u8]) -> vfs::Result<()> {
     let total = out.len();
     if total == 0 {
         return Ok(());
@@ -418,6 +625,12 @@ fn read_virtio_disk_bytes(d: &Arc<crate::virtio_blk::VirtioBlk>, off: u64, out: 
     let cap_bytes = d.capacity.saturating_mul(512);
     if off.saturating_add(total as u64) > cap_bytes {
         return Err(EIO);
+    }
+    if (off & 511u64) == 0u64 && (total & 511usize) == 0usize && total <= 16_777_216usize {
+        return match <crate::virtio_blk::BlkDisk as ext4::Disk>::read_at(&disk, off, out) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(EIO),
+        };
     }
     let start_aligned = off & !511u64;
     let end_raw = off.saturating_add(total as u64);
@@ -443,7 +656,34 @@ fn read_virtio_disk_bytes(d: &Arc<crate::virtio_blk::VirtioBlk>, off: u64, out: 
     Ok(())
 }
 
-pub fn read_raw_rdev(rdev: u32, off: u64, out: &mut [u8]) -> vfs::Result<()> {
+fn resolve_rdev_part_off(rdev: u32) -> vfs::Result<u64> {
+    let maj = dev_major(rdev);
+    let min = dev_minor(rdev);
+    if maj != 254 {
+        return Ok(0u64);
+    }
+    let part = min % 16;
+    if part == 0 {
+        return Ok(0u64);
+    }
+    let idx = (min / 16) as usize;
+    let disks = crate::virtio_blk::disks();
+    let d = if idx < disks.len() { disks[idx].clone() } else { return Err(ENXIO); };
+    let parts = crate::blk::scan_partitions(&crate::virtio_blk::BlkDisk(d.clone()), d.capacity);
+    let mut pi: usize = 0;
+    while pi < parts.len()
+        invariant 0 <= pi <= parts@.len(),
+        decreases parts@.len() - pi,
+    {
+        if parts[pi].index == part {
+            return Ok(parts[pi].start_lba.saturating_mul(512));
+        }
+        pi += 1;
+    }
+    Err(ENXIO)
+}
+
+fn read_raw_rdev_part(rdev: u32, part_off: u64, off: u64, out: &mut [u8]) -> vfs::Result<()> {
     let maj = dev_major(rdev);
     let min = dev_minor(rdev);
     if maj == 7 {
@@ -470,57 +710,31 @@ pub fn read_raw_rdev(rdev: u32, off: u64, out: &mut [u8]) -> vfs::Result<()> {
         Ok(())
     } else if maj == 254 {
         let idx = (min / 16) as usize;
-        let part = min % 16;
         let disks = crate::virtio_blk::disks();
         let d = if idx < disks.len() { disks[idx].clone() } else { return Err(ENXIO); };
-        let part_off = if part == 0 {
-            0u64
-        } else {
-            let parts = crate::blk::scan_partitions(&crate::virtio_blk::BlkDisk(d.clone()), d.capacity);
-            let mut p_start: u64 = 0;
-            let mut found = false;
-            let mut pi: usize = 0;
-            while pi < parts.len()
-                invariant 0 <= pi <= parts@.len(),
-                decreases parts@.len() - pi,
-            {
-                if parts[pi].index == part {
-                    p_start = parts[pi].start_lba.saturating_mul(512);
-                    found = true;
-                    break;
-                }
-                pi += 1;
-            }
-            if !found { return Err(ENXIO); }
-            p_start
-        };
         read_virtio_disk_bytes(&d, part_off.saturating_add(off), out)
     } else {
         Err(ENXIO)
     }
 }
 
+pub fn read_raw_rdev(rdev: u32, off: u64, out: &mut [u8]) -> vfs::Result<()> {
+    let part_off = resolve_rdev_part_off(rdev)?;
+    read_raw_rdev_part(rdev, part_off, off, out)
+}
+
 fn dm_verity_verify_block_hw(version: u32, salt: &[u8], block: &[u8], expected: &[u8; 32]) -> bool {
     if !crate::mmu::has_sha256_ce() {
         return image_fs::verity::dm_verity_verify_block(version, salt, block, expected);
     }
-    let slen = salt.len();
-    let blen = block.len();
-    let mut buf = Vec::with_capacity(slen.saturating_add(blen));
-    if version == 0 {
-        vfs::vops::vec_extend_from_slice(&mut buf, block);
-        vfs::vops::vec_extend_from_slice(&mut buf, salt);
+    let got = if version == 0 {
+        crate::crypto::hw_sha256_two(block, salt)
     } else {
-        vfs::vops::vec_extend_from_slice(&mut buf, salt);
-        vfs::vops::vec_extend_from_slice(&mut buf, block);
-    }
-    let got = crate::crypto::hw_sha256(buf.as_slice());
-    if got.len() != 32 {
-        return false;
-    }
+        crate::crypto::hw_sha256_two(salt, block)
+    };
     let mut i: usize = 0;
     while i < 32
-        invariant 0 <= i <= 32, got@.len() == 32,
+        invariant 0 <= i <= 32,
         decreases 32 - i,
     {
         if got[i] != expected[i] {
@@ -551,7 +765,7 @@ fn extract_digest_at(hbuf: &[u8], slot_in_blk: usize) -> Option<[u8; 32]> {
 
 fn verify_data_block_merkle(
     tbl: &DmVerityTable,
-    hash_cache: &Mutex<BTreeMap<u64, Arc<Vec<u8>>>>,
+    hash_cache: &Mutex<DmHashCache>,
     data_blk: u64,
     data: &[u8],
 ) -> bool {
@@ -580,7 +794,7 @@ fn verify_data_block_merkle(
     let leaf_disk_hblk = leaf_start_blk.saturating_add(leaf_hblk_in_lvl);
     let cached_leaf: Option<Arc<Vec<u8>>> = {
         let g = hash_cache.lock();
-        match g.get(&leaf_disk_hblk) {
+        match g.map.get(&leaf_disk_hblk) {
             Some(v) => Some(v.clone()),
             None => None,
         }
@@ -622,7 +836,7 @@ fn verify_data_block_merkle(
         let disk_hblk = lvl_start_blk.saturating_add(hash_blk_in_lvl);
         let cached_opt: Option<Arc<Vec<u8>>> = {
             let g = hash_cache.lock();
-            match g.get(&disk_hblk) {
+            match g.map.get(&disk_hblk) {
                 Some(v) => Some(v.clone()),
                 None => None,
             }
@@ -631,7 +845,7 @@ fn verify_data_block_merkle(
             Some(v) => v,
             None => {
                 let mut hbuf = vec_zeroed(hbsz);
-                if read_raw_rdev(tbl.hash_rdev, disk_hblk.saturating_mul(hbsz as u64), hbuf.as_mut_slice()).is_err() {
+                if read_raw_rdev_part(tbl.hash_rdev, tbl.hash_part_off, disk_hblk.saturating_mul(hbsz as u64), hbuf.as_mut_slice()).is_err() {
                     return false;
                 }
                 if !dm_verity_verify_block_hw(tbl.version, tbl.salt.as_slice(), hbuf.as_slice(), &cur_expected) {
@@ -639,10 +853,25 @@ fn verify_data_block_merkle(
                 }
                 let arc_v = Arc::new(hbuf);
                 let mut g = hash_cache.lock();
-                if g.len() >= DM_HASH_CACHE_MAX {
-                    g.clear();
+                if !g.map.contains_key(&disk_hblk) {
+                    let mut ev_lim: usize = DM_HASH_CACHE_MAX + 4;
+                    while ev_lim > 0 && g.map.len() >= DM_HASH_CACHE_MAX
+                        decreases ev_lim,
+                    {
+                        ev_lim -= 1;
+                        let Some(old_k) = g.order.pop_front() else {
+                            g.map.clear();
+                            break;
+                        };
+                        g.map.remove(&old_k);
+                    }
+                    if g.map.len() >= DM_HASH_CACHE_MAX {
+                        g.map.clear();
+                        g.order.clear();
+                    }
+                    g.order.push_back(disk_hblk);
+                    g.map.insert(disk_hblk, arc_v.clone());
                 }
-                g.insert(disk_hblk, arc_v.clone());
                 arc_v
             }
         };
@@ -768,14 +997,25 @@ fn parse_verity_target(
         hash_start_block,
         hash_block_size,
     )?;
+    let data_part_off = match resolve_rdev_part_off(data_rdev) {
+        Ok(v) => v,
+        Err(_) => 0u64,
+    };
+    let hash_part_off = match resolve_rdev_part_off(hash_rdev) {
+        Ok(v) => v,
+        Err(_) => 0u64,
+    };
     Ok(DmVerityTable {
         sector_start,
         sector_count,
         version,
         is_linear: false,
+        is_error: false,
         linear_start_sector: 0,
         data_rdev,
         hash_rdev,
+        data_part_off,
+        hash_part_off,
         data_block_size,
         hash_block_size,
         num_data_blocks,
@@ -1054,7 +1294,7 @@ impl CharDevice for DmControl {
             DM_VERSION_CMD | DM_TARGET_MSG_CMD => {}
             DM_LIST_VERSIONS_CMD => {
                 // struct dm_target_versions { next: u32, version: [u32; 3], name: ... }
-                if data_size < DM_IOCTL_SIZE + 48 {
+                if data_size < DM_IOCTL_SIZE + 72 {
                     put_le32_vec(&mut out_buf, 28, in_flags | DM_BUFFER_FULL_FLAG);
                 } else {
                     put_le32_vec(&mut out_buf, 16, DM_IOCTL_SIZE as u32);
@@ -1064,12 +1304,18 @@ impl CharDevice for DmControl {
                     put_le32_vec(&mut out_buf, DM_IOCTL_SIZE + 12, 0);
                     copy_vec_bytes(&mut out_buf, DM_IOCTL_SIZE + 16, b"verity\0");
                     let p2 = DM_IOCTL_SIZE + 24;
-                    put_le32_vec(&mut out_buf, p2, 0);
+                    put_le32_vec(&mut out_buf, p2, 24);
                     put_le32_vec(&mut out_buf, p2 + 4, 1);
                     put_le32_vec(&mut out_buf, p2 + 8, 2);
                     put_le32_vec(&mut out_buf, p2 + 12, 1);
                     copy_vec_bytes(&mut out_buf, p2 + 16, b"linear\0");
-                    put_le32_vec(&mut out_buf, 12, (DM_IOCTL_SIZE + 48) as u32);
+                    let p3 = DM_IOCTL_SIZE + 48;
+                    put_le32_vec(&mut out_buf, p3, 0);
+                    put_le32_vec(&mut out_buf, p3 + 4, 1);
+                    put_le32_vec(&mut out_buf, p3 + 8, 5);
+                    put_le32_vec(&mut out_buf, p3 + 12, 0);
+                    copy_vec_bytes(&mut out_buf, p3 + 16, b"error\0");
+                    put_le32_vec(&mut out_buf, 12, (DM_IOCTL_SIZE + 72) as u32);
                 }
             }
             DM_LIST_DEVICES_CMD => {
@@ -1172,6 +1418,7 @@ impl CharDevice for DmControl {
                     let mut st = dev.st.lock();
                     (st.active.take(), st.inactive.take())
                 };
+                dm_data_cache_invalidate_minor(minor);
                 remove_dm_dev_nodes(minor, name.as_str(), uuid.as_str());
                 if let Some(t) = old_act {
                     release_table_loops(&t);
@@ -1201,7 +1448,7 @@ impl CharDevice for DmControl {
                     list
                 };
                 let mut all: Vec<(u32, String, String)> = Vec::with_capacity(removed.len());
-                let mut released: Vec<DmVerityTable> = Vec::new();
+                let mut released: Vec<Arc<DmVerityTable>> = Vec::new();
                 let mut ri: usize = 0;
                 while ri < removed.len()
                     invariant 0 <= ri <= removed@.len(),
@@ -1222,6 +1469,7 @@ impl CharDevice for DmControl {
                     invariant 0 <= ai <= all@.len(),
                     decreases all@.len() - ai,
                 {
+                    dm_data_cache_invalidate_minor(all[ai].0);
                     remove_dm_dev_nodes(all[ai].0, all[ai].1.as_str(), all[ai].2.as_str());
                     ai += 1;
                 }
@@ -1276,7 +1524,7 @@ impl CharDevice for DmControl {
                 let want_susp = (in_flags & DM_SUSPEND_FLAG) != 0;
                 let old_act = {
                     let mut st = dev.st.lock();
-                    let mut prev: Option<DmVerityTable> = None;
+                    let mut prev: Option<Arc<DmVerityTable>> = None;
                     if !want_susp {
                         if let Some(inact) = st.inactive.take() {
                             prev = st.active.take();
@@ -1314,7 +1562,7 @@ impl CharDevice for DmControl {
                 let s_len = le64(&in_buf, spec_s + 8);
                 let ttype = cstr_from_slice(&in_buf.as_slice()[spec_s + 24..spec_s + 40]);
                 let params = cstr_from_slice(&in_buf.as_slice()[spec_s + 40..]);
-                let parsed = if vfs::vops::str_eq(ttype.as_str(), "verity") {
+                let parsed = Arc::new(if vfs::vops::str_eq(ttype.as_str(), "verity") {
                     parse_verity_target(s_start, s_len, params.as_str())?
                 } else if vfs::vops::str_eq(ttype.as_str(), "linear") {
                     let toks = split_ws_tokens(params.as_str().as_bytes());
@@ -1322,15 +1570,42 @@ impl CharDevice for DmControl {
                         return Err(EINVAL);
                     }
                     let data_rdev = resolve_dm_dev_arg(toks[0].as_str())?;
+                    let data_part_off = match resolve_rdev_part_off(data_rdev) {
+                        Ok(v) => v,
+                        Err(_) => 0u64,
+                    };
                     let linear_start_sector = vfs::vops::parse_u64_dec(toks[1].as_str().as_bytes()).ok_or(EINVAL)?;
                     DmVerityTable {
                         sector_start: s_start,
                         sector_count: s_len,
                         version: 1,
                         is_linear: true,
+                        is_error: false,
                         linear_start_sector,
                         data_rdev,
                         hash_rdev: 0,
+                        data_part_off,
+                        hash_part_off: 0,
+                        data_block_size: 4096,
+                        hash_block_size: 4096,
+                        num_data_blocks: 0,
+                        root_hash: [0u8; 32],
+                        salt: Vec::new(),
+                        levels: Vec::new(),
+                        raw_params: params,
+                    }
+                } else if vfs::vops::str_eq(ttype.as_str(), "error") {
+                    DmVerityTable {
+                        sector_start: s_start,
+                        sector_count: s_len,
+                        version: 1,
+                        is_linear: false,
+                        is_error: true,
+                        linear_start_sector: 0,
+                        data_rdev: 0,
+                        hash_rdev: 0,
+                        data_part_off: 0,
+                        hash_part_off: 0,
                         data_block_size: 4096,
                         hash_block_size: 4096,
                         num_data_blocks: 0,
@@ -1341,7 +1616,7 @@ impl CharDevice for DmControl {
                     }
                 } else {
                     return Err(EOPNOTSUPP);
-                };
+                });
                 let old_inact = {
                     let mut st = dev.st.lock();
                     let prev = st.inactive.take();
@@ -1376,25 +1651,34 @@ impl CharDevice for DmControl {
                     }
                 };
                 if let Some(t) = tbl {
-                    let dep_need = if t.is_linear { DM_IOCTL_SIZE + 16 } else { DM_IOCTL_SIZE + 24 };
+                    let dep_need = if t.is_error {
+                        DM_IOCTL_SIZE + 8
+                    } else if t.is_linear {
+                        DM_IOCTL_SIZE + 16
+                    } else {
+                        DM_IOCTL_SIZE + 24
+                    };
                     if data_size < dep_need {
                         let cur_f = le32(out_buf.as_slice(), 28);
                         put_le32_vec(&mut out_buf, 28, cur_f | DM_BUFFER_FULL_FLAG);
                     } else {
                         put_le32_vec(&mut out_buf, 16, DM_IOCTL_SIZE as u32);
-                        put_le32_vec(&mut out_buf, DM_IOCTL_SIZE, if t.is_linear { 1 } else { 2 });
+                        let dcnt: u32 = if t.is_error { 0 } else if t.is_linear { 1 } else { 2 };
+                        put_le32_vec(&mut out_buf, DM_IOCTL_SIZE, dcnt);
                         put_le32_vec(&mut out_buf, DM_IOCTL_SIZE + 4, 0);
-                        put_le64_vec(
-                            &mut out_buf,
-                            DM_IOCTL_SIZE + 8,
-                            huge_encode_dev(dev_major(t.data_rdev), dev_minor(t.data_rdev)),
-                        );
-                        if !t.is_linear {
+                        if !t.is_error {
                             put_le64_vec(
                                 &mut out_buf,
-                                DM_IOCTL_SIZE + 16,
-                                huge_encode_dev(dev_major(t.hash_rdev), dev_minor(t.hash_rdev)),
+                                DM_IOCTL_SIZE + 8,
+                                huge_encode_dev(dev_major(t.data_rdev), dev_minor(t.data_rdev)),
                             );
+                            if !t.is_linear {
+                                put_le64_vec(
+                                    &mut out_buf,
+                                    DM_IOCTL_SIZE + 16,
+                                    huge_encode_dev(dev_major(t.hash_rdev), dev_minor(t.hash_rdev)),
+                                );
+                            }
                         }
                         put_le32_vec(&mut out_buf, 12, dep_need as u32);
                     }
@@ -1415,7 +1699,7 @@ impl CharDevice for DmControl {
                 if let Some(t) = tbl {
                     let line = if (in_flags & DM_STATUS_TABLE_FLAG) != 0 {
                         t.raw_params.clone()
-                    } else if t.is_linear {
+                    } else if t.is_linear || t.is_error {
                         String::new()
                     } else if corrupted {
                         String::from("C")
@@ -1435,7 +1719,14 @@ impl CharDevice for DmControl {
                         put_le64_vec(&mut out_buf, DM_IOCTL_SIZE + 8, t.sector_count);
                         put_le32_vec(&mut out_buf, DM_IOCTL_SIZE + 16, 0);
                         put_le32_vec(&mut out_buf, DM_IOCTL_SIZE + 20, 0);
-                        put_cstr_vec(&mut out_buf, DM_IOCTL_SIZE + 24, 16, if t.is_linear { "linear" } else { "verity" });
+                        let tname = if t.is_error {
+                            "error"
+                        } else if t.is_linear {
+                            "linear"
+                        } else {
+                            "verity"
+                        };
+                        put_cstr_vec(&mut out_buf, DM_IOCTL_SIZE + 24, 16, tname);
                         copy_vec_bytes(&mut out_buf, DM_IOCTL_SIZE + 40, line.as_str().as_bytes());
                         put_le32_vec(&mut out_buf, 12, need as u32);
                     }
@@ -1544,12 +1835,35 @@ pub fn get(minor: u32) -> Option<Arc<DmDevice>> {
     DM_DEVS.lock_irqsave().get(&minor).cloned()
 }
 
-/// Non-blocking shrink of dm-verity Merkle hash block caches under memory pressure.
+pub fn minors() -> Vec<u32> {
+    vfs::vops::btree_keys(&*DM_DEVS.lock_irqsave())
+}
+
+pub fn sysfs_info(minor: u32) -> Option<(String, String, u64, Vec<String>)> {
+    let dev = get(minor)?;
+    let st = dev.st.lock();
+    let sectors = match &st.active {
+        Some(t) => t.sector_count,
+        None => 0,
+    };
+    let mut slaves: Vec<String> = Vec::new();
+    if let Some(ref t) = st.active {
+        if !t.is_error {
+            push_dm_slave_name(&mut slaves, t.data_rdev);
+            if !t.is_linear {
+                push_dm_slave_name(&mut slaves, t.hash_rdev);
+            }
+        }
+    }
+    Some((st.name.clone(), st.uuid.clone(), sectors, slaves))
+}
+
+/// Non-blocking shrink of dm-verity verified-block and Merkle hash block caches under memory pressure.
 pub fn shrink_caches(target_pages: usize) -> usize {
     if target_pages == 0 {
         return 0;
     }
-    let mut freed: usize = 0;
+    let mut freed: usize = shrink_dm_caches(target_pages);
     let mut minor: u32 = 0;
     while minor < DM_MAX_MINORS && freed < target_pages
         invariant 0 <= minor <= DM_MAX_MINORS,
@@ -1565,9 +1879,10 @@ pub fn shrink_caches(target_pages: usize) -> usize {
         };
         if let Some(dev) = dev_opt {
             if let Some(mut g) = dev.hash_cache.try_lock() {
-                let n = g.len();
+                let n = g.map.len();
                 if n > 0 {
-                    g.clear();
+                    g.map.clear();
+                    g.order.clear();
                     freed = freed.saturating_add(n);
                 }
             }

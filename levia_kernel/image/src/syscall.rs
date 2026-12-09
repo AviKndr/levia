@@ -64,7 +64,7 @@ pub const STATX_RESERVED: u32 = 0x8000_0000;
 pub const PATH_MAX: usize = 4096;
 pub const ENOTBLK: i32 = 15;
 pub const EOVERFLOW_: i32 = 75;
-pub const ERESTARTSYS_NOHAND: i32 = crate::signal::EINTR;
+pub const ERESTARTSYS_NOHAND: i32 = crate::signal::ERESTARTNOHAND;
 
 // File & I/O ABI constants (compile-time asserted against `crate::process::O_*` below).
 pub const ABI_O_ACCMODE: u32 = 3;
@@ -184,6 +184,7 @@ pub const ABI_CLONE_SETTLS: u64 = 0x80000;
 pub const ABI_CLONE_PARENT_SETTID: u64 = 0x100000;
 pub const ABI_CLONE_CHILD_CLEARTID: u64 = 0x200000;
 pub const ABI_CLONE_DETACHED: u64 = 0x40_0000;
+pub const ABI_CLONE_UNTRACED: u64 = 0x0080_0000;
 pub const ABI_CLONE_CHILD_SETTID: u64 = 0x100_0000;
 pub const ABI_CLONE_NEWCGROUP: u64 = 0x0200_0000;
 pub const ABI_CLONE_NEWUTS: u64 = 0x0400_0000;
@@ -3452,6 +3453,9 @@ pub fn files() -> Result<Shared<process::FilesTable>, i32> {
     if let Some(f) = sched::current_files_fast() {
         return Ok(f);
     }
+    if let Some(th) = current_thread() {
+        return Ok(process::thread_files(&th));
+    }
     let p = match current_process() {
         Some(x) => x,
         None => return Err(EBADF),
@@ -3476,6 +3480,13 @@ pub(crate) fn install_with_proc(p: &process::Process, f: Shared<File>, cloexec: 
 }
 
 pub(crate) fn install(f: Shared<File>, cloexec: bool) -> R {
+    if let Some(th) = current_thread() {
+        let t = process::thread_files(&th);
+        return match t.alloc_for_proc(&th.process, 0, Fd { file: f, cloexec }) {
+            Ok(x) => Ok(x as i64),
+            Err(e) => Err(e),
+        };
+    }
     let p = match current_process() {
         Some(x) => x,
         None => return Err(EBADF),
@@ -3620,14 +3631,15 @@ fn sys_clone3(regs: &mut PtRegs, args: u64, size: usize) -> R {
             Err(e) => return Err(efault(e)),
         }
     }
-    let cvpid = crate::nsproxy::vpid_for_current(tid) as u64;
-    if flags & ABI_CLONE_VFORK != 0 {
-        crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_VFORK, cvpid, Some(regs));
-        crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_VFORK_DONE, cvpid, Some(regs));
-    } else if flags & ABI_CLONE_THREAD != 0 || exit_signal != 17 {
-        crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_CLONE, cvpid, Some(regs));
-    } else {
-        crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_FORK, cvpid, Some(regs));
+    if (flags & ABI_CLONE_UNTRACED) == 0 {
+        let cvpid = crate::nsproxy::vpid_for_current(tid) as u64;
+        if flags & ABI_CLONE_VFORK != 0 {
+            crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_VFORK_DONE, cvpid, Some(regs));
+        } else if flags & ABI_CLONE_THREAD != 0 || exit_signal != 17 {
+            crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_CLONE, cvpid, Some(regs));
+        } else {
+            crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_FORK, cvpid, Some(regs));
+        }
     }
     Ok(tid as i64)
 }
@@ -7056,12 +7068,12 @@ pub fn dispatch(regs: &mut PtRegs) {
     }
     sched::current_syscall_exit();
     if (nr == 221 || nr == 281) && x0 == 0 {
-        if let Some(p) = process::current_process() {
-            let tpid = p.ptracer_pid.load();
+        if let Some(th) = process::current_thread() {
+            let tpid = th.ptracer_pid.load();
             if tpid != 0 {
                 let vpid = match process::find_process(tpid) {
-                    Some(tr) => tr.ns.lock_irqsave().pid.vpid_of(p.pid),
-                    None => p.pid,
+                    Some(tr) => tr.ns.lock_irqsave().pid.vpid_of(th.tid),
+                    None => th.tid,
                 };
                 crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_EXEC, vpid as u64, Some(regs));
             }
@@ -7377,7 +7389,7 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
                 Some(x) => x,
                 None => return Err(EBADF),
             };
-            let t = proc_.files.lock().clone();
+            let t = files()?;
             let fd_file = t.close(a0 as i32)?;
             if proc_.posix_lock_bloom.load_relaxed() != 0 && crate::locks::has_any_locks() {
                 if let Some(key) = crate::locks::inode_key(&fd_file) {
@@ -7985,14 +7997,15 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
                 process::clone(regs, a0, a1, a2, a3, a4)?
             };
             let cvpid = crate::nsproxy::vpid_for_current(tid) as u64;
-            let exit_sig = a0 & ABI_CLONE_CSIGNAL;
-            if a0 & ABI_CLONE_VFORK != 0 {
-                crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_VFORK, cvpid, Some(regs));
-                crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_VFORK_DONE, cvpid, Some(regs));
-            } else if a0 & ABI_CLONE_THREAD != 0 || exit_sig != 17 {
-                crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_CLONE, cvpid, Some(regs));
-            } else {
-                crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_FORK, cvpid, Some(regs));
+            if (a0 & ABI_CLONE_UNTRACED) == 0 {
+                let exit_sig = a0 & ABI_CLONE_CSIGNAL;
+                if a0 & ABI_CLONE_VFORK != 0 {
+                    crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_VFORK_DONE, cvpid, Some(regs));
+                } else if a0 & ABI_CLONE_THREAD != 0 || exit_sig != 17 {
+                    crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_CLONE, cvpid, Some(regs));
+                } else {
+                    crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_FORK, cvpid, Some(regs));
+                }
             }
             Ok(cvpid as i64)
         }
@@ -9172,6 +9185,7 @@ const _: () = assert!(
         && ABI_CLONE_SETTLS == process::CLONE_SETTLS
         && ABI_CLONE_PARENT_SETTID == process::CLONE_PARENT_SETTID
         && ABI_CLONE_CHILD_CLEARTID == process::CLONE_CHILD_CLEARTID
+        && ABI_CLONE_UNTRACED == process::CLONE_UNTRACED
         && ABI_CLONE_CHILD_SETTID == process::CLONE_CHILD_SETTID
         && ABI_CLONE_NEWNS == crate::nsproxy::CLONE_NEWNS
         && ABI_CLONE_SYSVSEM == crate::nsproxy::CLONE_SYSVSEM

@@ -206,7 +206,7 @@ pub fn send_thread_info(t: &Arc<Thread>, sig: u32, i: Info) {
     handle_cont_or_kill(&t.process, sig);
     let sigmask = t.sigmask.load();
     let sigwait_mask = t.sigwait_mask.load();
-    let traced = t.process.ptracer_pid.load() != 0;
+    let traced = t.ptracer_pid.load() != 0;
     let sa_handler = if t.process.pid == 1 {
         let h = t.process.sighand.lock_irqsave().clone();
         let a = h.lock_irqsave()[sig as usize];
@@ -247,32 +247,6 @@ pub fn send_current_thread(sig: u32) {
     if let Some(t) = current_thread() { send_thread(&t, sig); }
 }
 
-/// A process-directed signal (kill(2)).
-pub fn wake_process_threads(p: &Arc<Process>) {
-    let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
-    let ths = p.threads.lock_irqsave();
-    let thv = &*ths;
-    let tn = thv.len();
-    let mut ti: usize = 0;
-    while ti < tn
-        invariant
-            0 <= ti <= tn,
-            tn == thv@.len(),
-        decreases tn - ti,
-    {
-        if let Some(task) = thv[ti].task_get() {
-            crate::sched::wake_up(&task);
-            if task.on_cpu.load_relaxed() {
-                let tcpu = task.cpu.load_relaxed();
-                if tcpu < crate::percpu::MAX_CPUS {
-                    crate::sched::resched_cpu(tcpu);
-                }
-            }
-        }
-        ti += 1;
-    }
-}
-
 pub fn send_process(p: &Arc<Process>, sig: u32) { send_process_info(p, sig, info(sig, SI_KERNEL)) }
 
 pub fn send_process_info(p: &Arc<Process>, sig: u32, i: Info) {
@@ -299,7 +273,7 @@ pub fn send_self_user_signal(sig: u32, cur_pid: u32) -> Result<(), i32> {
         && !is_stop_signal(sig)
         && sig != SIGCONT
         && p.thread_count.load_relaxed() == 1
-        && p.ptracer_pid.load_relaxed() == 0
+        && t.ptracer_pid.load_relaxed() == 0
     {
         let fast_caught = p.sighand_unshared.load_relaxed()
             && (p.sig_caught_mask.load_relaxed() & bit(sig)) != 0;
@@ -339,7 +313,7 @@ fn send_process_info_body(p: &Arc<Process>, sig: u32, i: Info)
         Some(ct) => ct.process.pid == p.pid,
         None => false,
     };
-    let (sigwait, blocked_all, is_single_self) = {
+    let (sigwait, blocked_all, traced, is_single_self) = {
         let th = p.threads.lock_irqsave();
         let ths = &*th;
         let tn = ths.len();
@@ -347,10 +321,12 @@ fn send_process_info_body(p: &Arc<Process>, sig: u32, i: Info)
             let ct = &ths[0];
             let sw = (ct.sigwait_mask.load_relaxed() & bit(sig)) != 0;
             let ba = (ct.sigmask.load_relaxed() & bit(sig)) != 0;
-            (sw, ba, true)
+            let tr = ct.ptracer_pid.load_relaxed() != 0;
+            (sw, ba, tr, true)
         } else {
             let mut sw = false;
             let mut ba = !ths.is_empty();
+            let mut tr = false;
             let mut ti: usize = 0;
             while ti < tn
                 invariant
@@ -364,12 +340,14 @@ fn send_process_info_body(p: &Arc<Process>, sig: u32, i: Info)
                 if (ths[ti].sigmask.load() & bit(sig)) == 0 {
                     ba = false;
                 }
+                if ths[ti].ptracer_pid.load_relaxed() != 0 {
+                    tr = true;
+                }
                 ti += 1;
             }
-            (sw, ba, false)
+            (sw, ba, tr, false)
         }
     };
-    let traced = p.ptracer_pid.load_relaxed() != 0;
     let sa_handler = {
         let h = p.sighand.lock_irqsave().clone();
         let a = h.lock_irqsave()[sig as usize];
@@ -461,7 +439,7 @@ pub fn exit_work_pending() -> bool {
         Some(t) => has_exit_work(
             deliv,
             t.process.stopped.load(),
-            t.process.ptrace_stopped.load(),
+            t.ptrace_stopped.load(),
         ),
         None => has_exit_work(deliv, false, false),
     }
@@ -471,7 +449,7 @@ pub fn exit_work_pending() -> bool {
 pub fn pending_for_current() -> bool {
     match current_thread() {
         Some(t) => {
-            t.process.ptrace_interrupt.load_relaxed()
+            t.ptrace_interrupt.load_relaxed()
                 || deliverable_nonzero(
                     t.pending.load(),
                     t.process.pending.load(),
@@ -549,7 +527,7 @@ pub fn force_with_esr(regs: &mut PtRegs, sig: u32, addr: u64, esr: u64) {
         let a = h.lock_irqsave();
         a[sig as usize].sa_handler == SIG_DFL || a[sig as usize].sa_handler == SIG_IGN
     };
-    if unhandled && p.ptracer_pid.load() == 0 {
+    if unhandled && t.ptracer_pid.load() == 0 {
         log_unhandled_signal(&t, sig, addr, esr, regs);
     }
     let cur_mask = t.sigmask.load();
@@ -567,8 +545,8 @@ pub fn force_with_esr(regs: &mut PtRegs, sig: u32, addr: u64, esr: u64) {
         (new_mask, si)
     };
     t.sigmask.store(new_mask);
-    FAULT_ADDR.this().store(addr);
-    FAULT_ESR.this().store(esr);
+    t.fault_addr.store(addr);
+    t.fault_esr.store(esr);
     enqueue(&t.sigq, &t.pending, sig, i);
 }
 
@@ -578,17 +556,6 @@ pub fn force(regs: &mut PtRegs, sig: u32, addr: u64) {
     let esr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadEsrEl1, 0);
     force_with_esr(regs, sig, addr, esr);
 }
-
-exec static FAULT_ADDR: crate::percpu::PerCpu<AtomicU64Cell> =
-    crate::percpu::PerCpu::new(
-        AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-        AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    );
-exec static FAULT_ESR: crate::percpu::PerCpu<AtomicU64Cell> =
-    crate::percpu::PerCpu::new(
-        AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-        AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    );
 
 #[derive(Clone, Copy)]
 struct RestartBlock {
@@ -735,15 +702,15 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
         }
     }
     loop {
-        if p.ptrace_interrupt.swap(false) && p.ptracer_pid.load_relaxed() != 0 {
+        if t.ptrace_interrupt.swap(false) && t.ptracer_pid.load_relaxed() != 0 {
             let stop_sig: u32 = SIGTRAP | (128u32 << 8);
             let si = info(SIGTRAP, ((stop_sig as i32) << 8) | 0x7f);
-            *p.ptrace_siginfo.lock_irqsave() = si;
-            p.ptrace_stop_sig.store(stop_sig);
-            p.ptrace_stop_reported.store(false);
-            p.ptrace_resume_sig.store(0);
-            p.ptrace_stopped.store(true);
-            let tpid = p.ptracer_pid.load();
+            *t.ptrace_siginfo.lock_irqsave() = si;
+            t.ptrace_stop_sig.store(stop_sig);
+            t.ptrace_stop_reported.store(false);
+            t.ptrace_resume_sig.store(0);
+            t.ptrace_stopped.store(true);
+            let tpid = t.ptracer_pid.load();
             if let Some(tracer) = process::find_process(tpid) {
                 let (sa_handler, sa_flags) = {
                     let sh = tracer.sighand.lock_irqsave().clone();
@@ -751,28 +718,28 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
                     (act.sa_handler, act.sa_flags)
                 };
                 if should_send_chld_sig(sa_handler, sa_flags) {
-                    let vpid = tracer.ns.lock_irqsave().pid.vpid_of(p.pid);
+                    let vpid = tracer.ns.lock_irqsave().pid.vpid_of(t.tid);
                     let cinfo = chld_trapped_info(vpid, p.cred().uid, stop_sig, p.utime_ns.load());
                     send_process_info(&tracer, SIGCHLD, cinfo);
                 }
                 tracer.child_wq.wake_all();
             }
-            while p.ptrace_stopped.load()
-                && (p.pending.load() & bit(SIGKILL)) == 0
+            while t.ptrace_stopped.load()
+                && ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) == 0
             {
-                p.ptrace_wq.wait_until(|| {
-                    !p.ptrace_stopped.load()
-                        || (p.pending.load() & bit(SIGKILL)) != 0
+                t.ptrace_wq.wait_until(|| {
+                    !t.ptrace_stopped.load()
+                        || ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) != 0
                 });
             }
-            if (p.pending.load() & bit(SIGKILL)) != 0 {
+            if ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) != 0 {
                 return Some(SIGKILL as i32);
             }
             if pre_restarted && regs.user_regs.pc != continue_addr.wrapping_sub(4) {
                 handled_ret = None;
                 pre_restarted = false;
             }
-            let rsig = p.ptrace_resume_sig.swap(0);
+            let rsig = t.ptrace_resume_sig.swap(0);
             if valid_sig(rsig) {
                 send_thread(&t, rsig);
             }
@@ -784,6 +751,12 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
         let (mut sig, from_own) = match next_deliverable_pair(own, shared, blocked) {
             Some(pair) => pair,
             None => {
+                if t.has_saved_mask.load_relaxed() {
+                    t.has_saved_mask.store(false);
+                    if let Some(saved) = vfs::vops::mem_replace(&mut *t.saved_mask.lock_irqsave(), None) {
+                        t.sigmask.store(sanitize_sigmask(saved));
+                    }
+                }
                 if let Some(r) = handled_ret {
                     if pre_restarted {
                         if r == -(ERESTART_RESTARTBLOCK as i64) {
@@ -797,13 +770,13 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
             }
         };
         let mut si = if from_own { dequeue(&t.sigq, &t.pending, sig) } else { dequeue(&p.sigq, &p.pending, sig) };
-        if sig != SIGKILL && p.ptracer_pid.load_relaxed() != 0 {
-            *p.ptrace_siginfo.lock_irqsave() = si;
-            p.ptrace_stop_sig.store(sig);
-            p.ptrace_stop_reported.store(false);
-            p.ptrace_resume_sig.store(0);
-            p.ptrace_stopped.store(true);
-            let tpid = p.ptracer_pid.load();
+        if sig != SIGKILL && t.ptracer_pid.load_relaxed() != 0 {
+            *t.ptrace_siginfo.lock_irqsave() = si;
+            t.ptrace_stop_sig.store(sig);
+            t.ptrace_stop_reported.store(false);
+            t.ptrace_resume_sig.store(0);
+            t.ptrace_stopped.store(true);
+            let tpid = t.ptracer_pid.load();
             if let Some(tracer) = process::find_process(tpid) {
                 let (sa_handler, sa_flags) = {
                     let sh = tracer.sighand.lock_irqsave().clone();
@@ -811,33 +784,33 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
                     (act.sa_handler, act.sa_flags)
                 };
                 if should_send_chld_sig(sa_handler, sa_flags) {
-                    let vpid = tracer.ns.lock_irqsave().pid.vpid_of(p.pid);
+                    let vpid = tracer.ns.lock_irqsave().pid.vpid_of(t.tid);
                     let cinfo = chld_trapped_info(vpid, p.cred().uid, sig, p.utime_ns.load());
                     send_process_info(&tracer, SIGCHLD, cinfo);
                 }
                 tracer.child_wq.wake_all();
             }
-            while p.ptrace_stopped.load()
-                && (p.pending.load() & bit(SIGKILL)) == 0
+            while t.ptrace_stopped.load()
+                && ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) == 0
             {
-                p.ptrace_wq.wait_until(|| {
-                    !p.ptrace_stopped.load()
-                        || (p.pending.load() & bit(SIGKILL)) != 0
+                t.ptrace_wq.wait_until(|| {
+                    !t.ptrace_stopped.load()
+                        || ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) != 0
                 });
             }
-            if (p.pending.load() & bit(SIGKILL)) != 0 {
+            if ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) != 0 {
                 return Some(SIGKILL as i32);
             }
             if pre_restarted && regs.user_regs.pc != continue_addr.wrapping_sub(4) {
                 handled_ret = None;
                 pre_restarted = false;
             }
-            let rsig = p.ptrace_resume_sig.swap(0);
+            let rsig = t.ptrace_resume_sig.swap(0);
             if !valid_sig(rsig) {
                 continue;
             }
             sig = rsig;
-            si = *p.ptrace_siginfo.lock_irqsave();
+            si = *t.ptrace_siginfo.lock_irqsave();
         }
         let act = {
             let h = p.sighand.lock_irqsave();
@@ -974,13 +947,13 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
                 ss_size,
                 ss_flags as i32,
             ) {
-                let fault_addr = if FAULT_ADDR.this().load_relaxed() != 0 {
-                    FAULT_ADDR.this().swap(0)
+                let fault_addr = if t.fault_addr.load_relaxed() != 0 {
+                    t.fault_addr.swap(0)
                 } else {
                     0
                 };
-                let fault_esr = if FAULT_ESR.this().load_relaxed() != 0 {
-                    FAULT_ESR.this().swap(0)
+                let fault_esr = if t.fault_esr.load_relaxed() != 0 {
+                    t.fault_esr.swap(0)
                 } else {
                     0
                 };
@@ -1158,7 +1131,7 @@ pub fn timedwait(set: u64, deadline: Option<u64>) -> Result<(u32, Info), i32> {
             break;
         }
         if pending_for_current() {
-            r = Err(EINTR);
+            r = Err(ERESTARTNOHAND);
             break;
         }
         let expired = match deadline {

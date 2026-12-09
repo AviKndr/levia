@@ -27,6 +27,7 @@ impl<D: Disk> Ext4<D> {
                 Err(e) => return Err(e),
             }
         }
+        let had_dirty_data = self.dirty_data_len() > 0;
         match self.flush_dirty_data() {
             Ok(()) => {}
             Err(e) => return Err(e),
@@ -52,7 +53,7 @@ impl<D: Disk> Ext4<D> {
                     jw.pending.ordered_data_dirty = false;
                 }
             }
-            if self.opts.barrier {
+            if self.opts.barrier && (had_dirty_data || j_ord_dirty) {
                 match self.disk.flush() {
                     Ok(()) => {}
                     Err(e) => return Err(e),
@@ -76,6 +77,7 @@ impl<D: Disk> Ext4<D> {
         requires old(self).wf(),
         ensures final(self).wf(),
     {
+        let had_dirty_data = self.dirty_data_len() > 0;
         match self.flush_dirty_data() {
             Ok(()) => {}
             Err(e) => return Err(e),
@@ -83,7 +85,17 @@ impl<D: Disk> Ext4<D> {
         if self.journal.is_none() || self.is_datasync_meta_dirty(ino) {
             return self.fsync_inner();
         }
-        if self.opts.barrier {
+        let j_ord_dirty = match &mut self.journal {
+            Some(jw) => {
+                let d = jw.pending.ordered_data_dirty;
+                if d {
+                    jw.pending.ordered_data_dirty = false;
+                }
+                d
+            }
+            None => false,
+        };
+        if self.opts.barrier && (had_dirty_data || j_ord_dirty) {
             match self.disk.flush() {
                 Ok(()) => {}
                 Err(e) => return Err(e),

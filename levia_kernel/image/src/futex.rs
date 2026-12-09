@@ -75,70 +75,134 @@ const fn new_futex_bucket(c: &'static LockClass) -> FutexBucket {
 }
 
 exec static BUCKETS: [FutexBucket; FUTEX_HASH_BUCKETS] = [
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
-    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
+    new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS), new_futex_bucket(&FUTEX_CLASS),
 ];
 exec static TRANSIT: SpinLock<Vec<Waiter>> = SpinLock::new(&FUTEX_TRANSIT_CLASS, Vec::new());
 
@@ -629,6 +693,19 @@ pub fn wait(uaddr: u64, val: u32, timeout_ns: Option<u64>, private: bool, bitset
     } else {
         Shared::new(AtomicUsizeCell::new(b))
     };
+    let mut waiter_opt = Some(Waiter {
+        key: k,
+        cur_bucket: cur_bucket.clone(),
+        bitset,
+        task: me_task,
+        woken: woken.clone(),
+        idx: 0,
+        woken_idx: None,
+        pi_waiter: false,
+        pi_tid: 0,
+        pi_boost: 0,
+        pi_owned: None,
+    });
     loop
         invariant
             b < FUTEX_HASH_BUCKETS,
@@ -649,19 +726,9 @@ pub fn wait(uaddr: u64, val: u32, timeout_ns: Option<u64>, private: bool, bitset
             let _ = BUCKETS[b].waiters.fetch_sub(1);
             return Err(EAGAIN);
         }
-        w.push(Waiter {
-            key: k,
-            cur_bucket: cur_bucket.clone(),
-            bitset,
-            task: me_task.clone(),
-            woken: woken.clone(),
-            idx: 0,
-            woken_idx: None,
-            pi_waiter: false,
-            pi_tid: 0,
-            pi_boost: 0,
-            pi_owned: None,
-        });
+        if let Some(wt) = waiter_opt.take() {
+            w.push(wt);
+        }
         break;
     }
     let (deadline, now_hint) = match timeout_ns {
@@ -1307,13 +1374,21 @@ pub fn lock_pi(uaddr: u64, timeout_ns: Option<u64>, private: bool, trylock: bool
             let existing_waiters = has_pi_waiter(w, k);
             match sched::pi_lock_word_acquire(cur_word, my_tid, existing_waiters) {
                 Ok(new_word) => {
-                    if crate::uaccess::write_val(uaddr, &new_word).is_err() {
-                        vfs::vops::drop_val(w_g);
-                        vfs::vops::drop_val(pis);
-                        if crate::usermm::handle_fault(uaddr, true, false).is_err() {
-                            return Err(EFAULT);
+                    match crate::uaccess::futex_cmpxchg_u32(uaddr, cur_word, new_word) {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(_)) | Err(EAGAIN) => {
+                            vfs::vops::drop_val(w_g);
+                            vfs::vops::drop_val(pis);
+                            continue;
                         }
-                        continue;
+                        Err(_) => {
+                            vfs::vops::drop_val(w_g);
+                            vfs::vops::drop_val(pis);
+                            if crate::usermm::handle_fault(uaddr, true, false).is_err() {
+                                return Err(EFAULT);
+                            }
+                            continue;
+                        }
                     }
                     let (prev_owner_task, rem_waiters) = match pis.get(&k) {
                         Some(s) => (s.owner_task.clone(), s.waiters.clone()),
@@ -1345,13 +1420,21 @@ pub fn lock_pi(uaddr: u64, timeout_ns: Option<u64>, private: bool, trylock: bool
                     }
                     if !sched::pi_word_has_waiters(cur_word) {
                         let marked = cur_word | sched::FUTEX_WAITERS;
-                        if crate::uaccess::write_val(uaddr, &marked).is_err() {
-                            vfs::vops::drop_val(w_g);
-                            vfs::vops::drop_val(pis);
-                            if crate::usermm::handle_fault(uaddr, true, false).is_err() {
-                                return Err(EFAULT);
+                        match crate::uaccess::futex_cmpxchg_u32(uaddr, cur_word, marked) {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(_)) | Err(EAGAIN) => {
+                                vfs::vops::drop_val(w_g);
+                                vfs::vops::drop_val(pis);
+                                continue;
                             }
-                            continue;
+                            Err(_) => {
+                                vfs::vops::drop_val(w_g);
+                                vfs::vops::drop_val(pis);
+                                if crate::usermm::handle_fault(uaddr, true, false).is_err() {
+                                    return Err(EFAULT);
+                                }
+                                continue;
+                            }
                         }
                     }
                     if !pis.contains_key(&k) {
@@ -1423,13 +1506,16 @@ pub fn lock_pi(uaddr: u64, timeout_ns: Option<u64>, private: bool, trylock: bool
             ot.set_pi_prio(top);
         }
         if !removed {
+            if pi_owned.load() {
+                return Ok(());
+            }
             // Woken due to owner death or unlock without direct handoff; recheck lock word.
             if let Ok(cur) = crate::uaccess::read_val::<u32>(uaddr) {
-                if sched::pi_word_owner_died(cur) || sched::pi_word_owner_tid(cur) == 0 {
-                    continue;
+                if sched::pi_word_owner_tid(cur) == my_tid && !sched::pi_word_owner_died(cur) {
+                    return Ok(());
                 }
             }
-            return Ok(());
+            continue;
         }
         return Err(wait_interrupt_err(deadline));
     }
@@ -1511,16 +1597,28 @@ pub fn unlock_pi(uaddr: u64, private: bool) -> Result<(), i32> {
             };
             let more_waiters = if best_pos.is_some() { count_pi_waiters(w, k) > 1 } else { false };
             let new_word = sched::pi_lock_word_unlock(cur_word, my_tid, next_tid, more_waiters)?;
-            if crate::uaccess::write_val(uaddr, &new_word).is_err() {
-                vfs::vops::drop_val(w_g);
-                vfs::vops::drop_val(pis);
-                if crate::usermm::handle_fault(uaddr, true, false).is_err() {
-                    return Err(EFAULT);
+            match crate::uaccess::futex_cmpxchg_u32(uaddr, cur_word, new_word) {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) | Err(EAGAIN) => {
+                    vfs::vops::drop_val(w_g);
+                    vfs::vops::drop_val(pis);
+                    continue;
                 }
-                continue;
+                Err(_) => {
+                    vfs::vops::drop_val(w_g);
+                    vfs::vops::drop_val(pis);
+                    if crate::usermm::handle_fault(uaddr, true, false).is_err() {
+                        return Err(EFAULT);
+                    }
+                    continue;
+                }
             }
             if let Some(idx) = best_pos {
-                next_waiter = Some(w.remove(idx));
+                let nw = w.remove(idx);
+                if let Some(ref owned) = nw.pi_owned {
+                    owned.store(true);
+                }
+                next_waiter = Some(nw);
                 let _ = BUCKETS[b].waiters.fetch_sub(1);
             }
         }
@@ -1529,16 +1627,17 @@ pub fn unlock_pi(uaddr: u64, private: bool) -> Result<(), i32> {
                 if let Some(pos) = find_waiter_tid_boost(&ps.waiters, nw.pi_tid, None) {
                     let _ = ps.waiters.remove(pos);
                 }
-                ps.owner_tid = nw.pi_tid;
-                ps.owner_task = Some(nw.task.clone());
-                let boosts = collect_boosts(&ps.waiters);
-                new_owner_boost = sched::pi_top_boost(&boosts);
+                if ps.waiters.is_empty() {
+                    let _ = pis.remove(&k);
+                    new_owner_boost = 0;
+                } else {
+                    ps.owner_tid = nw.pi_tid;
+                    ps.owner_task = Some(nw.task.clone());
+                    let boosts = collect_boosts(&ps.waiters);
+                    new_owner_boost = sched::pi_top_boost(&boosts);
+                }
             } else {
-                pis.insert(k, PiState {
-                    owner_tid: nw.pi_tid,
-                    owner_task: Some(nw.task.clone()),
-                    waiters: Vec::new(),
-                });
+                new_owner_boost = 0;
             }
         } else {
             let _ = pis.remove(&k);
@@ -1777,14 +1876,23 @@ pub fn cmp_requeue_pi(
                 let tid = if masked == 0 { 1 } else { masked };
                 let has_more = nr_requeue > 0 && count_key_waiters(w1_g.borrow(), k1) > 1;
                 if let Ok(nw) = sched::pi_lock_word_acquire(u2_word, tid, has_more) {
-                    if crate::uaccess::write_val(uaddr2, &nw).is_err() {
-                        vfs::vops::drop_val(w1_g);
-                        vfs::vops::drop_val(pis);
-                        vfs::vops::drop_val(_req);
-                        if crate::usermm::handle_fault(uaddr2, true, false).is_err() {
-                            return Err(EFAULT);
+                    match crate::uaccess::futex_cmpxchg_u32(uaddr2, u2_word, nw) {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(_)) | Err(EAGAIN) => {
+                            vfs::vops::drop_val(w1_g);
+                            vfs::vops::drop_val(pis);
+                            vfs::vops::drop_val(_req);
+                            continue;
                         }
-                        continue;
+                        Err(_) => {
+                            vfs::vops::drop_val(w1_g);
+                            vfs::vops::drop_val(pis);
+                            vfs::vops::drop_val(_req);
+                            if crate::usermm::handle_fault(uaddr2, true, false).is_err() {
+                                return Err(EFAULT);
+                            }
+                            continue;
+                        }
                     }
                     let wt = w1_g.borrow_mut().remove(pos);
                     let _ = BUCKETS[b1].waiters.fetch_sub(1);
@@ -1820,15 +1928,41 @@ pub fn cmp_requeue_pi(
                             wt.cur_bucket.store(usize::MAX);
                         }
                         if wt.pi_tid != 0 {
-                            let cur_u2: u32 = crate::uaccess::read_val(uaddr2).unwrap_or(u2_word);
-                            let cur_u2_own = sched::pi_word_owner_tid(cur_u2);
-                            if cur_u2_own != 0 {
-                                if !sched::pi_word_has_waiters(cur_u2) {
-                                    let _ = crate::uaccess::write_val(uaddr2, &(cur_u2 | sched::FUTEX_WAITERS));
+                            let mut marked_ok = false;
+                            let mut cas_tries: usize = 0;
+                            let mut last_u2_own = u2_owner;
+                            while cas_tries < 4
+                                decreases 4usize - cas_tries,
+                            {
+                                let cur_u2: u32 = crate::uaccess::read_val(uaddr2).unwrap_or(u2_word);
+                                let cur_u2_own = sched::pi_word_owner_tid(cur_u2);
+                                last_u2_own = cur_u2_own;
+                                if cur_u2_own == 0 {
+                                    break;
                                 }
+                                if sched::pi_word_has_waiters(cur_u2) {
+                                    marked_ok = true;
+                                    break;
+                                }
+                                match crate::uaccess::futex_cmpxchg_u32(
+                                    uaddr2,
+                                    cur_u2,
+                                    cur_u2 | sched::FUTEX_WAITERS,
+                                ) {
+                                    Ok(Ok(_)) => {
+                                        marked_ok = true;
+                                        break;
+                                    }
+                                    Ok(Err(_)) | Err(EAGAIN) => {
+                                        cas_tries += 1;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if marked_ok && last_u2_own != 0 {
                                 if !pis.contains_key(&k2) {
                                     pis.insert(k2, PiState {
-                                        owner_tid: cur_u2_own,
+                                        owner_tid: last_u2_own,
                                         owner_task: hint_task.clone(),
                                         waiters: Vec::new(),
                                     });
@@ -1933,13 +2067,25 @@ fn exit_robust_entry(entry_raw: u64, futex_offset: i64, vpid: u32, tid: u32) {
     let Some(uaddr) = sched::robust_futex_addr(entry, futex_offset) else { return };
     let uaddr = crate::uaccess::untagged_user_va(uaddr);
     let _ = crate::usermm::handle_fault(uaddr, true, false);
-    let Ok(cur) = crate::uaccess::read_val::<u32>(uaddr) else { return };
-    let death = match sched::robust_death_word(cur, vpid) {
-        Some(d) => Some(d),
-        None => if vpid != tid { sched::robust_death_word(cur, tid) } else { None },
-    };
-    let Some(died_word) = death else { return };
-    if crate::uaccess::write_val(uaddr, &died_word).is_err() {
+    let mut tries: usize = 0;
+    while tries < 8
+        decreases 8usize - tries,
+    {
+        let Ok(cur) = crate::uaccess::read_val::<u32>(uaddr) else { return };
+        let death = match sched::robust_death_word(cur, vpid) {
+            Some(d) => Some(d),
+            None => if vpid != tid { sched::robust_death_word(cur, tid) } else { None },
+        };
+        let Some(died_word) = death else { return };
+        match crate::uaccess::futex_cmpxchg_u32(uaddr, cur, died_word) {
+            Ok(Ok(_)) => break,
+            Ok(Err(_)) | Err(EAGAIN) => {
+                tries += 1;
+            }
+            Err(_) => return,
+        }
+    }
+    if tries >= 8 {
         return;
     }
     if pi {

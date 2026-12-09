@@ -2047,3 +2047,32 @@ fn ext4_meta_cache_hits_negatives_and_invalidations() {
     v.rmdir(r, "/mnt/disk/subd").unwrap();
     assert_eq!(v.resolve(r, "/mnt/disk/subd", true), Err(ENOENT));
 }
+
+#[test]
+fn ext4fs_rename_over_open_inode_preserves_until_release() {
+    let (v, r, _fs) = ext4_mounted();
+    let payload = vec![0x5au8; 50_000];
+    v.write_file(r, "/mnt/disk/open_target.art", &payload).unwrap();
+    v.write_file(r, "/mnt/disk/open_repl.art", b"replacement").unwrap();
+
+    let loc = v.resolve(r, "/mnt/disk/open_target.art", true).unwrap();
+    let f = v.fs(loc);
+    let before = f.statfs().bfree;
+    f.open_ref(loc.ino);
+
+    // Atomic rename over the open victim must keep the unlinked inode alive and readable.
+    v.rename(r, "/mnt/disk/open_repl.art", "/mnt/disk/open_target.art").unwrap();
+    let st = f.getattr(loc.ino).unwrap();
+    assert_eq!(st.nlink, 0);
+    assert_eq!(st.size, payload.len() as u64);
+    assert_eq!(f.statfs().bfree, before);
+    let mut got = vec![0u8; payload.len()];
+    assert_eq!(f.read(loc.ino, 0, &mut got).unwrap(), payload.len());
+    assert_eq!(got, payload);
+    assert_eq!(v.read_file(r, "/mnt/disk/open_target.art").unwrap(), b"replacement");
+
+    // Releasing the last open reference must then evict the orphan inode and free its blocks.
+    f.release(loc.ino);
+    assert!(f.statfs().bfree > before + 40);
+    assert_eq!(f.getattr(loc.ino).unwrap().size, 0);
+}

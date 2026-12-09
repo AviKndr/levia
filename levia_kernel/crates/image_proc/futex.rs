@@ -12,8 +12,8 @@ use verus_erase::verus;
 verus! {
 
 
-pub const FUTEX_HASH_BITS: u32 = 8;
-pub const FUTEX_HASH_BUCKETS: usize = 256;
+pub const FUTEX_HASH_BITS: u32 = 10;
+pub const FUTEX_HASH_BUCKETS: usize = 1024;
 pub const FUTEX_WAIT_BITSET_ALL: u32 = u32::MAX;
 pub const FUTEX_32: u32 = 2;
 pub const FUTEX_PRIVATE_FLAG: u32 = 128;
@@ -63,7 +63,7 @@ pub const fn is_uaddr_aligned(uaddr: u64) -> (ok: bool)
 
 pub open spec fn spec_hash_bucket(space: usize, ino: u64, offset: u64) -> usize {
     let mixed = ((space as u64) ^ ino ^ (offset >> 2u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (((mixed >> 56u64) as usize) & 255usize)
+    (((mixed >> 54u64) as usize) & 1023usize)
 }
 
 pub const fn hash_bucket(space: usize, ino: u64, offset: u64) -> (bucket: usize)
@@ -74,9 +74,9 @@ pub const fn hash_bucket(space: usize, ino: u64, offset: u64) -> (bucket: usize)
     let mixed = ((space as u64) ^ ino ^ (offset >> 2)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let idx = ((mixed >> (64 - FUTEX_HASH_BITS)) as usize) & (FUTEX_HASH_BUCKETS - 1);
     proof {
-        assert((idx & 255usize) < 256usize) by (bit_vector);
-        assert(idx < 256usize) by (bit_vector)
-            requires idx == ((((mixed >> 56u64) as usize)) & 255usize);
+        assert((idx & 1023usize) < 1024usize) by (bit_vector);
+        assert(idx < 1024usize) by (bit_vector)
+            requires idx == ((((mixed >> 54u64) as usize)) & 1023usize);
     }
     idx
 }

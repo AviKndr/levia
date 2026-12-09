@@ -1684,27 +1684,55 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
         let ndir32 = ext4_ino_u32(ndir)?;
         let mut g = self.fs.lock_inv();
         let st = g.borrow_mut();
-        let res = st.0.rename(odir32, oname, ndir32, nname);
-        if res.is_ok() && (odir32 != ndir32 || oname != nname) {
-            if let Some(Some(moved)) = st.1.get_dir_entry(odir32, oname) {
-                st.1.invalidate_stat(moved);
+        let victim_open = if self.open_refs.lock_irqsave().is_empty() {
+            false
+        } else {
+            match Self::cached_lookup(st, ndir32, nname) {
+                Ok(v) => self.open_refs.lock_irqsave().contains(v),
+                Err(_) => false,
             }
-            if let Some(Some(prev)) = st.1.get_dir_entry(ndir32, nname) {
-                st.1.invalidate_dir(prev);
-                st.1.invalidate_link(prev);
-                st.1.invalidate_stat(prev);
+        };
+        let res = st.0.rename_ex(odir32, oname, ndir32, nname, !victim_open);
+        let final_res = match res {
+            Ok(orphan_opt) => {
+                if odir32 != ndir32 || oname != nname {
+                    if let Some(Some(moved)) = st.1.get_dir_entry(odir32, oname) {
+                        st.1.invalidate_stat(moved);
+                    }
+                    if let Some(Some(prev)) = st.1.get_dir_entry(ndir32, nname) {
+                        st.1.invalidate_dir(prev);
+                        st.1.invalidate_link(prev);
+                        st.1.invalidate_stat(prev);
+                    }
+                    st.1.invalidate_entry(odir32, oname);
+                    st.1.invalidate_entry(ndir32, nname);
+                    let _ = st.1.complete_dirs.remove(&ndir32);
+                    st.1.invalidate_stat(odir32);
+                    st.1.invalidate_stat(ndir32);
+                }
+                if let Some(orph) = orphan_opt {
+                    st.1.invalidate_dir(orph);
+                    st.1.invalidate_link(orph);
+                    st.1.invalidate_stat(orph);
+                    let still_open = {
+                        let mut or = self.open_refs.lock_irqsave();
+                        if or.contains(orph) {
+                            or.mark_orphan(orph);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !still_open {
+                        let _ = st.0.evict(orph);
+                    }
+                }
+                Ok(())
             }
-            st.1.invalidate_entry(odir32, oname);
-            st.1.invalidate_entry(ndir32, nname);
-            let _ = st.1.complete_dirs.remove(&ndir32);
-            st.1.invalidate_stat(odir32);
-            st.1.invalidate_stat(ndir32);
-        }
-        g.unlock();
-        match res {
-            Ok(()) => Ok(()),
             Err(err) => Err(e(err)),
-        }
+        };
+        g.unlock();
+        final_res
     }
 
     fn rename_exchange(&self, odir: Ino, oname: &str, ndir: Ino, nname: &str) -> Result<()> {

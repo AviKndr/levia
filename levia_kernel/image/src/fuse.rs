@@ -264,7 +264,8 @@ impl FuseConn {
 
     fn close_conn(&self) {
         FUSE_CONNS.lock_irqsave().remove(&self.conn_id);
-        self.backings.lock_irqsave().clear();
+        let old_backings = vfs::vops::mem_replace(&mut *self.backings.lock_irqsave(), BTreeMap::new());
+        vfs::vops::drop_val(old_backings);
         self.st.lock_irqsave().closed = true;
         self.edge_gen.fetch_add(1);
         self.req_wq.wake_all();
@@ -350,7 +351,8 @@ impl FuseConn {
                     return Err(ENOSPC);
                 }
                 let id = raw_id as i32;
-                self.backings.lock_irqsave().insert(id, bf);
+                let old_b = self.backings.lock_irqsave().insert(id, bf);
+                vfs::vops::drop_val(old_b);
                 Ok(id as i64)
             }
             FUSE_DEV_IOC_BACKING_CLOSE => {
@@ -362,7 +364,10 @@ impl FuseConn {
                     return Err(EINVAL);
                 }
                 let id = raw as i32;
-                if self.backings.lock_irqsave().remove(&id).is_none() {
+                let removed_b = self.backings.lock_irqsave().remove(&id);
+                let found = removed_b.is_some();
+                vfs::vops::drop_val(removed_b);
+                if !found {
                     return Err(ENOENT);
                 }
                 Ok(0)

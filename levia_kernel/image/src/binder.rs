@@ -115,9 +115,10 @@ impl LockInv<BinderMmap> for BinderMmapInv {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct BinderActiveTxn {
     from_proc_id: u64,
+    from_proc: WeakShared<BinderProc>,
     from_tid: u32,
     saved_sched: Option<BinderSchedState>,
 }
@@ -158,6 +159,7 @@ enum BinderWork {
 struct BinderThread {
     tid: u32,
     task: Option<Arc<Task>>,
+    wq: Shared<WaitQueue>,
     looper_entered: bool,
     looper_registered: bool,
     exited: bool,
@@ -175,6 +177,8 @@ struct BinderWorkQueue {
     buf_refs: BTreeMap<usize, BufRefs>,
     dead_notifs_inflight: BTreeMap<u64, bool>,
     threads: BTreeMap<u32, BinderThread>,
+    waiting_loopers: Vec<u32>,
+    reg_loopers: u32,
     max_threads: u32,
     requested_threads: u32,
     is_frozen: bool,
@@ -193,12 +197,21 @@ struct BinderProc {
     dead: AtomicBoolCell,
     frozen_fast: AtomicBoolCell,
     user_va: AtomicU64Cell,
+    buf_refs_len: AtomicU32Cell,
+    async_buf_len: AtomicU32Cell,
     refs: SpinLock<BinderRefTable>,
     alloc: Mutex<BinderMmap, BinderMmapInv>,
     work: SpinLock<BinderWorkQueue>,
-    wq: WaitQueue,
     freeze_wq: WaitQueue,
     hub: Shared<PollHub>,
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn sync_buf_meta_counts(proc: &BinderProc, q: &BinderWorkQueue) {
+    let brn = q.buf_refs.len();
+    let abn = q.async_buf_node.len();
+    proc.buf_refs_len.store(if brn <= u32::MAX as usize { brn as u32 } else { u32::MAX });
+    proc.async_buf_len.store(if abn <= u32::MAX as usize { abn as u32 } else { u32::MAX });
 }
 
 struct BinderCtxState {
@@ -318,6 +331,7 @@ fn ensure_thread_exists(q: &mut BinderWorkQueue, tid: u32) {
         q.threads.insert(tid, BinderThread {
             tid,
             task: current_task_arc(),
+            wq: Shared::new(WaitQueue::with_class(&BINDER_WQ_CLASS)),
             looper_entered: false,
             looper_registered: false,
             exited: false,
@@ -327,6 +341,120 @@ fn ensure_thread_exists(q: &mut BinderWorkQueue, tid: u32) {
             txn_stack: Vec::new(),
         });
     }
+}
+
+fn wake_thread_wq(wq: Option<Shared<WaitQueue>>, sync: bool) {
+    if let Some(w) = wq {
+        if sync {
+            w.wake_all_sync();
+        } else {
+            w.wake_all();
+        }
+    }
+}
+
+fn wake_thread_wqs(wqs: &Vec<Shared<WaitQueue>>) {
+    let mut wi: usize = 0;
+    while wi < wqs.len()
+        invariant 0usize <= wi <= wqs@.len(),
+        decreases wqs@.len() - wi,
+    {
+        wqs[wi].wake_all();
+        wi += 1;
+    }
+}
+
+fn take_thread_wq(q: &BinderWorkQueue, tid: u32) -> Option<Shared<WaitQueue>> {
+    match q.threads.get(&tid) {
+        Some(th) => Some(th.wq.clone()),
+        None => None,
+    }
+}
+
+fn remove_waiting_looper(wl: &mut Vec<u32>, tid: u32) {
+    let mut wi: usize = 0;
+    while wi < wl.len()
+        invariant 0usize <= wi <= wl@.len(),
+        decreases wl@.len() - wi,
+    {
+        if wl[wi] == tid {
+            wl.remove(wi);
+        } else {
+            wi += 1;
+        }
+    }
+}
+
+fn push_waiting_looper(wl: &mut Vec<u32>, tid: u32) {
+    let mut wi: usize = 0;
+    while wi < wl.len()
+        invariant 0usize <= wi <= wl@.len(),
+        decreases wl@.len() - wi,
+    {
+        if wl[wi] == tid {
+            return;
+        }
+        wi += 1;
+    }
+    wl.push(tid);
+}
+
+fn pop_one_looper_wq(q: &mut BinderWorkQueue) -> Option<Shared<WaitQueue>> {
+    let mut tries: usize = q.waiting_loopers.len();
+    while tries > 0
+        invariant 0usize <= tries,
+        decreases tries,
+    {
+        tries -= 1;
+        let Some(tid) = q.waiting_loopers.pop() else {
+            return None;
+        };
+        if let Some(th) = q.threads.get(&tid) {
+            if th.waiting
+                && !th.exited
+                && th.txn_stack.is_empty()
+                && th.outbound_sync == 0
+                && (th.looper_entered || th.looper_registered)
+            {
+                return Some(th.wq.clone());
+            }
+        }
+    }
+    None
+}
+
+fn collect_all_thread_wqs(q: &mut BinderWorkQueue) -> Vec<Shared<WaitQueue>> {
+    q.waiting_loopers.clear();
+    let mut out: Vec<Shared<WaitQueue>> = Vec::with_capacity(q.threads.len());
+    let tids = vfs::vops::btree_keys(&q.threads);
+    let mut ti: usize = 0;
+    while ti < tids.len()
+        invariant 0usize <= ti <= tids@.len(),
+        decreases tids@.len() - ti,
+    {
+        if let Some(th) = q.threads.get(&tids[ti]) {
+            out.push(th.wq.clone());
+        }
+        ti += 1;
+    }
+    out
+}
+
+fn any_thread_has_todo(q: &BinderWorkQueue) -> bool {
+    let tids = vfs::vops::btree_keys(&q.threads);
+    let mut ti: usize = 0;
+    while ti < tids.len()
+        invariant 0usize <= ti <= tids@.len(),
+        decreases tids@.len() - ti,
+    {
+        if let Some(th) = q.threads.get(&tids[ti]) {
+            if th.todo.len() > 0 {
+                return true;
+            }
+        }
+        ti += 1;
+    }
+    false
 }
 
 fn push_thread_todo(q: &mut BinderWorkQueue, tid: u32, w: BinderWork) {
@@ -429,7 +557,7 @@ fn schedule_node_work(node: &Shared<BinderNode>, preferred_tid: Option<u32>) {
     if owner.dead.load() {
         return;
     }
-    let (queued, wake_proc) = {
+    let (notify_hub, wake_wq): (bool, Option<Shared<WaitQueue>>) = {
         let mut inner = node.inner.lock_irqsave();
         let need_acquire = !inner.dead
             && ((node_weak_wanted(&inner) && !inner.has_weak_ref)
@@ -439,26 +567,28 @@ fn schedule_node_work(node: &Shared<BinderNode>, preferred_tid: Option<u32>) {
                 inner.work_queued = true;
                 let mut q = owner.work.lock_irqsave();
                 push_thread_todo(&mut q, t, BinderWork::NodeRef(node.clone()));
-                (true, false)
             } else if node_needs_work(&inner) && !inner.work_queued {
                 inner.work_queued = true;
                 let mut q = owner.work.lock_irqsave();
                 push_thread_todo(&mut q, t, BinderWork::NodeRef(node.clone()));
-                (true, false)
-            } else {
-                (false, false)
             }
+            (false, None)
         } else if node_needs_work(&inner) && !inner.work_queued {
             inner.work_queued = true;
             let mut q = owner.work.lock_irqsave();
             q.todo.push_back(BinderWork::NodeRef(node.clone()));
-            (true, true)
+            let wwq = if !q.is_frozen && !q.cg_frozen {
+                pop_one_looper_wq(&mut q)
+            } else {
+                None
+            };
+            (true, wwq)
         } else {
-            (false, false)
+            (false, None)
         }
     };
-    if queued && wake_proc {
-        owner.wq.wake_all();
+    wake_thread_wq(wake_wq, false);
+    if notify_hub {
         owner.hub.notify();
     }
 }
@@ -848,7 +978,7 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
         decreases nodes@.len() - ni,
     {
         let n = &nodes[ni];
-        let mut to_wake: Vec<Shared<BinderProc>> = Vec::new();
+        let mut to_wake: Vec<(Shared<BinderProc>, Vec<Shared<WaitQueue>>)> = Vec::new();
         {
             let mut inner = n.inner.lock_irqsave();
             inner.dead = true;
@@ -862,12 +992,13 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
                 let (ref wp, cookie) = listeners[li];
                 if let Some(lp) = wp.upgrade() {
                     if !lp.dead.load() {
-                        {
+                        let lwqs = {
                             let mut lq = lp.work.lock_irqsave();
                             lq.dead_notifs_inflight.insert(cookie, false);
                             lq.todo.push_back(BinderWork::DeadBinder(cookie));
-                        }
-                        to_wake.push(lp);
+                            collect_all_thread_wqs(&mut lq)
+                        };
+                        to_wake.push((lp, lwqs));
                     }
                 }
                 li += 1;
@@ -878,8 +1009,8 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
             invariant 0usize <= wi <= to_wake@.len(),
             decreases to_wake@.len() - wi,
         {
-            let lp = &to_wake[wi];
-            lp.wq.wake_all();
+            let (ref lp, ref lwqs) = to_wake[wi];
+            wake_thread_wqs(lwqs);
             lp.hub.notify();
             wi += 1;
         }
@@ -928,9 +1059,9 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
         ri += 1;
     }
     // Fail any pending sync waiters waiting on replies from this dead proc.
-    let mut pending_replies: Vec<(u64, u32)> = Vec::new();
     let mut pending_weak_replies: Vec<(WeakShared<BinderProc>, u32)> = Vec::new();
-    {
+    let mut dropped_work: Vec<BinderWork> = Vec::new();
+    let (self_wqs, dropped_todo, dropped_async, dropped_busy) = {
         let mut w = proc.work.lock_irqsave();
         let tids = vfs::vops::btree_keys(&w.threads);
         let mut ti: usize = 0;
@@ -942,7 +1073,7 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
                 while let Some(act) = th.txn_stack.pop()
                     decreases th.txn_stack@.len(),
                 {
-                    pending_replies.push((act.from_proc_id, act.from_tid));
+                    pending_weak_replies.push((act.from_proc, act.from_tid));
                 }
                 let mut n_td = th.todo.len();
                 while n_td > 0
@@ -951,11 +1082,14 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
                 {
                     n_td -= 1;
                     if let Some(wi) = th.todo.pop_front() {
-                        if let BinderWork::Transaction { cmd, flags, from_proc: Some(wp), from_tid, .. } = wi {
-                            if (cmd == BR_TRANSACTION || cmd == BR_TRANSACTION_SEC_CTX) && (flags & TF_ONE_WAY) == 0 {
-                                pending_weak_replies.push((wp, from_tid));
+                        if let BinderWork::Transaction { cmd, flags, ref from_proc, from_tid, .. } = wi {
+                            if let Some(ref wp) = *from_proc {
+                                if (cmd == BR_TRANSACTION || cmd == BR_TRANSACTION_SEC_CTX) && (flags & TF_ONE_WAY) == 0 {
+                                    pending_weak_replies.push((wp.clone(), from_tid));
+                                }
                             }
                         }
+                        dropped_work.push(wi);
                     }
                 }
             }
@@ -968,32 +1102,30 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
         {
             n_wt -= 1;
             if let Some(wi) = w.todo.pop_front() {
-                if let BinderWork::Transaction { cmd, flags, from_proc: Some(wp), from_tid, .. } = wi {
-                    if (cmd == BR_TRANSACTION || cmd == BR_TRANSACTION_SEC_CTX) && (flags & TF_ONE_WAY) == 0 {
-                        pending_weak_replies.push((wp, from_tid));
+                if let BinderWork::Transaction { cmd, flags, ref from_proc, from_tid, .. } = wi {
+                    if let Some(ref wp) = *from_proc {
+                        if (cmd == BR_TRANSACTION || cmd == BR_TRANSACTION_SEC_CTX) && (flags & TF_ONE_WAY) == 0 {
+                            pending_weak_replies.push((wp.clone(), from_tid));
+                        }
                     }
                 }
+                dropped_work.push(wi);
             }
         }
         w.outstanding_txns = 0;
-        w.todo.clear();
-        w.async_todo.clear();
-        w.node_async_busy.clear();
+        let dropped_todo = vfs::vops::mem_replace(&mut w.todo, VecDeque::new());
+        let dropped_async = vfs::vops::mem_replace(&mut w.async_todo, VecDeque::new());
+        let dropped_busy = vfs::vops::mem_replace(&mut w.node_async_busy, BTreeMap::new());
         w.async_buf_node.clear();
         w.buf_refs.clear();
-    }
+        sync_buf_meta_counts(proc, &w);
+        (collect_all_thread_wqs(&mut w), dropped_todo, dropped_async, dropped_busy)
+    };
+    vfs::vops::drop_val(dropped_work);
+    vfs::vops::drop_val(dropped_todo);
+    vfs::vops::drop_val(dropped_async);
+    vfs::vops::drop_val(dropped_busy);
     let mut to_wake: Vec<(Shared<BinderProc>, u32)> = Vec::new();
-    let mut pi: usize = 0;
-    while pi < pending_replies.len()
-        invariant 0usize <= pi <= pending_replies@.len(),
-        decreases pending_replies@.len() - pi,
-    {
-        let (from_proc_id, from_tid) = pending_replies[pi];
-        if let Some(fp) = lookup_proc_by_id(from_proc_id) {
-            to_wake.push((fp, from_tid));
-        }
-        pi += 1;
-    }
     let mut pwi: usize = 0;
     while pwi < pending_weak_replies.len()
         invariant 0usize <= pwi <= pending_weak_replies@.len(),
@@ -1012,16 +1144,17 @@ fn cleanup_proc_death(proc: &Shared<BinderProc>) {
     {
         let (ref fp, ftid) = to_wake[wi];
         if !fp.dead.load() {
-            {
+            let fwq = {
                 let mut fq = fp.work.lock_irqsave();
                 push_thread_todo(&mut fq, ftid, BinderWork::DeadReply(true));
-            }
-            fp.wq.wake_all();
+                take_thread_wq(&fq, ftid)
+            };
+            wake_thread_wq(fwq, false);
             fp.hub.notify();
         }
         wi += 1;
     }
-    proc.wq.wake_all();
+    wake_thread_wqs(&self_wqs);
     proc.hub.notify();
     proc.freeze_wq.wake_all();
     {
@@ -1054,27 +1187,51 @@ fn lookup_proc_by_id(id: u64) -> Option<Shared<BinderProc>> {
 fn find_idle_looper_task(proc: &Shared<BinderProc>) -> Option<(u32, Arc<Task>, BinderSchedState)> {
     let picked = {
         let q = proc.work.lock_irqsave();
-        let tids = vfs::vops::btree_keys(&q.threads);
         let mut best: Option<(u32, Arc<Task>)> = None;
-        let mut ti: usize = 0;
-        while ti < tids.len()
-            invariant 0usize <= ti <= tids@.len(),
-            decreases tids@.len() - ti,
+        let wl = &q.waiting_loopers;
+        let mut wi: usize = wl.len();
+        while wi > 0
+            invariant 0usize <= wi <= wl@.len(),
+            decreases wi,
         {
-            if let Some(th) = q.threads.get(&tids[ti]) {
-                if !th.exited && th.txn_stack.is_empty() && th.outbound_sync == 0 && (th.waiting || th.looper_entered || th.looper_registered) {
+            wi -= 1;
+            let wtid = wl[wi];
+            if let Some(th) = q.threads.get(&wtid) {
+                if !th.exited
+                    && th.waiting
+                    && th.txn_stack.is_empty()
+                    && th.outbound_sync == 0
+                    && (th.looper_entered || th.looper_registered)
+                {
                     if let Some(ref tk) = th.task {
-                        if th.waiting {
-                            best = Some((th.tid, tk.clone()));
-                            break;
-                        }
-                        if best.is_none() {
-                            best = Some((th.tid, tk.clone()));
-                        }
+                        best = Some((th.tid, tk.clone()));
+                        break;
                     }
                 }
             }
-            ti += 1;
+        }
+        if best.is_none() {
+            let tids = vfs::vops::btree_keys(&q.threads);
+            let mut ti: usize = 0;
+            while ti < tids.len()
+                invariant 0usize <= ti <= tids@.len(),
+                decreases tids@.len() - ti,
+            {
+                if let Some(th) = q.threads.get(&tids[ti]) {
+                    if !th.exited && th.txn_stack.is_empty() && th.outbound_sync == 0 && (th.waiting || th.looper_entered || th.looper_registered) {
+                        if let Some(ref tk) = th.task {
+                            if th.waiting {
+                                best = Some((th.tid, tk.clone()));
+                                break;
+                            }
+                            if best.is_none() {
+                                best = Some((th.tid, tk.clone()));
+                            }
+                        }
+                    }
+                }
+                ti += 1;
+            }
         }
         best
     };
@@ -1084,18 +1241,19 @@ fn find_idle_looper_task(proc: &Shared<BinderProc>) -> Option<(u32, Arc<Task>, B
 }
 
 fn deliver_reply_work_mode(caller: &Shared<BinderProc>, tid: u32, w: BinderWork, wake_mode: u8) {
-    {
+    let twq = {
         let mut q = caller.work.lock_irqsave();
         push_thread_todo(&mut q, tid, w);
+        if wake_mode != 0 {
+            take_thread_wq(&q, tid)
+        } else {
+            None
+        }
+    };
+    if wake_mode != 0 {
+        wake_thread_wq(twq, wake_mode == 2);
     }
-    if wake_mode == 2 {
-        caller.wq.wake_all_sync();
-    } else if wake_mode != 0 {
-        caller.wq.wake_all();
-    }
-    if wake_mode != 0 || caller.hub.sub_count.load_relaxed() != 0 {
-        caller.hub.notify();
-    }
+    caller.hub.notify();
 }
 
 fn deliver_reply_work(caller: &Shared<BinderProc>, tid: u32, w: BinderWork) {
@@ -1127,7 +1285,7 @@ fn find_nested_target_tid(sender: &Shared<BinderProc>, tid: u32, target_proc_id:
         let Some(cp) = cur_proc else {
             return None;
         };
-        let next_step: Option<(u64, u32)> = {
+        let next_step: Option<(WeakShared<BinderProc>, u32)> = {
             let cq = cp.work.lock_irqsave();
             match cq.threads.get(&cur_tid) {
                 Some(th) if !th.txn_stack.is_empty() => {
@@ -1138,7 +1296,7 @@ fn find_nested_target_tid(sender: &Shared<BinderProc>, tid: u32, target_proc_id:
                         decreases idx,
                     {
                         idx -= 1;
-                        let e = th.txn_stack[idx];
+                        let e = &th.txn_stack[idx];
                         if e.from_proc_id == target_proc_id {
                             matched_tid = Some(e.from_tid);
                             break;
@@ -1147,15 +1305,15 @@ fn find_nested_target_tid(sender: &Shared<BinderProc>, tid: u32, target_proc_id:
                     if let Some(mtid) = matched_tid {
                         return Some(mtid);
                     }
-                    let top = th.txn_stack[th.txn_stack.len() - 1];
-                    Some((top.from_proc_id, top.from_tid))
+                    let top = &th.txn_stack[th.txn_stack.len() - 1];
+                    Some((top.from_proc.clone(), top.from_tid))
                 }
                 _ => None,
             }
         };
         match next_step {
-            Some((next_pid, next_tid)) => {
-                cur_proc = lookup_proc_by_id(next_pid);
+            Some((wp, next_tid)) => {
+                cur_proc = wp.upgrade();
                 cur_tid = next_tid;
             }
             None => return None,
@@ -1180,6 +1338,31 @@ fn proc_has_work_for_tid(proc: &Shared<BinderProc>, tid: u32) -> bool {
         return false;
     }
     q.todo.len() > 0
+}
+
+fn proc_prepare_wait_or_has_work(proc: &Shared<BinderProc>, tid: u32) -> bool {
+    if proc.dead.load() {
+        return true;
+    }
+    let mut q = proc.work.lock_irqsave();
+    let mut can_proc = false;
+    let mut is_looper_idle = false;
+    if let Some(th) = q.threads.get(&tid) {
+        if th.todo.len() > 0 {
+            return true;
+        }
+        can_proc = (th.looper_entered || th.looper_registered)
+            && th.txn_stack.is_empty()
+            && th.outbound_sync == 0;
+        is_looper_idle = th.waiting && !th.exited && can_proc;
+    }
+    if can_proc && !q.is_frozen && !q.cg_frozen && q.todo.len() > 0 {
+        return true;
+    }
+    if is_looper_idle {
+        push_waiting_looper(&mut q.waiting_loopers, tid);
+    }
+    false
 }
 
 fn process_transaction(
@@ -1248,7 +1431,7 @@ fn process_transaction(
                 sched::apply_binder_boost(&cur_tk, saved);
             }
         }
-        let Some(tp) = lookup_proc_by_id(act.from_proc_id) else {
+        let Some(tp) = act.from_proc.upgrade() else {
             deliver_reply_work(sender, tid, BinderWork::DeadReply(false));
             return Ok(());
         };
@@ -1323,9 +1506,9 @@ fn process_transaction(
         Vec<Shared<BinderNode>>,
         Vec<BufRef>,
         Option<usize>,
-    ) = if offsets_size == 0 && extra_buffers_size == 0 && !need_sec_slow && data_size <= 64 {
+    ) = if offsets_size == 0 && extra_buffers_size == 0 && !need_sec_slow && data_size <= 256 {
         let ds = data_size as usize;
-        let mut small_buf = [0u8; 64];
+        let mut small_buf = [0u8; 256];
         if ds > 0 {
             if let Err(e) = copy_user_bytes(data_ptr, &mut small_buf[..ds]) {
                 release_target_pin(&target_pin);
@@ -1842,8 +2025,28 @@ fn process_transaction(
 
     let buf_refs = BufRefs { target: target_pin, objs: buf_obj_refs };
 
-    let nested_target_tid = if !is_reply && !is_oneway {
-        find_nested_target_tid(sender, tid, target_proc.id)
+    // Record BR_TRANSACTION_COMPLETE and outbound_sync on `sender` BEFORE exposing
+    // `txn_work` to `target_proc`, and read whether `txn_stack` is non-empty in
+    // the same lock acquisition so non-nested calls skip `find_nested_target_tid`.
+    let nested_target_tid = if !is_reply {
+        let has_txn_stack = {
+            let mut sq = sender.work.lock_irqsave();
+            ensure_thread_exists(&mut sq, tid);
+            let mut hts = false;
+            if let Some(th) = sq.threads.get_mut(&tid) {
+                if !is_oneway {
+                    th.outbound_sync = th.outbound_sync.saturating_add(1);
+                }
+                th.todo.push_back(BinderWork::Complete);
+                hts = !th.txn_stack.is_empty();
+            }
+            hts
+        };
+        if !is_oneway && has_txn_stack {
+            find_nested_target_tid(sender, tid, target_proc.id)
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1883,7 +2086,7 @@ fn process_transaction(
         None => None,
     };
 
-    let txn_work = BinderWork::Transaction {
+    let mut txn_work: Option<BinderWork> = Some(BinderWork::Transaction {
         cmd: if is_reply {
             BR_REPLY
         } else if wants_secctx {
@@ -1920,7 +2123,7 @@ fn process_transaction(
         debug_id,
         pre_boosted_tid,
         saved_pre_boost,
-    };
+    });
 
     if is_reply {
         let reply_tid = match active_reply_meta {
@@ -1928,96 +2131,104 @@ fn process_transaction(
             None => 0,
         };
         deliver_reply_work_mode(sender, tid, BinderWork::Complete, 0);
-        let dead_buf_refs: Option<BufRefs> = {
+        let (dead_buf_refs, reply_wq): (Option<BufRefs>, Option<Shared<WaitQueue>>) = {
             let mut tq = target_proc.work.lock_irqsave();
             if target_proc.dead.load() {
-                Some(buf_refs)
+                (Some(buf_refs), None)
             } else {
                 if buf_refs.target.is_some() || !buf_refs.objs.is_empty() {
                     tq.buf_refs.insert(layout.offset, buf_refs);
+                    sync_buf_meta_counts(&target_proc, &tq);
                 }
-                push_thread_todo(&mut tq, reply_tid, txn_work);
-                None
+                if let Some(tw) = txn_work.take() {
+                    push_thread_todo(&mut tq, reply_tid, tw);
+                }
+                (None, take_thread_wq(&tq, reply_tid))
             }
         };
+        vfs::vops::drop_val(txn_work);
         if let Some(br) = dead_buf_refs {
             release_buf_refs(&target_proc, br);
             let mut tal = target_proc.alloc.lock_inv();
             let _ = tal.borrow_mut().arena.free(layout.offset);
             tal.unlock();
         } else {
-            target_proc.wq.wake_all_sync();
-            if target_proc.hub.sub_count.load_relaxed() != 0 {
-                target_proc.hub.notify();
-            }
+            wake_thread_wq(reply_wq, true);
+            target_proc.hub.notify();
         }
     } else {
         let target_node_id: u64 = match &target_node_opt {
             Some(n) => n.id,
             None => 0,
         };
-        // Record BR_TRANSACTION_COMPLETE and outbound_sync on `sender` BEFORE exposing
-        // `txn_work` to `target_proc`, so a fast BR_REPLY or cleanup_proc_death()
-        // BR_DEAD_REPLY on another CPU can never arrive before Complete / outbound_sync.
-        {
-            let mut sq = sender.work.lock_irqsave();
-            ensure_thread_exists(&mut sq, tid);
-            if let Some(th) = sq.threads.get_mut(&tid) {
-                if !is_oneway {
-                    th.outbound_sync = th.outbound_sync.saturating_add(1);
-                }
-                th.todo.push_back(BinderWork::Complete);
-            }
-        }
-        let (queued_state, rejected_buf_refs): (u8, Option<BufRefs>) = {
+        let (queued_state, rejected_buf_refs, wake_wq): (u8, Option<BufRefs>, Option<Shared<WaitQueue>>) = {
             let mut tq = target_proc.work.lock_irqsave();
             if target_proc.dead.load() {
-                (4u8, Some(buf_refs)) // target died after initial check
+                (4u8, Some(buf_refs), None) // target died after initial check
             } else if is_oneway {
                 let is_frz = tq.is_frozen || tq.cg_frozen;
                 if is_frz {
                     tq.async_recv = true;
                 }
-                if buf_refs.target.is_some() || !buf_refs.objs.is_empty() {
+                let had_buf_refs = buf_refs.target.is_some() || !buf_refs.objs.is_empty();
+                if had_buf_refs {
                     tq.buf_refs.insert(layout.offset, buf_refs);
                 }
-                let pushed_live = if let Some(dq) = tq.node_async_busy.get_mut(&target_node_id) {
-                    dq.push_back(txn_work);
-                    false
+                let (pushed_live, inserted_abn) = if let Some(dq) = tq.node_async_busy.get_mut(&target_node_id) {
+                    if let Some(tw) = txn_work.take() {
+                        dq.push_back(tw);
+                    }
+                    (false, false)
                 } else {
                     tq.node_async_busy.insert(target_node_id, VecDeque::new());
                     tq.async_buf_node.insert(layout.offset, target_node_id);
                     if is_frz {
-                        tq.async_todo.push_back(txn_work);
-                        false
+                        if let Some(tw) = txn_work.take() {
+                            tq.async_todo.push_back(tw);
+                        }
+                        (false, true)
                     } else {
-                        tq.todo.push_back(txn_work);
-                        true
+                        if let Some(tw) = txn_work.take() {
+                            tq.todo.push_back(tw);
+                        }
+                        (true, true)
                     }
                 };
+                if had_buf_refs || inserted_abn {
+                    sync_buf_meta_counts(&target_proc, &tq);
+                }
                 if is_frz {
-                    (1u8, None) // oneway deferred while frozen
+                    (1u8, None, None) // oneway deferred while frozen
                 } else if pushed_live {
-                    (0u8, None) // queued live in todo
+                    let wwq = pop_one_looper_wq(&mut tq);
+                    (0u8, None, wwq) // queued live in todo
                 } else {
-                    (3u8, None) // queued behind active per-node async txn
+                    (3u8, None, None) // queued behind active per-node async txn
                 }
             } else if tq.is_frozen || tq.cg_frozen {
                 tq.sync_recv = true;
-                (2u8, Some(buf_refs)) // sync rejected because frozen
+                (2u8, Some(buf_refs), None) // sync rejected because frozen
             } else {
                 if buf_refs.target.is_some() || !buf_refs.objs.is_empty() {
                     tq.buf_refs.insert(layout.offset, buf_refs);
+                    sync_buf_meta_counts(&target_proc, &tq);
                 }
                 tq.outstanding_txns = tq.outstanding_txns.saturating_add(1);
-                if let Some(ttid) = nested_target_tid {
-                    push_thread_todo(&mut tq, ttid, txn_work);
+                let wwq = if let Some(ttid) = nested_target_tid {
+                    if let Some(tw) = txn_work.take() {
+                        push_thread_todo(&mut tq, ttid, tw);
+                    }
+                    take_thread_wq(&tq, ttid)
                 } else {
-                    tq.todo.push_back(txn_work);
-                }
-                (0u8, None) // queued live
+                    if let Some(tw) = txn_work.take() {
+                        tq.todo.push_back(tw);
+                    }
+                    pop_one_looper_wq(&mut tq)
+                };
+                (0u8, None, wwq) // queued live
             }
         };
+        vfs::vops::drop_val(txn_work);
         if queued_state == 4u8 || queued_state == 2u8 {
             if let Some(br) = rejected_buf_refs {
                 release_buf_refs(&target_proc, br);
@@ -2027,15 +2238,19 @@ fn process_transaction(
                 let _ = tal.borrow_mut().arena.free(layout.offset);
                 tal.unlock();
             }
-            {
+            let popped_sender_work = {
                 let mut sq = sender.work.lock_irqsave();
                 if let Some(th) = sq.threads.get_mut(&tid) {
-                    let _ = th.todo.pop_back();
+                    let pw = th.todo.pop_back();
                     if !is_oneway && th.outbound_sync > 0 {
                         th.outbound_sync -= 1;
                     }
+                    pw
+                } else {
+                    None
                 }
-            }
+            };
+            vfs::vops::drop_val(popped_sender_work);
             let rw = if queued_state == 4u8 {
                 BinderWork::DeadReply(false)
             } else {
@@ -2045,24 +2260,21 @@ fn process_transaction(
             return Ok(());
         }
         if queued_state == 1u8 {
-            {
+            let popped_sender_work = {
                 let mut sq = sender.work.lock_irqsave();
                 if let Some(th) = sq.threads.get_mut(&tid) {
-                    let _ = th.todo.pop_back();
+                    th.todo.pop_back()
+                } else {
+                    None
                 }
-            }
+            };
+            vfs::vops::drop_val(popped_sender_work);
             deliver_reply_work(sender, tid, BinderWork::PendingFrozen);
             return Ok(());
         }
-        if sender.hub.sub_count.load_relaxed() != 0 {
-            sender.hub.notify();
-        }
+        sender.hub.notify();
         if queued_state == 0u8 {
-            if is_oneway {
-                target_proc.wq.wake_all();
-            } else {
-                target_proc.wq.wake_all_sync();
-            }
+            wake_thread_wq(wake_wq, !is_oneway);
             target_proc.hub.notify();
         }
     }
@@ -2090,7 +2302,7 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
             if kbuf.len() - consumed < 8 { return Err(EINVAL); }
             let uptr = r64(&kbuf, consumed);
             consumed += 8;
-            let (wake_next, freed_refs): (bool, Option<BufRefs>) = {
+            let (wake_next, wake_wq, freed_refs): (bool, Option<Shared<WaitQueue>>, Option<BufRefs>) = {
                 let mut al = proc.alloc.lock_inv();
                 let uva = al.borrow().user_va;
                 let fopt = al.borrow().frames.clone();
@@ -2100,57 +2312,63 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
                 } else {
                     Err(EINVAL)
                 };
-                let pair = if let Ok((free_off, total_len, clear)) = res {
+                let triple = if let Ok((free_off, total_len, clear)) = res {
                     if clear {
                         if let Some(ref f) = fopt {
                             zero_frames(f, free_off, total_len);
                         }
                     }
-                    // Remove buf_refs & async_buf_node BEFORE unlocking `proc.alloc`
-                    // so another CPU cannot allocate `free_off` and have its BufRefs
-                    // clobbered or prematurely released!
-                    let mut q = proc.work.lock_irqsave();
-                    let frefs = q.buf_refs.remove(&free_off);
-                    let wk = if let Some(nid) = q.async_buf_node.remove(&free_off) {
-                        let mut next_opt: Option<BinderWork> = None;
-                        if let Some(dq) = q.node_async_busy.get_mut(&nid) {
-                            next_opt = dq.pop_front();
-                        }
-                        match next_opt {
-                            Some(nw) => {
-                                let next_off = match &nw {
-                                    BinderWork::Transaction { buf_off, .. } => *buf_off,
-                                    _ => 0usize,
-                                };
-                                q.async_buf_node.insert(next_off, nid);
-                                if q.is_frozen || q.cg_frozen {
-                                    q.async_todo.push_back(nw);
-                                    false
-                                } else {
-                                    q.todo.push_back(nw);
-                                    true
+                    let (wk, wwq, frefs) = if proc.buf_refs_len.load() == 0 && proc.async_buf_len.load() == 0 {
+                        (false, None, None)
+                    } else {
+                        // Remove buf_refs & async_buf_node BEFORE unlocking `proc.alloc`
+                        // so another CPU cannot allocate `free_off` and have its BufRefs
+                        // clobbered or prematurely released!
+                        let mut q = proc.work.lock_irqsave();
+                        let frefs = q.buf_refs.remove(&free_off);
+                        let (wk, wwq) = if let Some(nid) = q.async_buf_node.remove(&free_off) {
+                            let mut next_opt: Option<BinderWork> = None;
+                            if let Some(dq) = q.node_async_busy.get_mut(&nid) {
+                                next_opt = dq.pop_front();
+                            }
+                            match next_opt {
+                                Some(nw) => {
+                                    let next_off = match &nw {
+                                        BinderWork::Transaction { buf_off, .. } => *buf_off,
+                                        _ => 0usize,
+                                    };
+                                    q.async_buf_node.insert(next_off, nid);
+                                    if q.is_frozen || q.cg_frozen {
+                                        q.async_todo.push_back(nw);
+                                        (false, None)
+                                    } else {
+                                        q.todo.push_back(nw);
+                                        (true, pop_one_looper_wq(&mut q))
+                                    }
+                                }
+                                None => {
+                                    q.node_async_busy.remove(&nid);
+                                    (false, None)
                                 }
                             }
-                            None => {
-                                q.node_async_busy.remove(&nid);
-                                false
-                            }
-                        }
-                    } else {
-                        false
+                        } else {
+                            (false, None)
+                        };
+                        sync_buf_meta_counts(proc, &q);
+                        (wk, wwq, frefs)
                     };
-                    (wk, frefs)
+                    (wk, wwq, frefs)
                 } else {
-                    (false, None)
+                    (false, None, None)
                 };
                 al.unlock();
-                pair
+                triple
             };
             if let Some(br) = freed_refs {
                 release_buf_refs(proc, br);
             }
             if wake_next {
-                proc.wq.wake_all();
+                wake_thread_wq(wake_wq, false);
                 proc.hub.notify();
             }
         } else if cmd == BC_INCREFS || cmd == BC_ACQUIRE || cmd == BC_RELEASE || cmd == BC_DECREFS {
@@ -2172,20 +2390,54 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
             consumed += 16;
             handle_node_ref_done(proc, ptr, cmd == BC_ACQUIRE_DONE);
         } else if cmd == BC_ENTER_LOOPER || cmd == BC_REGISTER_LOOPER || cmd == BC_EXIT_LOOPER {
-            let wake_looper = {
+            let (wake_looper, exit_relay) = {
                 let mut q = proc.work.lock_irqsave();
                 ensure_thread_exists(&mut q, tid);
                 let cur_req = q.requested_threads;
                 if cmd == BC_REGISTER_LOOPER && cur_req > 0 {
                     q.requested_threads = cur_req - 1;
                 }
+                let mut reg_delta: i32 = 0;
                 if let Some(th) = q.threads.get_mut(&tid) {
-                    if cmd == BC_ENTER_LOOPER { th.looper_entered = true; th.exited = false; }
-                    if cmd == BC_REGISTER_LOOPER { th.looper_registered = true; th.exited = false; }
-                    if cmd == BC_EXIT_LOOPER { th.exited = true; }
+                    if cmd == BC_ENTER_LOOPER {
+                        if th.exited && th.looper_registered {
+                            reg_delta = 1;
+                        }
+                        th.looper_entered = true;
+                        th.exited = false;
+                    }
+                    if cmd == BC_REGISTER_LOOPER {
+                        if !th.looper_registered || th.exited {
+                            reg_delta = 1;
+                        }
+                        th.looper_registered = true;
+                        th.exited = false;
+                    }
+                    if cmd == BC_EXIT_LOOPER {
+                        if !th.exited && th.looper_registered {
+                            reg_delta = -1;
+                        }
+                        th.exited = true;
+                    }
                 }
-                (cmd == BC_ENTER_LOOPER || cmd == BC_REGISTER_LOOPER) && !q.is_frozen && !q.cg_frozen && q.todo.len() > 0
+                let cur_rl = q.reg_loopers;
+                if reg_delta > 0 {
+                    q.reg_loopers = cur_rl.saturating_add(1);
+                } else if reg_delta < 0 && cur_rl > 0 {
+                    q.reg_loopers = cur_rl - 1;
+                }
+                if cmd == BC_EXIT_LOOPER {
+                    remove_waiting_looper(&mut q.waiting_loopers, tid);
+                }
+                let er = if cmd == BC_EXIT_LOOPER && !q.is_frozen && !q.cg_frozen && q.todo.len() > 0 {
+                    pop_one_looper_wq(&mut q)
+                } else {
+                    None
+                };
+                let wl = (cmd == BC_ENTER_LOOPER || cmd == BC_REGISTER_LOOPER) && !q.is_frozen && !q.cg_frozen && q.todo.len() > 0;
+                (wl, er)
             };
+            wake_thread_wq(exit_relay, false);
             if wake_looper {
                 proc.hub.notify();
             }
@@ -2196,7 +2448,7 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
             let cookie = r64(&kbuf, consumed + 4);
             consumed += 12;
             if let Some(node) = proc_lookup_handle(proc, handle) {
-                let mut wake_self = false;
+                let mut wake_wq: Option<Shared<WaitQueue>> = None;
                 {
                     let mut inner = node.inner.lock_irqsave();
                     if cmd == BC_REQUEST_DEATH_NOTIFICATION {
@@ -2204,7 +2456,7 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
                             let mut q = proc.work.lock_irqsave();
                             q.dead_notifs_inflight.insert(cookie, false);
                             push_thread_todo(&mut q, tid, BinderWork::DeadBinder(cookie));
-                            wake_self = true;
+                            wake_wq = take_thread_wq(&q, tid);
                         } else {
                             inner.death_listeners.push((Shared::downgrade(proc), cookie));
                         }
@@ -2228,23 +2480,23 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
                         let mut q = proc.work.lock_irqsave();
                         if removed_from_node {
                             push_thread_todo(&mut q, tid, BinderWork::ClearDeathDone(cookie));
-                            wake_self = true;
+                            wake_wq = take_thread_wq(&q, tid);
                         } else if q.dead_notifs_inflight.contains_key(&cookie) {
                             if cancel_queued_dead_binder(&mut q, cookie) {
                                 q.dead_notifs_inflight.remove(&cookie);
                                 push_thread_todo(&mut q, tid, BinderWork::ClearDeathDone(cookie));
-                                wake_self = true;
+                                wake_wq = take_thread_wq(&q, tid);
                             } else {
                                 q.dead_notifs_inflight.insert(cookie, true);
                             }
                         } else {
                             push_thread_todo(&mut q, tid, BinderWork::ClearDeathDone(cookie));
-                            wake_self = true;
+                            wake_wq = take_thread_wq(&q, tid);
                         }
                     }
                 }
-                if wake_self {
-                    proc.wq.wake_all();
+                if let Some(w) = wake_wq {
+                    w.wake_all();
                     proc.hub.notify();
                 }
             }
@@ -2252,7 +2504,7 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
             if kbuf.len() - consumed < 8 { return Err(EINVAL); }
             let cookie = r64(&kbuf, consumed);
             consumed += 8;
-            let wake_self = {
+            let wake_wq = {
                 let mut q = proc.work.lock_irqsave();
                 let need_clear = match q.dead_notifs_inflight.remove(&cookie) {
                     Some(v) => v,
@@ -2260,13 +2512,13 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
                 };
                 if need_clear {
                     push_thread_todo(&mut q, tid, BinderWork::ClearDeathDone(cookie));
-                    true
+                    take_thread_wq(&q, tid)
                 } else {
-                    false
+                    None
                 }
             };
-            if wake_self {
-                proc.wq.wake_all();
+            if let Some(w) = wake_wq {
+                w.wake_all();
                 proc.hub.notify();
             }
         } else {
@@ -2407,6 +2659,9 @@ fn process_read_buffer(
     {
         wait_iter += 1;
         let mut got_any = false;
+        let mut todo_empty = false;
+        let mut did_relay = false;
+        let mut sleep_wq: Option<Shared<WaitQueue>> = None;
         let mut batch: usize = 0;
         while batch < 256usize
             invariant
@@ -2418,11 +2673,17 @@ fn process_read_buffer(
             if max_bytes < out.len() || max_bytes - out.len() < 4 {
                 break;
             }
-            let (next_opt, from_thread_todo): (Option<BinderWork>, bool) = {
+            let (next_opt, from_thread_todo, reply_wake_poll, empty_sleep_wq): (
+                Option<BinderWork>,
+                bool,
+                bool,
+                Option<Shared<WaitQueue>>,
+            ) = {
                 let mut q = proc.work.lock_irqsave();
                 let mut picked = None;
                 let mut from_th = false;
                 let mut can_proc = false;
+                let mut wq_empty: Option<Shared<WaitQueue>> = None;
                 if let Some(th) = q.threads.get_mut(&tid) {
                     picked = th.todo.pop_front();
                     if picked.is_some() {
@@ -2433,9 +2694,52 @@ fn process_read_buffer(
                 if picked.is_none() && can_proc && !q.is_frozen && !q.cg_frozen {
                     picked = q.todo.pop_front();
                 }
-                (picked, from_th)
+                let rwp = if let Some(ref pitem) = picked {
+                    let completes_sync = match pitem {
+                        BinderWork::Transaction { cmd, .. } => *cmd == BR_REPLY,
+                        BinderWork::DeadReply(c) | BinderWork::FailedReply(c) => *c,
+                        _ => false,
+                    };
+                    if completes_sync {
+                        let mut became_ready = false;
+                        if let Some(th) = q.threads.get_mut(&tid) {
+                            if th.outbound_sync > 0 {
+                                th.outbound_sync -= 1;
+                            }
+                            if th.outbound_sync == 0
+                                && th.txn_stack.is_empty()
+                                && (th.looper_entered || th.looper_registered)
+                            {
+                                became_ready = true;
+                            }
+                        }
+                        became_ready && !q.is_frozen && !q.cg_frozen && q.todo.len() > 0
+                    } else {
+                        false
+                    }
+                } else {
+                    if !got_any && !nonblock && !proc.dead.load() {
+                        ensure_thread_exists(&mut q, tid);
+                        let mut idle_looper = false;
+                        if let Some(th) = q.threads.get_mut(&tid) {
+                            th.waiting = true;
+                            wq_empty = Some(th.wq.clone());
+                            idle_looper = !th.exited
+                                && (th.looper_entered || th.looper_registered)
+                                && th.txn_stack.is_empty()
+                                && th.outbound_sync == 0;
+                        }
+                        if idle_looper {
+                            push_waiting_looper(&mut q.waiting_loopers, tid);
+                        }
+                    }
+                    false
+                };
+                (picked, from_th, rwp, wq_empty)
             };
             let Some(item) = next_opt else {
+                sleep_wq = empty_sleep_wq;
+                todo_empty = true;
                 break;
             };
             match item {
@@ -2451,27 +2755,16 @@ fn process_read_buffer(
                 BinderWork::DeadReply(completes) => {
                     if max_bytes < out.len() || max_bytes - out.len() < 4 {
                         let mut q = proc.work.lock_irqsave();
+                        if completes {
+                            if let Some(th) = q.threads.get_mut(&tid) {
+                                th.outbound_sync = th.outbound_sync.saturating_add(1);
+                            }
+                        }
                         push_thread_todo_front(&mut q, tid, BinderWork::DeadReply(completes));
                         break;
                     }
-                    if completes {
-                        let wake_poll = {
-                            let mut q = proc.work.lock_irqsave();
-                            let mut became_ready = false;
-                            if let Some(th) = q.threads.get_mut(&tid) {
-                                if th.outbound_sync > 0 { th.outbound_sync -= 1; }
-                                if th.outbound_sync == 0
-                                    && th.txn_stack.is_empty()
-                                    && (th.looper_entered || th.looper_registered)
-                                {
-                                    became_ready = true;
-                                }
-                            }
-                            became_ready && !q.is_frozen && !q.cg_frozen && q.todo.len() > 0
-                        };
-                        if wake_poll && proc.hub.sub_count.load_relaxed() != 0 {
-                            proc.hub.notify();
-                        }
+                    if reply_wake_poll {
+                        proc.hub.notify();
                     }
                     out.push_u32_le(BR_DEAD_REPLY);
                     got_any = true;
@@ -2479,27 +2772,16 @@ fn process_read_buffer(
                 BinderWork::FailedReply(completes) => {
                     if max_bytes < out.len() || max_bytes - out.len() < 4 {
                         let mut q = proc.work.lock_irqsave();
+                        if completes {
+                            if let Some(th) = q.threads.get_mut(&tid) {
+                                th.outbound_sync = th.outbound_sync.saturating_add(1);
+                            }
+                        }
                         push_thread_todo_front(&mut q, tid, BinderWork::FailedReply(completes));
                         break;
                     }
-                    if completes {
-                        let wake_poll = {
-                            let mut q = proc.work.lock_irqsave();
-                            let mut became_ready = false;
-                            if let Some(th) = q.threads.get_mut(&tid) {
-                                if th.outbound_sync > 0 { th.outbound_sync -= 1; }
-                                if th.outbound_sync == 0
-                                    && th.txn_stack.is_empty()
-                                    && (th.looper_entered || th.looper_registered)
-                                {
-                                    became_ready = true;
-                                }
-                            }
-                            became_ready && !q.is_frozen && !q.cg_frozen && q.todo.len() > 0
-                        };
-                        if wake_poll && proc.hub.sub_count.load_relaxed() != 0 {
-                            proc.hub.notify();
-                        }
+                    if reply_wake_poll {
+                        proc.hub.notify();
                     }
                     out.push_u32_le(BR_FAILED_REPLY);
                     got_any = true;
@@ -2677,6 +2959,11 @@ fn process_read_buffer(
                             from_tid, min_priority, sender_sched, deferred_fds, debug_id,
                             pre_boosted_tid, saved_pre_boost,
                         };
+                        if cmd == BR_REPLY {
+                            if let Some(th) = q.threads.get_mut(&tid) {
+                                th.outbound_sync = th.outbound_sync.saturating_add(1);
+                            }
+                        }
                         if from_thread_todo || cmd == BR_REPLY {
                             push_thread_todo_front(&mut q, tid, back);
                         } else {
@@ -2687,7 +2974,10 @@ fn process_read_buffer(
                     // Install deferred FDs into THIS process's FilesTable and patch mmap frames.
                     if !deferred_fds.is_empty() {
                         if let Some(p) = current_process() {
-                            let ft = p.files.lock_irqsave().clone();
+                            let ft = match current_thread() {
+                                Some(th) => crate::process::thread_files(&th),
+                                None => p.files.lock_irqsave().clone(),
+                            };
                             let al_frames = {
                                 let al = proc.alloc.lock_inv();
                                 let f = al.borrow().frames.clone();
@@ -2714,24 +3004,8 @@ fn process_read_buffer(
                         }
                     }
                     let uva = proc.user_va.load_relaxed();
-                    if cmd == BR_REPLY {
-                        let wake_poll = {
-                            let mut q = proc.work.lock_irqsave();
-                            let mut became_ready = false;
-                            if let Some(th) = q.threads.get_mut(&tid) {
-                                if th.outbound_sync > 0 { th.outbound_sync -= 1; }
-                                if th.outbound_sync == 0
-                                    && th.txn_stack.is_empty()
-                                    && (th.looper_entered || th.looper_registered)
-                                {
-                                    became_ready = true;
-                                }
-                            }
-                            became_ready && !q.is_frozen && !q.cg_frozen && q.todo.len() > 0
-                        };
-                        if wake_poll && proc.hub.sub_count.load_relaxed() != 0 {
-                            proc.hub.notify();
-                        }
+                    if reply_wake_poll {
+                        proc.hub.notify();
                     }
                     let is_txn_cmd = cmd == BR_TRANSACTION || cmd == BR_TRANSACTION_SEC_CTX;
                     let mut saved_sched: Option<BinderSchedState> = None;
@@ -2756,59 +3030,36 @@ fn process_read_buffer(
                         && max_bytes >= after_txn
                         && max_bytes - after_txn >= 4;
                     let mut spawn = false;
-                    if fp_opt.is_some() || check_spawn {
+                    let mut relay_wq: Option<Shared<WaitQueue>> = None;
+                    if fp_opt.is_some() || check_spawn || !from_thread_todo {
                         let mut q = proc.work.lock_irqsave();
                         if let Some(ref fp) = fp_opt {
                             ensure_thread_exists(&mut q, tid);
                             if let Some(th) = q.threads.get_mut(&tid) {
                                 th.txn_stack.push(BinderActiveTxn {
                                     from_proc_id: fp.id,
+                                    from_proc: Shared::downgrade(fp),
                                     from_tid,
                                     saved_sched,
                                 });
                             }
                         }
+                        if !q.is_frozen && !q.cg_frozen && q.todo.len() > 0 && !q.waiting_loopers.is_empty() {
+                            relay_wq = pop_one_looper_wq(&mut q);
+                        }
+                        did_relay = true;
                         if check_spawn && q.requested_threads == 0 && q.max_threads > 0 {
                             let cur_is_looper = match q.threads.get(&tid) {
                                 Some(th) => th.looper_entered || th.looper_registered,
                                 None => false,
                             };
-                            if cur_is_looper {
-                                let mut waiting_loopers: u32 = 0;
-                                let mut reg_loopers: u32 = 0;
-                                if q.threads.len() == 1usize {
-                                    if let Some(th) = q.threads.get(&tid) {
-                                        if !th.exited && th.looper_registered {
-                                            reg_loopers = 1u32;
-                                        }
-                                    }
-                                } else {
-                                    let ktids = vfs::vops::btree_keys(&q.threads);
-                                    let mut ki: usize = 0;
-                                    while ki < ktids.len()
-                                        invariant 0usize <= ki <= ktids@.len(),
-                                        decreases ktids@.len() - ki,
-                                    {
-                                        if let Some(th) = q.threads.get(&ktids[ki]) {
-                                            if !th.exited {
-                                                if th.looper_registered {
-                                                    reg_loopers = reg_loopers.saturating_add(1);
-                                                }
-                                                if th.waiting && th.txn_stack.is_empty() && th.outbound_sync == 0 && (th.looper_entered || th.looper_registered) {
-                                                    waiting_loopers = waiting_loopers.saturating_add(1);
-                                                }
-                                            }
-                                        }
-                                        ki += 1;
-                                    }
-                                }
-                                if waiting_loopers == 0 && reg_loopers < q.max_threads {
-                                    q.requested_threads = q.requested_threads.saturating_add(1);
-                                    spawn = true;
-                                }
+                            if cur_is_looper && q.waiting_loopers.is_empty() && q.reg_loopers < q.max_threads {
+                                q.requested_threads = q.requested_threads.saturating_add(1);
+                                spawn = true;
                             }
                         }
                     }
+                    wake_thread_wq(relay_wq, false);
                     crate::trace::on_ipc_causal(false, "binder", debug_id as u64, proc.pid, data_size);
                     out.push_u32_le(cmd);
                     out.push_u64_le(target_ptr);
@@ -2841,6 +3092,17 @@ fn process_read_buffer(
         }
 
         if got_any {
+            if !todo_empty && !did_relay {
+                let rwq = {
+                    let mut q = proc.work.lock_irqsave();
+                    if !q.is_frozen && !q.cg_frozen && q.todo.len() > 0 && !q.waiting_loopers.is_empty() {
+                        pop_one_looper_wq(&mut q)
+                    } else {
+                        None
+                    }
+                };
+                wake_thread_wq(rwq, false);
+            }
             break;
         }
         if nonblock {
@@ -2850,28 +3112,66 @@ fn process_read_buffer(
             return Err(EAGAIN);
         }
         if proc.dead.load() {
+            if sleep_wq.is_some() {
+                let mut q = proc.work.lock_irqsave();
+                if let Some(th) = q.threads.get_mut(&tid) {
+                    th.waiting = false;
+                }
+                remove_waiting_looper(&mut q.waiting_loopers, tid);
+            }
             return Err(EBADF);
         }
         if crate::signal::pending_for_current() {
+            if sleep_wq.is_some() {
+                let mut q = proc.work.lock_irqsave();
+                if let Some(th) = q.threads.get_mut(&tid) {
+                    th.waiting = false;
+                }
+                remove_waiting_looper(&mut q.waiting_loopers, tid);
+            }
             return Err(ERESTARTSYS);
         }
-        {
+        let th_wq = if sleep_wq.is_some() {
+            sleep_wq
+        } else {
             let mut q = proc.work.lock_irqsave();
             ensure_thread_exists(&mut q, tid);
+            let mut res_wq = None;
+            let mut idle_looper = false;
             if let Some(th) = q.threads.get_mut(&tid) {
                 th.waiting = true;
+                res_wq = Some(th.wq.clone());
+                idle_looper = !th.exited
+                    && (th.looper_entered || th.looper_registered)
+                    && th.txn_stack.is_empty()
+                    && th.outbound_sync == 0;
             }
+            if idle_looper {
+                push_waiting_looper(&mut q.waiting_loopers, tid);
+            }
+            res_wq
+        };
+        if let Some(ref wq) = th_wq {
+            let _ = wq.wait_until(|| crate::signal::pending_for_current() || proc_prepare_wait_or_has_work(proc, tid));
         }
-        let woke = proc.wq.wait_until(|| proc_has_work_for_tid(proc, tid) || crate::signal::pending_for_current());
-        let _ = woke;
         {
             let mut q = proc.work.lock_irqsave();
             ensure_thread_exists(&mut q, tid);
             if let Some(th) = q.threads.get_mut(&tid) {
                 th.waiting = false;
             }
+            remove_waiting_looper(&mut q.waiting_loopers, tid);
         }
         if crate::signal::pending_for_current() && !proc_has_work_for_tid(proc, tid) {
+            let relay_wq = {
+                let mut q = proc.work.lock_irqsave();
+                if !q.is_frozen && !q.cg_frozen && q.todo.len() > 0 && !q.waiting_loopers.is_empty() {
+                    pop_one_looper_wq(&mut q)
+                } else {
+                    None
+                }
+            };
+            wake_thread_wq(relay_wq, false);
             return Err(ERESTARTSYS);
         }
         if proc.dead.load() {
@@ -2956,11 +3256,31 @@ impl CharDevice for BinderFile {
             return Ok(0);
         }
         if cmd == BINDER_THREAD_EXIT {
-            let restored = {
+            let (removed_th, restored, exit_relay) = {
                 let mut q = self.proc.work.lock_irqsave();
-                let top = q.threads.remove(&tid).and_then(|mut th| th.txn_stack.pop());
-                top
+                remove_waiting_looper(&mut q.waiting_loopers, tid);
+                let mut removed = q.threads.remove(&tid);
+                let top = match removed {
+                    Some(ref mut th) => {
+                        if !th.exited && th.looper_registered {
+                            let cur_rl = q.reg_loopers;
+                            if cur_rl > 0 {
+                                q.reg_loopers = cur_rl - 1;
+                            }
+                        }
+                        th.txn_stack.pop()
+                    }
+                    None => None,
+                };
+                let er = if !q.is_frozen && !q.cg_frozen && q.todo.len() > 0 {
+                    pop_one_looper_wq(&mut q)
+                } else {
+                    None
+                };
+                (removed, top, er)
             };
+            vfs::vops::drop_val(removed_th);
+            wake_thread_wq(exit_relay, false);
             if let Some(act) = restored {
                 if let Some(saved) = act.saved_sched {
                     if let Some(tk) = current_task_arc() {
@@ -3019,7 +3339,7 @@ impl CharDevice for BinderFile {
                 tq.async_recv = false;
                 tp.frozen_fast.store_relaxed(true);
             } else {
-                {
+                let (wake_wqs, notify_hub) = {
                     let mut tq = tp.work.lock_irqsave();
                     tq.is_frozen = false;
                     tp.frozen_fast.store_relaxed(tq.cg_frozen);
@@ -3034,10 +3354,19 @@ impl CharDevice for BinderFile {
                                 tq.todo.push_back(w);
                             }
                         }
+                        if tq.todo.len() > 0 || any_thread_has_todo(&tq) {
+                            (collect_all_thread_wqs(&mut tq), true)
+                        } else {
+                            (Vec::new(), false)
+                        }
+                    } else {
+                        (Vec::new(), false)
                     }
+                };
+                wake_thread_wqs(&wake_wqs);
+                if notify_hub {
+                    tp.hub.notify();
                 }
-                tp.wq.wake_all();
-                tp.hub.notify();
             }
             return Ok(0);
         }
@@ -3128,6 +3457,8 @@ impl CharDeviceNode for BinderDev {
             dead: AtomicBoolCell::new(false),
             frozen_fast: AtomicBoolCell::new(false),
             user_va: AtomicU64Cell::new(0),
+            buf_refs_len: AtomicU32Cell::new(0),
+            async_buf_len: AtomicU32Cell::new(0),
             refs: SpinLock::new(&BINDER_REFS_CLASS, BinderRefTable {
                 nodes_by_ptr: BTreeMap::new(),
                 handles_by_desc: BTreeMap::new(),
@@ -3151,6 +3482,8 @@ impl CharDeviceNode for BinderDev {
                 buf_refs: BTreeMap::new(),
                 dead_notifs_inflight: BTreeMap::new(),
                 threads: BTreeMap::new(),
+                waiting_loopers: Vec::new(),
+                reg_loopers: 0,
                 max_threads: 0,
                 requested_threads: 0,
                 is_frozen: false,
@@ -3160,7 +3493,6 @@ impl CharDeviceNode for BinderDev {
                 outstanding_txns: 0,
                 last_ext_err: (0, 0, 0),
             }),
-            wq: WaitQueue::with_class(&BINDER_WQ_CLASS),
             freeze_wq: WaitQueue::with_class(&BINDER_FREEZE_WQ_CLASS),
             hub: Shared::new(PollHub::new()),
         });
@@ -3309,7 +3641,7 @@ pub fn on_cgroup_freeze(pid: u32, frozen: bool) {
         decreases matched@.len() - i,
     {
         let p = &matched[i];
-        let should_wake = {
+        let (wake_wqs, notify_hub) = {
             let mut q = p.work.lock_irqsave();
             q.cg_frozen = frozen;
             p.frozen_fast.store_relaxed(q.is_frozen || frozen);
@@ -3324,13 +3656,19 @@ pub fn on_cgroup_freeze(pid: u32, frozen: bool) {
                         q.todo.push_back(w);
                     }
                 }
-                true
+                if q.todo.len() > 0 || any_thread_has_todo(&q) {
+                    (collect_all_thread_wqs(&mut q), true)
+                } else {
+                    (Vec::new(), false)
+                }
             } else {
-                false
+                (Vec::new(), false)
             }
         };
-        if should_wake {
-            p.wq.wake_all();
+        if !wake_wqs.is_empty() {
+            wake_thread_wqs(&wake_wqs);
+        }
+        if notify_hub {
             p.hub.notify();
         }
         i += 1;

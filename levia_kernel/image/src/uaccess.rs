@@ -350,6 +350,43 @@ __futex_atomic_op_inuser:
     mov     x0, #0
     ret
 
+    // u64 __futex_cmpxchg_u32_inuser(u64 uaddr, u32 expected, u32 newval, u32 *oldval_out):
+    // Atomically: old = *uaddr; if old == expected then *uaddr = newval; *oldval_out = old.
+    // Returns 0 on CAS success, 3 on CAS mismatch (*oldval_out = old), 1 on user fault
+    // (via __uaccess_fixup), 2 on LL/SC exhaustion (-EAGAIN).
+    .globl __futex_cmpxchg_u32_inuser
+__futex_cmpxchg_u32_inuser:
+    bti     c
+    mov     w4, w2
+    mov     x2, #1
+    mov     w5, #128
+    pan_off
+    prfm    pstl1strm, [x0]
+.Lfcmpx_loop:
+    ldaxr   w6, [x0]
+    cmp     w6, w1
+    b.ne    .Lfcmpx_mismatch
+    stlxr   w8, w4, [x0]
+    cbz     w8, .Lfcmpx_ok
+    subs    w5, w5, #1
+    b.ne    .Lfcmpx_loop
+    clrex
+    pan_on
+    mov     x0, #2
+    ret
+.Lfcmpx_mismatch:
+    clrex
+    pan_on
+    str     w6, [x3]
+    mov     x0, #3
+    ret
+.Lfcmpx_ok:
+    dmb     ish
+    pan_on
+    str     w6, [x3]
+    mov     x0, #0
+    ret
+
     .globl __uaccess_ldtr_start
 __uaccess_ldtr_start:
     .globl __copy_from_user
@@ -961,6 +998,7 @@ enum UaccessOp {
     SetDcZva64,
     IsDcZva64,
     FutexAtomicOp,
+    FutexCmpxchg,
 }
 
 /// Consolidated exception-table uaccess assembly/linker TCB boundary.
@@ -988,6 +1026,7 @@ fn uaccess_op(
         op == UaccessOp::StrnlenUser ==> (a != 0u64 && spec_access_ok(a, b)),
         op == UaccessOp::StrncpyFromUser ==> (a != 0u64 && b <= old(dst)@.len() && spec_access_ok(a, b)),
         op == UaccessOp::FutexAtomicOp ==> ((a & 3u64) == 0u64 && spec_access_ok(a, 4usize) && b <= 4usize && src@.len() >= 4),
+        op == UaccessOp::FutexCmpxchg ==> ((a & 3u64) == 0u64 && spec_access_ok(a, 4usize) && b <= (u32::MAX as usize) && src@.len() >= 4),
     ensures
         op == UaccessOp::CopyFromUser ==> final(dst)@.len() == old(dst)@.len(),
         op == UaccessOp::StrncpyFromUser ==> final(dst)@.len() == old(dst)@.len(),
@@ -1248,6 +1287,16 @@ fn uaccess_op(
                 let rc = __futex_atomic_op_inuser(a, b as u32, oparg, &mut oldval as *mut u32);
                 (rc, oldval as u64)
             }
+            UaccessOp::FutexCmpxchg => {
+                let newval = if src.len() >= 4 {
+                    u32::from_le_bytes([src[0], src[1], src[2], src[3]])
+                } else {
+                    0
+                };
+                let mut oldval: u32 = 0;
+                let rc = __futex_cmpxchg_u32_inuser(a, b as u32, newval, &mut oldval as *mut u32);
+                (rc, oldval as u64)
+            }
         };
         extern "C" {
             fn __copy_from_user(dst: *mut u8, src: *const u8, n: usize) -> usize;
@@ -1256,6 +1305,7 @@ fn uaccess_op(
             fn __strnlen_user(s: *const u8, max: usize) -> usize;
             fn __strncpy_from_user(dst: *mut u8, src: *const u8, max: usize) -> usize;
             fn __futex_atomic_op_inuser(uaddr: u64, op: u32, oparg: u32, oldval_out: *mut u32) -> u64;
+            fn __futex_cmpxchg_u32_inuser(uaddr: u64, expected: u32, newval: u32, oldval_out: *mut u32) -> u64;
             static __uaccess_start: u8;
             static __uaccess_ldtr_start: u8;
             static __uaccess_end: u8;
@@ -3194,6 +3244,48 @@ pub fn futex_atomic_op(uaddr: u64, op_code: u32, oparg: u32) -> (res: Result<u32
     );
     if rc == 0 {
         Ok(oldval as u32)
+    } else if rc == 2 {
+        Err(vfs::errno::EAGAIN)
+    } else {
+        Err(vfs::errno::EFAULT)
+    }
+}
+
+/// Atomically compare-and-exchange aligned 32-bit user word `uaddr`.
+/// Returns `Ok(Ok(expected))` on success, `Ok(Err(actual))` on mismatch,
+/// `Err(EAGAIN)` on LL/SC exhaustion, or `Err(EFAULT)` on user fault.
+pub fn futex_cmpxchg_u32(uaddr: u64, expected: u32, newval: u32) -> (res: Result<Result<u32, u32>, i32>)
+    ensures
+        spec_untagged_user_va(uaddr) >= USER_TOP ==> res.is_err(),
+{
+    let ua = untagged_user_va(uaddr);
+    if (ua & 3) != 0 || !access_ok(ua, 4) {
+        return Err(vfs::errno::EFAULT);
+    }
+    let new_bytes: [u8; 4] = [
+        (newval & 0xff) as u8,
+        ((newval >> 8) & 0xff) as u8,
+        ((newval >> 16) & 0xff) as u8,
+        ((newval >> 24) & 0xff) as u8,
+    ];
+    let mut empty: [u8; 0] = [];
+    let mut empty_ap: [Option<alloc::sync::Arc<alloc::vec::Vec<u8>>>; 0] = [];
+    let mut empty_v: [alloc::vec::Vec<u8>; 0] = [];
+    let (rc, oldval) = uaccess_op(
+        UaccessOp::FutexCmpxchg,
+        ua,
+        expected as usize,
+        &mut empty,
+        &new_bytes,
+        &mut empty_ap,
+        &mut empty_v,
+        &[],
+        &[],
+    );
+    if rc == 0 {
+        Ok(Ok(oldval as u32))
+    } else if rc == 3 {
+        Ok(Err(oldval as u32))
     } else if rc == 2 {
         Err(vfs::errno::EAGAIN)
     } else {

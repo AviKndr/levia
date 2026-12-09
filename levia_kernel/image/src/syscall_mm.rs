@@ -1036,6 +1036,38 @@ pub(crate) fn sys_madvise(addr: u64, len: u64, advice: u32) -> (res: R)
         Some(m) => m,
         None => return Err(EINVAL),
     };
+    if advice == 3 {
+        let spans = {
+            let mut g = mm.lock();
+            g.collect_willneed_spans(addr, end)?
+        };
+        usermm::populate_willneed_spans(&spans);
+        return Ok(0);
+    }
+    if advice == 9 {
+        let (spans, def) = {
+            let mut g = mm.lock();
+            let sp = g.collect_remove_spans(addr, end)?;
+            let (_, d) = g.discard_deferred(addr, end);
+            (sp, d)
+        };
+        usermm::drop_unmap_deferred(def);
+        let mut si: usize = 0;
+        while si < spans.len()
+            invariant 0 <= si <= spans@.len(),
+            decreases spans@.len() - si,
+        {
+            let (ref f, foff, flen) = spans[si];
+            let _ = f.fs.fs_ctl(f.ino, vfs::FsOp::Fallocate {
+                mode: usermm::FALLOC_FL_PUNCH_HOLE | usermm::FALLOC_FL_KEEP_SIZE,
+                off: foff,
+                len: flen,
+            });
+            usermm::punch_file_cache_and_unmap(&f.fs, f.ino, foff, foff.saturating_add(flen));
+            si += 1;
+        }
+        return Ok(0);
+    }
     let deferred = {
         let mut g = mm.lock();
         match advice {
@@ -1194,12 +1226,29 @@ pub(crate) fn sys_process_madvise(
                 }
             };
             let psi_t0 = if behavior == 20 || behavior == 21 { crate::time::now_ns() } else { 0 };
+            let mut willneed_spans: Vec<usermm::WillneedSpan> = Vec::new();
+            let mut remove_spans: Vec<(alloc::sync::Arc<usermm::FileRef>, u64, u64)> = Vec::new();
             let deferred_res = {
                 let mut g = target_mm.lock();
                 if !g.is_mapped(base, end) {
                     Err(ENOMEM)
                 } else {
                     match behavior {
+                        3 => match g.collect_willneed_spans(base, end) {
+                            Ok(sp) => {
+                                willneed_spans = sp;
+                                Ok(usermm::UnmapDeferred::empty())
+                            }
+                            Err(e) => Err(e),
+                        },
+                        9 => match g.collect_remove_spans(base, end) {
+                            Ok(sp) => {
+                                remove_spans = sp;
+                                let (_, d) = g.discard_deferred(base, end);
+                                Ok(d)
+                            }
+                            Err(e) => Err(e),
+                        },
                         MADV_HWPOISON => {
                             if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) {
                                 Err(EPERM)
@@ -1229,6 +1278,23 @@ pub(crate) fn sys_process_madvise(
             match deferred_res {
                 Ok(def) => {
                     usermm::drop_unmap_deferred(def);
+                    if !willneed_spans.is_empty() {
+                        usermm::populate_willneed_spans(&willneed_spans);
+                    }
+                    let mut si: usize = 0;
+                    while si < remove_spans.len()
+                        invariant 0 <= si <= remove_spans@.len(),
+                        decreases remove_spans@.len() - si,
+                    {
+                        let (ref f, foff, flen) = remove_spans[si];
+                        let _ = f.fs.fs_ctl(f.ino, vfs::FsOp::Fallocate {
+                            mode: usermm::FALLOC_FL_PUNCH_HOLE | usermm::FALLOC_FL_KEEP_SIZE,
+                            off: foff,
+                            len: flen,
+                        });
+                        usermm::punch_file_cache_and_unmap(&f.fs, f.ino, foff, foff.saturating_add(flen));
+                        si += 1;
+                    }
                     if psi_t0 != 0 {
                         let dt = crate::time::now_ns().saturating_sub(psi_t0);
                         if dt > 0 {

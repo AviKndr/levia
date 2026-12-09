@@ -221,6 +221,10 @@ if [ "$MODE" = "provision" ]; then
     pm install -r -g /data/local/preinstall/ChromePublic-arm64.apk >/dev/kmsg 2>&1 || true
   fi
 
+  if [ -f /data/local/preinstall/Jelly.apk ]; then
+    pm install -r -g /data/local/preinstall/Jelly.apk >/dev/kmsg 2>&1 || true
+  fi
+
   rm -rf /data/local/preinstall >/dev/null 2>&1 || true
 
   # Set CocoonFE as default HOME shell and disable stock Quickstep/Launcher3
@@ -230,8 +234,8 @@ if [ "$MODE" = "provision" ]; then
   pm disable-user --user 0 com.android.launcher3.overlay >/dev/null 2>&1 || true
   am start -a android.intent.action.MAIN -c android.intent.category.HOME -n rip.moth.cocoonshell/rip.moth.cocoonshell.MainActivity >/dev/null 2>&1 || true
 
-  # Pre-compile core userland apps (matches prebuilt OATs on stock ROMs)
-  for pkg in org.lineageos.jelly rip.moth.cocoonshell org.cromite.cromite; do
+  # Pre-compile core userland apps + system WebView (matches prebuilt OATs on stock ROMs)
+  for pkg in com.android.webview org.lineageos.jelly rip.moth.cocoonshell org.cromite.cromite; do
     if pm path "$pkg" >/dev/null 2>&1; then
       cmd package compile -m speed -f "$pkg" >/dev/kmsg 2>&1 || true
     fi
@@ -518,7 +522,7 @@ def build_userdata(out_img: str, size_mb: int = 4096) -> None:
     with tempfile.TemporaryDirectory(prefix="levia_udata_") as td:
         pre = os.path.join(td, "local", "preinstall")
         os.makedirs(pre, exist_ok=True)
-        for apk in ("cocoon-312.apk", "ChromePublic-arm64.apk"):
+        for apk in ("cocoon-312.apk", "ChromePublic-arm64.apk", "Jelly.apk"):
             src = os.path.join(A17_BUILD, "apks", apk)
             if os.path.isfile(src):
                 shutil.copy2(src, os.path.join(pre, apk))

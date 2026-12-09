@@ -1535,7 +1535,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
                         let pr = &(*tp).process;
-                        if !pr.files_unshared.load_relaxed() {
+                        if !pr.files_unshared.load_relaxed() && !(*tp).has_files_override.load_relaxed() {
                             *out = Some(pr.files_init.get_fd(fd));
                             return 1;
                         }
@@ -1549,7 +1549,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
                         let pr = &(*tp).process;
-                        if !pr.files_unshared.load_relaxed() {
+                        if !pr.files_unshared.load_relaxed() && !(*tp).has_files_override.load_relaxed() {
                             *out = pr.files_init.try_pipe_write_1byte(fd, ch);
                             return 1;
                         }
@@ -1563,7 +1563,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
                         let pr = &(*tp).process;
-                        if !pr.files_unshared.load_relaxed() {
+                        if !pr.files_unshared.load_relaxed() && !(*tp).has_files_override.load_relaxed() {
                             *out = pr.files_init.try_pipe_read_1byte(fd, ubuf);
                             return 1;
                         }
@@ -1584,7 +1584,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                         if mode == 1 {
                             return 1;
                         }
-                        if (pr.ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) != 0 {
+                        if ((*tp).ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) != 0 {
                             return 0;
                         }
                         *out = Some(pr.seccomp_filters.lock_irqsave().clone());
@@ -1601,7 +1601,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                         let pr = &(*tp).process;
                         if pr.seccomp_mode.load_relaxed() == 2
                             && pr.seccomp_bitmap_ready.load_relaxed()
-                            && (pr.ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) == 0
+                            && ((*tp).ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) == 0
                             && nr < 512usize
                         {
                             let wi = nr >> 6usize;
@@ -1672,7 +1672,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                         let th = &*tp;
                         let pr = &th.process;
                         let mut bits: u64 = (pr.pid as u64) << 32;
-                        if pr.ptracer_pid.load_relaxed() != 0 {
+                        if th.ptracer_pid.load_relaxed() != 0 {
                             bits |= SFLAG_PTRACED;
                         }
                         if pr.seccomp_mode.load_relaxed() != 0 {
@@ -1682,7 +1682,8 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                         let sh_p = pr.pending.load_relaxed();
                         if ((own_p | sh_p) != 0 && crate::signal::deliverable_nonzero(own_p, sh_p, th.sigmask.load_relaxed()))
                             || pr.stopped.load_relaxed()
-                            || pr.ptrace_stopped.load_relaxed()
+                            || th.ptrace_stopped.load_relaxed()
+                            || th.ptrace_interrupt.load_relaxed()
                         {
                             bits |= SFLAG_EXIT_WORK;
                         }
@@ -1719,7 +1720,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
                         let pr = &(*tp).process;
-                        if !pr.files_unshared.load_relaxed() {
+                        if !pr.files_unshared.load_relaxed() && !(*tp).has_files_override.load_relaxed() {
                             *out = Some(pr.files_init.clone());
                             return 1;
                         }

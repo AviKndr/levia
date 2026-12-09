@@ -1789,6 +1789,8 @@ static int test_virtio_snd_mmap(void) {
 #define BC_TRANSACTION         0x40406300U
 #define BC_REPLY               0x40406301U
 #define BC_FREE_BUFFER         0x40086303U
+#define BC_INCREFS             0x40046304U
+#define BC_ACQUIRE             0x40046305U
 #define BC_ENTER_LOOPER        0x0000630cU
 #define BR_TRANSACTION         0x80407202U
 #define BR_REPLY               0x80407203U
@@ -1970,6 +1972,14 @@ static int run_binder_ping_bench(int bench_only) {
                         uint64_t o0 = *(const uint64_t *)(uintptr_t)rx.offsets_ptr;
                         struct k_flat_obj fo; memcpy(&fo, (const void *)(uintptr_t)(rx.data_ptr + o0), sizeof(fo));
                         if (fo.type == BINDER_TYPE_HANDLE) svc_handle = (uint32_t)fo.ptr;
+                    }
+                    if (svc_handle != 0) {
+                        uint8_t rb_acq[16];
+                        uint32_t c_inc = BC_INCREFS, c_acq = BC_ACQUIRE;
+                        memcpy(rb_acq, &c_inc, 4); memcpy(rb_acq + 4, &svc_handle, 4);
+                        memcpy(rb_acq + 8, &c_acq, 4); memcpy(rb_acq + 12, &svc_handle, 4);
+                        struct k_binder_wr acq_wr = { 16, 0, (uint64_t)(uintptr_t)rb_acq, 0, 0, 0 };
+                        ioctl(mgr_fd, BINDER_WRITE_READ, &acq_wr);
                     }
                     uint32_t rc_rep = BC_REPLY;
                     struct k_binder_txn rep_tx = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
