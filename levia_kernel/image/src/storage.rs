@@ -1035,18 +1035,20 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
 fn ext4_cache_max_blocks(ro: bool, nested: bool) -> usize {
     let total_pages = crate::memory::total_kb() / 4;
     if nested && ro {
-        512usize
+        if total_pages >= 524_288usize { 1024usize } else { 512usize }
     } else if ro {
         if total_pages >= 524_288usize { 4096usize } else { 2048usize }
     } else if nested {
         4096usize
     } else {
-        let q = total_pages / 12;
-        if q < 65_536usize { q } else { 65_536usize }
+        let q = total_pages / 32;
+        if q < 4096usize { 4096usize } else if q > 16_384usize { 16_384usize } else { q }
     }
 }
 
-const EROFS_BLK_CACHE_MAX: usize = 2048;
+fn erofs_blk_cache_max() -> usize {
+    if crate::memory::total_kb() >= 2_097_152 { 4096usize } else { 2048usize }
+}
 exec static EROFS_BLK_CACHE_CLASS: LockClass = LockClass::new("erofs_blk_cache");
 
 struct ErofsBlkCache {
@@ -1185,6 +1187,7 @@ impl image_fs::erofs::ErofsReader for BlkdevErofsReader {
                     bi += 1;
                 }
                 if !ins_blocks.is_empty() {
+                    let cap = erofs_blk_cache_max();
                     let mut g = self.blk_cache.lock();
                     let mut ii: usize = 0;
                     while ii < ins_blocks.len()
@@ -1193,8 +1196,8 @@ impl image_fs::erofs::ErofsReader for BlkdevErofsReader {
                     {
                         let (iblk, ref arc_blk) = ins_blocks[ii];
                         if !g.map.contains_key(&iblk) {
-                            let mut ev_lim: usize = EROFS_BLK_CACHE_MAX + 4;
-                            while ev_lim > 0 && g.map.len() >= EROFS_BLK_CACHE_MAX
+                            let mut ev_lim: usize = cap.saturating_add(4);
+                            while ev_lim > 0 && g.map.len() >= cap
                                 decreases ev_lim,
                             {
                                 ev_lim -= 1;
@@ -1204,7 +1207,7 @@ impl image_fs::erofs::ErofsReader for BlkdevErofsReader {
                                 };
                                 g.map.remove(&old_k);
                             }
-                            if g.map.len() >= EROFS_BLK_CACHE_MAX {
+                            if g.map.len() >= cap {
                                 g.map.clear();
                                 g.order.clear();
                             }

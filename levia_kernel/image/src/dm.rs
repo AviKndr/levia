@@ -89,8 +89,11 @@ pub struct DmSlotState {
     pub inactive: Option<Arc<DmVerityTable>>,
 }
 
-const DM_HASH_CACHE_MAX: usize = 256;
-const DM_DATA_CACHE_MAX: usize = 4096;
+const DM_HASH_CACHE_MAX: usize = 1024;
+
+fn dm_data_cache_max() -> usize {
+    if crate::memory::total_kb() >= 2_097_152 { 16384usize } else { 4096usize }
+}
 
 exec static DM_HASH_CACHE_CLASS: LockClass = LockClass::new("dm_hash_cache");
 exec static DM_DATA_CACHE_CLASS: LockClass = LockClass::new("dm_data_cache");
@@ -113,18 +116,36 @@ exec static DM_DATA_CACHE: Mutex<DmDataCache> = Mutex::new(
     },
 );
 
-fn dm_data_cache_get(minor: u32, blk_idx: u64) -> Option<Arc<Vec<u8>>> {
+fn dm_data_cache_probe_run(minor: u32, first_blk: u64, max_blks: usize) -> (res: (Option<Arc<Vec<u8>>>, usize))
+    requires
+        max_blks >= 1usize,
+    ensures
+        res.1 <= max_blks,
+        res.0.is_none() ==> (1usize <= res.1 && res.1 <= max_blks),
+{
     let g = DM_DATA_CACHE.lock();
-    match g.map.get(&(minor, blk_idx)) {
-        Some(v) => Some(v.clone()),
-        None => None,
+    if let Some(v) = g.map.get(&(minor, first_blk)) {
+        return (Some(v.clone()), 0usize);
     }
+    let mut k: usize = 1;
+    while k < max_blks
+        invariant
+            1usize <= k <= max_blks,
+        decreases max_blks - k,
+    {
+        if g.map.contains_key(&(minor, first_blk.saturating_add(k as u64))) {
+            break;
+        }
+        k += 1;
+    }
+    (None, k)
 }
 
 fn dm_data_cache_insert_batch(minor: u32, items: &[(u64, Arc<Vec<u8>>)]) {
     if items.is_empty() {
         return;
     }
+    let cap = dm_data_cache_max();
     let mut g = DM_DATA_CACHE.lock();
     let mut ii: usize = 0;
     while ii < items.len()
@@ -134,8 +155,8 @@ fn dm_data_cache_insert_batch(minor: u32, items: &[(u64, Arc<Vec<u8>>)]) {
         let (blk_idx, ref blk) = items[ii];
         let key = (minor, blk_idx);
         if !g.map.contains_key(&key) {
-            let mut ev_lim: usize = DM_DATA_CACHE_MAX + 4;
-            while ev_lim > 0 && g.map.len() >= DM_DATA_CACHE_MAX
+            let mut ev_lim: usize = cap.saturating_add(4);
+            while ev_lim > 0 && g.map.len() >= cap
                 decreases ev_lim,
             {
                 ev_lim -= 1;
@@ -145,7 +166,7 @@ fn dm_data_cache_insert_batch(minor: u32, items: &[(u64, Arc<Vec<u8>>)]) {
                 };
                 g.map.remove(&old_k);
             }
-            if g.map.len() >= DM_DATA_CACHE_MAX {
+            if g.map.len() >= cap {
                 g.map.clear();
                 g.order.clear();
             }
@@ -316,14 +337,14 @@ impl DmDevice {
         }
         let bsz64 = bsz as u64;
         let use_data_cache = bsz == 4096;
-        let max_batch_blks: usize = if bsz <= 4096 { 16usize } else { 4usize };
+        let max_batch_blks: usize = if bsz <= 4096 { 32usize } else { 4usize };
         let mut done: usize = 0;
         while done < to_read
             invariant
                 0 <= done <= to_read <= out@.len(),
                 bsz >= 512 && bsz <= 65536,
                 bsz64 == bsz as u64,
-                max_batch_blks >= 1 && max_batch_blks <= 16usize,
+                max_batch_blks >= 1 && max_batch_blks <= 32usize,
             decreases to_read - done,
         {
             let cur = off.saturating_add(done as u64);
@@ -331,38 +352,69 @@ impl DmDevice {
             if first_blk >= tbl.num_data_blocks {
                 break;
             }
+            let in_first = (cur % bsz64) as usize;
+            let rem_todo = to_read - done;
+            let end_byte = (in_first as u64).saturating_add(rem_todo as u64);
+            let need_blks_u64 = end_byte.saturating_add(bsz64 - 1) / bsz64;
+            let avail_blks_u64 = tbl.num_data_blocks - first_blk;
+            let mut batch_blks: usize = 1;
             if use_data_cache {
-                if let Some(cblk) = dm_data_cache_get(self.minor, first_blk) {
+                let ra_target_u64 = if need_blks_u64 < 8u64 {
+                    8u64
+                } else if need_blks_u64 > (max_batch_blks as u64) {
+                    max_batch_blks as u64
+                } else {
+                    need_blks_u64
+                };
+                let mut want_blks: usize = if avail_blks_u64 < ra_target_u64 {
+                    avail_blks_u64 as usize
+                } else {
+                    ra_target_u64 as usize
+                };
+                if want_blks == 0 {
+                    want_blks = 1;
+                }
+                if want_blks > max_batch_blks {
+                    want_blks = max_batch_blks;
+                }
+                let (hit_opt, run_blks) = dm_data_cache_probe_run(self.minor, first_blk, want_blks);
+                if let Some(cblk) = hit_opt {
                     if cblk.len() == 4096 {
                         let in_blk = (cur % 4096u64) as usize;
                         let rem_blk = 4096usize - in_blk;
-                        let rem_now = to_read - done;
-                        let take = if rem_blk < rem_now { rem_blk } else { rem_now };
+                        let take = if rem_blk < rem_todo { rem_blk } else { rem_todo };
                         if take > 0 && in_blk <= cblk.len() && take <= cblk.len() - in_blk {
                             slice_copy_range(out, done, cblk.as_slice(), in_blk, take);
                             done += take;
                             continue;
                         }
                     }
+                } else {
+                    batch_blks = run_blks;
+                }
+            } else {
+                batch_blks = if need_blks_u64 < avail_blks_u64 {
+                    if need_blks_u64 > (max_batch_blks as u64) { max_batch_blks } else { need_blks_u64 as usize }
+                } else if avail_blks_u64 > (max_batch_blks as u64) {
+                    max_batch_blks
+                } else {
+                    avail_blks_u64 as usize
+                };
+                if batch_blks == 0 {
+                    batch_blks = 1;
+                }
+                if batch_blks > max_batch_blks {
+                    batch_blks = max_batch_blks;
                 }
             }
-            let in_first = (cur % bsz64) as usize;
-            let rem_todo = to_read - done;
-            let end_byte = (in_first as u64).saturating_add(rem_todo as u64);
-            let need_blks_u64 = end_byte.saturating_add(bsz64 - 1) / bsz64;
-            let avail_blks_u64 = tbl.num_data_blocks - first_blk;
-            let mut batch_blks: usize = if need_blks_u64 < avail_blks_u64 {
-                if need_blks_u64 > (max_batch_blks as u64) { max_batch_blks } else { need_blks_u64 as usize }
-            } else if avail_blks_u64 > (max_batch_blks as u64) {
-                max_batch_blks
-            } else {
-                avail_blks_u64 as usize
-            };
-            if batch_blks == 0 {
-                batch_blks = 1;
+            if (batch_blks as u64) > avail_blks_u64 {
+                batch_blks = avail_blks_u64 as usize;
             }
             if batch_blks > max_batch_blks {
                 batch_blks = max_batch_blks;
+            }
+            if batch_blks == 0 {
+                batch_blks = 1;
             }
             let batch_bytes = batch_blks.saturating_mul(bsz);
             let mut buf = vec_zeroed(batch_bytes);
@@ -380,12 +432,15 @@ impl DmDevice {
             } else {
                 Vec::new()
             };
+            let mut last_leaf: Option<(u64, Arc<Vec<u8>>)> = None;
             let done_before = done;
             let mut bi: usize = 0;
-            while bi < batch_blks && done < to_read
+            while bi < batch_blks
                 invariant
-                    0 <= bi <= batch_blks <= 16usize,
+                    0 <= bi <= batch_blks <= 32usize,
                     0 <= done_before <= done <= to_read <= out@.len(),
+                    bi == 0usize ==> done == done_before,
+                    done_before < to_read,
                     bi > 0 ==> done > done_before,
                     in_first < bsz,
                     bsz >= 512 && bsz <= 65536,
@@ -394,13 +449,13 @@ impl DmDevice {
                     first_blk + (batch_blks as u64) <= tbl.num_data_blocks,
                 decreases batch_blks - bi,
             {
-                let blk_off = bi * bsz;
+                let blk_off = bi.saturating_mul(bsz);
                 if blk_off > batch_bytes || bsz > batch_bytes - blk_off {
                     return Err(EIO);
                 }
                 let blk_slice = &buf_s[blk_off..blk_off + bsz];
                 let blk_idx = first_blk + (bi as u64);
-                if !verify_data_block_merkle(&tbl, &self.hash_cache, blk_idx, blk_slice) {
+                if !verify_data_block_merkle(&tbl, &self.hash_cache, blk_idx, blk_slice, &mut last_leaf) {
                     self.st.lock().corrupted = true;
                     return Err(EIO);
                 }
@@ -409,15 +464,17 @@ impl DmDevice {
                     vfs::vops::vec_extend_from_slice(&mut cvec, blk_slice);
                     batch_ins.push((blk_idx, Arc::new(cvec)));
                 }
-                let in_blk = if bi == 0 { in_first } else { 0usize };
-                let rem_blk = bsz - in_blk;
-                let rem_now = to_read - done;
-                let take = if rem_blk < rem_now { rem_blk } else { rem_now };
-                if take == 0 || in_blk > blk_slice.len() || take > blk_slice.len() - in_blk {
-                    return Err(EIO);
+                if done < to_read {
+                    let in_blk = if bi == 0 { in_first } else { 0usize };
+                    let rem_blk = bsz - in_blk;
+                    let rem_now = to_read - done;
+                    let take = if rem_blk < rem_now { rem_blk } else { rem_now };
+                    if take == 0 || in_blk > blk_slice.len() || take > blk_slice.len() - in_blk {
+                        return Err(EIO);
+                    }
+                    slice_copy_range(out, done, blk_slice, in_blk, take);
+                    done += take;
                 }
-                slice_copy_range(out, done, blk_slice, in_blk, take);
-                done += take;
                 bi += 1;
             }
             if use_data_cache && !batch_ins.is_empty() {
@@ -768,6 +825,7 @@ fn verify_data_block_merkle(
     hash_cache: &Mutex<DmHashCache>,
     data_blk: u64,
     data: &[u8],
+    last_leaf: &mut Option<(u64, Arc<Vec<u8>>)>,
 ) -> bool {
     if data_blk >= tbl.num_data_blocks {
         return false;
@@ -784,8 +842,7 @@ fn verify_data_block_merkle(
     if levels == 0 {
         return dm_verity_verify_block_hw(tbl.version, tbl.salt.as_slice(), data, &tbl.root_hash);
     }
-    // Fast path: check whether the leaf Merkle hash block (already cryptographically verified
-    // up to `tbl.root_hash` on a previous read) is cached in `hash_cache`.
+    // Fast path: check single-leaf caller cache first, then shared `hash_cache`.
     let leaf_hblk_in_lvl = data_blk / hpb;
     let (leaf_start_blk, leaf_cnt) = tbl.levels[0];
     if leaf_hblk_in_lvl >= leaf_cnt {
@@ -793,14 +850,25 @@ fn verify_data_block_merkle(
     }
     let leaf_disk_hblk = leaf_start_blk.saturating_add(leaf_hblk_in_lvl);
     let cached_leaf: Option<Arc<Vec<u8>>> = {
-        let g = hash_cache.lock();
-        match g.map.get(&leaf_disk_hblk) {
-            Some(v) => Some(v.clone()),
-            None => None,
+        let mut hit: Option<Arc<Vec<u8>>> = None;
+        if let Some((lblk, ref buf)) = *last_leaf {
+            if lblk == leaf_disk_hblk {
+                hit = Some(buf.clone());
+            }
+        }
+        if hit.is_some() {
+            hit
+        } else {
+            let g = hash_cache.lock();
+            match g.map.get(&leaf_disk_hblk) {
+                Some(v) => Some(v.clone()),
+                None => None,
+            }
         }
     };
     if let Some(leaf_buf) = cached_leaf {
         let slot_in_blk = (data_blk % hpb) as usize;
+        *last_leaf = Some((leaf_disk_hblk, leaf_buf.clone()));
         if let Some(exp) = extract_digest_at(leaf_buf.as_slice(), slot_in_blk) {
             return dm_verity_verify_block_hw(tbl.version, tbl.salt.as_slice(), data, &exp);
         }
@@ -876,6 +944,9 @@ fn verify_data_block_merkle(
             }
         };
         // Extract expected digest for the child at (lvl_from_top)
+        if lvl_from_top == 0 {
+            *last_leaf = Some((disk_hblk, hbuf_arc.clone()));
+        }
         let mut child_idx = data_blk;
         let mut cs: usize = 0;
         while cs < lvl_from_top

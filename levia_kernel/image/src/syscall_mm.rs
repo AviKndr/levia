@@ -481,8 +481,11 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
         Some(m) => m,
         None => return Err(ENOMEM),
     };
-    let mut g = mm.lock();
-    let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
+    let mut def_huge: Option<usermm::UnmapDeferred> = None;
+    let mut def_fixed: Option<usermm::UnmapDeferred> = None;
+    let start = {
+        let mut g = mm.lock();
+        let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
     let start = if fixed {
         let end = validate_mmap_fixed_bounds(addr, len, is_hugetlb)?;
         if flags & MAP_FIXED_NOREPLACE != 0 && vmas_any_overlap(&g.vmas, addr, end) {
@@ -616,7 +619,7 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
                 }
                 usermm::hugetlb_op(usermm::HugetlbOp::CheckPrivCredit { need: n_huge, credit })?;
                 if flags & MAP_FIXED != 0 {
-                    g.remove_range(start, end);
+                    def_huge = Some(g.remove_range_deferred(start, end));
                 }
                 usermm::hugetlb_op(usermm::HugetlbOp::ReservePriv(n_huge))?;
                 if start < end {
@@ -679,15 +682,24 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
         anon_name: None,
         wr_guard,
     };
-    if fixed {
-        g.insert(new_vma);
-    } else {
-        g.insert_disjoint(new_vma);
+        if fixed {
+            def_fixed = Some(g.remove_range_deferred(start, start + len));
+            g.insert_disjoint(new_vma);
+        } else {
+            g.insert_disjoint(new_vma);
+        }
+        if want_lock {
+            g.mlock_range(start, start + len, true, lock_fut && onfault, rlim, cap_ipc_lock)?;
+        } else if can_premap {
+            g.try_premap_rorun(start);
+        }
+        start
+    };
+    if let Some(d) = def_huge {
+        usermm::drop_unmap_deferred(d);
     }
-    if want_lock {
-        g.mlock_range(start, start + len, true, lock_fut && onfault, rlim, cap_ipc_lock)?;
-    } else if can_premap {
-        g.try_premap_rorun(start);
+    if let Some(d) = def_fixed {
+        usermm::drop_unmap_deferred(d);
     }
     if let Some(ref bdev) = binder_chr_dev {
         crate::binder::set_mmap_va(bdev, start);
@@ -1366,7 +1378,9 @@ pub(crate) fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_a
         };
         if new_end <= usermm::TASK_SIZE {
             if nl <= ol {
-                g.remove_range(new_end, old_end);
+                let def = g.remove_range_deferred(new_end, old_end);
+                vfs::vops::drop_val(g);
+                usermm::drop_unmap_deferred(def);
                 return Ok(old as i64);
             }
             if old_end == v.end && !vmas_has_conflict_after(&g.vmas, old, new_end) {

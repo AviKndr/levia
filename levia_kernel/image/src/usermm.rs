@@ -7871,6 +7871,8 @@ pub struct Mm {
     pub(crate) ro_run_pages: usize,
     pub(crate) last_l3_2m: u64,
     pub(crate) last_l3_pfn: usize,
+    pub(crate) file_ra: [(usize, Ino, u64, usize); 4],
+    pub(crate) file_ra_rr: usize,
 }
 
 exec static MM_CLASS: LockClass = LockClass::new("mmap_lock");
@@ -8580,6 +8582,8 @@ impl Mm {
             ro_run_pages: 0,
             last_l3_2m: u64::MAX,
             last_l3_pfn: 0,
+            file_ra: [(0, 0, 0, 0); 4],
+            file_ra_rr: 0,
         }, root_pa));
         if register {
             MM_REGISTRY.lock_irqsave().insert(id, Shared::downgrade(&mm_ref));
@@ -13344,20 +13348,84 @@ impl Mm {
                                 } else {
                                     0
                                 };
+                                let zfree = crate::memory::ZONE_FREE_PAGES.load_relaxed();
                                 let max_ra: usize = if (v_adv & ADV_RANDOM) != 0 {
                                     1usize
-                                } else if (v.prot & PROT_EXEC) != 0 || (v_adv & ADV_SEQUENTIAL) != 0 {
-                                    if crate::memory::ZONE_FREE_PAGES.load_relaxed() > 32768 {
-                                        32usize
+                                } else {
+                                    let base_ra: usize = if (v.prot & PROT_EXEC) != 0 || (v_adv & ADV_SEQUENTIAL) != 0 {
+                                        if zfree > 32768 { 32usize } else { 16usize }
                                     } else {
                                         16usize
+                                    };
+                                    if zfree > 32768 {
+                                        let mut matched_slot: Option<usize> = None;
+                                        let mut ri: usize = 0;
+                                        while ri < 4usize
+                                            invariant
+                                                0usize <= ri <= 4usize,
+                                                matched_slot.is_some() ==> matched_slot.unwrap() < 4usize,
+                                            decreases 4usize - ri,
+                                        {
+                                            let slot = self.file_ra[ri];
+                                            if slot.0 == fp && slot.1 == f.ino {
+                                                matched_slot = Some(ri);
+                                                break;
+                                            }
+                                            ri += 1;
+                                        }
+                                        let (upd_idx, window): (usize, usize) = match matched_slot {
+                                            Some(si) => {
+                                                let slot = self.file_ra[si];
+                                                let w = if foff >= slot.2.saturating_sub(PAGE)
+                                                    && foff <= slot.2.saturating_add(4u64 * PAGE)
+                                                {
+                                                    let doubled = slot.3.saturating_mul(2);
+                                                    if doubled > 128usize {
+                                                        128usize
+                                                    } else if doubled < base_ra {
+                                                        base_ra
+                                                    } else {
+                                                        doubled
+                                                    }
+                                                } else {
+                                                    base_ra
+                                                };
+                                                (si, w)
+                                            }
+                                            None => {
+                                                let idx = self.file_ra_rr % 4usize;
+                                                self.file_ra_rr = self.file_ra_rr.wrapping_add(1usize) % 4usize;
+                                                (idx, base_ra)
+                                            }
+                                        };
+                                        while defer_ra < window
+                                            invariant 1 <= defer_ra <= window <= 128usize,
+                                            decreases window - defer_ra,
+                                        {
+                                            let nva = page.saturating_add((defer_ra as u64) * PAGE);
+                                            let nfoff = foff.saturating_add((defer_ra as u64) * PAGE);
+                                            if nva >= v.end
+                                                || (!v.shared && nfoff.saturating_add(PAGE) > v.file_end)
+                                                || self.pages.contains_key(&nva)
+                                            {
+                                                break;
+                                            }
+                                            defer_ra += 1;
+                                        }
+                                        self.file_ra[upd_idx] = (
+                                            fp,
+                                            f.ino,
+                                            foff.saturating_add((defer_ra as u64) * PAGE),
+                                            defer_ra,
+                                        );
+                                        0usize // already populated `defer_ra`
+                                    } else {
+                                        base_ra
                                     }
-                                } else {
-                                    16usize
                                 };
                                 while defer_ra < max_ra
-                                    invariant 1 <= defer_ra <= max_ra <= 32usize,
-                                    decreases max_ra - defer_ra,
+                                    invariant 1 <= defer_ra <= 128usize, max_ra <= 128usize,
+                                    decreases 128usize - defer_ra,
                                 {
                                     let nva = page.saturating_add((defer_ra as u64) * PAGE);
                                     let nfoff = foff.saturating_add((defer_ra as u64) * PAGE);
@@ -14179,6 +14247,8 @@ impl Mm {
             ro_run_pages: 0,
             last_l3_2m: u64::MAX,
             last_l3_pfn: 0,
+            file_ra: [(0, 0, 0, 0); 4],
+            file_ra_rr: 0,
         };
         let mut can_clone_pages = true;
         {
@@ -15023,10 +15093,15 @@ fn populate_file_cache_chunk(
     const PG64: u64 = 4096;
     const PG: usize = 4096;
     let mut cold_sz: Option<u64> = None;
+    let max_ra_cap: usize = if crate::memory::ZONE_FREE_PAGES.load_relaxed() > 32768 {
+        128usize
+    } else {
+        32usize
+    };
     let mut ra_pages: usize = if req_pages < 1 {
         1usize
-    } else if req_pages > 32usize {
-        32usize
+    } else if req_pages > max_ra_cap {
+        max_ra_cap
     } else {
         req_pages
     };
@@ -15041,8 +15116,8 @@ fn populate_file_cache_chunk(
         let p_rem_u64 = rem_b.saturating_add(PG64 - 1) / PG64;
         let lim = if p_rem_u64 < 1u64 {
             1usize
-        } else if p_rem_u64 > 32u64 {
-            32usize
+        } else if p_rem_u64 > (max_ra_cap as u64) {
+            max_ra_cap
         } else {
             p_rem_u64 as usize
         };
@@ -15088,16 +15163,12 @@ fn populate_file_cache_chunk(
         (got_ra + (PG - 1)) / PG
     };
     let n_pg = if n_pg_raw > ra_pages { ra_pages } else { n_pg_raw };
-    let mut ra_frames: [Option<Shared<Frame>>; 32] = [
-        None, None, None, None, None, None, None, None,
-        None, None, None, None, None, None, None, None,
-        None, None, None, None, None, None, None, None,
-        None, None, None, None, None, None, None, None,
-    ];
+    let mut ra_frames: Vec<Shared<Frame>> = Vec::with_capacity(n_pg);
     let mut built: usize = 0;
     while built < n_pg
         invariant
-            0 <= built <= n_pg <= ra_pages <= 32usize,
+            0 <= built <= n_pg <= ra_pages <= 128usize,
+            ra_frames@.len() == built,
             0 <= got_ra <= ra_len,
             ra_len == ra_pages * PG,
             ra_buf@.len() == ra_len,
@@ -15113,7 +15184,7 @@ fn populate_file_cache_chunk(
         if take < PG {
             fr_r.zero_tail(take);
         }
-        ra_frames[built] = Some(Shared::new(fr_r));
+        ra_frames.push(Shared::new(fr_r));
         built += 1;
     }
     if built == 0 {
@@ -15127,8 +15198,7 @@ fn populate_file_cache_chunk(
     }
     let mut ev_frames: Vec<Shared<Frame>> = Vec::new();
     let mut ev_keys: Vec<(usize, Ino, u64)> = Vec::new();
-    let mut ins_offs: [u64; 32] = [0u64; 32];
-    let mut ins_n: usize = 0;
+    let mut ins_offs: Vec<u64> = Vec::with_capacity(built);
     {
         let mut pc_g = PAGE_CACHE.lock_irqsave();
         let pc = &mut *pc_g;
@@ -15141,18 +15211,17 @@ fn populate_file_cache_chunk(
         let mut qi: usize = 0;
         while qi < built
             invariant
-                0 <= qi <= built <= 32usize,
-                0 <= ins_n <= qi,
+                0 <= qi <= built == ra_frames@.len(),
             decreases built - qi,
         {
-            let p_off = foff.saturating_add((qi as u64) * PG64);
+            let p_off = foff.saturating_add((qi as u64).saturating_mul(PG64));
             let mut was_new = false;
             if let Some(sp) = pc.spaces.get_mut(&(fp, f.ino)) {
                 if let Some(ex) = sp.entries.get_mut(&p_off) {
                     ex.referenced = true;
-                } else if let Some(ref fr_q) = ra_frames[qi] {
+                } else {
                     sp.entries.insert(p_off, PageCacheEntry {
-                        frame: fr_q.clone(), dirty: false, referenced: true, active: false,
+                        frame: ra_frames[qi].clone(), dirty: false, referenced: true, active: false,
                     });
                     was_new = true;
                 }
@@ -15161,8 +15230,7 @@ fn populate_file_cache_chunk(
                 pc.total_pages = pc.total_pages.saturating_add(1);
                 pc.inactive_pages = pc.inactive_pages.saturating_add(1);
                 pc_lru_push(pc, fp, f.ino, p_off, &mut ev_frames, &mut ev_keys);
-                ins_offs[ins_n] = p_off;
-                ins_n += 1;
+                ins_offs.push(p_off);
             }
             qi += 1;
         }
@@ -15170,15 +15238,15 @@ fn populate_file_cache_chunk(
     if !ev_frames.is_empty() {
         vops::drop_val(ev_frames);
     }
-    if !ev_keys.is_empty() || ins_n > 0 {
+    if !ev_keys.is_empty() || !ins_offs.is_empty() {
         let mut fcr = FILE_CACHE_RESIDENT.lock_irqsave();
         if !ev_keys.is_empty() {
             fcr.remove_keys(&ev_keys);
         }
         let mut ii: usize = 0;
-        while ii < ins_n
-            invariant 0 <= ii <= ins_n <= 32usize,
-            decreases ins_n - ii,
+        while ii < ins_offs.len()
+            invariant 0 <= ii <= ins_offs@.len(),
+            decreases ins_offs@.len() - ii,
         {
             fcr.insert(fp, f.ino, ins_offs[ii]);
             ii += 1;
@@ -15199,9 +15267,16 @@ pub fn populate_willneed_spans(spans: &Vec<WillneedSpan>) {
     if spans.is_empty() || crate::memory::ZONE_FREE_PAGES.load_relaxed() <= 16384 {
         return;
     }
+    let max_chunk: usize = if crate::memory::ZONE_FREE_PAGES.load_relaxed() > 32768 {
+        128usize
+    } else {
+        32usize
+    };
     let mut si: usize = 0;
     while si < spans.len()
-        invariant 0usize <= si <= spans@.len(),
+        invariant
+            0usize <= si <= spans@.len(),
+            max_chunk >= 1usize,
         decreases spans@.len() - si,
     {
         let sp = &spans[si];
@@ -15209,14 +15284,16 @@ pub fn populate_willneed_spans(spans: &Vec<WillneedSpan>) {
         let mut done: usize = 0;
         let tot = sp.pages;
         while done < tot
-            invariant 0usize <= done <= tot,
+            invariant
+                0usize <= done <= tot,
+                max_chunk >= 1usize,
             decreases tot - done,
         {
             if crate::memory::ZONE_FREE_PAGES.load_relaxed() <= 16384 {
                 return;
             }
             let rem = tot - done;
-            let chunk = if rem > 32usize { 32usize } else { rem };
+            let chunk = if rem > max_chunk { max_chunk } else { rem };
             let cur_foff = sp.foff.saturating_add((done as u64).saturating_mul(4096u64));
             let _ = populate_file_cache_chunk(&sp.file, cur_foff, chunk, done == 0, false, None);
             done += chunk;

@@ -720,11 +720,15 @@ fn conns_get(k: &Key) -> Option<Shared<Tcp>> {
 #[cfg_attr(not(verus_keep_ghost), inline)]
 fn conns_insert(k: Key, s: Shared<Tcp>) {
     let b = conns_bucket_idx(k.0, k.1, k.2, k.3, k.4);
-    let mut g = CONNS[b].lock_irqsave();
-    let old = g.insert(k, s);
-    if old.is_none() {
-        let _ = CONNS_LEN[b].fetch_add(1);
-    }
+    let old = {
+        let mut g = CONNS[b].lock_irqsave();
+        let old = g.insert(k, s);
+        if old.is_none() {
+            let _ = CONNS_LEN[b].fetch_add(1);
+        }
+        old
+    };
+    vfs::vops::drop_val(old);
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline)]
@@ -733,16 +737,23 @@ fn conns_remove_if_id(k: &Key, id: u64) {
     if CONNS_LEN[b].load() == 0 {
         return;
     }
-    let mut g = CONNS[b].lock_irqsave();
-    let mine = match g.get(k) {
-        Some(s) => s.id == id,
-        None => false,
-    };
-    if mine {
-        if g.remove(k).is_some() {
-            let _ = CONNS_LEN[b].fetch_sub(1);
+    let removed = {
+        let mut g = CONNS[b].lock_irqsave();
+        let mine = match g.get(k) {
+            Some(s) => s.id == id,
+            None => false,
+        };
+        if mine {
+            let r = g.remove(k);
+            if r.is_some() {
+                let _ = CONNS_LEN[b].fetch_sub(1);
+            }
+            r
+        } else {
+            None
         }
-    }
+    };
+    vfs::vops::drop_val(removed);
 }
 
 fn new_tcb(net: Shared<NetNs>, family: u16) -> (res: Tcb)
@@ -782,7 +793,7 @@ pub fn create(family: u16) -> super::SocketHandle {
 }
 
 fn collect_all_conns() -> Vec<Shared<Tcp>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(64);
     let mut bi: usize = 0;
     while bi < CONNS_BUCKETS
         invariant
@@ -818,7 +829,7 @@ fn collect_all_conns() -> Vec<Shared<Tcp>> {
 }
 
 fn collect_tickable_conns(now: u64) -> Vec<Shared<Tcp>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(64);
     let mut bi: usize = 0;
     while bi < CONNS_BUCKETS
         invariant
@@ -2367,7 +2378,7 @@ fn snapshot_bound_ports(self_id: u64, ns: u32) -> Vec<(u16, Addr, u16, bool, boo
 }
 
 fn snapshot_conn_ports(ns: u32) -> Vec<(u16, Addr)> {
-    let mut out: Vec<(u16, Addr)> = Vec::new();
+    let mut out: Vec<(u16, Addr)> = Vec::with_capacity(64);
     let mut bi: usize = 0;
     while bi < CONNS_BUCKETS
         invariant 0 <= bi <= CONNS_BUCKETS,
