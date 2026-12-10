@@ -236,11 +236,14 @@ pub exec static RCU: RcuState ensures RCU.wf() {
 exec static CB_CLASS: LockClass ensures true {
     LockClass::new("rcu_callbacks")
 }
+exec static GP_WQ_CLASS: LockClass ensures true {
+    LockClass::new("rcu_gp_wq")
+}
 exec static CALLBACKS: SpinLock<Vec<(u64, Box<dyn TaskClosure>)>> ensures true {
     SpinLock::new(&CB_CLASS, Vec::new())
 }
 exec static GP_WQ: WaitQueue ensures true {
-    WaitQueue::new()
+    WaitQueue::with_class(&GP_WQ_CLASS)
 }
 exec static GP_KICK: AtomicBoolCell ensures true {
     AtomicBoolCell::new(false)
@@ -279,10 +282,11 @@ pub fn note_qs(cpu: usize) {
 }
 
 pub fn tick(_cpu: usize) {
-    if CB_PENDING.load_relaxed() != 0
-        && should_kick_on_tick(RUNNING.load_relaxed(), !CALLBACKS.lock_irqsave().is_empty())
-    {
-        kick();
+    if CB_PENDING.load_relaxed() != 0 {
+        let has_cb = !CALLBACKS.lock_irqsave().is_empty();
+        if should_kick_on_tick(RUNNING.load_relaxed(), has_cb) {
+            kick();
+        }
     }
 }
 
@@ -367,7 +371,8 @@ fn gp_kthread() {
     loop {
         GP_WQ.wait_until(|| GP_KICK.swap(false));
         RCU.maybe_start_gp();
-        if !CALLBACKS.lock_irqsave().is_empty() {
+        let has_cb = !CALLBACKS.lock_irqsave().is_empty();
+        if has_cb {
             crate::softirq::raise(crate::softirq::RCU_SOFTIRQ);
             // Something still waits: come back next tick to push it on.
             crate::time::sleep_ns(interval_ns);

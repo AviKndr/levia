@@ -959,6 +959,23 @@ impl OverlayFs {
             Some(v) => v,
             None => return Err(ENOENT),
         };
+        let (read_fs, read_ino, read_size) = if la.mode & S_IFMT == S_IFREG {
+            match Self::resolve_data_lower_redirect(&low.fs, lino, &self.data_lowers)? {
+                Some((dl_fs, dl_ino)) => {
+                    Self::verify_ovl_verity_digest(&low.fs, lino, &dl_fs, dl_ino, self.config.verity)?;
+                    let da = dl_fs.getattr(dl_ino)?;
+                    (dl_fs, dl_ino, da.size)
+                }
+                None => {
+                    if self.config.verity != vfs::OVL_VERITY_OFF {
+                        Self::check_lower_metacopy_verity(&low.fs, lino)?;
+                    }
+                    (low.fs.clone_ref(), lino, la.size)
+                }
+            }
+        } else {
+            (low.fs.clone_ref(), lino, la.size)
+        };
         let la_ext = match low.fs.fs_ctl(lino, FsOp::GetAttrExt) {
             Ok(FsOpReply::Attr(ae)) => ae,
             _ => AttrExt {
@@ -985,17 +1002,17 @@ impl OverlayFs {
                 let ni = up.fs.create(wk.root, tmp_name.as_str(), la.mode, 0)?;
                 let mut off = 0u64;
                 let mut buf = vec_zeroed(OVL_COPY_UP_BUF_SIZE);
-                while off < la.size
+                while off < read_size
                     invariant
-                        off <= la.size,
+                        off <= read_size,
                         buf@.len() == OVL_COPY_UP_BUF_SIZE,
-                    decreases la.size - off,
+                    decreases read_size - off,
                 {
-                    let req = copy_up_chunk_bounds(off, la.size, buf.len());
+                    let req = copy_up_chunk_bounds(off, read_size, buf.len());
                     if req == 0 || req > buf.len() {
                         break;
                     }
-                    let n = match low.fs.read(lino, off, &mut buf.as_mut_slice()[0..req]) {
+                    let n = match read_fs.read(read_ino, off, &mut buf.as_mut_slice()[0..req]) {
                         Ok(n) => n,
                         Err(e) => {
                             let _ = up.fs.unlink(wk.root, tmp_name.as_str());
@@ -1281,6 +1298,143 @@ impl OverlayFs {
         }
         false
     }
+
+    fn resolve_data_lower_redirect(
+        meta_fs: &FsHandle,
+        meta_ino: Ino,
+        data_lowers: &[Layer],
+    ) -> vfs::Result<Option<(FsHandle, Ino)>> {
+        if data_lowers.is_empty() {
+            return Ok(None);
+        }
+        let rb = match meta_fs.fs_ctl(meta_ino, FsOp::GetXattr("trusted.overlay.redirect")) {
+            Ok(FsOpReply::Bytes(b)) => b,
+            Ok(_) => return Err(EIO),
+            Err(e) if e == ENODATA || e == EOPNOTSUPP => return Ok(None),
+            Err(_) => return Err(EIO),
+        };
+        let rstr_bytes = rb.as_slice();
+        let mut parts: Vec<String> = Vec::new();
+        let mut p0: usize = 0;
+        while p0 < rstr_bytes.len()
+            invariant p0 <= rstr_bytes@.len(),
+            decreases rstr_bytes@.len() - p0,
+        {
+            if rstr_bytes[p0] == 0 || rstr_bytes[p0] == b'/' {
+                p0 += 1;
+                continue;
+            }
+            let mut p1 = p0;
+            while p1 < rstr_bytes.len() && rstr_bytes[p1] != b'/' && rstr_bytes[p1] != 0
+                invariant p0 <= p1 <= rstr_bytes@.len(),
+                decreases rstr_bytes@.len() - p1,
+            {
+                p1 += 1;
+            }
+            if p1 > p0 {
+                let comp = bytes_slice_to_utf8_string(&rstr_bytes[p0..p1])?;
+                parts.push(comp);
+            }
+            p0 = p1;
+        }
+        if parts.is_empty() {
+            return Err(EIO);
+        }
+        let mut di: usize = 0;
+        while di < data_lowers.len()
+            invariant 0 <= di <= data_lowers@.len(),
+            decreases data_lowers@.len() - di,
+        {
+            let dl = &data_lowers[di];
+            if let Ok(dino) = resolve_in_layer(dl, parts.as_slice()) {
+                return Ok(Some((dl.fs.clone_ref(), dino)));
+            }
+            di += 1;
+        }
+        Err(ENOENT)
+    }
+
+    fn verify_ovl_verity_digest(
+        meta_fs: &FsHandle,
+        meta_ino: Ino,
+        data_fs: &FsHandle,
+        data_ino: Ino,
+        verity_mode: u8,
+    ) -> vfs::Result<()> {
+        if verity_mode == vfs::OVL_VERITY_OFF {
+            return Ok(());
+        }
+        let vb = match meta_fs.fs_ctl(meta_ino, FsOp::GetXattr("trusted.overlay.verity")) {
+            Ok(FsOpReply::Bytes(v)) => v,
+            Ok(_) => return Err(EIO),
+            Err(e) => {
+                if verity_mode == vfs::OVL_VERITY_REQUIRE || (e != ENODATA && e != EOPNOTSUPP) {
+                    return Err(EIO);
+                }
+                return Ok(());
+            }
+        };
+        let mut expected = [0u8; 32];
+        if vb.len() == 36 {
+            vfs::vops::slice_copy(&mut expected, &vb.as_slice()[4..36]);
+        } else if vb.len() == 32 {
+            vfs::vops::slice_copy(&mut expected, vb.as_slice());
+        } else {
+            return Err(EIO);
+        }
+        let da = match data_fs.getattr(data_ino) {
+            Ok(a) => a,
+            Err(_) => return Err(EIO),
+        };
+        if da.size > 128u64 * 1024u64 * 1024u64 {
+            return Err(EIO);
+        }
+        let sz = da.size as usize;
+        let mut fdata: Vec<u8> = Vec::new();
+        if sz > 0 && fdata.try_reserve_exact(sz).is_err() {
+            return Err(EIO);
+        }
+        let mut zi: usize = 0;
+        while zi < sz
+            invariant 0 <= zi <= sz, fdata@.len() == zi,
+            decreases sz - zi,
+        {
+            fdata.push(0u8);
+            zi += 1;
+        }
+        let mut got: usize = 0;
+        while got < sz
+            invariant 0 <= got <= sz, fdata@.len() == sz,
+            decreases sz - got,
+        {
+            let gn = match data_fs.read(data_ino, got as u64, &mut fdata.as_mut_slice()[got..sz]) {
+                Ok(n) => n,
+                Err(_) => return Err(EIO),
+            };
+            if gn == 0 || gn > sz - got {
+                return Err(EIO);
+            }
+            got += gn;
+        }
+        let (root_h, _) = match crate::verity::fsverity_compute_merkle_sha256(fdata.as_slice(), 4096, &[]) {
+            Ok(v) => v,
+            Err(_) => return Err(EIO),
+        };
+        let (_, got_digest) = crate::verity::fsverity_build_descriptor_and_digest(sz as u64, 12, root_h, &[]);
+        if !crate::verity::bytes_eq_32(&got_digest, &expected) {
+            return Err(EIO);
+        }
+        Ok(())
+    }
+
+    fn check_lower_metacopy_verity(meta_fs: &FsHandle, meta_ino: Ino) -> vfs::Result<()> {
+        match meta_fs.fs_ctl(meta_ino, FsOp::GetXattr("trusted.overlay.metacopy")) {
+            Ok(_) => return Err(EIO),
+            Err(e) if e == ENODATA || e == EOPNOTSUPP => {}
+            Err(_) => return Err(EIO),
+        }
+        Self::verify_ovl_verity_digest(meta_fs, meta_ino, meta_fs, meta_ino, vfs::OVL_VERITY_ON)
+    }
 }
 
 impl FileSystem for OverlayFs {
@@ -1360,80 +1514,13 @@ impl FileSystem for OverlayFs {
             return up.fs.read(uino, off, buf);
         }
         let (is_upper, fs, bino, _) = self.resolve_backing(path.as_slice())?;
-        if !is_upper && !self.data_lowers.is_empty() {
-            if let Ok(FsOpReply::Bytes(rb)) = fs.fs_ctl(bino, FsOp::GetXattr("trusted.overlay.redirect")) {
-                let rstr_bytes = rb.as_slice();
-                let mut parts: Vec<String> = Vec::new();
-                let mut p0: usize = 0;
-                while p0 < rstr_bytes.len()
-                    invariant p0 <= rstr_bytes@.len(),
-                    decreases rstr_bytes@.len() - p0,
-                {
-                    if rstr_bytes[p0] == 0 || rstr_bytes[p0] == b'/' {
-                        p0 += 1;
-                        continue;
-                    }
-                    let mut p1 = p0;
-                    while p1 < rstr_bytes.len() && rstr_bytes[p1] != b'/' && rstr_bytes[p1] != 0
-                        invariant p0 <= p1 <= rstr_bytes@.len(),
-                        decreases rstr_bytes@.len() - p1,
-                    {
-                        p1 += 1;
-                    }
-                    if p1 > p0 {
-                        let comp = bytes_slice_to_utf8_string(&rstr_bytes[p0..p1])?;
-                        parts.push(comp);
-                    }
-                    p0 = p1;
-                }
-                if !parts.is_empty() {
-                    let mut di: usize = 0;
-                    while di < self.data_lowers.len()
-                        invariant 0 <= di <= self.data_lowers@.len(),
-                        decreases self.data_lowers@.len() - di,
-                    {
-                        let dl = &self.data_lowers[di];
-                        if let Ok(dino) = resolve_in_layer(dl, parts.as_slice()) {
-                            if self.config.verity != vfs::OVL_VERITY_OFF {
-                                match fs.fs_ctl(bino, FsOp::GetXattr("trusted.overlay.verity")) {
-                                    Ok(FsOpReply::Bytes(vb)) => {
-                                        let mut expected = [0u8; 32];
-                                        let has_exp = if vb.len() == 36 {
-                                            vfs::vops::slice_copy(&mut expected, &vb.as_slice()[4..36]);
-                                            true
-                                        } else if vb.len() == 32 {
-                                            vfs::vops::slice_copy(&mut expected, vb.as_slice());
-                                            true
-                                        } else {
-                                            false
-                                        };
-                                        if has_exp {
-                                            if let Ok(da) = dl.fs.getattr(dino) {
-                                                let sz = da.size as usize;
-                                                let mut fdata = vec_zeroed(sz);
-                                                if let Ok(gn) = dl.fs.read(dino, 0, fdata.as_mut_slice()) {
-                                                    if gn <= fdata.len() {
-                                                        if let Ok((root_h, _)) = crate::verity::fsverity_compute_merkle_sha256(&fdata.as_slice()[..gn], 4096, &[]) {
-                                                            let (_, got) = crate::verity::fsverity_build_descriptor_and_digest(gn as u64, 12, root_h, &[]);
-                                                            if !crate::verity::bytes_eq_32(&got, &expected) {
-                                                                return Err(EIO);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(_) if self.config.verity == vfs::OVL_VERITY_REQUIRE => return Err(EIO),
-                                    _ => {}
-                                }
-                            }
-                            return dl.fs.read(dino, off, buf);
-                        }
-                        di += 1;
-                    }
-                    return Err(ENOENT);
-                }
+        if !is_upper {
+            if let Some((dl_fs, dl_ino)) = Self::resolve_data_lower_redirect(&fs, bino, &self.data_lowers)? {
+                Self::verify_ovl_verity_digest(&fs, bino, &dl_fs, dl_ino, self.config.verity)?;
+                return dl_fs.read(dl_ino, off, buf);
+            }
+            if self.config.verity != vfs::OVL_VERITY_OFF {
+                Self::check_lower_metacopy_verity(&fs, bino)?;
             }
         }
         fs.read(bino, off, buf)

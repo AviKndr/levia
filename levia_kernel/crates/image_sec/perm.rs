@@ -1274,7 +1274,7 @@ pub open spec fn spec_ptrace_ids_match(cuid: u32, cgid: u32, caller_ns: u32, tar
 /// Linux `__ptrace_may_access` + `cap_ptrace_access_check`:
 /// verifies caller UID/GID match + dumpable + target permitted caps subset of caller caps
 /// (or `CAP_SYS_PTRACE` override in the same user namespace).
-pub fn ptrace_may_access_cred(caller: &Cred, target: &Cred, mode: u32, dumpable: u32) -> (res: Result<(), i32>)
+pub fn ptrace_may_access_cred(caller: &Cred, target: &Cred, mode: u32, dumpable: u32, ns_has_ptrace: bool) -> (res: Result<(), i32>)
     ensures
         res.is_err() ==> res.unwrap_err() == EPERM,
 {
@@ -1289,7 +1289,7 @@ pub fn ptrace_may_access_cred(caller: &Cred, target: &Cred, mode: u32, dumpable:
     let ids_ok = same_ns
         && cuid == target.uid && cuid == target.euid && cuid == target.suid
         && cgid == target.gid && cgid == target.egid && cgid == target.sgid;
-    let has_ptrace = caller.has(CAP_SYS_PTRACE) && same_ns;
+    let has_ptrace = caller.has(CAP_SYS_PTRACE) || ns_has_ptrace;
     if !ids_ok && !has_ptrace {
         return Err(EPERM);
     }

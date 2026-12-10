@@ -583,7 +583,9 @@ exec static IF_TUN_CLASS: LockClass = LockClass::new("net_if_tun");
 exec static IF_QDISC_CLASS: LockClass = LockClass::new("net_if_qdisc");
 exec static IF_ALIAS_CLASS: LockClass = LockClass::new("net_if_alias");
 exec static GLOBAL_IF_CLASS: LockClass = LockClass::new("net_global_ifaces");
+exec static IF_TOPO_CLASS: LockClass = LockClass::new("net_if_topo");
 exec static GLOBAL_IFACES: SpinLock<BTreeMap<u32, WeakShared<Iface>>> = SpinLock::new(&GLOBAL_IF_CLASS, BTreeMap::new());
+exec static BRIDGE_TOPO_LOCK: SpinLock<()> = SpinLock::new(&IF_TOPO_CLASS, ());
 
 pub fn iface_by_global_index(idx: u32) -> Option<Shared<Iface>> {
     if idx == 0 { return None; }
@@ -646,7 +648,52 @@ impl Iface {
     pub fn attach_tun(&self, q: Arc<TunQueue>) { *self.tun_q.lock_irqsave() = Some(q); }
     pub fn detach_tun(&self) { *self.tun_q.lock_irqsave() = None; }
 
-    pub fn set_master(&self, bridge: Option<&Shared<Iface>>, self_shared: &Shared<Iface>) {
+    pub fn set_master(&self, bridge: Option<&Shared<Iface>>, self_shared: &Shared<Iface>) -> Result<(), i32> {
+        let _topo = BRIDGE_TOPO_LOCK.lock_irqsave();
+        if let Some(b) = bridge {
+            if b.index == self.index {
+                return Err(super::ELOOP);
+            }
+            if self.is_loopback() {
+                return Err(super::EINVAL);
+            }
+            match self.link_kind {
+                LinkKind::Bridge { .. } => return Err(super::ELOOP),
+                _ => {}
+            }
+            // Verify neither `b`'s ancestor chain (master/parent) nor `self`'s parent chain forms a cycle.
+            let mut cur_b: Option<Shared<Iface>> = Some(b.clone());
+            let mut hops: usize = 0;
+            while let Some(n) = cur_b
+                decreases 64 - hops,
+            {
+                if hops >= 64 {
+                    return Err(super::ELOOP);
+                }
+                let next_opt = {
+                    let m = weak_iface_upgrade(&*n.master.lock_irqsave());
+                    if m.is_some() { m } else { weak_iface_upgrade(&*n.parent.lock_irqsave()) }
+                };
+                if let Some(ref nx) = next_opt {
+                    if nx.index == self.index {
+                        return Err(super::ELOOP);
+                    }
+                }
+                cur_b = next_opt;
+                hops += 1;
+            }
+            let mut cur_p: Option<Shared<Iface>> = weak_iface_upgrade(&*self.parent.lock_irqsave());
+            let mut phops: usize = 0;
+            while let Some(p) = cur_p
+                decreases 64 - phops,
+            {
+                if phops >= 64 || p.index == b.index {
+                    return Err(super::ELOOP);
+                }
+                cur_p = weak_iface_upgrade(&*p.parent.lock_irqsave());
+                phops += 1;
+            }
+        }
         let old = weak_iface_upgrade(&self.master.lock_irqsave().take());
         if let Some(o) = old {
             let mut ch = o.children.lock_irqsave();
@@ -692,6 +739,7 @@ impl Iface {
             }
             fdb_learn(&mut b.fdb.lock_irqsave(), self.mac(), self.index, crate::time::now_ns(), true, true);
         }
+        Ok(())
     }
 
     pub fn up(&self) -> bool { self.flags.load() & IFF_UP != 0 }
@@ -2396,7 +2444,7 @@ impl NetNs {
         if !removed.tun_cfg.lock_irqsave().is_fallback {
             GLOBAL_IFACES.lock_irqsave().borrow_mut().remove(&idx);
         }
-        removed.set_master(None, &removed);
+        let _ = removed.set_master(None, &removed);
         let nm = removed.name();
         removed.set_up(false);
         removed.addrs.lock_irqsave().borrow_mut().clear();

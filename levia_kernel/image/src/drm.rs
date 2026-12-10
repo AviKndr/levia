@@ -977,7 +977,7 @@ impl GemHandleTable {
         None
     }
 
-    pub fn insert_new(&mut self, meta: GemMeta, gem: Shared<GemObj>) -> (res: Result<u32, i32>)
+    pub fn insert_new(&mut self, meta: GemMeta, gem: &Shared<GemObj>) -> (res: Result<u32, i32>)
         requires
             old(self).wf(),
             meta.wf(),
@@ -1022,7 +1022,7 @@ impl GemHandleTable {
             return Err(ENOMEM);
         }
         self.next_handle = next_nonzero_id(chosen, 1);
-        let entry = GemHandleEntry { handle: chosen, meta, gem };
+        let entry = GemHandleEntry { handle: chosen, meta, gem: gem.clone() };
         proof {
             Self::lemma_obj_count_push(self.entries@, entry, meta.obj_id);
         }
@@ -4109,6 +4109,8 @@ fn make_syncobj(signaled: bool) -> Shared<SyncObj> {
     })
 }
 
+exec static DRM_OWNED_FBS_CLASS: LockClass = LockClass::new("drm_owned_fbs");
+
 impl DrmFile {
     fn new(card: Shared<DrmCard>, is_render: bool, lessee_id: u32) -> Shared<Self> {
         let cid = alloc_global_nonzero_id(&NEXT_CLIENT_ID, 1);
@@ -4137,7 +4139,7 @@ impl DrmFile {
             handles: Mutex::new_inv(&DRM_HANDLES_CLASS, GemHandleTable::new()),
             syncobjs: Mutex::new(&DRM_SYNCOBJS_CLASS, BTreeMap::new()),
             next_syncobj: AtomicU32Cell::new(1),
-            owned_fbs: Mutex::new(&DRM_HANDLES_CLASS, BTreeMap::new()),
+            owned_fbs: Mutex::new(&DRM_OWNED_FBS_CLASS, BTreeMap::new()),
             ctx_id: Mutex::new(&DRM_CTX_CLASS, None),
             capset_id: AtomicU32Cell::new(0),
             num_rings: AtomicU32Cell::new(1),
@@ -4159,9 +4161,13 @@ impl DrmFile {
         if !meta.check_wf() {
             return Err(EINVAL);
         }
-        let mut g = self.handles.lock_inv();
-        let res = g.borrow_mut().insert_new(meta, gem);
-        g.unlock();
+        let res = {
+            let mut g = self.handles.lock_inv();
+            let r = g.borrow_mut().insert_new(meta, &gem);
+            g.unlock();
+            r
+        };
+        vfs::vops::drop_val(gem);
         res
     }
 
@@ -4260,7 +4266,7 @@ pub fn mmap_chr(dev: &vfs::CharDeviceHandle, off: u64, len: u64) -> Option<Resul
             None => None,
         }
     }?;
-    let (best_k, gem_opt) = {
+    let (best_k, w_opt) = {
         let idx = f.card.mmap_index.lock();
         let mut best_k: u64 = 0;
         let mut found_any = false;
@@ -4278,17 +4284,25 @@ pub fn mmap_chr(dev: &vfs::CharDeviceHandle, off: u64, len: u64) -> Option<Resul
             iki += 1;
         }
         if !found_any { return Some(Err(EINVAL)); }
-        let upgraded = match idx.get(&best_k) {
-            Some(w) => w.upgrade(),
+        let w = match idx.get(&best_k) {
+            Some(w) => Some(w.clone()),
             None => None,
         };
-        (best_k, upgraded)
+        (best_k, w)
+    };
+    let gem_opt = match w_opt {
+        Some(w) => w.upgrade(),
+        None => None,
     };
     let Some(gem) = gem_opt else { return Some(Err(EINVAL)); };
     if gem.mmap_offset != best_k {
-        let mut idx = f.card.mmap_index.lock();
-        if let Some(w) = idx.get(&best_k) {
-            if w.upgrade().is_none() {
+        {
+            let mut idx = f.card.mmap_index.lock();
+            let dead = match idx.get(&best_k) {
+                Some(w) => w.strong_count() == 0,
+                None => false,
+            };
+            if dead {
                 idx.remove(&best_k);
             }
         }
@@ -4319,6 +4333,7 @@ impl DrmFile {
         let key = self.client_id as usize;
         DRM_FILES.lock().remove(&key);
         let fbs = vfs::vops::mem_replace(&mut *self.owned_fbs.lock(), BTreeMap::new());
+        let mut dropped_fbs: Vec<Arc<Framebuffer>> = Vec::new();
         {
             let mut kg = self.card.kms.lock_inv();
             let k = kg.borrow_mut();
@@ -4336,11 +4351,15 @@ impl DrmFile {
                 decreases fb_ids@.len() - fbi,
             {
                 let fb_id = fb_ids[fbi];
-                k.fbs.remove(&fb_id);
+                if let Some(old_fb) = k.fbs.remove(&fb_id) {
+                    dropped_fbs.push(old_fb);
+                }
                 kms_clear_fb_refs(k, fb_id);
                 fbi += 1;
             }
+            kg.unlock();
         }
+        vfs::vops::drop_val(dropped_fbs);
         let res_list = vfs::vops::mem_replace(&mut *self.attached_res.lock(), Vec::new());
         if let Some(cid) = *self.ctx_id.lock() {
             let mut ri: usize = 0;
@@ -6204,13 +6223,21 @@ impl DrmFile {
                 // GETFB
                 let mut b = [0u8; 28];
                 drm_copy_from_user(&mut b, arg)?;
-                let kg = self.card.kms.lock_inv();
-                let k = kg.borrow();
-                let fb = match k.fbs.get(&r32(&b, 0)) {
-                    Some(v) => v.clone(),
-                    None => return Err(ENOENT),
+                let (fb, is_master) = {
+                    let kg = self.card.kms.lock_inv();
+                    let k = kg.borrow();
+                    let fbo = match k.fbs.get(&r32(&b, 0)) {
+                        Some(v) => Some(v.clone()),
+                        None => None,
+                    };
+                    let im = k.master == Some(self.client_id);
+                    kg.unlock();
+                    match fbo {
+                        Some(v) => (v, im),
+                        None => return Err(ENOENT),
+                    }
                 };
-                let handle = if k.master == Some(self.client_id) || crate::perm::has(crate::perm::CAP_SYS_ADMIN) {
+                let handle = if is_master || crate::perm::has(crate::perm::CAP_SYS_ADMIN) {
                     self.install_handle(fb.gem.clone())?
                 } else { 0 };
                 w32(&mut b, 4, fb.width); w32(&mut b, 8, fb.height); w32(&mut b, 12, fb.pitch);
@@ -6227,7 +6254,13 @@ impl DrmFile {
                 validate_addfb_bounds(w, h, pitch, 0, meta.size)?;
                 let id = alloc_global_nonzero_id(&NEXT_FB_ID, FB_ID_MIN);
                 let fourcc = if depth == 32 { DRM_FORMAT_ARGB8888 } else { DRM_FORMAT_XRGB8888 };
-                self.card.kms.lock_inv().borrow_mut().fbs.insert(id, Arc::new(Framebuffer { id, gem, width: w, height: h, pitch, offset: 0, fourcc, modifier: 0 }));
+                let old_fb = {
+                    let mut kg = self.card.kms.lock_inv();
+                    let prev = kg.borrow_mut().fbs.insert(id, Arc::new(Framebuffer { id, gem, width: w, height: h, pitch, offset: 0, fourcc, modifier: 0 }));
+                    kg.unlock();
+                    prev
+                };
+                vfs::vops::drop_val(old_fb);
                 self.owned_fbs.lock().insert(id, ());
                 w32(&mut b, 0, id);
                 drm_copy_to_user(arg, &b)?;
@@ -6483,7 +6516,13 @@ impl DrmFile {
                 let (meta, gem) = self.lookup_gem(handle)?;
                 validate_addfb_bounds(w, h, pitch, offset, meta.size)?;
                 let id = alloc_global_nonzero_id(&NEXT_FB_ID, FB_ID_MIN);
-                self.card.kms.lock_inv().borrow_mut().fbs.insert(id, Arc::new(Framebuffer { id, gem, width: w, height: h, pitch, offset, fourcc, modifier }));
+                let old_fb = {
+                    let mut kg = self.card.kms.lock_inv();
+                    let prev = kg.borrow_mut().fbs.insert(id, Arc::new(Framebuffer { id, gem, width: w, height: h, pitch, offset, fourcc, modifier }));
+                    kg.unlock();
+                    prev
+                };
+                vfs::vops::drop_val(old_fb);
                 self.owned_fbs.lock().insert(id, ());
                 w32(&mut b, 0, id);
                 drm_copy_to_user(arg, &b)?;
@@ -6542,13 +6581,21 @@ impl DrmFile {
                 // GETFB2
                 let mut b = [0u8; 104];
                 drm_copy_from_user(&mut b, arg)?;
-                let kg = self.card.kms.lock_inv();
-                let k = kg.borrow();
-                let fb = match k.fbs.get(&r32(&b, 0)) {
-                    Some(v) => v.clone(),
-                    None => return Err(ENOENT),
+                let (fb, is_master) = {
+                    let kg = self.card.kms.lock_inv();
+                    let k = kg.borrow();
+                    let fbo = match k.fbs.get(&r32(&b, 0)) {
+                        Some(v) => Some(v.clone()),
+                        None => None,
+                    };
+                    let im = k.master == Some(self.client_id);
+                    kg.unlock();
+                    match fbo {
+                        Some(v) => (v, im),
+                        None => return Err(ENOENT),
+                    }
                 };
-                let handle = if k.master == Some(self.client_id) || crate::perm::has(crate::perm::CAP_SYS_ADMIN) {
+                let handle = if is_master || crate::perm::has(crate::perm::CAP_SYS_ADMIN) {
                     self.install_handle(fb.gem.clone())?
                 } else { 0 };
                 fill_bytes_at(&mut b, 0, 0, 104);

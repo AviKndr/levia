@@ -302,6 +302,9 @@ impl<D: Disk> Ext4<D> {
                     seq = seq.wrapping_add(1);
                     pos = j.next(pos);
                 } else if hdr.blocktype == REVOKE {
+                    if !j.desc_ok(&b) {
+                        return Err(Error::Corrupt("journal revoke checksum"));
+                    }
                     let rblks = parse_revoke_entries(&b, self.bs, j.incompat);
                     let mut ri: usize = 0;
                     while ri < rblks.len()
@@ -355,6 +358,9 @@ impl<D: Disk> Ext4<D> {
                 break;
             }
             if hdr.blocktype == DESCRIPTOR {
+                if !j.desc_ok(&b) {
+                    return Err(Error::Corrupt("journal descriptor checksum"));
+                }
                 let tags = j.tags(&b);
                 let mut ti: usize = 0;
                 while ti < tags.len()
@@ -376,21 +382,22 @@ impl<D: Disk> Ext4<D> {
                             Ok(v) => v,
                             Err(e) => return Err(e),
                         };
-                        if j.data_ok(t, seq, &data) {
-                            tag_escape_patch(&mut data, t.flags);
-                            if t.block >= self.blocks_count {
-                                return Err(Error::Corrupt("journal block outside the filesystem"));
-                            }
-                            proof {
-                                assert((t.block as int) * (self.bs as int) <= (self.blocks_count as int) * (self.bs as int)) by (nonlinear_arith)
-                                    requires t.block < self.blocks_count, self.bs > 0;
-                            }
-                            match self.disk.write_at(t.block * self.bs as u64, &data) {
-                                Ok(()) => {}
-                                Err(e) => return Err(e),
-                            }
-                            written = written.saturating_add(1);
+                        if !j.data_ok(t, seq, &data) {
+                            return Err(Error::Corrupt("journal data block checksum"));
                         }
+                        tag_escape_patch(&mut data, t.flags);
+                        if t.block >= self.blocks_count {
+                            return Err(Error::Corrupt("journal block outside the filesystem"));
+                        }
+                        proof {
+                            assert((t.block as int) * (self.bs as int) <= (self.blocks_count as int) * (self.bs as int)) by (nonlinear_arith)
+                                requires t.block < self.blocks_count, self.bs > 0;
+                        }
+                        match self.disk.write_at(t.block * self.bs as u64, &data) {
+                            Ok(()) => {}
+                            Err(e) => return Err(e),
+                        }
+                        written = written.saturating_add(1);
                     }
                     ti += 1;
                 }
@@ -403,6 +410,11 @@ impl<D: Disk> Ext4<D> {
             }
         }
 
+        // Flush all replayed home blocks before marking the journal clean.
+        match self.disk.flush() {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
         // the journal is empty from here, and the filesystem no longer needs it
         clear_journal_sb(&mut jsb, end, j.incompat, sb_blocktype);
         match self.disk.write_at(off0, &jsb) {

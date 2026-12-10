@@ -606,3 +606,18 @@ fn shared_and_weak_shared_lifecycle_and_cycle_drop() {
     assert_eq!(id_dropped.load(Ordering::Acquire), 2);
     assert!(reports().is_empty(), "lockdep reports: {:?}", reports());
 }
+
+#[test]
+fn m3_rcu_irq_safe_state_machine_and_cpu_offline() {
+    setup();
+    let r = RcuState::new();
+    r.cpu_online(0);
+    r.cpu_online(1);
+    let c = r.get_state();
+    assert!(!r.poll_state(c));
+    assert!(r.maybe_start_gp());
+    assert!(!r.note_qs(0));
+    assert!(r.cpu_offline(1));
+    assert!(r.poll_state(c));
+    assert!(reports().is_empty(), "lockdep reports: {:?}", reports());
+}

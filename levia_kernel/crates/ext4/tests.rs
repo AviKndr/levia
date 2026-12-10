@@ -2278,3 +2278,48 @@ fn crafted_oversized_geometry_and_journal_rejected_cleanly() {
     bad_bpg[bpg_off..bpg_off + 4].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
     assert!(Ext4::mount(MemDisk::new(bad_bpg)).is_err());
 }
+
+#[test]
+fn m3_ext4_rename_cycle_dirty_map_and_max_bytes() {
+    let mut fs = mount();
+    let p = fs.mkdir(ROOT_INO, "m3_p", 0o755).unwrap();
+    let c = fs.mkdir(p, "c", 0o755).unwrap();
+    let gc = fs.mkdir(c, "gc", 0o755).unwrap();
+
+    // Direct & nested directory rename into own subtree must fail Error::Invalid.
+    assert_eq!(fs.rename_ex(ROOT_INO, "m3_p", p, "loop", false), Err(Error::Invalid));
+    assert_eq!(fs.rename_ex(ROOT_INO, "m3_p", gc, "loop2", false), Err(Error::Invalid));
+    assert_eq!(fs.rename_ex(ROOT_INO, ".", ROOT_INO, "dot", false), Err(Error::Invalid));
+    assert_eq!(fs.rename_ex(p, "..", ROOT_INO, "dotdot", false), Err(Error::Invalid));
+    let _swap_c = fs.mkdir(gc, "swap_child", 0o755).unwrap();
+    assert_eq!(fs.rename_exchange(ROOT_INO, "m3_p", gc, "swap_child"), Err(Error::Invalid));
+    let _ = fs.lookup(p, "c").unwrap();
+    let _ = fs.lookup(c, "gc").unwrap();
+
+    // DirtyDataMap overflow->fast promotion never leaves duplicate chunks.
+    let mut dmap = crate::jbd2_map::DirtyDataMap::new();
+    let k0: u64 = 0;
+    let k1: u64 = 256u64 << 6; // shares fast[0] bucket with k0
+    assert!(dmap.insert(k0, alloc::sync::Arc::new(vec![0x11u8; 4096])));
+    assert!(dmap.insert(k1, alloc::sync::Arc::new(vec![0x22u8; 4096])));
+    assert!(dmap.remove(&k0));
+    let prev = dmap.insert_take(k1, alloc::sync::Arc::new(vec![0xeeu8; 4096]));
+    assert!(prev.is_some());
+    let entries = dmap.take_entries();
+    let mut dup_cnt = 0usize;
+    for (k, v) in &entries {
+        if *k == k1 {
+            dup_cnt += 1;
+            assert_eq!(v[0], 0xee);
+        }
+    }
+    assert_eq!(dup_cnt, 1, "DirtyDataMap must never duplicate an entry");
+
+    // EFBIG enforcement on write, fallocate, and truncate beyond ext4_max_bytes.
+    let big_ino = fs.create(ROOT_INO, "big", S_IFREG | 0o644).unwrap();
+    let over_max = fs.max_bytes().saturating_add(4096);
+    assert_eq!(fs.write(big_ino, over_max, b"x"), Err(Error::FileTooBig));
+    assert_eq!(fs.fallocate(big_ino, 0, over_max, 4096), Err(Error::FileTooBig));
+    assert_eq!(fs.truncate(big_ino, over_max), Err(Error::FileTooBig));
+    fs.unmount().unwrap();
+}

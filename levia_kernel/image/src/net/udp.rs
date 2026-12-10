@@ -232,9 +232,9 @@ fn bound() -> Vec<Shared<Udp>> {
     out
 }
 
-fn snapshot_udp_ports(self_id: u64, ns: u32, proto: u8) -> Vec<(u16, Addr, u16, bool, bool)> {
+fn snapshot_udp_ports(self_id: u64, ns: u32, proto: u8) -> Vec<(u16, Addr, u16, bool, bool, bool, u32)> {
     let socks = bound();
-    let mut out: Vec<(u16, Addr, u16, bool, bool)> = Vec::with_capacity(socks.len());
+    let mut out: Vec<(u16, Addr, u16, bool, bool, bool, u32)> = Vec::with_capacity(socks.len());
     let mut si: usize = 0;
     while si < socks.len()
         decreases socks@.len() - si,
@@ -248,7 +248,7 @@ fn snapshot_udp_ports(self_id: u64, ns: u32, proto: u8) -> Vec<(u16, Addr, u16, 
             let g = s.inner.lock();
             (g.lport, g.lip)
         };
-        out.push((lport, lip, sfam, sv6, s.common.reuseaddr.load()));
+        out.push((lport, lip, sfam, sv6, s.common.reuseaddr.load(), s.common.reuseport.load(), s.common.uid.load()));
     }
     out
 }
@@ -259,7 +259,9 @@ fn udp_port_used_snapped(
     fam: u16,
     v6: bool,
     reuse: bool,
-    snap: &Vec<(u16, Addr, u16, bool, bool)>,
+    my_rp: bool,
+    my_uid: u32,
+    snap: &Vec<(u16, Addr, u16, bool, bool, bool, u32)>,
 ) -> bool {
     let mut si: usize = 0;
     while si < snap.len()
@@ -267,10 +269,13 @@ fn udp_port_used_snapped(
             0 <= si <= snap@.len(),
         decreases snap@.len() - si,
     {
-        let &(sport, slip, sfam, sv6, sreuse) = &snap[si];
+        let &(sport, slip, sfam, sv6, sreuse, sreuseport, suid) = &snap[si];
         si += 1;
-        if sport == port && inet::overlap((slip, sfam, sv6), (lip, fam, v6)) && !(reuse && sreuse) {
-            return true;
+        if sport == port && inet::overlap((slip, sfam, sv6), (lip, fam, v6)) {
+            let ok = (reuse && sreuse) || (my_rp && sreuseport && my_uid == suid);
+            if !ok {
+                return true;
+            }
         }
     }
     false
@@ -278,11 +283,13 @@ fn udp_port_used_snapped(
 
 impl Udp {
     /// udp_lib_lport_inuse(): another socket of this namespace holds `port`
-    /// for an overlapping address (SO_REUSEADDR on both lets them share).
+    /// for an overlapping address (SO_REUSEADDR or same-EUID SO_REUSEPORT on both lets them share).
     fn port_used(&self, port: u16, lip: Addr, reuse: bool) -> bool {
         let ns = self.common.ns.id;
         let fam = self.family.load();
         let v6 = fam == AF_INET6 && self.ip6.v6only.load();
+        let my_rp = self.common.reuseport.load();
+        let my_uid = self.common.uid.load();
         let socks = bound();
         let mut si: usize = 0;
         while si < socks.len()
@@ -294,8 +301,11 @@ impl Udp {
             let sfam = s.family.load();
             let sv6 = sfam == AF_INET6 && s.ip6.v6only.load();
             let g = s.inner.lock();
-            if g.lport == port && inet::overlap((g.lip, sfam, sv6), (lip, fam, v6)) && !(reuse && s.common.reuseaddr.load()) {
-                return true;
+            if g.lport == port && inet::overlap((g.lip, sfam, sv6), (lip, fam, v6)) {
+                let ok = (reuse && s.common.reuseaddr.load()) || (my_rp && s.common.reuseport.load() && my_uid == s.common.uid.load());
+                if !ok {
+                    return true;
+                }
             }
         }
         false
@@ -310,8 +320,10 @@ impl Udp {
         let srng = self.ip.local_port_range.load();
         let fam = self.family.load();
         let v6 = fam == AF_INET6 && self.ip6.v6only.load();
+        let my_rp = self.common.reuseport.load();
+        let my_uid = self.common.uid.load();
         let snap = snapshot_udp_ports(self.id, self.common.ns.id, self.proto);
-        let Some(p) = inet::pick_port_ns(&self.common.ns, srng, |p| udp_port_used_snapped(p, lip, fam, v6, false, &snap)) else {
+        let Some(p) = inet::pick_port_ns(&self.common.ns, srng, |p| udp_port_used_snapped(p, lip, fam, v6, false, my_rp, my_uid, &snap)) else {
             return Err(EAGAIN);
         };
         self.inner.lock().lport = p;
@@ -1137,8 +1149,10 @@ impl Socket for Udp {
         }
         let srng = self.ip.local_port_range.load();
         let port = if port == 0 {
+            let my_rp = self.common.reuseport.load();
+            let my_uid = self.common.uid.load();
             let snap = snapshot_udp_ports(self.id, net.id, self.proto);
-            match inet::pick_port_ns(&net, srng, |p| udp_port_used_snapped(p, ip, fam, v6only, false, &snap)) {
+            match inet::pick_port_ns(&net, srng, |p| udp_port_used_snapped(p, ip, fam, v6only, false, my_rp, my_uid, &snap)) {
                 Some(p) => p,
                 None => return Err(EADDRINUSE),
             }

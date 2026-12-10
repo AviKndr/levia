@@ -1264,6 +1264,7 @@ impl<D: Disk> Ext4<D> {
             btime_sec,
             btime_nsec,
             flags: i.flags(),
+            generation: i.generation(),
             has_xattrs,
         }
     }
@@ -1359,6 +1360,13 @@ impl<D: Disk> Ext4<D> {
             Err(e) => return Err(e),
         };
         Ok(self.inode_to_stat_ext(ino, &i))
+    }
+
+    pub fn max_bytes(&self) -> (max: u64)
+        requires
+            self.wf(),
+    {
+        ext4_max_bytes(self.bs)
     }
 
     pub fn stat_ext(&mut self, ino: u32) -> (res: Result<StatExt>)

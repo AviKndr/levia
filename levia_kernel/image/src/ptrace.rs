@@ -150,7 +150,9 @@ pub(crate) fn ptrace_may_access_mode(me: &Arc<Process>, target: &Arc<Process>, m
         Some(&v) if v != 0 => SUID_DUMP_DISABLE,
         _ => SUID_DUMP_USER,
     };
-    crate::perm::ptrace_may_access_cred(&mc, &tc, mode, dumpable_mode)?;
+    let target_userns = target.ns.lock_irqsave().user.clone();
+    let ns_has_ptrace = crate::nsproxy::ns_capable(&target_userns, crate::perm::CAP_SYS_PTRACE);
+    crate::perm::ptrace_may_access_cred(&mc, &tc, mode, dumpable_mode, ns_has_ptrace)?;
     crate::landlock::landlock_may_ptrace(target)
 }
 

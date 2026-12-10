@@ -184,6 +184,44 @@ impl<D: Disk> Ext4<D> {
         self.write_inode(ind)
     }
 
+    fn is_dir_ancestor(&mut self, anc: u32, start: u32) -> (res: Result<bool>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).spec_same_geom(old(self)),
+    {
+        let mut cur = start;
+        let mut steps: u32 = 0;
+        while steps < 4096u32
+            invariant
+                0u32 <= steps <= 4096u32,
+                self.wf(),
+                self.spec_same_geom(old(self)),
+            decreases 4096u32 - steps,
+        {
+            if cur == anc {
+                return Ok(true);
+            }
+            if cur == ROOT_INO {
+                return Ok(false);
+            }
+            let parent = match self.lookup_bytes(cur, b"..") {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            if parent == anc {
+                return Ok(true);
+            }
+            if parent == cur {
+                return Ok(false);
+            }
+            cur = parent;
+            steps += 1;
+        }
+        Err(Error::Invalid)
+    }
+
     pub(crate) fn rename_inner(
         &mut self,
         odir: u32,
@@ -205,6 +243,13 @@ impl<D: Disk> Ext4<D> {
             final(self).blocks_count == old(self).blocks_count,
             final(self).inodes_count == old(self).inodes_count,
     {
+        if slice_eq_bytes(oname.as_bytes(), b".")
+            || slice_eq_bytes(oname.as_bytes(), b"..")
+            || slice_eq_bytes(nname.as_bytes(), b".")
+            || slice_eq_bytes(nname.as_bytes(), b"..")
+        {
+            return Err(Error::Invalid);
+        }
         let ino = match self.lookup_bytes(odir, oname.as_bytes()) {
             Ok(i) => i,
             Err(e) => return Err(e),
@@ -214,6 +259,13 @@ impl<D: Disk> Ext4<D> {
             Err(e) => return Err(e),
         };
         if (ind.flags() & (FS_IMMUTABLE_FL | FS_APPEND_FL)) != 0u32 { return Err(Error::Invalid); }
+        if ind.is_dir() && odir != ndir {
+            match self.is_dir_ancestor(ino, ndir) {
+                Ok(true) => return Err(Error::Invalid),
+                Ok(false) => {}
+                Err(e) => return Err(e),
+            }
+        }
         let odir_ind = match self.read_inode(odir) {
             Ok(i) => i,
             Err(e) => return Err(e),
@@ -298,6 +350,13 @@ impl<D: Disk> Ext4<D> {
             final(self).blocks_count == old(self).blocks_count,
             final(self).inodes_count == old(self).inodes_count,
     {
+        if slice_eq_bytes(oname.as_bytes(), b".")
+            || slice_eq_bytes(oname.as_bytes(), b"..")
+            || slice_eq_bytes(nname.as_bytes(), b".")
+            || slice_eq_bytes(nname.as_bytes(), b"..")
+        {
+            return Err(Error::Invalid);
+        }
         let ino1 = match self.lookup_bytes(odir, oname.as_bytes()) {
             Ok(i) => i,
             Err(e) => return Err(e),
@@ -321,6 +380,22 @@ impl<D: Disk> Ext4<D> {
             || (ind2.flags() & (FS_IMMUTABLE_FL | FS_APPEND_FL)) != 0u32
         {
             return Err(Error::Invalid);
+        }
+        if odir != ndir {
+            if ind1.is_dir() {
+                match self.is_dir_ancestor(ino1, ndir) {
+                    Ok(true) => return Err(Error::Invalid),
+                    Ok(false) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if ind2.is_dir() {
+                match self.is_dir_ancestor(ino2, odir) {
+                    Ok(true) => return Err(Error::Invalid),
+                    Ok(false) => {}
+                    Err(e) => return Err(e),
+                }
+            }
         }
         let ro = le32(self.sb.as_slice(), SB_FEATURE_RO_COMPAT);
         let mut od = match self.read_inode(odir) {

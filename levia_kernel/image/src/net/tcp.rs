@@ -600,6 +600,7 @@ pub struct Tcb {
     pub released: bool,
     pub fwmark: u32,
     pub uid: u32,
+    pub syn_counted: bool,
     pub loop_peer: Option<WeakShared<Tcp>>,
     pub fast_chunks: VecDeque<(Vec<u8>, usize, usize)>,
     pub fast_chunks_bytes: usize,
@@ -782,6 +783,7 @@ fn new_tcb(net: Shared<NetNs>, family: u16) -> (res: Tcb)
         released: false,
         fwmark: 0,
         uid: 0,
+        syn_counted: false,
         loop_peer: None,
         fast_chunks: VecDeque::new(),
         fast_chunks_bytes: 0,
@@ -1188,6 +1190,21 @@ fn get_opt_i32(opts: &BTreeMap<u32, i32>, key: u32, dflt: i32) -> i32 {
 }
 
 impl Tcb {
+    fn take_syn_parent(&mut self) -> (res: Option<Shared<Tcp>>)
+        requires
+            old(self).core.inv(),
+        ensures
+            final(self).core.inv(),
+            final(self).core == old(self).core,
+    {
+        if self.syn_counted {
+            self.syn_counted = false;
+            self.parent.upgrade()
+        } else {
+            None
+        }
+    }
+
     /// Build and enqueue one segment for transmission after dropping `tcp_sock`.
     fn seg(&mut self, seq: u32, flags: u8, data: &[u8], cap: usize, ttl: u8, tx: &mut Vec<OutSeg>)
         requires
@@ -1418,15 +1435,22 @@ impl Tcp {
 
     /// Enter CLOSED with an error for the reader and writer.
     fn abort(&self, e: i32) {
-        {
+        let dec_syn_parent = {
             let mut t = self.t.lock_irqsave_inv();
             let tref = t.borrow_mut();
+            let p = tref.take_syn_parent();
             tref.core.on_abort();
             tref.ooo.clear();
             tref.opts.clear();
             tref.zc_errq.clear();
             tref.loop_peer = None;
             t.unlock();
+            p
+        };
+        if let Some(p) = dec_syn_parent {
+            let mut pt = p.t.lock_irqsave_inv();
+            pt.borrow_mut().core.dec_syn_backlog();
+            pt.unlock();
         }
         if e != 0 {
             self.common.err.store(e);
@@ -1443,6 +1467,7 @@ impl Tcp {
         let v6 = fam == AF_INET6 && self.ip6.v6only.load();
         let me = (lip, fam, v6);
         let my_rp = self.common.reuseport.load();
+        let my_uid = self.common.uid.load();
         let bound = upgrade_live_weaks(&BOUND);
         let mut k = 0usize;
         while k < bound.len()
@@ -1457,7 +1482,7 @@ impl Tcp {
                 let t = s.t.lock_irqsave_inv();
                 let tref = t.borrow();
                 if tref.core.lport == port && inet::overlap((tref.core.lip, sfam, sv6), me) {
-                    if !(my_rp && s.common.reuseport.load()) {
+                    if !(my_rp && s.common.reuseport.load() && my_uid == s.common.uid.load()) {
                         let ok_reuse = reuse && s.common.reuseaddr.load() && tref.core.st() != St::Listen;
                         if !ok_reuse {
                             t.unlock();
@@ -1707,6 +1732,150 @@ pub fn rcv(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8]) {
     rcv_inner(net, src, dst, d, true, 4u8);
 }
 
+fn rcv_passive_syn(
+    net: &Shared<NetNs>,
+    l: &Shared<Tcp>,
+    src: Addr,
+    dst: Addr,
+    hdr: &TcpHdr,
+    d: &[u8],
+    data: &[u8],
+    now: u64,
+    depth: u8,
+)
+    requires
+        hdr.doff <= d@.len(),
+        hdr.doff <= 60,
+    decreases depth, 1u8,
+{
+    let (sport, dport, seq, wnd, peer_mss) = (hdr.sport, hdr.dport, hdr.seq, hdr.wnd, hdr.peer_mss);
+    let (accept_q_full, syn_full, defer_sec, cong_algo, lopts) = {
+        let mut lt = l.t.lock_irqsave_inv();
+        let ltref = lt.borrow_mut();
+        let (aq, sq) = tcp_syn_queue_admit(ltref.core.max_backlog, ltref.backlog.len(), ltref.core.syn_backlog_cnt);
+        let defer = get_opt_i32(&ltref.opts, 9, 0);
+        let algo = ltref.core.cong_algo();
+        let lo = ltref.opts.clone();
+        if !aq && !sq {
+            ltref.core.inc_syn_backlog();
+        }
+        lt.unlock();
+        (aq, sq, defer, algo, lo)
+    };
+    if accept_q_full || syn_full {
+        net.snmp.tcp_listen_drops.fetch_add(1);
+        if accept_q_full {
+            net.snmp.tcp_listen_overflows.fetch_add(1);
+        }
+        return;
+    }
+    let lfam = l.family.load();
+    let c = new_sock(net.clone(), lfam);
+    c.common.rcvbuf.store(l.common.rcvbuf.load());
+    c.common.sndbuf.store(l.common.sndbuf.load());
+    c.ip.ttl.store(l.ip.ttl.load());
+    c.ip6.hops.store(l.ip6.hops.load());
+    c.ip6.v6only.store(l.ip6.v6only.load());
+    let bound_dev = l.common.bound_dev.load();
+    c.common.bound_dev.store(bound_dev);
+    let ttl = if inet::is_v4(src) { c.ip.ttl.load() as u8 } else { c.ip6.hop_limit() };
+    let mut tx = Vec::new();
+    {
+        let mut t = c.t.lock_irqsave_inv();
+        let tref = t.borrow_mut();
+        tref.core.set_cong_algo(cong_algo);
+        let (iss, ts_off) = isn_pair();
+        let pmtu_opt = ip::route_mtu(net, src);
+        let pmtu = match pmtu_opt {
+            Some(v) => v,
+            None => 1500,
+        };
+        let my_mss = match pmtu_opt {
+            Some(m) => tcp_mss_for_mtu(m, inet::is_v4(src)),
+            None => if inet::is_v4(src) { 1460 } else { 1440 },
+        };
+        let opts = TcpPeerOpts {
+            wscale: hdr.peer_wscale,
+            sackok: hdr.peer_sackok,
+            ts: hdr.peer_ts,
+            allow_ws: net.sysctl.tcp_window_scaling.load() != 0,
+            allow_sack: net.sysctl.tcp_sack.load() != 0,
+            allow_ts: net.sysctl.tcp_timestamps.load() != 0,
+        };
+        tref.core.on_passive_syn(
+            dst, dport, src, sport, iss, seq, wnd, peer_mss, my_mss,
+            pmtu, bound_dev, defer_sec > 0, now, ts_off, opts,
+        );
+        tref.core.sync_cubic_cfg(live_cubic_cfg());
+        tcp_init_metrics(tref);
+        tref.parent = Shared::downgrade(l);
+        tref.syn_counted = true;
+        tref.opts = lopts;
+        if get_opt_i32(&tref.opts, 27, 0) > 0 {
+            let syn_hdr = &d[..min_usize(hdr.doff, d.len())];
+            let mut saved = if inet::is_v4(src) {
+                let mut b = vfs::vops::vec_from_slice(&[0x45u8, 0, 0, 0, 0, 0, 0, 0, 64, 6, 0, 0]);
+                vfs::vops::vec_extend_from_slice(&mut b, &vfs::vops::u32_to_be(inet::v4_of(src)));
+                vfs::vops::vec_extend_from_slice(&mut b, &vfs::vops::u32_to_be(inet::v4_of(dst)));
+                b
+            } else {
+                let mut b = vfs::vops::vec_from_slice(&[0x60u8, 0, 0, 0, 0, 0, 6, 64]);
+                vfs::vops::vec_extend_from_slice(&mut b, &vfs::vops::u128_to_be(src));
+                vfs::vops::vec_extend_from_slice(&mut b, &vfs::vops::u128_to_be(dst));
+                b
+            };
+            proof {
+                assert(saved@.len() == 20 || saved@.len() == 40);
+            }
+            let tot = (saved.len() + syn_hdr.len()) as u16;
+            if inet::is_v4(src) {
+                vfs::vops::slice_copy(&mut saved.as_mut_slice()[2..4], &vfs::vops::u16_to_be(tot));
+            } else {
+                vfs::vops::slice_copy(&mut saved.as_mut_slice()[4..6], &vfs::vops::u16_to_be(syn_hdr.len() as u16));
+            }
+            vfs::vops::vec_extend_from_slice(&mut saved, syn_hdr);
+            tref.saved_syn = Some(saved);
+        }
+        let cap = c.common.rcvbuf.load() as usize;
+        let srv_tfo = (net.sysctl.tcp_fastopen.load() & 2) != 0 && get_opt_i32(&tref.opts, 23, 0) > 0;
+        if srv_tfo {
+            if let Some((ck, clen)) = parse_tcp_tfo_opt(d, hdr.doff) {
+                let is_v4 = inet::is_v4(src);
+                let (key, backup) = *net.sysctl.tcp_fastopen_key.lock_irqsave();
+                let expect = tfo_cookie_digest(key, is_v4, src);
+                let match_primary = clen >= 8 && vfs::vops::bytes_eq(&ck[..8], &expect);
+                let match_backup = !match_primary && clen >= 8 && match backup {
+                    Some(bk) => vfs::vops::bytes_eq(&ck[..8], &tfo_cookie_digest(bk, is_v4, src)),
+                    None => false,
+                };
+                if clen == 0 {
+                    let mut opt = vfs::vops::vec_from_slice(&[34u8, 10]);
+                    vfs::vops::vec_extend_from_slice(&mut opt, &expect);
+                    tref.tfo_opt = Some(opt);
+                } else if match_primary && !data.is_empty() {
+                    let _ = tref.core.on_recv_data_prefix(seq.wrapping_add(1), data, cap, now);
+                } else if match_backup {
+                    if !data.is_empty() {
+                        let _ = tref.core.on_recv_data_prefix(seq.wrapping_add(1), data, cap, now);
+                    }
+                    let mut opt = vfs::vops::vec_from_slice(&[34u8, 10]);
+                    vfs::vops::vec_extend_from_slice(&mut opt, &expect);
+                    tref.tfo_opt = Some(opt);
+                } else {
+                    let mut opt = vfs::vops::vec_from_slice(&[34u8, 10]);
+                    vfs::vops::vec_extend_from_slice(&mut opt, &expect);
+                    tref.tfo_opt = Some(opt);
+                }
+            }
+        }
+        tref.seg(iss, SYN | ACK, &[], cap, ttl, &mut tx);
+        tref.core.arm(now);
+        t.unlock();
+    }
+    conns_insert((net.id, dst, dport, src, sport), c);
+    flush_tx_depth(&mut tx, depth);
+}
+
 #[verifier::rlimit(25)]
 #[verifier::exec_allows_no_decreases_clause]
 fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: bool, depth: u8)
@@ -1731,132 +1900,7 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
     let Some(s) = conn else {
         let l_opt = pick_listener_for_syn(net.id, src, dst, sport, dport);
         match l_opt {
-            Some(l) if (flags & (SYN | ACK | RST)) == SYN => {
-                let (accept_q_full, syn_full, defer_sec, cong_algo, lopts) = {
-                    let mut lt = l.t.lock_irqsave_inv();
-                    let ltref = lt.borrow_mut();
-                    let (aq, sq) = tcp_syn_queue_admit(ltref.core.max_backlog, ltref.backlog.len(), ltref.core.syn_backlog_cnt);
-                    let defer = get_opt_i32(&ltref.opts, 9, 0);
-                    let algo = ltref.core.cong_algo();
-                    let lo = ltref.opts.clone();
-                    if !aq && !sq {
-                        ltref.core.inc_syn_backlog();
-                    }
-                    lt.unlock();
-                    (aq, sq, defer, algo, lo)
-                };
-                if accept_q_full || syn_full {
-                    net.snmp.tcp_listen_drops.fetch_add(1);
-                    if accept_q_full {
-                        net.snmp.tcp_listen_overflows.fetch_add(1);
-                    }
-                    return;
-                }
-                let lfam = l.family.load();
-                let c = new_sock(net.clone(), lfam);
-                c.common.rcvbuf.store(l.common.rcvbuf.load());
-                c.common.sndbuf.store(l.common.sndbuf.load());
-                c.ip.ttl.store(l.ip.ttl.load());
-                c.ip6.hops.store(l.ip6.hops.load());
-                c.ip6.v6only.store(l.ip6.v6only.load());
-                let bound_dev = l.common.bound_dev.load();
-                c.common.bound_dev.store(bound_dev);
-                let ttl = if inet::is_v4(src) { c.ip.ttl.load() as u8 } else { c.ip6.hop_limit() };
-                let mut tx = Vec::new();
-                {
-                    let mut t = c.t.lock_irqsave_inv();
-                    let tref = t.borrow_mut();
-                    tref.core.set_cong_algo(cong_algo);
-                    let (iss, ts_off) = isn_pair();
-                    let pmtu_opt = ip::route_mtu(net, src);
-                    let pmtu = match pmtu_opt {
-                        Some(v) => v,
-                        None => 1500,
-                    };
-                    let my_mss = match pmtu_opt {
-                        Some(m) => tcp_mss_for_mtu(m, inet::is_v4(src)),
-                        None => if inet::is_v4(src) { 1460 } else { 1440 },
-                    };
-                    let opts = TcpPeerOpts {
-                        wscale: hdr.peer_wscale,
-                        sackok: hdr.peer_sackok,
-                        ts: hdr.peer_ts,
-                        allow_ws: net.sysctl.tcp_window_scaling.load() != 0,
-                        allow_sack: net.sysctl.tcp_sack.load() != 0,
-                        allow_ts: net.sysctl.tcp_timestamps.load() != 0,
-                    };
-                    tref.core.on_passive_syn(
-                        dst, dport, src, sport, iss, seq, wnd, peer_mss, my_mss,
-                        pmtu, bound_dev, defer_sec > 0, now, ts_off, opts,
-                    );
-                    tref.core.sync_cubic_cfg(live_cubic_cfg());
-                    tcp_init_metrics(tref);
-                    tref.parent = Shared::downgrade(&l);
-                    tref.opts = lopts;
-                    if get_opt_i32(&tref.opts, 27, 0) > 0 {
-                        let syn_hdr = &d[..min_usize(hdr.doff, d.len())];
-                        let mut saved = if inet::is_v4(src) {
-                            let mut b = vfs::vops::vec_from_slice(&[0x45u8, 0, 0, 0, 0, 0, 0, 0, 64, 6, 0, 0]);
-                            vfs::vops::vec_extend_from_slice(&mut b, &vfs::vops::u32_to_be(inet::v4_of(src)));
-                            vfs::vops::vec_extend_from_slice(&mut b, &vfs::vops::u32_to_be(inet::v4_of(dst)));
-                            b
-                        } else {
-                            let mut b = vfs::vops::vec_from_slice(&[0x60u8, 0, 0, 0, 0, 0, 6, 64]);
-                            vfs::vops::vec_extend_from_slice(&mut b, &vfs::vops::u128_to_be(src));
-                            vfs::vops::vec_extend_from_slice(&mut b, &vfs::vops::u128_to_be(dst));
-                            b
-                        };
-                        proof {
-                            assert(saved@.len() == 20 || saved@.len() == 40);
-                        }
-                        let tot = (saved.len() + syn_hdr.len()) as u16;
-                        if inet::is_v4(src) {
-                            vfs::vops::slice_copy(&mut saved.as_mut_slice()[2..4], &vfs::vops::u16_to_be(tot));
-                        } else {
-                            vfs::vops::slice_copy(&mut saved.as_mut_slice()[4..6], &vfs::vops::u16_to_be(syn_hdr.len() as u16));
-                        }
-                        vfs::vops::vec_extend_from_slice(&mut saved, syn_hdr);
-                        tref.saved_syn = Some(saved);
-                    }
-                    let cap = c.common.rcvbuf.load() as usize;
-                    let srv_tfo = (net.sysctl.tcp_fastopen.load() & 2) != 0 && get_opt_i32(&tref.opts, 23, 0) > 0;
-                    if srv_tfo {
-                        if let Some((ck, clen)) = parse_tcp_tfo_opt(d, hdr.doff) {
-                            let is_v4 = inet::is_v4(src);
-                            let (key, backup) = *net.sysctl.tcp_fastopen_key.lock_irqsave();
-                            let expect = tfo_cookie_digest(key, is_v4, src);
-                            let match_primary = clen >= 8 && vfs::vops::bytes_eq(&ck[..8], &expect);
-                            let match_backup = !match_primary && clen >= 8 && match backup {
-                                Some(bk) => vfs::vops::bytes_eq(&ck[..8], &tfo_cookie_digest(bk, is_v4, src)),
-                                None => false,
-                            };
-                            if clen == 0 {
-                                let mut opt = vfs::vops::vec_from_slice(&[34u8, 10]);
-                                vfs::vops::vec_extend_from_slice(&mut opt, &expect);
-                                tref.tfo_opt = Some(opt);
-                            } else if match_primary && !data.is_empty() {
-                                let _ = tref.core.on_recv_data_prefix(seq.wrapping_add(1), data, cap, now);
-                            } else if match_backup {
-                                if !data.is_empty() {
-                                    let _ = tref.core.on_recv_data_prefix(seq.wrapping_add(1), data, cap, now);
-                                }
-                                let mut opt = vfs::vops::vec_from_slice(&[34u8, 10]);
-                                vfs::vops::vec_extend_from_slice(&mut opt, &expect);
-                                tref.tfo_opt = Some(opt);
-                            } else {
-                                let mut opt = vfs::vops::vec_from_slice(&[34u8, 10]);
-                                vfs::vops::vec_extend_from_slice(&mut opt, &expect);
-                                tref.tfo_opt = Some(opt);
-                            }
-                        }
-                    }
-                    tref.seg(iss, SYN | ACK, &[], cap, ttl, &mut tx);
-                    tref.core.arm(now);
-                    t.unlock();
-                }
-                conns_insert((net.id, dst, dport, src, sport), c);
-                flush_tx_depth(&mut tx, depth);
-            }
+            Some(l) if (flags & (SYN | ACK | RST)) == SYN => rcv_passive_syn(net, &l, src, dst, &hdr, d, data, now, depth),
             _ => send_rst_depth(net, src, dst, sport, dport, seq, ack, flags, data.len() as u32, depth),
         }
         return;
@@ -1916,18 +1960,32 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                 return;
             }
             _ => {
+                let rcv_ws = if tref.core.rcv_wscale <= 14 { tref.core.rcv_wscale } else { 14 };
+                let cur_wnd = compute_scaled_window(cap, tref.core.rcvbuf_len(), tref.core.use_wscale, rcv_ws);
+                let rcv_wnd = max_u32(tref.core.adv_wnd, cur_wnd);
+                let seg_len = (data.len() as u32).saturating_add(if (flags & FIN) != 0 { 1 } else { 0 });
                 if (flags & RST) != 0 {
-                    if rst_in_window(tref.core.rcv_nxt, seq) {
-                        let st_cur = tref.core.st();
-                        if st_cur == St::SynRcvd {
-                            dec_syn_parent = tref.parent.upgrade();
-                            net.snmp.tcp_attempt_fails.fetch_add(1);
-                        } else if st_cur == St::Established || st_cur == St::CloseWait {
-                            net.snmp.tcp_estab_resets.fetch_add(1);
+                    match tcp_rst_action(tref.core.rcv_nxt, rcv_wnd, seq) {
+                        RstAction::Reset => {
+                            let st_cur = tref.core.st();
+                            if st_cur == St::SynRcvd {
+                                dec_syn_parent = tref.take_syn_parent();
+                                net.snmp.tcp_attempt_fails.fetch_add(1);
+                            } else if st_cur == St::Established || st_cur == St::CloseWait {
+                                net.snmp.tcp_estab_resets.fetch_add(1);
+                            }
+                            error = Some(rst_error_for_state(st_cur));
+                            remove = true;
                         }
-                        error = Some(rst_error_for_state(st_cur));
-                        remove = true;
+                        RstAction::ChallengeAck => {
+                            let sn = tref.core.snd_nxt();
+                            tref.seg(sn, ACK, &[], cap, ttl, &mut tx);
+                        }
+                        RstAction::Drop => {}
                     }
+                } else if tref.core.st() != St::SynRcvd && !tcp_seg_acceptable(tref.core.rcv_nxt, rcv_wnd, seq, seg_len) {
+                    let sn = tref.core.snd_nxt();
+                    tref.seg(sn, ACK, &[], cap, ttl, &mut tx);
                 } else if (flags & SYN) != 0 && tref.core.st() != St::SynRcvd {
                     let sn = tref.core.snd_nxt();
                     tref.seg(sn, ACK, &[], cap, ttl, &mut tx);
@@ -1939,73 +1997,81 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                     let eff_wnd = tref.core.scale_peer_wnd(wnd);
                     tref.core.on_valid_seg_preamble(hdr.peer_ts);
                     let eff_mss = tref.core.eff_mss();
+                    let mut ack_challenge = false;
                     if (flags & ACK) != 0 {
-                        tref.core.mark_ack_recv(now);
                         let una = tref.core.snd_una;
                         let nxt = tref.core.snd_nxt();
-                        if tref.core.use_sack {
-                            let (sblks, scnt) = parse_tcp_sack_opts(d, hdr.doff);
-                            tref.core.set_peer_sacks(sblks, scnt);
-                        }
-                        if tref.core.st() == St::SynRcvd {
-                            let defer_sec = get_opt_i32(&tref.opts, 9, 1);
-                            match tref.core.on_syn_rcvd_ack(ack, eff_wnd, !data.is_empty(), defer_sec, now) {
-                                0 => send_rst_now = true,
-                                1 => {
-                                    net.snmp.tcp_passive_opens.fetch_add(1);
-                                    dec_syn_parent = tref.parent.upgrade();
-                                    wake_parent = dec_syn_parent.clone();
-                                }
-                                _ => {}
-                            }
-                        } else if tref.core.is_dup_ack(ack, data.len(), flags, eff_wnd) {
-                            match tref.core.on_dup_ack(eff_mss, now) {
-                                DupAckAction::FastRetrans(off, rlen) => {
-                                    net.snmp.tcp_fast_retrans.fetch_add(1);
-                                    tref.rexmit_one(off, rlen, cap, ttl, &mut tx);
-                                    tref.core.set_rto_deadline(now);
-                                }
-                                DupAckAction::RecoverySack(off, rlen) => {
-                                    tref.rexmit_one(off, rlen, cap, ttl, &mut tx);
-                                }
-                                DupAckAction::None => {}
-                            }
+                        if tref.core.st() != St::SynRcvd
+                            && matches!(tcp_check_ack(una, nxt, max_u32(eff_wnd, 65535), ack), AckValidity::ChallengeAck)
+                        {
+                            tref.seg(nxt, ACK, &[], cap, ttl, &mut tx);
+                            ack_challenge = true;
                         } else {
-                            let l2 = get_opt_i32(&tref.opts, 8, 0);
-                            let fin_tmo = net.sysctl.tcp_fin_timeout.load();
-                            let ts_now_ns = crate::time::now_ns();
-                            if let Some((fin_acked, rem, partial_hole)) = tref.core.on_ack_accepted(
-                                ack, nxt, eff_mss, now, ts_now_ns, hdr.peer_ts, l2, fin_tmo,
-                            ) {
-                                if fin_acked {
-                                    tcp_update_metrics(tref, None);
-                                }
-                                if rem {
-                                    remove = true;
-                                }
-                                if tref.core.st() == St::TimeWait {
-                                    check_tw_over = true;
-                                    let twd = match tref.core.deadline { Some(d) => d, None => 0 };
-                                    s.tw_deadline_ns.store_relaxed(twd);
-                                    if tref.released {
-                                        tref.ooo.clear();
-                                        tref.opts.clear();
-                                        tref.zc_errq.clear();
-                                        tref.loop_peer = None;
-                                    }
-                                }
-                                if let Some((off, rlen)) = partial_hole {
-                                    tref.rexmit_one(off, rlen, cap, ttl, &mut tx);
-                                }
-                                wake = true;
+                            tref.core.mark_ack_recv(now);
+                            if tref.core.use_sack {
+                                let (sblks, scnt) = parse_tcp_sack_opts(d, hdr.doff);
+                                tref.core.set_peer_sacks(sblks, scnt);
                             }
-                        }
-                        if !send_rst_now && seq_le(una, ack) {
-                            tref.core.repair_set_snd_wnd(eff_wnd);
-                            s.peer_adv_wnd.store_relaxed(0);
+                            if tref.core.st() == St::SynRcvd {
+                                let defer_sec = get_opt_i32(&tref.opts, 9, 1);
+                                match tref.core.on_syn_rcvd_ack(ack, eff_wnd, !data.is_empty(), defer_sec, now) {
+                                    0 => send_rst_now = true,
+                                    1 => {
+                                        net.snmp.tcp_passive_opens.fetch_add(1);
+                                        dec_syn_parent = tref.take_syn_parent();
+                                        wake_parent = dec_syn_parent.clone();
+                                    }
+                                    _ => {}
+                                }
+                            } else if tref.core.is_dup_ack(ack, data.len(), flags, eff_wnd) {
+                                match tref.core.on_dup_ack(eff_mss, now) {
+                                    DupAckAction::FastRetrans(off, rlen) => {
+                                        net.snmp.tcp_fast_retrans.fetch_add(1);
+                                        tref.rexmit_one(off, rlen, cap, ttl, &mut tx);
+                                        tref.core.set_rto_deadline(now);
+                                    }
+                                    DupAckAction::RecoverySack(off, rlen) => {
+                                        tref.rexmit_one(off, rlen, cap, ttl, &mut tx);
+                                    }
+                                    DupAckAction::None => {}
+                                }
+                            } else {
+                                let l2 = get_opt_i32(&tref.opts, 8, 0);
+                                let fin_tmo = net.sysctl.tcp_fin_timeout.load();
+                                let ts_now_ns = crate::time::now_ns();
+                                if let Some((fin_acked, rem, partial_hole)) = tref.core.on_ack_accepted(
+                                    ack, nxt, eff_mss, now, ts_now_ns, hdr.peer_ts, l2, fin_tmo,
+                                ) {
+                                    if fin_acked {
+                                        tcp_update_metrics(tref, None);
+                                    }
+                                    if rem {
+                                        remove = true;
+                                    }
+                                    if tref.core.st() == St::TimeWait {
+                                        check_tw_over = true;
+                                        let twd = match tref.core.deadline { Some(d) => d, None => 0 };
+                                        s.tw_deadline_ns.store_relaxed(twd);
+                                        if tref.released {
+                                            tref.ooo.clear();
+                                            tref.opts.clear();
+                                            tref.zc_errq.clear();
+                                            tref.loop_peer = None;
+                                        }
+                                    }
+                                    if let Some((off, rlen)) = partial_hole {
+                                        tref.rexmit_one(off, rlen, cap, ttl, &mut tx);
+                                    }
+                                    wake = true;
+                                }
+                            }
+                            if !send_rst_now && seq_le(una, ack) {
+                                tref.core.repair_set_snd_wnd(eff_wnd);
+                                s.peer_adv_wnd.store_relaxed(0);
+                            }
                         }
                     }
-                    if !send_rst_now {
+                    if !send_rst_now && !ack_challenge {
                         if !data.is_empty() && tref.released && tref.core.can_accept_data() {
                             // RFC 1122 §4.2.2.13: data arriving for a closed (SOCK_DEAD) socket triggers RST.
                             let sn = tref.core.snd_nxt();
@@ -2052,7 +2118,15 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                                         ack_needed = true;
                                     }
                                 } else if seq_lt(tref.core.rcv_nxt, seq) && tref.ooo.len() < 256 {
-                                    tref.ooo.insert(seq, vfs::vops::vec_from_slice(fdata));
+                                    let wnd_lim = min_u32(max_u32(rcv_wnd, 1), 0x3fff_ffffu32);
+                                    let wnd_end = tref.core.rcv_nxt.wrapping_add(wnd_lim);
+                                    if seq_lt(seq, wnd_end) {
+                                        let max_take = wnd_end.wrapping_sub(seq) as usize;
+                                        let keep_n = min_usize(fdata.len(), max_take);
+                                        if keep_n > 0 {
+                                            tref.ooo.insert(seq, vfs::vops::vec_from_slice(&fdata[..keep_n]));
+                                        }
+                                    }
                                     ack_needed = true;
                                 } else if seq_lt(seq, tref.core.rcv_nxt) {
                                     ack_needed = true;
@@ -2226,6 +2300,7 @@ pub fn tick(now: u64) {
         let mut fail: Option<i32> = None;
         let mut gone = false;
         let mut wake_parent: Option<Shared<Tcp>> = None;
+        let mut dec_syn_parent: Option<Shared<Tcp>> = None;
         let mut tx = Vec::new();
         {
             let mut t = s.t.lock_irqsave_inv();
@@ -2286,9 +2361,11 @@ pub fn tick(now: u64) {
                     St::SynRcvd => {
                         match tref.core.on_syn_rcvd_timeout() {
                             SynRcvdTimeout::DeferEstablished => {
-                                wake_parent = tref.parent.upgrade();
+                                dec_syn_parent = tref.take_syn_parent();
+                                wake_parent = dec_syn_parent.clone();
                             }
                             SynRcvdTimeout::Drop => {
+                                dec_syn_parent = tref.take_syn_parent();
                                 gone = true;
                             }
                             SynRcvdTimeout::Retry(iss) => {
@@ -2329,10 +2406,14 @@ pub fn tick(now: u64) {
             t.unlock();
         }
         flush_tx(&mut tx);
+        if let Some(p) = dec_syn_parent {
+            let mut pt = p.t.lock_irqsave_inv();
+            pt.borrow_mut().core.dec_syn_backlog();
+            pt.unlock();
+        }
         if let Some(p) = wake_parent {
             let mut pt = p.t.lock_irqsave_inv();
             let ptref = pt.borrow_mut();
-            ptref.core.dec_syn_backlog();
             if ptref.core.st() == St::Listen && ptref.backlog.len() < ptref.core.max_backlog {
                 ptref.backlog.push_back(s.clone());
                 pt.unlock();
@@ -2351,9 +2432,9 @@ pub fn tick(now: u64) {
     }
 }
 
-fn snapshot_bound_ports(self_id: u64, ns: u32) -> Vec<(u16, Addr, u16, bool, bool, bool, bool)> {
+fn snapshot_bound_ports(self_id: u64, ns: u32) -> Vec<(u16, Addr, u16, bool, bool, bool, bool, u32)> {
     let bound = upgrade_live_weaks(&BOUND);
-    let mut out: Vec<(u16, Addr, u16, bool, bool, bool, bool)> = Vec::with_capacity(bound.len());
+    let mut out: Vec<(u16, Addr, u16, bool, bool, bool, bool, u32)> = Vec::with_capacity(bound.len());
     let mut k = 0usize;
     while k < bound.len()
         invariant
@@ -2370,7 +2451,7 @@ fn snapshot_bound_ports(self_id: u64, ns: u32) -> Vec<(u16, Addr, u16, bool, boo
             let lip = tref.core.lip;
             let is_listen = tref.core.st() == St::Listen;
             t.unlock();
-            out.push((lport, lip, sfam, sv6, s.common.reuseaddr.load(), s.common.reuseport.load(), is_listen));
+            out.push((lport, lip, sfam, sv6, s.common.reuseaddr.load(), s.common.reuseport.load(), is_listen, s.common.uid.load()));
         }
         k += 1;
     }
@@ -2422,7 +2503,8 @@ fn port_used_snapped(
     v6: bool,
     reuse: bool,
     my_rp: bool,
-    bound_snap: &Vec<(u16, Addr, u16, bool, bool, bool, bool)>,
+    my_uid: u32,
+    bound_snap: &Vec<(u16, Addr, u16, bool, bool, bool, bool, u32)>,
     conn_snap: Option<&Vec<(u16, Addr)>>,
 ) -> bool {
     let me = (lip, fam, v6);
@@ -2432,9 +2514,9 @@ fn port_used_snapped(
             k <= bound_snap@.len(),
         decreases bound_snap@.len() - k,
     {
-        let &(bport, blip, sfam, sv6, sreuseaddr, sreuseport, is_listen) = &bound_snap[k];
+        let &(bport, blip, sfam, sv6, sreuseaddr, sreuseport, is_listen, suid) = &bound_snap[k];
         if bport == port && inet::overlap((blip, sfam, sv6), me) {
-            if !(my_rp && sreuseport) {
+            if !(my_rp && sreuseport && my_uid == suid) {
                 let ok_reuse = reuse && sreuseaddr && !is_listen;
                 if !ok_reuse {
                     return true;
@@ -2492,7 +2574,7 @@ fn connect_port_busy(
     port: u16,
     tw_reuse: i32,
     is_lo: bool,
-    bound_snap: &Vec<(u16, Addr, u16, bool, bool, bool, bool)>,
+    bound_snap: &Vec<(u16, Addr, u16, bool, bool, bool, bool, u32)>,
 ) -> bool {
     let mut k = 0usize;
     while k < bound_snap.len()
@@ -2500,7 +2582,7 @@ fn connect_port_busy(
             k <= bound_snap@.len(),
         decreases bound_snap@.len() - k,
     {
-        let &(bport, blip, tf, tv, _, _, _) = &bound_snap[k];
+        let &(bport, blip, tf, tv, _, _, _, _) = &bound_snap[k];
         if bport == p && inet::overlap((blip, tf, tv), (any_lip, sfam, sv6)) {
             return true;
         }
@@ -3187,9 +3269,10 @@ impl Socket for Tcp {
         let srng = self.ip.local_port_range.load();
         let chosen = if port == 0 {
             let my_rp = self.common.reuseport.load();
+            let my_uid = self.common.uid.load();
             let bound_snap = snapshot_bound_ports(self.id, net.id);
             let conn_snap = if !my_rp { Some(snapshot_conn_ports(net.id)) } else { None };
-            match inet::pick_port_ns(&net, srng, |p| port_used_snapped(p, ip, fam, v6only, false, my_rp, &bound_snap, conn_snap.as_ref())) {
+            match inet::pick_port_ns(&net, srng, |p| port_used_snapped(p, ip, fam, v6only, false, my_rp, my_uid, &bound_snap, conn_snap.as_ref())) {
                 Some(p) => p,
                 None => return Err(EADDRINUSE),
             }
@@ -3223,10 +3306,11 @@ impl Socket for Tcp {
             let srng = self.ip.local_port_range.load();
             let v6 = fam == AF_INET6 && self.ip6.v6only.load();
             let my_rp = self.common.reuseport.load();
+            let my_uid = self.common.uid.load();
             let bound_snap = snapshot_bound_ports(self.id, self.common.ns.id);
             let conn_snap = if !my_rp { Some(snapshot_conn_ports(self.common.ns.id)) } else { None };
             let chosen = match inet::pick_port_ns(&self.common.ns, srng, |p| {
-                port_used_snapped(p, bind_ip, fam, v6, false, my_rp, &bound_snap, conn_snap.as_ref())
+                port_used_snapped(p, bind_ip, fam, v6, false, my_rp, my_uid, &bound_snap, conn_snap.as_ref())
             }) {
                 Some(p) => p,
                 None => return Err(EADDRINUSE),
@@ -4365,6 +4449,7 @@ impl Socket for Tcp {
                 tcp_update_metrics(tref, None);
             }
             if tref.repair > 0 {
+                dec_syn_parent = tref.take_syn_parent();
                 unhash = true;
             } else {
                 match tref.core.on_release_step(linger0) {
@@ -4376,18 +4461,19 @@ impl Socket for Tcp {
                         }
                     }
                     ReleaseAction::CloseUnhash => {
+                        dec_syn_parent = tref.take_syn_parent();
                         unhash = true;
                     }
                     ReleaseAction::ResetAndClose { snd_nxt, was_syn_rcvd } => {
                         if was_syn_rcvd {
-                            dec_syn_parent = tref.parent.upgrade();
+                            dec_syn_parent = tref.take_syn_parent();
                         }
                         tref.seg(snd_nxt, RST | ACK, &[], cap, ttl, &mut tx);
                         unhash = true;
                     }
                     ReleaseAction::QueueFinOutput { was_syn_rcvd } => {
                         if was_syn_rcvd {
-                            dec_syn_parent = tref.parent.upgrade();
+                            dec_syn_parent = tref.take_syn_parent();
                         }
                         tref.output(now, cap, ttl, &mut tx);
                         if tref.core.st() == St::SynRcvd {

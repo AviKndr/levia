@@ -187,3 +187,16 @@ fn ptrace_validate_user_pstate_rejects_daif_and_el1() {
     assert_eq!(validate_user_pstate(1u64 << 23), Err(EINVAL)); // UAO
     assert_eq!(validate_user_pstate(1u64 << 32), Err(EINVAL)); // upper reserved
 }
+
+#[test]
+fn m3_rlimit_nproc_enforcement_and_priv_bypass() {
+    use process::*;
+
+    let rl = default_rlimits();
+    assert_eq!(rl[RLIMIT_NPROC as usize], [7788, 7788]);
+    assert!(check_rlimit_nproc(9, 10, false));
+    assert!(!check_rlimit_nproc(10, 10, false));
+    assert!(!check_rlimit_nproc(100, 10, false));
+    assert!(check_rlimit_nproc(100, 10, true));
+    assert!(check_rlimit_nproc(100, u64::MAX, false));
+}

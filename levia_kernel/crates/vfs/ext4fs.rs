@@ -67,6 +67,7 @@ pub open spec fn spec_ext4_error_to_errno(x: E) -> i32 {
         E::NameTooLong => ENAMETOOLONG,
         E::Unsupported(_) => EOPNOTSUPP,
         E::Invalid => EINVAL,
+        E::FileTooBig => EFBIG,
         E::NoMem => ENOMEM,
     }
 }
@@ -89,6 +90,7 @@ pub fn ext4_error_to_errno(x: E) -> (err: i32)
         E::NameTooLong => ENAMETOOLONG,
         E::Unsupported(_) => EOPNOTSUPP,
         E::Invalid => EINVAL,
+        E::FileTooBig => EFBIG,
         E::NoMem => ENOMEM,
     }
 }
@@ -292,6 +294,7 @@ impl Ext4MetaCache {
                 ctime_nsec: 0,
                 btime_nsec: 0,
                 flags: 0,
+                generation: 0,
                 has_xattrs: false,
             },
         }
@@ -1456,8 +1459,24 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
         res
     }
 
+    fn inode_gen(&self, ino: Ino) -> u32 {
+        let Ok(ino32) = ext4_ino_u32(ino) else {
+            return 0;
+        };
+        let mut g = self.fs.lock_inv();
+        let res = Self::cached_stat_ext(g.borrow_mut(), ino32);
+        g.unlock();
+        match res {
+            Ok(s) => s.generation,
+            Err(_) => 0,
+        }
+    }
+
     fn swap_page_arc(&self, ino: Ino, pg: usize, page: Arc<Vec<u8>>) -> Result<Option<Option<Arc<Vec<u8>>>>> {
         let ino32 = ext4_ino_u32(ino)?;
+        if pg >= (u32::MAX as usize) {
+            return Err(EFBIG);
+        }
         let mut g = self.fs.lock_inv();
         let st = g.borrow_mut();
         let res = st.0.write_page_arc(ino32, pg, page);
@@ -1531,6 +1550,10 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
         let _ = ext4_write_bounds(off, buf.len())?;
         let mut g = self.fs.lock_inv();
         let st = g.borrow_mut();
+        if !buf.is_empty() && off >= st.0.max_bytes() {
+            g.unlock();
+            return Err(EFBIG);
+        }
         let res = st.0.write(ino32, off, buf);
         if res.is_ok() {
             st.1.invalidate_stat(ino32);

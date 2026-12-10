@@ -243,11 +243,70 @@ pub fn need_reset(st: St) -> (res: bool)
     matches!(st, St::Established | St::CloseWait | St::FinWait1 | St::FinWait2 | St::SynRcvd)
 }
 
-pub fn rst_in_window(rcv_nxt: u32, seq: u32) -> (res: bool)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RstAction {
+    Drop,
+    ChallengeAck,
+    Reset,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AckValidity {
+    Valid,
+    OldDup,
+    ChallengeAck,
+}
+
+pub fn tcp_seg_acceptable(rcv_nxt: u32, rcv_wnd: u32, seg_seq: u32, seg_len: u32) -> (ok: bool)
     ensures
-        res <==> ((spec_seq_le(rcv_nxt, seq) && spec_seq_lt(seq, spec_u32_add(rcv_nxt, 65536u32))) || seq == rcv_nxt),
+        (seg_len == 0 && seg_seq == rcv_nxt) ==> ok,
 {
-    (seq_le(rcv_nxt, seq) && seq_lt(seq, rcv_nxt.wrapping_add(65536))) || seq == rcv_nxt
+    let wnd = if rcv_wnd >= 0x4000_0000u32 { 0x3fff_ffffu32 } else { rcv_wnd };
+    let end_wnd = rcv_nxt.wrapping_add(wnd);
+    if seg_len == 0 {
+        if wnd == 0 {
+            seg_seq == rcv_nxt
+        } else {
+            seq_le(rcv_nxt, seg_seq) && seq_lt(seg_seq, end_wnd)
+        }
+    } else {
+        if wnd == 0 {
+            false
+        } else {
+            let seg_end = seg_seq.wrapping_add(seg_len - 1);
+            (seq_le(rcv_nxt, seg_seq) && seq_lt(seg_seq, end_wnd))
+                || (seq_le(rcv_nxt, seg_end) && seq_lt(seg_end, end_wnd))
+                || (seq_lt(seg_seq, rcv_nxt) && seq_le(end_wnd, seg_end))
+        }
+    }
+}
+
+pub fn tcp_rst_action(rcv_nxt: u32, rcv_wnd: u32, seg_seq: u32) -> (act: RstAction)
+    ensures
+        seg_seq == rcv_nxt ==> act == RstAction::Reset,
+{
+    if !tcp_seg_acceptable(rcv_nxt, rcv_wnd, seg_seq, 0) {
+        RstAction::Drop
+    } else if seg_seq == rcv_nxt {
+        RstAction::Reset
+    } else {
+        RstAction::ChallengeAck
+    }
+}
+
+pub fn tcp_check_ack(snd_una: u32, snd_nxt: u32, max_wnd: u32, seg_ack: u32) -> (res: AckValidity) {
+    if seq_lt(snd_nxt, seg_ack) {
+        return AckValidity::ChallengeAck;
+    }
+    let wnd = if max_wnd >= 0x4000_0000u32 { 0x3fff_ffffu32 } else { max_wnd };
+    let ack_floor = snd_una.wrapping_sub(wnd);
+    if seq_lt(seg_ack, ack_floor) {
+        AckValidity::ChallengeAck
+    } else if seq_le(seg_ack, snd_una) {
+        AckValidity::OldDup
+    } else {
+        AckValidity::Valid
+    }
 }
 
 pub fn rst_error_for_state(st: St) -> (err: i32)

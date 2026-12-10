@@ -401,9 +401,9 @@ impl<D: Disk> Ext4<D> {
             None => return Err(Error::Corrupt("commit offset overflow")),
         };
         let async_commit_fast = (jw.incompat & jbd2::FEAT_ASYNC_COMMIT) != 0
+            && !ordered_data_dirty
             && (!was_empty || (jw.incompat & jbd2::FEAT_CSUM_V3) != 0);
         if async_commit_fast {
-            let _ = ordered_data_dirty;
             let cont_c = !jrun_buf.is_empty()
                 && match jrun_start.checked_add((jrun_buf.len() / bs) as u64) {
                     Some(exp) => phys_c == exp,

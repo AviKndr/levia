@@ -830,6 +830,7 @@ impl FileSystem for WrapperFs {
     fn magic(&self, ino: Ino) -> Option<vfs::Magic> { self.inner.magic(ino) }
     fn backing_fs(&self, ino: Ino) -> Option<(usize, Ino)> { self.inner.backing_fs(ino) }
     fn open_ref(&self, ino: Ino) { self.inner.open_ref(ino) }
+    fn inode_gen(&self, ino: Ino) -> u32 { self.inner.inode_gen(ino) }
     fn release(&self, ino: Ino) {
         self.inner.release(ino);
         if self.is_hugetlb && self.inner.getattr(ino).is_err() {
@@ -909,7 +910,7 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
             None
         },
         journal_checksum: true,
-        journal_async_commit: true,
+        journal_async_commit: mo.journal_async_commit,
         barrier: !mo.nobarrier,
         commit_secs: commit_s,
         read_only: ro,

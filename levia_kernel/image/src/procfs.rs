@@ -3457,6 +3457,7 @@ impl FileSystem for ProcFs {
                 // the nsfs inode carries the namespace's id where a pid would be
                 if (idx as usize) >= NS.len() { return None; }
                 let p = process::find_process(pid)?;
+                if proc_ptrace_read_ok(&p).is_err() { return None; }
                 if vfs::vops::str_eq(NS[idx as usize], "net") {
                     crate::net::iface::pin_netns(&p.ns.lock_irqsave().net);
                 }
@@ -3464,6 +3465,7 @@ impl FileSystem for ProcFs {
             }
             E::Fd => {
                 let p = process::find_process(pid)?;
+                if proc_ptrace_read_ok(&p).is_err() { return None; }
                 let files = p.files.lock_irqsave().clone();
                 let Ok(f) = files.get_fd(idx as i32) else { return None; };
                 match f.loc() {
@@ -3475,15 +3477,22 @@ impl FileSystem for ProcFs {
                 }
             }
             E::Cwd => match process::find_process(pid) {
-                Some(p) => Some(vfs::Magic::Loc(p.fs.lock_irqsave().cwd)),
+                Some(p) => {
+                    if proc_ptrace_read_ok(&p).is_err() { return None; }
+                    Some(vfs::Magic::Loc(p.fs.lock_irqsave().cwd))
+                }
                 None => None,
             },
             E::Root => match process::find_process(pid) {
-                Some(p) => Some(vfs::Magic::Loc(p.fs.lock_irqsave().root)),
+                Some(p) => {
+                    if proc_ptrace_read_ok(&p).is_err() { return None; }
+                    Some(vfs::Magic::Loc(p.fs.lock_irqsave().root))
+                }
                 None => None,
             },
             E::Exe => {
                 let p = process::find_process(pid)?;
+                if proc_ptrace_read_ok(&p).is_err() { return None; }
                 let loc_opt = *p.exe_loc.lock_irqsave();
                 let path = p.exe.lock_irqsave().clone();
                 if let Some(l) = loc_opt {

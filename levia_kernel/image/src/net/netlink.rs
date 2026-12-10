@@ -1925,14 +1925,14 @@ impl Netlink {
                     }
                     if let Some(midx) = find_attr_i32_le(&at, 10) {
                         if midx <= 0 {
-                            i.set_master(None, &i);
+                            i.set_master(None, &i)?;
                         } else {
                             let Some(br) = net.by_index(midx as u32) else { return Err(ENODEV); };
                             let is_br = match br.link_kind { LinkKind::Bridge { .. } => true, _ => false };
                             if !is_br {
                                 return Err(EINVAL);
                             }
-                            i.set_master(Some(&br), &i);
+                            i.set_master(Some(&br), &i)?;
                         }
                     }
                     if (change & iface::IFF_PROMISC) != 0 {

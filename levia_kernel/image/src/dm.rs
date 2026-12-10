@@ -6,7 +6,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::AtomicU32Cell;
+use sync::hooks::{AtomicU32Cell, AtomicU64Cell};
 use sync::lockdep::LockClass;
 use sync::mutex::Mutex;
 use sync::spin::SpinLock;
@@ -85,6 +85,7 @@ pub struct DmSlotState {
     pub suspended: bool,
     pub event_nr: u32,
     pub corrupted: bool,
+    pub table_gen: u64,
     pub active: Option<Arc<DmVerityTable>>,
     pub inactive: Option<Arc<DmVerityTable>>,
 }
@@ -99,13 +100,13 @@ exec static DM_HASH_CACHE_CLASS: LockClass = LockClass::new("dm_hash_cache");
 exec static DM_DATA_CACHE_CLASS: LockClass = LockClass::new("dm_data_cache");
 
 struct DmHashCache {
-    map: BTreeMap<u64, Arc<Vec<u8>>>,
-    order: VecDeque<u64>,
+    map: BTreeMap<(u64, u64), Arc<Vec<u8>>>,
+    order: VecDeque<(u64, u64)>,
 }
 
 struct DmDataCache {
-    map: BTreeMap<(u32, u64), Arc<Vec<u8>>>,
-    order: VecDeque<(u32, u64)>,
+    map: BTreeMap<(u32, u64, u64), Arc<Vec<u8>>>,
+    order: VecDeque<(u32, u64, u64)>,
 }
 
 exec static DM_DATA_CACHE: Mutex<DmDataCache> = Mutex::new(
@@ -116,7 +117,12 @@ exec static DM_DATA_CACHE: Mutex<DmDataCache> = Mutex::new(
     },
 );
 
-fn dm_data_cache_probe_run(minor: u32, first_blk: u64, max_blks: usize) -> (res: (Option<Arc<Vec<u8>>>, usize))
+fn dm_data_cache_probe_run(
+    minor: u32,
+    table_gen: u64,
+    first_blk: u64,
+    max_blks: usize,
+) -> (res: (Option<Arc<Vec<u8>>>, usize))
     requires
         max_blks >= 1usize,
     ensures
@@ -124,7 +130,7 @@ fn dm_data_cache_probe_run(minor: u32, first_blk: u64, max_blks: usize) -> (res:
         res.0.is_none() ==> (1usize <= res.1 && res.1 <= max_blks),
 {
     let g = DM_DATA_CACHE.lock();
-    if let Some(v) = g.map.get(&(minor, first_blk)) {
+    if let Some(v) = g.map.get(&(minor, table_gen, first_blk)) {
         return (Some(v.clone()), 0usize);
     }
     let mut k: usize = 1;
@@ -133,7 +139,7 @@ fn dm_data_cache_probe_run(minor: u32, first_blk: u64, max_blks: usize) -> (res:
             1usize <= k <= max_blks,
         decreases max_blks - k,
     {
-        if g.map.contains_key(&(minor, first_blk.saturating_add(k as u64))) {
+        if g.map.contains_key(&(minor, table_gen, first_blk.saturating_add(k as u64))) {
             break;
         }
         k += 1;
@@ -141,19 +147,27 @@ fn dm_data_cache_probe_run(minor: u32, first_blk: u64, max_blks: usize) -> (res:
     (None, k)
 }
 
-fn dm_data_cache_insert_batch(minor: u32, items: &[(u64, Arc<Vec<u8>>)]) {
-    if items.is_empty() {
+fn dm_data_cache_insert_batch(
+    minor: u32,
+    table_gen: u64,
+    cur_gen: &AtomicU64Cell,
+    items: &[(u64, Arc<Vec<u8>>)],
+) {
+    if items.is_empty() || cur_gen.load() != table_gen {
         return;
     }
     let cap = dm_data_cache_max();
     let mut g = DM_DATA_CACHE.lock();
+    if cur_gen.load() != table_gen {
+        return;
+    }
     let mut ii: usize = 0;
     while ii < items.len()
         invariant 0 <= ii <= items@.len(),
         decreases items@.len() - ii,
     {
         let (blk_idx, ref blk) = items[ii];
-        let key = (minor, blk_idx);
+        let key = (minor, table_gen, blk_idx);
         if !g.map.contains_key(&key) {
             let mut ev_lim: usize = cap.saturating_add(4);
             while ev_lim > 0 && g.map.len() >= cap
@@ -234,11 +248,13 @@ pub fn shrink_dm_caches(target_pages: usize) -> usize {
 pub struct DmDevice {
     pub minor: u32,
     pub st: Mutex<DmSlotState>,
+    cur_gen: AtomicU64Cell,
     hash_cache: Mutex<DmHashCache>,
 }
 
 impl DmDevice {
     fn new(minor: u32, name: String, uuid: String) -> Arc<Self> {
+        let gen = DM_TABLE_GEN_SEQ.fetch_add(1);
         Arc::new(Self {
             minor,
             st: Mutex::new(
@@ -250,10 +266,12 @@ impl DmDevice {
                     suspended: false,
                     event_nr: 0,
                     corrupted: false,
+                    table_gen: gen,
                     active: None,
                     inactive: None,
                 },
             ),
+            cur_gen: AtomicU64Cell::new(gen),
             hash_cache: Mutex::new(
                 &DM_HASH_CACHE_CLASS,
                 DmHashCache {
@@ -290,12 +308,12 @@ impl DmDevice {
     }
 
     pub fn read_verified(&self, off: u64, out: &mut [u8]) -> vfs::Result<usize> {
-        let (tbl, corrupted) = {
+        let (tbl, corrupted, table_gen) = {
             let g = self.st.lock();
             if g.suspended {
                 return Err(EAGAIN);
             }
-            (g.active.clone(), g.corrupted)
+            (g.active.clone(), g.corrupted, g.table_gen)
         };
         if corrupted {
             return Err(EIO);
@@ -377,7 +395,7 @@ impl DmDevice {
                 if want_blks > max_batch_blks {
                     want_blks = max_batch_blks;
                 }
-                let (hit_opt, run_blks) = dm_data_cache_probe_run(self.minor, first_blk, want_blks);
+                let (hit_opt, run_blks) = dm_data_cache_probe_run(self.minor, table_gen, first_blk, want_blks);
                 if let Some(cblk) = hit_opt {
                     if cblk.len() == 4096 {
                         let in_blk = (cur % 4096u64) as usize;
@@ -455,8 +473,11 @@ impl DmDevice {
                 }
                 let blk_slice = &buf_s[blk_off..blk_off + bsz];
                 let blk_idx = first_blk + (bi as u64);
-                if !verify_data_block_merkle(&tbl, &self.hash_cache, blk_idx, blk_slice, &mut last_leaf) {
-                    self.st.lock().corrupted = true;
+                if !verify_data_block_merkle(&tbl, &self.hash_cache, table_gen, &self.cur_gen, blk_idx, blk_slice, &mut last_leaf) {
+                    let mut st = self.st.lock();
+                    if st.table_gen == table_gen {
+                        st.corrupted = true;
+                    }
                     return Err(EIO);
                 }
                 if use_data_cache {
@@ -478,7 +499,7 @@ impl DmDevice {
                 bi += 1;
             }
             if use_data_cache && !batch_ins.is_empty() {
-                dm_data_cache_insert_batch(self.minor, batch_ins.as_slice());
+                dm_data_cache_insert_batch(self.minor, table_gen, &self.cur_gen, batch_ins.as_slice());
             }
             if done <= done_before {
                 break;
@@ -492,6 +513,7 @@ exec static DM_CLASS: LockClass = LockClass::new("dm_table");
 exec static DM_DEV_CLASS: LockClass = LockClass::new("dm_dev");
 exec static DM_DEVS: SpinLock<BTreeMap<u32, Arc<DmDevice>>> = SpinLock::new(&DM_CLASS, BTreeMap::new());
 exec static DM_EVENT_SEQ: AtomicU32Cell = AtomicU32Cell::new(1);
+exec static DM_TABLE_GEN_SEQ: AtomicU64Cell = AtomicU64Cell::new(1);
 
 fn huge_encode_dev(maj: u32, min: u32) -> u64 {
     let lo = (min & 0xff) as u64;
@@ -823,6 +845,8 @@ fn extract_digest_at(hbuf: &[u8], slot_in_blk: usize) -> Option<[u8; 32]> {
 fn verify_data_block_merkle(
     tbl: &DmVerityTable,
     hash_cache: &Mutex<DmHashCache>,
+    table_gen: u64,
+    cur_gen: &AtomicU64Cell,
     data_blk: u64,
     data: &[u8],
     last_leaf: &mut Option<(u64, Arc<Vec<u8>>)>,
@@ -860,7 +884,7 @@ fn verify_data_block_merkle(
             hit
         } else {
             let g = hash_cache.lock();
-            match g.map.get(&leaf_disk_hblk) {
+            match g.map.get(&(table_gen, leaf_disk_hblk)) {
                 Some(v) => Some(v.clone()),
                 None => None,
             }
@@ -902,9 +926,10 @@ fn verify_data_block_merkle(
             return false;
         }
         let disk_hblk = lvl_start_blk.saturating_add(hash_blk_in_lvl);
+        let hkey = (table_gen, disk_hblk);
         let cached_opt: Option<Arc<Vec<u8>>> = {
             let g = hash_cache.lock();
-            match g.map.get(&disk_hblk) {
+            match g.map.get(&hkey) {
                 Some(v) => Some(v.clone()),
                 None => None,
             }
@@ -920,25 +945,27 @@ fn verify_data_block_merkle(
                     return false;
                 }
                 let arc_v = Arc::new(hbuf);
-                let mut g = hash_cache.lock();
-                if !g.map.contains_key(&disk_hblk) {
-                    let mut ev_lim: usize = DM_HASH_CACHE_MAX + 4;
-                    while ev_lim > 0 && g.map.len() >= DM_HASH_CACHE_MAX
-                        decreases ev_lim,
-                    {
-                        ev_lim -= 1;
-                        let Some(old_k) = g.order.pop_front() else {
+                if cur_gen.load() == table_gen {
+                    let mut g = hash_cache.lock();
+                    if cur_gen.load() == table_gen && !g.map.contains_key(&hkey) {
+                        let mut ev_lim: usize = DM_HASH_CACHE_MAX + 4;
+                        while ev_lim > 0 && g.map.len() >= DM_HASH_CACHE_MAX
+                            decreases ev_lim,
+                        {
+                            ev_lim -= 1;
+                            let Some(old_k) = g.order.pop_front() else {
+                                g.map.clear();
+                                break;
+                            };
+                            g.map.remove(&old_k);
+                        }
+                        if g.map.len() >= DM_HASH_CACHE_MAX {
                             g.map.clear();
-                            break;
-                        };
-                        g.map.remove(&old_k);
+                            g.order.clear();
+                        }
+                        g.order.push_back(hkey);
+                        g.map.insert(hkey, arc_v.clone());
                     }
-                    if g.map.len() >= DM_HASH_CACHE_MAX {
-                        g.map.clear();
-                        g.order.clear();
-                    }
-                    g.order.push_back(disk_hblk);
-                    g.map.insert(disk_hblk, arc_v.clone());
                 }
                 arc_v
             }
@@ -1487,9 +1514,12 @@ impl CharDevice for DmControl {
                 vfs::vops::drop_val(removed);
                 let (old_act, old_inact) = {
                     let mut st = dev.st.lock();
+                    st.table_gen = DM_TABLE_GEN_SEQ.fetch_add(1);
+                    dev.cur_gen.store(st.table_gen);
+                    st.corrupted = false;
                     (st.active.take(), st.inactive.take())
                 };
-                dm_data_cache_invalidate_minor(minor);
+                dev.clear_hash_cache();
                 remove_dm_dev_nodes(minor, name.as_str(), uuid.as_str());
                 if let Some(t) = old_act {
                     release_table_loops(&t);
@@ -1522,10 +1552,15 @@ impl CharDevice for DmControl {
                 let mut released: Vec<Arc<DmVerityTable>> = Vec::new();
                 let mut ri: usize = 0;
                 while ri < removed.len()
-                    invariant 0 <= ri <= removed@.len(),
+                    invariant
+                        0 <= ri <= removed@.len(),
+                        all@.len() == ri,
                     decreases removed@.len() - ri,
                 {
                     let mut st = removed[ri].st.lock();
+                    st.table_gen = DM_TABLE_GEN_SEQ.fetch_add(1);
+                    removed[ri].cur_gen.store(st.table_gen);
+                    st.corrupted = false;
                     all.push((st.minor, st.name.clone(), st.uuid.clone()));
                     if let Some(t) = st.active.take() {
                         released.push(t);
@@ -1537,10 +1572,12 @@ impl CharDevice for DmControl {
                 }
                 let mut ai: usize = 0;
                 while ai < all.len()
-                    invariant 0 <= ai <= all@.len(),
+                    invariant
+                        0 <= ai <= all@.len(),
+                        all@.len() == removed@.len(),
                     decreases all@.len() - ai,
                 {
-                    dm_data_cache_invalidate_minor(all[ai].0);
+                    removed[ai].clear_hash_cache();
                     remove_dm_dev_nodes(all[ai].0, all[ai].1.as_str(), all[ai].2.as_str());
                     ai += 1;
                 }
@@ -1600,6 +1637,9 @@ impl CharDevice for DmControl {
                         if let Some(inact) = st.inactive.take() {
                             prev = st.active.take();
                             st.active = Some(inact);
+                            st.table_gen = DM_TABLE_GEN_SEQ.fetch_add(1);
+                            dev.cur_gen.store(st.table_gen);
+                            st.corrupted = false;
                         }
                         st.suspended = false;
                         st.event_nr = DM_EVENT_SEQ.fetch_add(1);

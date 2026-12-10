@@ -2106,3 +2106,67 @@ fn clone_ns_with_lock_blocks_clearing_locked_mount_flags() {
     assert_eq!(v_locked.remount_flags(sub2, kept | MNT_NOATIME), Ok(()));
     assert_eq!(v_locked.modify_mount_flags(sub2, 0x80u64, 0, false), Ok(()));
 }
+
+#[test]
+fn m3_vfs_rename_cycle_mountpoint_ebusy_and_openat2_magic_escape() {
+    let (v, r) = ns();
+    v.mkdir(r, "/p", 0o755).unwrap();
+    v.mkdir(r, "/p/c", 0o755).unwrap();
+    v.mkdir(r, "/p/c/gc", 0o755).unwrap();
+    assert_eq!(v.rename(r, "/p", "/p/c/gc/sub"), Err(EINVAL));
+    assert_eq!(v.rename_exchange(r, "/p", "/p/c/gc"), Err(EINVAL));
+
+    // Active mountpoint must reject rmdir and rename with EBUSY.
+    v.mkdir(r, "/mp", 0o755).unwrap();
+    let mp = v.resolve_mountpoint(r, "/mp", true).unwrap();
+    v.mount_with_flags_locked(
+        mp,
+        FsHandle::new(Arc::new(RamFs::new("tmpfs"))),
+        "tmpfs",
+        0,
+        0,
+    ).unwrap();
+    assert_eq!(v.rmdir(r, "/mp"), Err(EBUSY));
+    assert_eq!(v.rename(r, "/mp", "/mp_moved"), Err(EBUSY));
+
+    // RESOLVE_BENEATH / RESOLVE_IN_ROOT must block escaping via a proc-style magic link.
+    struct TestMagicFs { loc: Loc, path: String }
+    impl FileSystem for TestMagicFs {
+        fn name(&self) -> &'static str { "magicfd" }
+        fn root(&self) -> Ino { 1 }
+        fn lookup(&self, dir: Ino, name: &str) -> Result<Ino> {
+            match (dir, name) { (1, ".") | (1, "..") => Ok(1), (1, "escape") => Ok(2), _ => Err(ENOENT) }
+        }
+        fn getattr(&self, ino: Ino) -> Result<Attr> {
+            match ino {
+                1 => Ok(Attr { ino: 1, mode: S_IFDIR | 0o555, nlink: 2, blksize: 1024, ..Default::default() }),
+                2 => Ok(Attr { ino: 2, mode: S_IFLNK | 0o777, nlink: 1, blksize: 1024, ..Default::default() }),
+                _ => Err(ENOENT),
+            }
+        }
+        fn read(&self, _: Ino, _: u64, _: &mut [u8]) -> Result<usize> { Err(EINVAL) }
+        fn write(&self, _: Ino, _: u64, _: &[u8]) -> Result<usize> { Err(EINVAL) }
+        fn readdir(&self, _: Ino) -> Result<Vec<DirEntry>> { Ok(Vec::new()) }
+        fn magic(&self, ino: Ino) -> Option<Magic> {
+            (ino == 2).then(|| Magic::LocPath(self.loc, self.path.clone()))
+        }
+        fn readlink(&self, ino: Ino) -> Result<String> {
+            (ino == 2).then(|| self.path.clone()).ok_or(EINVAL)
+        }
+        fn create(&self, _: Ino, _: &str, _: u32, _: u32) -> Result<Ino> { Err(EACCES) }
+        fn mkdir(&self, _: Ino, _: &str, _: u32) -> Result<Ino> { Err(EACCES) }
+        fn unlink(&self, _: Ino, _: &str) -> Result<()> { Err(EACCES) }
+        fn rmdir(&self, _: Ino, _: &str) -> Result<()> { Err(EACCES) }
+        fn rename(&self, _: Ino, _: &str, _: Ino, _: &str) -> Result<()> { Err(EACCES) }
+        fn symlink(&self, _: Ino, _: &str, _: &str) -> Result<Ino> { Err(EACCES) }
+        fn link(&self, _: Ino, _: Ino, _: &str) -> Result<()> { Err(EACCES) }
+        fn setattr(&self, _: Ino, _: &SetAttr) -> Result<()> { Err(EACCES) }
+    }
+    let sub = v.resolve(r, "/p", true).unwrap();
+    v.mkdir(r, "/p/magic", 0o755).unwrap();
+    let mag_dir = v.resolve(r, "/p/magic", true).unwrap();
+    v.mount(mag_dir, FsHandle::new(Arc::new(TestMagicFs { loc: r, path: "/".into() })), "magicfd").unwrap();
+    assert_eq!(v.resolve_with_path_ex(sub, sub, "magic/escape", true, 0).unwrap().0, r);
+    assert_eq!(v.resolve_with_path_ex(sub, sub, "magic/escape", true, 0x08), Err(EXDEV));
+    assert_eq!(v.resolve_with_path_ex(sub, sub, "magic/escape", true, 0x10), Err(EXDEV));
+}

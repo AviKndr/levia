@@ -197,7 +197,16 @@ pub struct Unix {
 
 exec static UNIX_CLASS: LockClass = LockClass::new("unix_sock");
 exec static TABLE_CLASS: LockClass = LockClass::new("unix_table");
+exec static UNIX_DEFER_CLASS: LockClass = LockClass::new("unix_defer");
 exec static NEXT_UNIX_CORR: AtomicU64Cell = AtomicU64Cell::new(1);
+
+enum UnixDropWork {
+    Rx(VecDeque<Msg>),
+    Backlog(Shared<Unix>),
+}
+
+exec static UNIX_DEFER_Q: SpinLock<BTreeMap<u64, VecDeque<UnixDropWork>>> =
+    SpinLock::new(&UNIX_DEFER_CLASS, BTreeMap::new());
 
 /// Bound names: the abstract namespace by name, the filesystem by node.
 #[allow(dead_code)]
@@ -1506,12 +1515,6 @@ impl Socket for Unix {
             let bl = vfs::vops::mem_replace(&mut g.backlog, VecDeque::new());
             (g.peer.take(), bl, g.bound_abstract.take(), g.bound_at.take(), rx)
         };
-        // SCM_RIGHTS files still in flight close here, unlocked: the last
-        // close of an ext4 file sleeps
-        vfs::vops::drop_val(rx);
-        while backlog.len() != 0 {
-            if let Some(s) = backlog.pop_front() { s.release(); }
-        }
         if let Some(p) = upgrade_peer(&peer) {
             if self.ty != SOCK_DGRAM {
                 let mut pg = p.inner.lock_irqsave();
@@ -1542,6 +1545,53 @@ impl Socket for Unix {
             }
         }
         self.common.wake();
+        if !vfs::vops::vecdeque_is_empty(&rx) || !vfs::vops::vecdeque_is_empty(&backlog) {
+            let tid = crate::sched::current_arc().id;
+            let mut rx_opt = Some(rx);
+            let is_outer = {
+                let mut dq = UNIX_DEFER_Q.lock_irqsave();
+                if let Some(q) = dq.get_mut(&tid) {
+                    if let Some(r) = rx_opt.take() {
+                        if !vfs::vops::vecdeque_is_empty(&r) {
+                            q.push_back(UnixDropWork::Rx(r));
+                        }
+                    }
+                    while let Some(s) = backlog.pop_front() {
+                        q.push_back(UnixDropWork::Backlog(s));
+                    }
+                    false
+                } else {
+                    dq.insert(tid, VecDeque::new());
+                    true
+                }
+            };
+            if is_outer {
+                // SCM_RIGHTS files still in flight close here, unlocked and iteratively
+                // so deeply chained AF_UNIX sockets do not overflow the kernel stack.
+                vfs::vops::drop_val(rx_opt);
+                while let Some(s) = backlog.pop_front() {
+                    s.release();
+                }
+                loop {
+                    let next = {
+                        let mut dq = UNIX_DEFER_Q.lock_irqsave();
+                        let popped = match dq.get_mut(&tid) {
+                            Some(q) => q.pop_front(),
+                            None => None,
+                        };
+                        if popped.is_none() {
+                            dq.remove(&tid);
+                        }
+                        popped
+                    };
+                    match next {
+                        Some(UnixDropWork::Rx(m)) => vfs::vops::drop_val(m),
+                        Some(UnixDropWork::Backlog(s)) => s.release(),
+                        None => break,
+                    }
+                }
+            }
+        }
     }
 }
 

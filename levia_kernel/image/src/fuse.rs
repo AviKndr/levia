@@ -338,6 +338,9 @@ impl FuseConn {
                 }
                 let bfd = decode_fuse_backing_map(&buf)?;
                 let bf = crate::syscall::file(bfd)?;
+                if bf.is_path() || (!bf.readable() && !bf.writable()) {
+                    return Err(EBADF);
+                }
                 match &bf.kind {
                     Kind::Inode { fs, .. } => {
                         if vfs::vops::str_eq(fs.name(), "fuse") {
@@ -655,6 +658,9 @@ impl FileSystem for FuseFs {
             }
         };
         if let Some(ref bf) = entry.backing {
+            if !bf.readable() {
+                return Err(EACCES);
+            }
             if let Kind::Inode { fs: bfs, loc: bloc, .. } = &bf.kind {
                 return bfs.read(bloc.ino, off, buf);
             }
@@ -692,7 +698,13 @@ impl FileSystem for FuseFs {
             }
         };
         if let Some(ref bf) = entry.backing {
-            if let Kind::Inode { fs: bfs, loc: bloc, .. } = &bf.kind {
+            if !bf.writable() {
+                return Err(EROFS);
+            }
+            if let Kind::Inode { ns: bns, fs: bfs, loc: bloc } = &bf.kind {
+                if bns.is_ro(*bloc) {
+                    return Err(EROFS);
+                }
                 return bfs.write(bloc.ino, off, buf);
             }
         }
@@ -911,7 +923,13 @@ impl FileSystem for FuseFs {
         };
         if let Some(ref e) = entry {
             if let Some(ref bf) = e.backing {
-                if let Kind::Inode { fs: bfs, loc: bloc, .. } = &bf.kind {
+                if !bf.writable() {
+                    return Err(EROFS);
+                }
+                if let Kind::Inode { ns: bns, fs: bfs, loc: bloc } = &bf.kind {
+                    if bns.is_ro(*bloc) {
+                        return Err(EROFS);
+                    }
                     let _ = bfs.setattr(bloc.ino, a);
                 }
             }
@@ -1021,7 +1039,13 @@ impl FileSystem for FuseFs {
                     }
                 };
                 if let Some(ref bf) = entry.backing {
-                    if let Kind::Inode { fs: bfs, loc: bloc, .. } = &bf.kind {
+                    if !bf.writable() {
+                        return Err(EROFS);
+                    }
+                    if let Kind::Inode { ns: bns, fs: bfs, loc: bloc } = &bf.kind {
+                        if bns.is_ro(*bloc) {
+                            return Err(EROFS);
+                        }
                         return bfs.fs_ctl(bloc.ino, FsOp::Fallocate { mode, off, len });
                     }
                 }

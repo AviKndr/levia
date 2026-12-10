@@ -215,7 +215,7 @@ impl UserfaultFd {
 
     /// Queue a PAGEFAULT event and sleep until another thread resolves `page`, poisons it, or closes uffd.
     #[verifier::exec_allows_no_decreases_clause]
-    pub fn handle_missing_fault(&self, page: u64, write: bool, extra_flags: u64) -> Result<(), u32> {
+    pub fn handle_missing_fault(&self, page: u64, write: bool, extra_flags: u64, from_user: bool) -> Result<(), u32> {
         if self.has_sigbus() {
             return Err(crate::signal::SIGBUS);
         }
@@ -224,6 +224,9 @@ impl UserfaultFd {
             return Err(crate::signal::SIGSEGV);
         }
         loop {
+            if crate::signal::fatal_pending_for_current() {
+                return Err(crate::signal::SIGKILL);
+            }
             let seq = self.wake_seq.load();
             let Some(mm_ref) = self.mm.upgrade() else {
                 return Err(crate::signal::SIGSEGV);
@@ -247,21 +250,30 @@ impl UserfaultFd {
                 }
                 return if mg.has_page(page) { Ok(()) } else { Err(crate::signal::SIGSEGV) };
             }
-            if crate::signal::pending_for_current() {
-                return Ok(());
+            if from_user {
+                if crate::signal::pending_for_current() {
+                    return Ok(());
+                }
+                self.fault_wq.wait_until_interruptible(|| {
+                    self.wake_seq.load() != seq
+                        || self.is_closed()
+                        || crate::signal::pending_for_current()
+                        || crate::signal::fatal_pending_for_current()
+                });
+            } else {
+                self.fault_wq.wait_until_no_hung_task(|| {
+                    self.wake_seq.load() != seq
+                        || self.is_closed()
+                        || crate::signal::fatal_pending_for_current()
+                });
             }
-            self.fault_wq.wait_until_interruptible(|| {
-                self.wake_seq.load() != seq
-                    || self.is_closed()
-                    || crate::signal::pending_for_current()
-            });
         }
     }
 
     /// Queue a WP or Linux 7.3 RWP PAGEFAULT event and sleep until protection is cleared on
     /// `page`, the page is poisoned, or uffd closes.
     #[verifier::exec_allows_no_decreases_clause]
-    fn handle_prot_fault(&self, page: u64, is_rwp: bool, write: bool) -> Result<(), u32> {
+    fn handle_prot_fault(&self, page: u64, is_rwp: bool, write: bool, from_user: bool) -> Result<(), u32> {
         if self.has_sigbus() {
             return Err(crate::signal::SIGBUS);
         }
@@ -274,6 +286,9 @@ impl UserfaultFd {
             return Err(crate::signal::SIGSEGV);
         }
         loop {
+            if crate::signal::fatal_pending_for_current() {
+                return Err(crate::signal::SIGKILL);
+            }
             let seq = self.wake_seq.load();
             let Some(mm_ref) = self.mm.upgrade() else {
                 return Err(crate::signal::SIGSEGV);
@@ -298,23 +313,32 @@ impl UserfaultFd {
             if self.is_closed() {
                 return Err(crate::signal::SIGSEGV);
             }
-            if crate::signal::pending_for_current() {
-                return Ok(());
+            if from_user {
+                if crate::signal::pending_for_current() {
+                    return Ok(());
+                }
+                self.fault_wq.wait_until_interruptible(|| {
+                    self.wake_seq.load() != seq
+                        || self.is_closed()
+                        || crate::signal::pending_for_current()
+                        || crate::signal::fatal_pending_for_current()
+                });
+            } else {
+                self.fault_wq.wait_until_no_hung_task(|| {
+                    self.wake_seq.load() != seq
+                        || self.is_closed()
+                        || crate::signal::fatal_pending_for_current()
+                });
             }
-            self.fault_wq.wait_until_interruptible(|| {
-                self.wake_seq.load() != seq
-                    || self.is_closed()
-                    || crate::signal::pending_for_current()
-            });
         }
     }
 
-    pub fn handle_wp_fault(&self, page: u64) -> Result<(), u32> {
-        self.handle_prot_fault(page, false, true)
+    pub fn handle_wp_fault(&self, page: u64, from_user: bool) -> Result<(), u32> {
+        self.handle_prot_fault(page, false, true, from_user)
     }
 
-    pub fn handle_rwp_fault(&self, page: u64, write: bool) -> Result<(), u32> {
-        self.handle_prot_fault(page, true, write)
+    pub fn handle_rwp_fault(&self, page: u64, write: bool, from_user: bool) -> Result<(), u32> {
+        self.handle_prot_fault(page, true, write, from_user)
     }
 
     fn resolve_copy(&self, mm: &MmRef, dst: u64, frame: Shared<Frame>, wake: bool) -> Result<(), i32> {
@@ -350,26 +374,37 @@ impl UserfaultFd {
         Ok(())
     }
 
-    fn drop_inner(&mut self) {
+    pub(crate) fn notify_mm_exit(&self) {
+        self.wake_faults();
+        self.ev_wq.wake_all();
+        crate::anon::global_poll_hub().notify();
+    }
+
+    pub(crate) fn close_uffd(&self) {
         {
             let mut g = self.st.lock_irqsave_inv();
             g.borrow_mut().closed = true;
             g.unlock();
         }
-        self.wake_faults();
-        self.ev_wq.wake_all();
-        crate::anon::global_poll_hub().notify();
+        self.notify_mm_exit();
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Drop for UserfaultFd {
     fn drop(&mut self) {
-        self.drop_inner();
+        self.close_uffd();
     }
 }
 
 pub struct UffdAnon(pub(crate) Shared<UserfaultFd>);
+
+#[cfg(not(verus_keep_ghost))]
+impl Drop for UffdAnon {
+    fn drop(&mut self) {
+        self.0.close_uffd();
+    }
+}
 
 impl AnonFile for UffdAnon {
     fn name(&self) -> &'static str { "[userfaultfd]" }
@@ -407,14 +442,24 @@ impl AnonFile for UffdAnon {
                 }
                 return Ok(32);
             }
+            if self.0.is_closed() || self.0.mm.upgrade().is_none() {
+                return Ok(0);
+            }
             if nonblock {
                 return Err(EAGAIN);
+            }
+            if crate::signal::fatal_pending_for_current() {
+                return Err(EINTR);
             }
             if crate::signal::pending_for_current() {
                 return Err(crate::signal::ERESTARTSYS);
             }
             self.0.ev_wq.wait_until_interruptible(|| {
-                self.0.has_events() || crate::signal::pending_for_current()
+                self.0.has_events()
+                    || self.0.is_closed()
+                    || self.0.mm.upgrade().is_none()
+                    || crate::signal::pending_for_current()
+                    || crate::signal::fatal_pending_for_current()
             });
         }
     }

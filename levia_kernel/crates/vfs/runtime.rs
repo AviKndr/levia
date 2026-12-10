@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use sync::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicU64Cell, AtomicUsizeCell, OnceSlot};
 use sync::lockdep::LockClass;
-use sync::mutex::{LockInv, Mutex};
+use sync::mutex::{LockInv, Mutex, MutexGuard};
 use sync::rwsem::RwSem;
 use sync::shared::{Shared, WeakShared};
 
@@ -45,6 +45,7 @@ pub exec static PERM: OnceSlot<Option<&'static dyn PermHooks>> = OnceSlot::new(N
 pub exec static SB_ID_SEQ: AtomicUsizeCell = AtomicUsizeCell::new(1);
 pub exec static HAS_ANY_IDMAP: AtomicBoolCell = AtomicBoolCell::new(false);
 pub exec static HAS_NONDIR_MOUNTS: AtomicBoolCell = AtomicBoolCell::new(false);
+pub exec static VFS_RENAME_CLASS: LockClass = LockClass::new("vfs_rename");
 
 pub fn alloc_sb_id() -> (id: usize) {
     let id = SB_ID_SEQ.fetch_add(1);
@@ -249,6 +250,7 @@ pub trait FileSystem: Send + Sync {
     fn backing_fs(&self, _ino: Ino) -> Option<(usize, Ino)> { None }
     fn open_ref(&self, _ino: Ino) {}
     fn release(&self, _ino: Ino) {}
+    fn inode_gen(&self, _ino: Ino) -> u32 { 0 }
     /// Optional single-lock same-filesystem fast path walk from `start` through `path`.
     /// Returns `None` to fall back to the general VFS walk (symlinks, submounts, `.`/`..`,
     /// trailing slash, non-world-exec intermediate dirs, or unsupported filesystems).
@@ -289,6 +291,7 @@ pub trait FileSystem: Send + Sync {
 
 struct FsBox {
     inner: Arc<dyn FileSystem>,
+    rename_lock: Mutex<()>,
 }
 
 /// Concrete handle wrapping a dynamically dispatched [`FileSystem`] so cross-crate
@@ -306,7 +309,11 @@ pub struct WeakFsHandle {
 impl FsHandle {
     pub fn new<F: FileSystem + 'static>(fs: Arc<F>) -> FsHandle {
         let inner: Arc<dyn FileSystem> = fs;
-        FsHandle { inner: Shared::new(FsBox { inner }) }
+        FsHandle { inner: Shared::new(FsBox { inner, rename_lock: Mutex::new(&VFS_RENAME_CLASS, ()) }) }
+    }
+
+    pub fn lock_rename(&self) -> MutexGuard<'_, ()> {
+        self.inner.get().rename_lock.lock()
     }
 
     pub fn clone_ref(&self) -> FsHandle {
@@ -478,6 +485,7 @@ impl FileSystem for FsHandle {
     fn backing_fs(&self, ino: Ino) -> Option<(usize, Ino)> { self.inner.get().inner.backing_fs(ino) }
     fn open_ref(&self, ino: Ino) { self.inner.get().inner.open_ref(ino) }
     fn release(&self, ino: Ino) { self.inner.get().inner.release(ino) }
+    fn inode_gen(&self, ino: Ino) -> u32 { self.inner.get().inner.inode_gen(ino) }
     fn walk_same_fs(&self, start: Ino, path: &str, submounts: &[Ino], mount_prefix: Option<&str>, add_open_ref: bool, follow_final: bool) -> WalkFastRes {
         self.inner.get().inner.walk_same_fs(start, path, submounts, mount_prefix, add_open_ref, follow_final)
     }
@@ -618,6 +626,8 @@ struct MountAux {
     fs: FsHandle,
     /// Parent directory and entry name when mounted over a non-directory (file bind).
     on_parent: Option<(Loc, String)>,
+    on_key: Option<(usize, Ino, u32)>,
+    on_pin: Option<(FsHandle, Ino)>,
     source: String,
     ro: bool,
     flags: u32,
@@ -749,6 +759,11 @@ fn clone_aux(a: &MountAux) -> MountAux {
     MountAux {
         fs: a.fs.clone(),
         on_parent: clone_opt_loc_str(&a.on_parent),
+        on_key: a.on_key,
+        on_pin: match &a.on_pin {
+            Some((f, i)) => Some((f.clone(), *i)),
+            None => None,
+        },
         source: a.source.clone(),
         ro: a.ro,
         flags: a.flags,
@@ -862,7 +877,7 @@ enum MountUnderneath {
 }
 
 enum UnderCacheRetry {
-    Done(Vec<FsHandle>),
+    Done(Vec<FsHandle>, Vec<(FsHandle, Ino)>, Vec<(FsHandle, Ino)>),
     NeedDesc(FsHandle, Ino, Ino),
 }
 
@@ -902,6 +917,8 @@ impl Vfs {
             MountAux {
                 fs: rootfs,
                 on_parent: None,
+                on_key: None,
+                on_pin: None,
                 source: String::from("rootfs"),
                 ro,
                 flags,
@@ -929,10 +946,11 @@ impl Vfs {
     pub fn clone_ns_with_lock(&self, lock_flags: bool) -> Vfs {
         let new_ns_id = NS_ID_SEQ.fetch_add(1);
         let gen = Arc::new(AtomicU64Cell::new(1));
-        let added = {
+        let (added, added_pins) = {
             let mut tbl = self.table.write();
             let mut mounts = clone_ns_mounts(tbl.ns(self.ns_id));
             let mut added = Vec::new();
+            let mut added_pins: Vec<(FsHandle, Ino)> = Vec::new();
             let cnt = if mounts.metas.len() < mounts.aux.len() { mounts.metas.len() } else { mounts.aux.len() };
             let mut i: usize = 0;
             while i < cnt
@@ -952,11 +970,18 @@ impl Vfs {
                 if mounts.metas[i].fs_active {
                     added.push(mounts.aux[i].fs.clone());
                 }
+                if mounts.metas[i].live {
+                    if let Some((ref pfs, pino)) = mounts.aux[i].on_pin {
+                        added_pins.push((pfs.clone(), pino));
+                    }
+                } else {
+                    mounts.aux[i].on_pin = None;
+                }
                 i += 1;
             }
             tbl.nss.insert(new_ns_id, mounts);
             tbl.gens.insert(new_ns_id, gen.clone());
-            added
+            (added, added_pins)
         };
         let mut k: usize = 0;
         while k < added.len()
@@ -965,6 +990,14 @@ impl Vfs {
         {
             added[k].on_mount_add();
             k += 1;
+        }
+        let mut pk: usize = 0;
+        while pk < added_pins.len()
+            invariant 0 <= pk <= added_pins@.len(),
+            decreases added_pins@.len() - pk,
+        {
+            added_pins[pk].0.open_ref(added_pins[pk].1);
+            pk += 1;
         }
         Vfs {
             ns_id: new_ns_id,
@@ -1797,6 +1830,9 @@ impl Vfs {
                     if resolve & (RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS) != 0 {
                         return Err(ELOOP);
                     }
+                    if resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0 {
+                        return Err(EXDEV);
+                    }
                     last_parent = None;
                     cur_parts = None;
                     match m {
@@ -2114,8 +2150,10 @@ impl Vfs {
         let root = fs.root();
         let ro = flags & MNT_RDONLY != 0;
         let fid = fs_id_of(&fs);
+        let at_fid = fs_id_of(&at_fs);
+        let at_gen = FileSystem::inode_gen(&at_fs, at.ino);
         let anchor_ancestors = self.collect_anchor_ancestors(at, &at_fs, &None);
-        let added = {
+        let (added, added_pins, rel_pins) = {
             let mut tbl = self.table.write();
             let attached_mnt = {
                 let m = tbl.ns_mut(self.ns_id);
@@ -2138,6 +2176,8 @@ impl Vfs {
                     MountAux {
                         fs: fs.clone(),
                         on_parent: None,
+                        on_key: Some((at_fid, at.ino, at_gen)),
+                        on_pin: Some((at_fs.clone(), at.ino)),
                         source: String::from(source),
                         ro,
                         flags,
@@ -2153,7 +2193,10 @@ impl Vfs {
             };
             let mut added = Vec::new();
             added.push(fs);
-            let prop = Self::propagate_attached_subtree_locked(&mut *tbl, self.ns_id, at.mnt, at.ino, None, attached_mnt, false, &anchor_ancestors);
+            let mut added_pins: Vec<(FsHandle, Ino)> = Vec::new();
+            let mut rel_pins: Vec<(FsHandle, Ino)> = Vec::new();
+            added_pins.push((at_fs, at.ino));
+            let prop = Self::propagate_attached_subtree_locked(&mut *tbl, self.ns_id, at.mnt, at.ino, None, attached_mnt, false, &anchor_ancestors, at_gen, &mut added_pins, &mut rel_pins);
             let mut j: usize = 0;
             while j < prop.len()
                 invariant 0 <= j <= prop@.len(),
@@ -2163,7 +2206,7 @@ impl Vfs {
                 j += 1;
             }
             let _ = prop.len();
-            added
+            (added, added_pins, rel_pins)
         };
         let mut i: usize = 0;
         while i < added.len()
@@ -2172,6 +2215,22 @@ impl Vfs {
         {
             added[i].on_mount_add();
             i += 1;
+        }
+        let mut pi: usize = 0;
+        while pi < added_pins.len()
+            invariant 0 <= pi <= added_pins@.len(),
+            decreases added_pins@.len() - pi,
+        {
+            added_pins[pi].0.open_ref(added_pins[pi].1);
+            pi += 1;
+        }
+        let mut rpi: usize = 0;
+        while rpi < rel_pins.len()
+            invariant 0 <= rpi <= rel_pins@.len(),
+            decreases rel_pins@.len() - rpi,
+        {
+            rel_pins[rpi].0.release(rel_pins[rpi].1);
+            rpi += 1;
         }
         let mut dc = self.dcache.lock_inv();
         dc.borrow_mut().clear();
@@ -2194,8 +2253,10 @@ impl Vfs {
         let at_mode = at_attr.mode;
         if !is_dir(at_mode) && is_dir(self.stat(src)?.mode) { return Err(ENOTDIR); }
         let on_parent = if is_dir(at_mode) { None } else { HAS_NONDIR_MOUNTS.store(true); at_parent };
+        let at_fid = fs_id_of(&at_fs);
+        let at_gen = FileSystem::inode_gen(&at_fs, at.ino);
         let anchor_ancestors = self.collect_anchor_ancestors(at, &at_fs, &on_parent);
-        let added = {
+        let (added, added_pins, rel_pins) = {
             let mut tbl = self.table.write();
             let (fs, source, mut flags, locked_flags, sg, mg, unbindable, src_idmap, fid) = {
                 let m = tbl.ns(self.ns_id);
@@ -2231,6 +2292,8 @@ impl Vfs {
                     MountAux {
                         fs: fs.clone(),
                         on_parent: clone_opt_loc_str(&on_parent),
+                        on_key: Some((at_fid, at.ino, at_gen)),
+                        on_pin: Some((at_fs.clone(), at.ino)),
                         source,
                         ro,
                         flags,
@@ -2246,7 +2309,10 @@ impl Vfs {
             };
             let mut added = Vec::new();
             added.push(fs);
-            let prop = Self::propagate_attached_subtree_locked(&mut *tbl, self.ns_id, at.mnt, at.ino, on_parent, attached_mnt, false, &anchor_ancestors);
+            let mut added_pins: Vec<(FsHandle, Ino)> = Vec::new();
+            let mut rel_pins: Vec<(FsHandle, Ino)> = Vec::new();
+            added_pins.push((at_fs, at.ino));
+            let prop = Self::propagate_attached_subtree_locked(&mut *tbl, self.ns_id, at.mnt, at.ino, on_parent, attached_mnt, false, &anchor_ancestors, at_gen, &mut added_pins, &mut rel_pins);
             let mut j: usize = 0;
             while j < prop.len()
                 invariant 0 <= j <= prop@.len(),
@@ -2255,7 +2321,7 @@ impl Vfs {
                 added.push(prop[j].clone());
                 j += 1;
             }
-            added
+            (added, added_pins, rel_pins)
         };
         let mut i: usize = 0;
         while i < added.len()
@@ -2264,6 +2330,22 @@ impl Vfs {
         {
             added[i].on_mount_add();
             i += 1;
+        }
+        let mut pi: usize = 0;
+        while pi < added_pins.len()
+            invariant 0 <= pi <= added_pins@.len(),
+            decreases added_pins@.len() - pi,
+        {
+            added_pins[pi].0.open_ref(added_pins[pi].1);
+            pi += 1;
+        }
+        let mut rpi: usize = 0;
+        while rpi < rel_pins.len()
+            invariant 0 <= rpi <= rel_pins@.len(),
+            decreases rel_pins@.len() - rpi,
+        {
+            rel_pins[rpi].0.release(rel_pins[rpi].1);
+            rpi += 1;
         }
         let mut dc = self.dcache.lock_inv();
         dc.borrow_mut().clear();
@@ -2356,6 +2438,31 @@ impl Vfs {
         } else {
             Some((m.aux[src.mnt].fs.clone(), src_root, missing))
         }
+    }
+
+    fn check_rename_not_descendant(fs: &FsHandle, fs_root: Ino, mnt_root: Ino, anc: Ino, mut ino: Ino) -> Result<()> {
+        let mut step: usize = 0;
+        while step < 4096
+            invariant 0 <= step <= 4096,
+            decreases 4096 - step,
+        {
+            if ino == anc {
+                return Err(EINVAL);
+            }
+            if ino == mnt_root || ino == fs_root {
+                return Ok(());
+            }
+            let p = match fs.lookup(ino, "..") {
+                Ok(v) => v,
+                Err(_) => return Err(EINVAL),
+            };
+            if p == ino {
+                return Ok(());
+            }
+            ino = p;
+            step += 1;
+        }
+        Err(EINVAL)
     }
 
     fn is_descendant(fs: &FsHandle, fs_root: Ino, anc: Ino, mut ino: Ino) -> bool {
@@ -2459,11 +2566,19 @@ impl Vfs {
         t_mnt: usize,
         added_fss: &mut Vec<FsHandle>,
         visited_targets: &mut BTreeSet<(u64, usize)>,
+        root_mp_gen: u32,
+        added_pins: &mut Vec<(FsHandle, Ino)>,
+        rel_pins: &mut Vec<(FsHandle, Ino)>,
     ) {
         let mut k_to_new: Vec<usize> = Vec::with_capacity(src_snap.len());
         let under_q: Option<usize>;
         {
             let tm = tbl.ns_mut(t_ns);
+            let (t_fid, t_fs_opt) = if t_mnt < tm.metas.len() && t_mnt < tm.aux.len() {
+                (tm.metas[t_mnt].fs_id, Some(tm.aux[t_mnt].fs.clone()))
+            } else {
+                (0usize, None)
+            };
             let mut found_q: Option<usize> = None;
             let mut qi: usize = 0;
             while qi < tm.metas.len() && found_q.is_none()
@@ -2533,6 +2648,29 @@ impl Vfs {
                         }
                     }
                 };
+                let (new_on_key, new_on_pin) = if k == 0 {
+                    match t_fs_opt {
+                        Some(ref tf) => {
+                            added_pins.push((tf.clone(), mp_ino));
+                            (Some((t_fid, mp_ino, root_mp_gen)), Some((tf.clone(), mp_ino)))
+                        }
+                        None => (None, None),
+                    }
+                } else {
+                    match new_on {
+                        Some(no) if no.mnt < tm.metas.len() && no.mnt < tm.aux.len() => {
+                            let pfid = tm.metas[no.mnt].fs_id;
+                            let pfs = tm.aux[no.mnt].fs.clone();
+                            let pgen = match src_aux.on_key {
+                                Some((_, _, g)) => g,
+                                None => 0,
+                            };
+                            added_pins.push((pfs.clone(), no.ino));
+                            (Some((pfid, no.ino, pgen)), Some((pfs, no.ino)))
+                        }
+                        _ => (None, None),
+                    }
+                };
                 let new_id = tm.len();
                 added_fss.push(src_aux.fs.clone());
                 tm.push(
@@ -2550,6 +2688,8 @@ impl Vfs {
                     MountAux {
                         fs: src_aux.fs.clone(),
                         on_parent: new_op,
+                        on_key: new_on_key,
+                        on_pin: new_on_pin,
                         source: src_aux.source.clone(),
                         ro: src_aux.ro,
                         flags: src_aux.flags,
@@ -2569,15 +2709,22 @@ impl Vfs {
                 k += 1;
             }
             if let Some(q) = under_q {
-                if q < tm.metas.len() && k_to_new.len() > 0 {
+                if q < tm.metas.len() && q < tm.aux.len() && k_to_new.len() > 0 {
                     let root_new = k_to_new[0];
-                    if root_new != usize::MAX && root_new < tm.metas.len() {
+                    if root_new != usize::MAX && root_new < tm.metas.len() && root_new < tm.aux.len() {
                         let top_loc = mount_cross_down_meta(&tm.metas, Loc { mnt: root_new, ino: tm.metas[root_new].root });
-                        if top_loc.mnt < tm.metas.len() {
+                        if top_loc.mnt < tm.metas.len() && top_loc.mnt < tm.aux.len() {
                             let top_root = tm.metas[top_loc.mnt].root;
                             let mut qm = tm.metas[q];
                             qm.on = Some(Loc { mnt: top_loc.mnt, ino: top_root });
                             tm.metas[q] = qm;
+                            let top_fid = tm.metas[top_loc.mnt].fs_id;
+                            let top_fs = tm.aux[top_loc.mnt].fs.clone();
+                            tm.aux[q].on_key = Some((top_fid, top_root, 0));
+                            if let Some(oldp) = vops::mem_replace(&mut tm.aux[q].on_pin, Some((top_fs.clone(), top_root))) {
+                                rel_pins.push(oldp);
+                            }
+                            added_pins.push((top_fs, top_root));
                         }
                     }
                 }
@@ -2596,6 +2743,9 @@ impl Vfs {
         attached_root: usize,
         is_move: bool,
         anchor_ancestors: &[Ino],
+        mp_gen: u32,
+        added_pins: &mut Vec<(FsHandle, Ino)>,
+        rel_pins: &mut Vec<(FsHandle, Ino)>,
     ) -> Vec<FsHandle> {
         let mut added_fss = Vec::new();
         let (parent_sg, dest_fs_id) = {
@@ -2689,6 +2839,7 @@ impl Vfs {
             Self::clone_attached_into_target_locked(
                 tbl, &src_snap, &src_id_to_k, &sub_ids, &root_sgs, &root_mgs,
                 dest_mnt, mp_ino, on_parent.as_ref(), t_ns, t_mnt, &mut added_fss, &mut visited_targets,
+                mp_gen, added_pins, rel_pins,
             );
             dp_i += 1;
         }
@@ -2741,6 +2892,7 @@ impl Vfs {
                     Self::clone_attached_into_target_locked(
                         tbl, &src_snap, &src_id_to_k, &sub_ids, &zero_sgs, &cur_copy_sgs,
                         dest_mnt, mp_ino, on_parent.as_ref(), t_ns, t_mnt, &mut added_fss, &mut visited_targets,
+                        mp_gen, added_pins, rel_pins,
                     );
                 }
             }
@@ -2789,6 +2941,7 @@ impl Vfs {
                         Self::clone_attached_into_target_locked(
                             tbl, &src_snap, &src_id_to_k, &sub_ids, &child_copy_sgs, &cur_copy_sgs,
                             dest_mnt, mp_ino, on_parent.as_ref(), p_ns, p_mnt, &mut added_fss, &mut visited_targets,
+                            mp_gen, added_pins, rel_pins,
                         );
                     }
                 }
@@ -2807,6 +2960,8 @@ impl Vfs {
         live: bool,
         desc_cache: &BTreeMap<Ino, bool>,
         added_fss: &mut Vec<FsHandle>,
+        at_pin: Option<(usize, FsHandle, Ino, u32)>,
+        added_pins: &mut Vec<(FsHandle, Ino)>,
     ) -> Loc {
         if src.mnt >= m.metas.len() || src.mnt >= m.aux.len() {
             return src;
@@ -2866,6 +3021,17 @@ impl Vfs {
         let orig_len = m.len();
         let new_root_id = orig_len;
         added_fss.push(src_fs.clone());
+        let (root_on_key, root_on_pin) = if live {
+            match at_pin {
+                Some((afid, afs, aino, agen)) => {
+                    added_pins.push((afs.clone(), aino));
+                    (Some((afid, aino, agen)), Some((afs, aino)))
+                }
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         m.push(
             MountNodeMeta {
                 root: src.ino,
@@ -2881,6 +3047,8 @@ impl Vfs {
             MountAux {
                 fs: src_fs,
                 on_parent,
+                on_key: root_on_key,
+                on_pin: root_on_pin,
                 source: src_source,
                 ro: ro || src_ro,
                 flags: src_flags,
@@ -2954,9 +3122,23 @@ impl Vfs {
                     refs: 0,
                     fs_id: old_meta.fs_id,
                 };
+                let (c_on_key, c_on_pin) = if live && new_parent < m.metas.len() && new_parent < m.aux.len() {
+                    let pfid = m.metas[new_parent].fs_id;
+                    let pfs = m.aux[new_parent].fs.clone();
+                    let pgen = match m.aux[old_id].on_key {
+                        Some((_, _, g)) => g,
+                        None => 0,
+                    };
+                    added_pins.push((pfs.clone(), new_on.ino));
+                    (Some((pfid, new_on.ino, pgen)), Some((pfs, new_on.ino)))
+                } else {
+                    (None, None)
+                };
                 let new_aux = MountAux {
                     fs: cfs,
                     on_parent: new_on_parent,
+                    on_key: c_on_key,
+                    on_pin: c_on_pin,
                     source: m.aux[old_id].source.clone(),
                     ro: m.aux[old_id].ro,
                     flags: m.aux[old_id].flags,
@@ -2988,6 +3170,8 @@ impl Vfs {
         let at_mode = at_attr.mode;
         if !is_dir(at_mode) && is_dir(self.stat(src)?.mode) { return Err(ENOTDIR); }
         let on_parent = if is_dir(at_mode) { None } else { HAS_NONDIR_MOUNTS.store(true); at_parent };
+        let at_fid = fs_id_of(&at_fs);
+        let at_gen = FileSystem::inode_gen(&at_fs, at.ino);
         let anchor_ancestors = self.collect_anchor_ancestors(at, &at_fs, &on_parent);
         let mut desc_cache: BTreeMap<Ino, bool> = BTreeMap::new();
         let initial_missing = {
@@ -3008,14 +3192,14 @@ impl Vfs {
             }
             let _ = src_root;
         }
-        let mut added_opt: Option<Vec<FsHandle>> = None;
+        let mut added_opt: Option<(Vec<FsHandle>, Vec<(FsHandle, Ino)>, Vec<(FsHandle, Ino)>)> = None;
         let mut attempt: usize = 0;
         while attempt < 8
             invariant 0 <= attempt <= 8,
             decreases 8 - attempt,
         {
             let missing_now: Option<(FsHandle, Ino, Vec<Ino>)>;
-            let mut done_added: Option<Vec<FsHandle>> = None;
+            let mut done_added: Option<(Vec<FsHandle>, Vec<(FsHandle, Ino)>, Vec<(FsHandle, Ino)>)> = None;
             {
                 let mut tbl = self.table.write();
                 {
@@ -3033,11 +3217,15 @@ impl Vfs {
                 }
                 if missing_now.is_none() {
                     let mut added = Vec::new();
+                    let mut added_pins: Vec<(FsHandle, Ino)> = Vec::new();
+                    let mut rel_pins: Vec<(FsHandle, Ino)> = Vec::new();
                     let cloned_root = Self::clone_subtree_locked(
                         tbl.ns_mut(self.ns_id), src, Some(at), clone_opt_loc_str(&on_parent), ro, true, &desc_cache, &mut added,
+                        Some((at_fid, at_fs.clone(), at.ino, at_gen)), &mut added_pins,
                     );
                     let prop = Self::propagate_attached_subtree_locked(
                         &mut *tbl, self.ns_id, at.mnt, at.ino, clone_opt_loc_str(&on_parent), cloned_root.mnt, false, &anchor_ancestors,
+                        at_gen, &mut added_pins, &mut rel_pins,
                     );
                     let mut j: usize = 0;
                     while j < prop.len()
@@ -3047,7 +3235,7 @@ impl Vfs {
                         added.push(prop[j].clone());
                         j += 1;
                     }
-                    done_added = Some(added);
+                    done_added = Some((added, added_pins, rel_pins));
                 }
             }
             if let Some(a) = done_added {
@@ -3069,7 +3257,7 @@ impl Vfs {
             }
             attempt += 1;
         }
-        let added = match added_opt {
+        let (added, added_pins, rel_pins) = match added_opt {
             Some(v) => v,
             None => return Err(EBUSY),
         };
@@ -3080,6 +3268,22 @@ impl Vfs {
         {
             added[i].on_mount_add();
             i += 1;
+        }
+        let mut pi: usize = 0;
+        while pi < added_pins.len()
+            invariant 0 <= pi <= added_pins@.len(),
+            decreases added_pins@.len() - pi,
+        {
+            added_pins[pi].0.open_ref(added_pins[pi].1);
+            pi += 1;
+        }
+        let mut rpi: usize = 0;
+        while rpi < rel_pins.len()
+            invariant 0 <= rpi <= rel_pins@.len(),
+            decreases rel_pins@.len() - rpi,
+        {
+            rel_pins[rpi].0.release(rel_pins[rpi].1);
+            rpi += 1;
         }
         let mut dc = self.dcache.lock_inv();
         dc.borrow_mut().clear();
@@ -3119,6 +3323,8 @@ impl Vfs {
                 MountAux {
                     fs: fs.clone(),
                     on_parent: None,
+                    on_key: None,
+                    on_pin: None,
                     source: String::from(source),
                     ro,
                     flags,
@@ -3170,6 +3376,7 @@ impl Vfs {
             }
         }
         let mut added = Vec::new();
+        let mut dummy_pins: Vec<(FsHandle, Ino)> = Vec::new();
         let mut loc_opt: Option<Loc> = None;
         let mut attempt: usize = 0;
         while attempt < 8
@@ -3183,6 +3390,7 @@ impl Vfs {
                 if missing_now.is_none() || attempt == 7 {
                     loc_opt = Some(Self::clone_subtree_locked(
                         tbl.ns_mut(self.ns_id), src, None, None, ro, false, &desc_cache, &mut added,
+                        None, &mut dummy_pins,
                     ));
                 }
             }
@@ -3269,8 +3477,10 @@ impl Vfs {
         let src_mode = fs.getattr(root)?.mode;
         if !is_dir(at_mode) && is_dir(src_mode) { return Err(ENOTDIR); }
         let on_parent = if is_dir(at_mode) { None } else { HAS_NONDIR_MOUNTS.store(true); at_parent };
+        let at_fid = fs_id_of(&at_fs);
+        let at_gen = FileSystem::inode_gen(&at_fs, at.ino);
         let anchor_ancestors = self.collect_anchor_ancestors(at, &at_fs, &on_parent);
-        let mut added_opt: Option<Vec<FsHandle>> = None;
+        let mut added_opt: Option<(Vec<FsHandle>, Vec<(FsHandle, Ino)>, Vec<(FsHandle, Ino)>)> = None;
         let mut attempt: usize = 0;
         while attempt < 8
             invariant 0 <= attempt <= 8,
@@ -3305,6 +3515,8 @@ impl Vfs {
                 if let Some((ufs, a, c)) = retry {
                     UnderCacheRetry::NeedDesc(ufs, a, c)
                 } else {
+                    let mut added_pins: Vec<(FsHandle, Ino)> = Vec::new();
+                    let mut rel_pins: Vec<(FsHandle, Ino)> = Vec::new();
                     {
                         let m = tbl.ns_mut(self.ns_id);
                         mount_activate_attached_subtree_meta(&mut m.metas, mnt_id, at)?;
@@ -3312,16 +3524,47 @@ impl Vfs {
                             return Err(EINVAL);
                         }
                         m.aux[mnt_id].on_parent = clone_opt_loc_str(&on_parent);
+                        m.aux[mnt_id].on_key = Some((at_fid, at.ino, at_gen));
+                        m.aux[mnt_id].on_pin = Some((at_fs.clone(), at.ino));
+                        added_pins.push((at_fs.clone(), at.ino));
+                        let sub = Self::subtree_ids(m, mnt_id);
+                        let mut si: usize = 0;
+                        while si < sub.len()
+                            invariant 0 <= si <= sub@.len(),
+                            decreases sub@.len() - si,
+                        {
+                            let sid = sub[si];
+                            si += 1;
+                            if sid == mnt_id || sid >= m.metas.len() || sid >= m.aux.len() {
+                                continue;
+                            }
+                            if m.metas[sid].live {
+                                if let Some(son) = m.metas[sid].on {
+                                    if son.mnt < m.metas.len() && son.mnt < m.aux.len() {
+                                        let pfid = m.metas[son.mnt].fs_id;
+                                        let pfs = m.aux[son.mnt].fs.clone();
+                                        let pgen = match m.aux[sid].on_key {
+                                            Some((_, _, g)) => g,
+                                            None => 0,
+                                        };
+                                        m.aux[sid].on_key = Some((pfid, son.ino, pgen));
+                                        m.aux[sid].on_pin = Some((pfs.clone(), son.ino));
+                                        added_pins.push((pfs, son.ino));
+                                    }
+                                }
+                            }
+                        }
                     }
                     let prop = Self::propagate_attached_subtree_locked(
                         &mut *tbl, self.ns_id, at.mnt, at.ino, clone_opt_loc_str(&on_parent), mnt_id, false, &anchor_ancestors,
+                        at_gen, &mut added_pins, &mut rel_pins,
                     );
-                    UnderCacheRetry::Done(prop)
+                    UnderCacheRetry::Done(prop, added_pins, rel_pins)
                 }
             };
             match step {
-                UnderCacheRetry::Done(prop) => {
-                    added_opt = Some(prop);
+                UnderCacheRetry::Done(prop, added_pins, rel_pins) => {
+                    added_opt = Some((prop, added_pins, rel_pins));
                     break;
                 }
                 UnderCacheRetry::NeedDesc(ufs, a, c) => {
@@ -3334,7 +3577,7 @@ impl Vfs {
             }
             attempt += 1;
         }
-        let added = match added_opt {
+        let (added, added_pins, rel_pins) = match added_opt {
             Some(v) => v,
             None => return Err(EBUSY),
         };
@@ -3345,6 +3588,22 @@ impl Vfs {
         {
             added[i].on_mount_add();
             i += 1;
+        }
+        let mut pi: usize = 0;
+        while pi < added_pins.len()
+            invariant 0 <= pi <= added_pins@.len(),
+            decreases added_pins@.len() - pi,
+        {
+            added_pins[pi].0.open_ref(added_pins[pi].1);
+            pi += 1;
+        }
+        let mut rpi: usize = 0;
+        while rpi < rel_pins.len()
+            invariant 0 <= rpi <= rel_pins@.len(),
+            decreases rel_pins@.len() - rpi,
+        {
+            rel_pins[rpi].0.release(rel_pins[rpi].1);
+            rpi += 1;
         }
         let mut dc = self.dcache.lock_inv();
         dc.borrow_mut().clear();
@@ -3401,8 +3660,10 @@ impl Vfs {
             return Err(EINVAL);
         }
         let on_parent = if is_dir(at_mode) { None } else { HAS_NONDIR_MOUNTS.store(true); at_parent };
+        let at_fid = fs_id_of(&at_fs);
+        let at_gen = FileSystem::inode_gen(&at_fs, at.ino);
         let anchor_ancestors = self.collect_anchor_ancestors(at, &at_fs, &on_parent);
-        let mut added_opt: Option<Vec<FsHandle>> = None;
+        let mut added_opt: Option<(Vec<FsHandle>, Vec<(FsHandle, Ino)>, Vec<(FsHandle, Ino)>)> = None;
         let mut attempt: usize = 0;
         while attempt < 8
             invariant 0 <= attempt <= 8,
@@ -3443,6 +3704,8 @@ impl Vfs {
                 if let Some((ufs, a, c)) = retry {
                     UnderCacheRetry::NeedDesc(ufs, a, c)
                 } else {
+                    let mut added_pins: Vec<(FsHandle, Ino)> = Vec::new();
+                    let mut rel_pins: Vec<(FsHandle, Ino)> = Vec::new();
                     {
                         let m = tbl.ns_mut(self.ns_id);
                         mount_move_set_parent_meta(&mut m.metas, src.mnt, at)?;
@@ -3450,16 +3713,22 @@ impl Vfs {
                             return Err(EINVAL);
                         }
                         m.aux[src.mnt].on_parent = clone_opt_loc_str(&on_parent);
+                        m.aux[src.mnt].on_key = Some((at_fid, at.ino, at_gen));
+                        if let Some(oldp) = vops::mem_replace(&mut m.aux[src.mnt].on_pin, Some((at_fs.clone(), at.ino))) {
+                            rel_pins.push(oldp);
+                        }
+                        added_pins.push((at_fs.clone(), at.ino));
                     }
                     let prop = Self::propagate_attached_subtree_locked(
                         &mut *tbl, self.ns_id, at.mnt, at.ino, clone_opt_loc_str(&on_parent), src.mnt, true, &anchor_ancestors,
+                        at_gen, &mut added_pins, &mut rel_pins,
                     );
-                    UnderCacheRetry::Done(prop)
+                    UnderCacheRetry::Done(prop, added_pins, rel_pins)
                 }
             };
             match step {
-                UnderCacheRetry::Done(prop) => {
-                    added_opt = Some(prop);
+                UnderCacheRetry::Done(prop, added_pins, rel_pins) => {
+                    added_opt = Some((prop, added_pins, rel_pins));
                     break;
                 }
                 UnderCacheRetry::NeedDesc(ufs, a, c) => {
@@ -3472,7 +3741,7 @@ impl Vfs {
             }
             attempt += 1;
         }
-        let added = match added_opt {
+        let (added, added_pins, rel_pins) = match added_opt {
             Some(v) => v,
             None => return Err(EBUSY),
         };
@@ -3483,6 +3752,22 @@ impl Vfs {
         {
             added[i].on_mount_add();
             i += 1;
+        }
+        let mut pi: usize = 0;
+        while pi < added_pins.len()
+            invariant 0 <= pi <= added_pins@.len(),
+            decreases added_pins@.len() - pi,
+        {
+            added_pins[pi].0.open_ref(added_pins[pi].1);
+            pi += 1;
+        }
+        let mut rpi: usize = 0;
+        while rpi < rel_pins.len()
+            invariant 0 <= rpi <= rel_pins@.len(),
+            decreases rel_pins@.len() - rpi,
+        {
+            rel_pins[rpi].0.release(rel_pins[rpi].1);
+            rpi += 1;
         }
         let mut dc = self.dcache.lock_inv();
         dc.borrow_mut().clear();
@@ -3728,7 +4013,7 @@ impl Vfs {
 
     pub fn attach_mount_beneath(&self, mnt_id: usize, to: Loc) -> Result<()> {
         if mnt_id == 0 || mnt_id == to.mnt || to.mnt == 0 { return Err(EINVAL); }
-        {
+        let new_pin = {
             let mut tbl = self.table.write();
             let m = tbl.ns_mut(self.ns_id);
             if mnt_id >= m.metas.len() || mnt_id >= m.aux.len() || to.mnt >= m.metas.len() || to.mnt >= m.aux.len() {
@@ -3739,8 +4024,17 @@ impl Vfs {
                 m.aux[to.mnt].on_parent = orig_op;
                 return Err(EINVAL);
             }
+            let m_root = m.metas[mnt_id].root;
+            let m_fid = m.metas[mnt_id].fs_id;
+            let m_fs = m.aux[mnt_id].fs.clone();
             m.aux[mnt_id].on_parent = orig_op;
-        }
+            m.aux[mnt_id].on_key = m.aux[to.mnt].on_key.take();
+            m.aux[mnt_id].on_pin = m.aux[to.mnt].on_pin.take();
+            m.aux[to.mnt].on_key = Some((m_fid, m_root, 0));
+            m.aux[to.mnt].on_pin = Some((m_fs.clone(), m_root));
+            (m_fs, m_root)
+        };
+        new_pin.0.open_ref(new_pin.1);
         let mut dc = self.dcache.lock_inv();
         dc.borrow_mut().clear();
         dc.unlock();
@@ -3777,7 +4071,15 @@ impl Vfs {
     }
 
     pub fn pivot_root(&self, cur_root: Loc, new_root: Loc, put_old: Loc) -> Result<()> {
+        let put_old_fs = match self.try_fs(put_old) {
+            Some(f) => f,
+            None => return Err(EINVAL),
+        };
+        let put_old_fid = fs_id_of(&put_old_fs);
+        let put_old_gen = FileSystem::inode_gen(&put_old_fs, put_old.ino);
         let mut under_cache: Option<(usize, Ino, Ino, bool)> = None;
+        let mut added_pin: Option<(FsHandle, Ino)> = None;
+        let mut rel_pin: Option<(FsHandle, Ino)> = None;
         let mut done = false;
         let mut attempt: usize = 0;
         while attempt < 8
@@ -3833,11 +4135,20 @@ impl Vfs {
                         return Err(EINVAL);
                     }
                     let old_op = m.aux[cur_root.mnt].on_parent.take();
+                    let old_key = m.aux[cur_root.mnt].on_key.take();
+                    let old_pin = m.aux[cur_root.mnt].on_pin.take();
+                    let new_root_old_pin = m.aux[new_root.mnt].on_pin.take();
                     m.aux[new_root.mnt].on_parent = old_op;
+                    m.aux[new_root.mnt].on_key = old_key;
+                    m.aux[new_root.mnt].on_pin = old_pin;
                     m.aux[cur_root.mnt].on_parent = None;
+                    m.aux[cur_root.mnt].on_key = Some((put_old_fid, put_old.ino, put_old_gen));
+                    m.aux[cur_root.mnt].on_pin = Some((put_old_fs.clone(), put_old.ino));
                     if cur_root.mnt == m.root_mnt {
                         m.root_mnt = new_root.mnt;
                     }
+                    added_pin = Some((put_old_fs.clone(), put_old.ino));
+                    rel_pin = new_root_old_pin;
                     PivotRetry::Done
                 }
             };
@@ -3859,6 +4170,12 @@ impl Vfs {
         if !done {
             return Err(EBUSY);
         }
+        if let Some((pfs, pino)) = added_pin {
+            pfs.open_ref(pino);
+        }
+        if let Some((pfs, pino)) = rel_pin {
+            pfs.release(pino);
+        }
         let mut dc = self.dcache.lock_inv();
         dc.borrow_mut().clear();
         dc.unlock();
@@ -3879,6 +4196,8 @@ impl Vfs {
     fn umount_opts(&self, l: Loc, detach: bool) -> Result<()> {
         let mut drop_fs: Vec<FsHandle> = Vec::new();
         let mut removed_fs: Vec<(FsHandle, usize)> = Vec::new();
+        let mut add_pins: Vec<(FsHandle, Ino)> = Vec::new();
+        let mut rel_pins: Vec<(FsHandle, Ino)> = Vec::new();
         let (direct_fs, direct_fid, dead_fs_ids) = {
             let mut tbl = self.table.write();
             let t = &mut *tbl;
@@ -4270,6 +4589,22 @@ impl Vfs {
                             if cur_under_umount || (ms_mut.aux[over_idx].on_parent.is_none() && op.is_some()) {
                                 ms_mut.aux[over_idx].on_parent = op;
                             }
+                            if let Some(new_mp) = mp {
+                                if new_mp.mnt < ms_mut.metas.len() && new_mp.mnt < ms_mut.aux.len() {
+                                    let pfid = ms_mut.metas[new_mp.mnt].fs_id;
+                                    let pfs = ms_mut.aux[new_mp.mnt].fs.clone();
+                                    ms_mut.aux[over_idx].on_key = Some((pfid, new_mp.ino, 0));
+                                    if let Some(oldp) = vops::mem_replace(&mut ms_mut.aux[over_idx].on_pin, Some((pfs.clone(), new_mp.ino))) {
+                                        rel_pins.push(oldp);
+                                    }
+                                    add_pins.push((pfs, new_mp.ino));
+                                }
+                            } else {
+                                ms_mut.aux[over_idx].on_key = None;
+                                if let Some(oldp) = ms_mut.aux[over_idx].on_pin.take() {
+                                    rel_pins.push(oldp);
+                                }
+                            }
                         }
                     }
                     t.bump_ns_gen(m_ns);
@@ -4294,6 +4629,10 @@ impl Vfs {
                         }
                         if d_mnt < ns.aux.len() {
                             ns.aux[d_mnt].on_parent = None;
+                            ns.aux[d_mnt].on_key = None;
+                            if let Some(op) = ns.aux[d_mnt].on_pin.take() {
+                                rel_pins.push(op);
+                            }
                             if ns.metas[d_mnt].refs == 0 {
                                 ns.aux[d_mnt].idmap = None;
                                 ns.aux[d_mnt].source.clear();
@@ -4353,6 +4692,16 @@ impl Vfs {
                 }
                 unique_fs.push(rfs);
             }
+        }
+        let mut api: usize = 0;
+        while api < add_pins.len() {
+            add_pins[api].0.open_ref(add_pins[api].1);
+            api += 1;
+        }
+        let mut rpi: usize = 0;
+        while rpi < rel_pins.len() {
+            rel_pins[rpi].0.release(rel_pins[rpi].1);
+            rpi += 1;
         }
         let mut ui: usize = 0;
         while ui < unique_fs.len() {
@@ -4910,6 +5259,36 @@ impl Vfs {
         self.own_new(&da, Loc { mnt: d.mnt, ino }, false)
     }
 
+    fn is_active_mountpoint(&self, fs_id: usize, ino: Ino, ino_gen: u32) -> bool {
+        let tbl = self.table.read();
+        let ns_keys = vops::btree_keys(&tbl.nss);
+        let mut ki: usize = 0;
+        while ki < ns_keys.len()
+            invariant 0 <= ki <= ns_keys@.len(),
+            decreases ns_keys@.len() - ki,
+        {
+            if let Some(ns) = tbl.nss.get(&ns_keys[ki]) {
+                let cnt = if ns.metas.len() < ns.aux.len() { ns.metas.len() } else { ns.aux.len() };
+                let mut i: usize = 0;
+                while i < cnt
+                    invariant 0 <= i <= cnt, cnt <= ns.metas@.len(), cnt <= ns.aux@.len(),
+                    decreases cnt - i,
+                {
+                    if ns.metas[i].live {
+                        if let Some((pfid, pino, pgen)) = ns.aux[i].on_key {
+                            if pfid == fs_id && pino == ino && (pgen == 0 || ino_gen == 0 || pgen == ino_gen) {
+                                return true;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            ki += 1;
+        }
+        false
+    }
+
     pub fn unlink(&self, cwd: Loc, path: &str) -> Result<()> {
         let _ = self.unlink_info(cwd, path)?;
         Ok(())
@@ -4919,6 +5298,7 @@ impl Vfs {
         let (d, name) = self.resolve_parent_no_stat_ex(cwd, cwd, path, 0)?;
         let (l_res, da_opt) = self.lookup_one_with_dir_attr(d, &name, false);
         let l = l_res?;
+        if l.mnt != d.mnt { return Err(EBUSY); }
         let da = match da_opt {
             Some(a) => a,
             None => {
@@ -4929,12 +5309,15 @@ impl Vfs {
         };
         let st = self.stat(l)?;
         if is_dir(st.mode) { return Err(EISDIR); }
+        let fid = self.fs_id(d);
+        let fs_d = self.fs(d);
+        let lgen = FileSystem::inode_gen(&fs_d, l.ino);
+        if self.is_active_mountpoint(fid, l.ino, lgen) { return Err(EBUSY); }
         self.may_delete_with_attr(d, &da, &st)?;
-        self.fs(d).unlink(d.ino, &name)?;
+        fs_d.unlink(d.ino, &name)?;
         if d.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
         }
-        let fid = self.fs_id(d);
         self.invalidate_dcache_if_nonempty(fid, d.ino, &name);
         Ok((l, d, st))
     }
@@ -4948,12 +5331,15 @@ impl Vfs {
         if !is_dir(self.stat(l)?.mode) { return Err(ENOTDIR); }
         self.may_delete(d, l)?;
         if self.cross_down(l) != l { return Err(EBUSY); }
-        self.fs(d).rmdir(d.ino, &name)?;
+        let fs_d = self.fs(d);
+        let fid_d = self.fs_id(d);
+        let lgen = FileSystem::inode_gen(&fs_d, l.ino);
+        if self.is_active_mountpoint(fid_d, l.ino, lgen) { return Err(EBUSY); }
+        fs_d.rmdir(d.ino, &name)?;
         if d.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
         }
         let fid_l = self.fs_id(l);
-        let fid_d = self.fs_id(d);
         let mut dc = self.dcache.lock_inv();
         dc.borrow_mut().invalidate_dir(fid_l, l.ino);
         dc.borrow_mut().invalidate_entry(fid_d, d.ino, name.as_str().as_bytes());
@@ -4979,11 +5365,29 @@ impl Vfs {
     pub fn rename(&self, cwd: Loc, old: &str, new: &str) -> Result<()> {
         let (od, on) = self.resolve_parent(cwd, old)?;
         let (nd, nn) = self.resolve_parent(cwd, new)?;
+        if on.as_str() == "." || on.as_str() == ".." || nn.as_str() == "." || nn.as_str() == ".." {
+            return Err(EINVAL);
+        }
         if od.mnt != nd.mnt { return Err(EXDEV); }
+        let fs = self.fs(od);
+        let fsid = self.fs_id(od);
+        let fs_root = fs.root();
+        let mnt_root = self.mount_root(od.mnt).unwrap_or(fs_root);
+        let _rg = fs.lock_rename();
         let src = self.lookup_one(od, &on)?;
+        if src.mnt != od.mnt || self.is_active_mountpoint(fsid, src.ino, FileSystem::inode_gen(&fs, src.ino)) {
+            return Err(EBUSY);
+        }
         self.may_delete(od, src)?;
+        let src_attr = self.stat(src)?;
+        if is_dir(src_attr.mode) && od.ino != nd.ino {
+            Self::check_rename_not_descendant(&fs, fs_root, mnt_root, src.ino, nd.ino)?;
+        }
         let dst_ino = match self.lookup_one(nd, &nn) {
             Ok(dst) => {
+                if dst.mnt != nd.mnt || self.is_active_mountpoint(fsid, dst.ino, FileSystem::inode_gen(&fs, dst.ino)) {
+                    return Err(EBUSY);
+                }
                 self.may_delete(nd, dst)?;
                 Some(dst.ino)
             }
@@ -4992,12 +5396,11 @@ impl Vfs {
                 None
             }
         };
-        self.fs(od).rename(od.ino, &on, nd.ino, &nn)?;
+        fs.rename(od.ino, &on, nd.ino, &nn)?;
         let _ = RENAME_GEN.fetch_add(1);
         if od.mnt == 0 || nd.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
         }
-        let fsid = self.fs_id(od);
         let mut dc = self.dcache.lock_inv();
         dc.borrow_mut().invalidate_entry(fsid, od.ino, on.as_str().as_bytes());
         dc.borrow_mut().invalidate_entry(fsid, nd.ino, nn.as_str().as_bytes());
@@ -5011,17 +5414,40 @@ impl Vfs {
     pub fn rename_exchange(&self, cwd: Loc, old: &str, new: &str) -> Result<()> {
         let (od, on) = self.resolve_parent(cwd, old)?;
         let (nd, nn) = self.resolve_parent(cwd, new)?;
+        if on.as_str() == "." || on.as_str() == ".." || nn.as_str() == "." || nn.as_str() == ".." {
+            return Err(EINVAL);
+        }
         if od.mnt != nd.mnt { return Err(EXDEV); }
+        let fs = self.fs(od);
+        let fsid = self.fs_id(od);
+        let fs_root = fs.root();
+        let _rg = fs.lock_rename();
         let src = self.lookup_one(od, &on)?;
+        if src.mnt != od.mnt || self.is_active_mountpoint(fsid, src.ino, FileSystem::inode_gen(&fs, src.ino)) {
+            return Err(EBUSY);
+        }
         let dst = self.lookup_one(nd, &nn)?;
+        if dst.mnt != nd.mnt || self.is_active_mountpoint(fsid, dst.ino, FileSystem::inode_gen(&fs, dst.ino)) {
+            return Err(EBUSY);
+        }
         self.may_delete(od, src)?;
         self.may_delete(nd, dst)?;
-        self.fs(od).rename_exchange(od.ino, &on, nd.ino, &nn)?;
+        let mnt_root = self.mount_root(od.mnt).unwrap_or(fs_root);
+        let src_attr = self.stat(src)?;
+        let dst_attr = self.stat(dst)?;
+        if od.ino != nd.ino {
+            if is_dir(src_attr.mode) {
+                Self::check_rename_not_descendant(&fs, fs_root, mnt_root, src.ino, nd.ino)?;
+            }
+            if is_dir(dst_attr.mode) {
+                Self::check_rename_not_descendant(&fs, fs_root, mnt_root, dst.ino, od.ino)?;
+            }
+        }
+        fs.rename_exchange(od.ino, &on, nd.ino, &nn)?;
         let _ = RENAME_GEN.fetch_add(1);
         if od.mnt == 0 || nd.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
         }
-        let fsid = self.fs_id(od);
         let mut dc = self.dcache.lock_inv();
         dc.borrow_mut().invalidate_entry(fsid, od.ino, on.as_str().as_bytes());
         dc.borrow_mut().invalidate_entry(fsid, nd.ino, nn.as_str().as_bytes());
@@ -5250,6 +5676,9 @@ impl Vfs {
         {
             if ms.metas[i].fs_active {
                 ms.aux[i].fs.on_mount_remove();
+            }
+            if let Some((ref pfs, pino)) = ms.aux[i].on_pin {
+                pfs.release(pino);
             }
             i += 1;
         }

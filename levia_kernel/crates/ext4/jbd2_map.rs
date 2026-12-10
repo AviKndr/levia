@@ -3188,6 +3188,17 @@ impl DirtyDataMap {
             let idx = (ck as usize) & 255usize;
             match &mut self.fast[idx] {
                 slot @ None => {
+                    if !self.overflow.is_empty() {
+                        if let Some(mut ch) = self.overflow.remove(&ck) {
+                            let prev = ch.slots[sl].replace(v);
+                            if prev.is_none() {
+                                ch.used += 1;
+                                self.count += 1;
+                            }
+                            *slot = Some((ck, ch));
+                            return prev;
+                        }
+                    }
                     let mut ch = alloc::boxed::Box::new(DirtyChunk { slots: core::array::from_fn(|_| None), used: 1 });
                     ch.slots[sl] = Some(v);
                     *slot = Some((ck, ch));

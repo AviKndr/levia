@@ -1024,6 +1024,7 @@ pub struct MountOpts {
     pub acl: bool,
     pub user_xattr: bool,
     pub buffered_iomap: bool,
+    pub journal_async_commit: bool,
     pub commit_secs: Option<u64>,
     pub has_lowerdir: bool,
     pub has_upperdir: bool,
@@ -1214,6 +1215,7 @@ pub fn parse_mount_opts(fstype: &str, opts: &str) -> (res: Result<MountOpts>)
         acl: false,
         user_xattr: false,
         buffered_iomap: false,
+        journal_async_commit: false,
         commit_secs: None,
         has_lowerdir: false,
         has_upperdir: false,
@@ -1332,6 +1334,10 @@ pub fn parse_mount_opts(fstype: &str, opts: &str) -> (res: Result<MountOpts>)
                 mo.buffered_iomap = true;
             } else if bytes_eq_range(ob, ks, ke, b"nobuffered_iomap") && !has_val {
                 mo.buffered_iomap = false;
+            } else if bytes_eq_range(ob, ks, ke, b"journal_async_commit") && !has_val {
+                mo.journal_async_commit = true;
+            } else if bytes_eq_range(ob, ks, ke, b"nojournal_async_commit") && !has_val {
+                mo.journal_async_commit = false;
             } else if bytes_eq_range(ob, ks, ke, b"commit") && has_val {
                 let Some(c) = parse_dec_u64_range(ob, vs, ve) else { return Err(EINVAL); };
                 mo.commit_secs = Some(c);

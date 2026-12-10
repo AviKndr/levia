@@ -24,6 +24,7 @@ pub enum Error {
     NameTooLong,
     Unsupported(&'static str),
     Invalid,
+    FileTooBig,
     NoMem,
 }
 pub type Result<T> = core::result::Result<T, Error>;
@@ -575,6 +576,7 @@ pub struct StatExt {
     pub btime_sec: i64,
     pub btime_nsec: u32,
     pub flags: u32,
+    pub generation: u32,
     pub has_xattrs: bool,
 }
 
@@ -660,6 +662,19 @@ pub fn block_chunk_bounds(off: u64, done: usize, total: usize, bs: usize) -> (re
     let rem_buf = total - done;
     let take = if rem_blk < rem_buf { rem_blk } else { rem_buf };
     Some((lblk64 as u32, in_blk, take))
+}
+
+pub fn ext4_max_bytes(bs: usize) -> (max: u64)
+    requires
+        1024 <= bs && bs <= 65536,
+    ensures
+        max == (u32::MAX as u64) * (bs as u64),
+{
+    proof {
+        assert(((u32::MAX as int) * (bs as int)) <= (u64::MAX as int)) by (nonlinear_arith)
+            requires 1024 <= bs && bs <= 65536;
+    }
+    (u32::MAX as u64) * (bs as u64)
 }
 
 

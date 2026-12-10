@@ -411,10 +411,12 @@ fn test_track8d_module_relocs_params_wx_and_lifecycle() {
     assert!(!lc.try_get()); // going rejects new refs
 }
 
+#[allow(dead_code)]
 fn push_u16_le(v: &mut Vec<u8>, x: u16) {
     v.extend_from_slice(&x.to_le_bytes());
 }
 
+#[allow(dead_code)]
 fn push_u32_le(v: &mut Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_le_bytes());
 }
@@ -423,6 +425,7 @@ fn push_u32_be(v: &mut Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_be_bytes());
 }
 
+#[allow(dead_code)]
 fn push_u64_be(v: &mut Vec<u8>, x: u64) {
     v.extend_from_slice(&x.to_be_bytes());
 }
@@ -723,4 +726,55 @@ fn erofs_compacted_big_pcluster_lz4_spillover() {
     assert_eq!(n, 8292);
     assert!(out[..8192].iter().all(|&c| c == b'Z'));
     assert!(out[8192..].iter().all(|&c| c == b'T'));
+}
+
+#[test]
+fn m3_overlayfs_verity_require_and_redirect_enforced() {
+    use alloc::sync::Arc;
+    use vfs::ramfs::RamFs;
+    use vfs::{FsHandle, FsOp, Loc, Vfs, S_IFREG};
+
+    let v = Vfs::new(FsHandle::new(Arc::new(RamFs::new("root"))));
+    let r = v.root();
+    v.mkdir(r, "/meta", 0o755).unwrap();
+    v.mkdir(r, "/data", 0o755).unwrap();
+    v.mkdir(r, "/up", 0o755).unwrap();
+    v.mkdir(r, "/work", 0o755).unwrap();
+
+    // Real data in data_lower
+    v.write_file(r, "/data/blob", b"verified-payload").unwrap();
+    // Metacopy file in lowerdir redirecting to /blob without verity xattr -> rejected under verity=require
+    v.write_file(r, "/meta/f_no_verity", b"").unwrap();
+    let l1 = v.resolve(r, "/meta/f_no_verity", true).unwrap();
+    v.fs(l1).fs_ctl(l1.ino, FsOp::SetXattr { name: "trusted.overlay.metacopy", val: b"", flags: 0 }).unwrap();
+    v.fs(l1).fs_ctl(l1.ino, FsOp::SetXattr { name: "trusted.overlay.redirect", val: b"/blob", flags: 0 }).unwrap();
+
+    // Metacopy file with wrong verity digest -> rejected
+    v.write_file(r, "/meta/f_bad_verity", b"").unwrap();
+    let l2 = v.resolve(r, "/meta/f_bad_verity", true).unwrap();
+    v.fs(l2).fs_ctl(l2.ino, FsOp::SetXattr { name: "trusted.overlay.metacopy", val: b"", flags: 0 }).unwrap();
+    v.fs(l2).fs_ctl(l2.ino, FsOp::SetXattr { name: "trusted.overlay.redirect", val: b"/blob", flags: 0 }).unwrap();
+    v.fs(l2).fs_ctl(l2.ino, FsOp::SetXattr { name: "trusted.overlay.verity", val: &[0xdeu8; 32], flags: 0 }).unwrap();
+
+    // Metacopy file with valid fsverity Merkle digest -> succeeds
+    let (rh, _) = crate::verity::fsverity_compute_merkle_sha256(b"verified-payload", 4096, &[]).unwrap();
+    let (_, good_dig) = crate::verity::fsverity_build_descriptor_and_digest(16, 12, rh, &[]);
+    v.write_file(r, "/meta/f_ok", b"").unwrap();
+    let l3 = v.resolve(r, "/meta/f_ok", true).unwrap();
+    v.fs(l3).fs_ctl(l3.ino, FsOp::SetXattr { name: "trusted.overlay.metacopy", val: b"", flags: 0 }).unwrap();
+    v.fs(l3).fs_ctl(l3.ino, FsOp::SetXattr { name: "trusted.overlay.redirect", val: b"/blob", flags: 0 }).unwrap();
+    v.fs(l3).fs_ctl(l3.ino, FsOp::SetXattr { name: "trusted.overlay.verity", val: &good_dig, flags: 0 }).unwrap();
+
+    let ovl = overlayfs::mount_overlay(&v, r, "lowerdir=/meta::/data,upperdir=/up,workdir=/work,metacopy=on,redirect_dir=on,verity=require").unwrap();
+    let ovl_fs: FsHandle = FsHandle::new(ovl);
+    let i_no = ovl_fs.lookup(ovl_fs.root(), "f_no_verity").unwrap();
+    let i_bad = ovl_fs.lookup(ovl_fs.root(), "f_bad_verity").unwrap();
+    let i_ok = ovl_fs.lookup(ovl_fs.root(), "f_ok").unwrap();
+    let mut buf = [0u8; 32];
+    assert!(ovl_fs.read(i_no, 0, &mut buf).is_err());
+    assert!(ovl_fs.read(i_bad, 0, &mut buf).is_err());
+    assert!(ovl_fs.write(i_bad, 0, b"z").is_err());
+    let n = ovl_fs.read(i_ok, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"verified-payload");
+    let _ = (Loc { mnt: 0, ino: 0 }, S_IFREG);
 }

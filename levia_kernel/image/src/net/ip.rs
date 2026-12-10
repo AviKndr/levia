@@ -934,8 +934,18 @@ fn eth_rcv(i: &Shared<Iface>, f: &[u8]) {
     }
 }
 
-#[verifier::exec_allows_no_decreases_clause]
+const MAX_XMIT_DEPTH: u8 = 8;
+
 pub fn xmit_raw(i: &Iface, f: &[u8]) -> bool {
+    xmit_raw_depth(i, f, 0)
+}
+
+#[verifier::exec_allows_no_decreases_clause]
+fn xmit_raw_depth(i: &Iface, f: &[u8], depth: u8) -> bool {
+    if depth >= MAX_XMIT_DEPTH {
+        i.stats.tx_dropped.fetch_add(1);
+        return false;
+    }
     if i.is_loopback() {
         super::packet::tap_iface(i, f, super::packet::PACKET_OUTGOING);
         i.stats.tx_packets.fetch_add(1);
@@ -1117,10 +1127,15 @@ pub fn xmit_raw(i: &Iface, f: &[u8]) -> bool {
                 let pid = iface::fdb_lookup(&i.fdb.lock_irqsave(), dst, now, ageing_ns);
                 if let Some(pid) = pid {
                     let mut k = 0usize;
-                    while k < br_ports.len() {
+                    while k < br_ports.len()
+                        invariant
+                            0 <= k <= br_ports@.len(),
+                            depth < MAX_XMIT_DEPTH,
+                        decreases br_ports@.len() - k,
+                    {
                         let port = &br_ports[k];
                         if port.index == pid && is_active_bridge_port(port, i.index) {
-                            return xmit_raw(port, f);
+                            return xmit_raw_depth(port, f, depth + 1);
                         }
                         k += 1;
                     }
@@ -1128,9 +1143,14 @@ pub fn xmit_raw(i: &Iface, f: &[u8]) -> bool {
             }
             let mut any = false;
             let mut k = 0usize;
-            while k < br_ports.len() {
+            while k < br_ports.len()
+                invariant
+                    0 <= k <= br_ports@.len(),
+                    depth < MAX_XMIT_DEPTH,
+                decreases br_ports@.len() - k,
+            {
                 let port = &br_ports[k];
-                if is_active_bridge_port(port, i.index) && xmit_raw(port, f) {
+                if is_active_bridge_port(port, i.index) && xmit_raw_depth(port, f, depth + 1) {
                     any = true;
                 }
                 k += 1;
@@ -1168,7 +1188,7 @@ pub fn xmit_raw(i: &Iface, f: &[u8]) -> bool {
             }
             i.stats.tx_packets.fetch_add(1);
             i.stats.tx_bytes.fetch_add(f.len() as u64);
-            xmit_raw(&parent, &tagged)
+            xmit_raw_depth(&parent, &tagged, depth + 1)
         }
         LinkKind::Macvlan { mode, .. } => {
             super::packet::tap_iface(i, f, super::packet::PACKET_OUTGOING);
@@ -1212,7 +1232,7 @@ pub fn xmit_raw(i: &Iface, f: &[u8]) -> bool {
                     k += 1;
                 }
             }
-            xmit_raw(&parent, f)
+            xmit_raw_depth(&parent, f, depth + 1)
         }
         LinkKind::Loopback => true,
     }
@@ -2631,6 +2651,10 @@ fn ipv4_rcv(i: &Shared<Iface>, p: &[u8]) {
     if (src >> 28) == 0xe {
         return;
     }
+    if !i.is_loopback() && ((src >> 24) == 127 || (dst >> 24) == 127) {
+        net.snmp.ip_in_addr_errors.fetch_add(1);
+        return;
+    }
     if BOOTP_LISTENING.load_relaxed() && net.id == 0 && proto == PROTO_UDP && (frag & 0x3fff) == 0 && tot >= ihl + 8 {
         let dp = read_u16_be(p, ihl + 2);
         if dp == 68 {
@@ -2667,11 +2691,34 @@ fn ipv4_rcv(i: &Shared<Iface>, p: &[u8]) {
             let _ = output_opts_full(&net, 0, src, PROTO_ICMP, &r, 64, 0xc0, false, false, 0, true, &[]);
             return;
         }
-        let Some((out_if, nexthop, _)) = net.lookup_oif(dst, 0) else {
+        let mut fwd_proto = proto;
+        let mut fwd_src = src;
+        let mut fwd_dst = dst;
+        let mut fwd_xfrm_buf: Vec<u8> = Vec::new();
+        let mut fwd_use_xfrm = false;
+        if super::xfrm::XFRM_ACTIVE.load_relaxed() {
+            match super::xfrm::xfrm4_forward(
+                vfs::vops::u32_to_be(src),
+                vfs::vops::u32_to_be(dst),
+                proto,
+                &p[ihl..tot],
+            ) {
+                Ok(Some((np, ns, nd, nbuf))) => {
+                    fwd_proto = np;
+                    fwd_src = vfs::vops::u32_from_be(ns);
+                    fwd_dst = vfs::vops::u32_from_be(nd);
+                    fwd_xfrm_buf = nbuf;
+                    fwd_use_xfrm = true;
+                }
+                Ok(None) => {}
+                Err(_) => return,
+            }
+        }
+        let Some((out_if, nexthop, _)) = net.lookup_oif(fwd_dst, 0) else {
             icmp_unreach(&net, 1, &p[..tot], src);
             return;
         };
-        let out_mtu = match net.route_mtu(dst) {
+        let out_mtu = match net.route_mtu(fwd_dst) {
             Some(v) => v,
             None => out_if.mtu.load(),
         } as usize;
@@ -2679,27 +2726,42 @@ fn ipv4_rcv(i: &Shared<Iface>, p: &[u8]) {
             Some(a) => a,
             None => 0,
         };
-        let mut fwd = vfs::vops::vec_from_slice(&p[..tot]);
-        vfs::vops::vec_set(&mut fwd, 8, h.ttl - 1);
-        if ihl > 20 && ihl <= fwd.len() {
-            stamp_ipv4_rr(&mut fwd.as_mut_slice()[20..ihl], tx_src);
+        let fwd_tos = p[1];
+        if fwd_use_xfrm && fwd_xfrm_buf.len() > 65515 {
+            return;
         }
-        vfs::vops::vec_set(&mut fwd, 10, 0);
-        vfs::vops::vec_set(&mut fwd, 11, 0);
-        let c = csum_fold(csum_add(0, &fwd[..ihl]));
-        vfs::vops::slice_copy(&mut fwd.as_mut_slice()[10..12], &vfs::vops::u16_to_be(c));
-        let is_gro_super = proto == PROTO_TCP && (frag & 0x4000) != 0 && tot > 1500
+        let fwd = if fwd_use_xfrm {
+            build_ipv4_pkt(fwd_tos, h.id, 0, h.ttl - 1, fwd_proto, fwd_src, fwd_dst, fwd_xfrm_buf.as_slice())
+        } else {
+            let mut raw = vfs::vops::vec_from_slice(&p[..tot]);
+            vfs::vops::vec_set(&mut raw, 8, h.ttl - 1);
+            if ihl > 20 && ihl <= raw.len() {
+                stamp_ipv4_rr(&mut raw.as_mut_slice()[20..ihl], tx_src);
+            }
+            vfs::vops::vec_set(&mut raw, 10, 0);
+            vfs::vops::vec_set(&mut raw, 11, 0);
+            let c = csum_fold(csum_add(0, &raw[..ihl]));
+            vfs::vops::slice_copy(&mut raw.as_mut_slice()[10..12], &vfs::vops::u16_to_be(c));
+            raw
+        };
+        let fwd_ihl = if fwd_use_xfrm { 20usize } else { ihl };
+        let fwd_tot = fwd.len();
+        if fwd_tot > 65535 || fwd_ihl < 20 || fwd_ihl > fwd_tot {
+            return;
+        }
+        let fwd_frag = if fwd_use_xfrm { 0u16 } else { frag };
+        let is_gro_super = fwd_proto == PROTO_TCP && (fwd_frag & 0x4000) != 0 && fwd_tot > 1500
             && (i.offload_flags.load() & (iface::FEAT_GRO | iface::FEAT_RX_GRO_LIST)) != 0;
-        if tot <= out_mtu || is_gro_super {
+        if fwd_tot <= out_mtu || is_gro_super {
             deliver_ip4_mc(&net, &out_if, nexthop, tx_src, fwd, true);
-        } else if (frag & 0x4000) != 0 {
+        } else if (fwd_frag & 0x4000) != 0 {
             let mut r = vfs::vops::vec_from_slice(&[3u8, 4, 0, 0, 0, 0, (out_mtu >> 8) as u8, (out_mtu & 0xff) as u8]);
             vfs::vops::vec_extend_from_slice(&mut r, &p[..min_usize(tot, 548)]);
             let ic = csum_fold(csum_add(0, &r));
             vfs::vops::slice_copy(&mut r.as_mut_slice()[2..4], &vfs::vops::u16_to_be(ic));
             let _ = output_opts_full(&net, 0, src, PROTO_ICMP, &r, 64, 0xc0, false, false, 0, true, &[]);
         } else {
-            let pay = &fwd[ihl..tot];
+            let pay = &fwd[fwd_ihl..fwd_tot];
             let raw_sub = out_mtu.saturating_sub(20);
             let raw_mf = raw_sub & !7usize;
             proof {
@@ -2715,13 +2777,12 @@ fn ipv4_rcv(i: &Shared<Iface>, p: &[u8]) {
                     max_frag >= 8,
                     max_frag % 8 == 0,
                     off < pay@.len() ==> off % 8 == 0,
-                    fwd@.len() == tot,
-                    20 <= ihl <= tot <= 65535,
-                    p@.len() >= tot,
+                    fwd@.len() == fwd_tot,
+                    20 <= fwd_ihl <= fwd_tot <= 65535,
             {
                 let (end, frag_val) = ipv4_frag_step(off, max_frag, pay.len());
-                let sub_frag = ((frag & 0x1fff).wrapping_add(frag_val & 0x1fff) & 0x1fff) | (frag_val & 0x2000) | (frag & 0x2000);
-                let pf = build_ipv4_pkt(p[1], h.id, sub_frag, fwd[8], proto, src, dst, &pay[off..end]);
+                let sub_frag = ((fwd_frag & 0x1fff).wrapping_add(frag_val & 0x1fff) & 0x1fff) | (frag_val & 0x2000) | (fwd_frag & 0x2000);
+                let pf = build_ipv4_pkt(fwd_tos, h.id, sub_frag, fwd[8], fwd_proto, fwd_src, fwd_dst, &pay[off..end]);
                 deliver_ip4_mc(&net, &out_if, nexthop, tx_src, pf, true);
                 off = end;
             }
@@ -2780,6 +2841,9 @@ fn ipv4_rcv(i: &Shared<Iface>, p: &[u8]) {
                 proto = np;
                 src = vfs::vops::u32_from_be(ns);
                 dst = vfs::vops::u32_from_be(nd);
+                if !i.is_loopback() && ((src >> 24) == 127 || (dst >> 24) == 127) {
+                    return;
+                }
                 xfrm_buf = nbuf;
                 use_xfrm = true;
             }
@@ -2937,6 +3001,9 @@ fn icmp_rcv(net: &NetNs, i: &Shared<Iface>, src: u32, dst: u32, ttl: u8, tos: u8
             }
             // ICMP Redirect (host/net)
             let ifname = i.name();
+            if net.conf(&ifname, "forwarding") != 0 || net.conf("all", "forwarding") != 0 {
+                return;
+            }
             let accept = net.conf(&ifname, "accept_redirects") != 0 || net.conf("all", "accept_redirects") != 0;
             if !accept {
                 return;
@@ -2947,7 +3014,13 @@ fn icmp_rcv(net: &NetNs, i: &Shared<Iface>, src: u32, dst: u32, ttl: u8, tos: u8
                 return;
             }
             let qdst = read_u32_be(q, 16);
+            if gw == 0 || (gw >> 24) == 127 || (gw >> 28) == 0xe || gw == 0xffff_ffff
+                || qdst == 0 || (qdst >> 24) == 127 || (qdst >> 28) == 0xe || qdst == 0xffff_ffff
+            {
+                return;
+            }
             let mut on_link = false;
+            let mut src_on_link = false;
             {
                 let addrs = i.addrs.lock_irqsave();
                 let a_ref = addrs.borrow();
@@ -2960,12 +3033,18 @@ fn icmp_rcv(net: &NetNs, i: &Shared<Iface>, src: u32, dst: u32, ttl: u8, tos: u8
                     let m = iface::mask(a_ref[k].prefix);
                     if (a_ref[k].addr & m) == (gw & m) {
                         on_link = true;
-                        break;
+                    }
+                    if (a_ref[k].addr & m) == (src & m) {
+                        src_on_link = true;
                     }
                     k += 1;
                 }
             }
-            if on_link || gw != 0 {
+            let is_cur_gw = match net.lookup_oif(qdst, 0) {
+                Some((_, nh, _)) => nh == src || nh == 0,
+                None => false,
+            };
+            if on_link && src_on_link && is_cur_gw {
                 let r = Route { dst: qdst, prefix: 32, gw, ifindex: i.index, metric: 0, proto: 5, scope: 0, prefsrc: 0, mtu: 0, rtype: 1, table: iface::RT_TABLE_MAIN };
                 if net.add_route_opts(r, true, false).is_ok() {
                     super::netlink::notify_route4(net, &r, true);

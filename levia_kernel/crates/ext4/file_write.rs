@@ -95,6 +95,19 @@ impl<D: Disk> Ext4<D> {
         if (fl & FS_APPEND_FL) != 0 && off < ind.size() {
             return Err(Error::Invalid);
         }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let max_b = ext4_max_bytes(self.bs);
+        if off >= max_b {
+            return Err(Error::FileTooBig);
+        }
+        let rem_max = max_b - off;
+        let wslice: &[u8] = if (data.len() as u64) > rem_max {
+            &data[..(rem_max as usize)]
+        } else {
+            data
+        };
         let orig_size = ind.size();
         let orig_blocks = ind.blocks512();
         let mut orig_root = [0u8; 60usize];
@@ -109,7 +122,7 @@ impl<D: Disk> Ext4<D> {
         } else {
             false
         };
-        let wr = self.write_blocks(&mut ind, off, data, &mut done);
+        let wr = self.write_blocks(&mut ind, off, wslice, &mut done);
         let reuse_info = match self.trunc_reuse {
             Some(x) if x.0 == ino => {
                 self.trunc_reuse = None;
@@ -278,8 +291,8 @@ impl<D: Disk> Ext4<D> {
         let lblk = pg as u32;
         let off = (pg as u64) * 4096u64;
         let new_end = match off.checked_add(4096u64) {
-            Some(e) => e,
-            None => return Err(Error::Invalid),
+            Some(e) if e <= ext4_max_bytes(4096usize) => e,
+            _ => return Err(Error::FileTooBig),
         };
         let mut page = page;
         if self.active_txn.is_none() && self.journal.is_some() {
@@ -566,8 +579,11 @@ impl<D: Disk> Ext4<D> {
             return Err(Error::Invalid);
         }
         let Some(_new_end) = start_off.checked_add(total_bytes) else {
-            return Err(Error::Invalid);
+            return Err(Error::FileTooBig);
         };
+        if _new_end > ext4_max_bytes(4096usize) {
+            return Err(Error::FileTooBig);
+        }
         if (fl & FS_APPEND_FL) != 0 && start_off < ind.size() {
             return Err(Error::Invalid);
         }
@@ -1401,7 +1417,7 @@ impl<D: Disk> Ext4<D> {
         {
             let (lblk, in_blk, take) = match block_chunk_bounds(off, *done, data.len(), bs) {
                 Some(x) => x,
-                None => return Err(Error::Corrupt("write offset overflow")),
+                None => return Err(Error::FileTooBig),
             };
             let ext_here = match self.map_extent(ind, lblk) {
                 Ok(x) => x,

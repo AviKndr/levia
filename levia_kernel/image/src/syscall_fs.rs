@@ -945,8 +945,10 @@ pub(crate) fn do_open_path_file(
 ) -> Result<Shared<File>, i32> {
     if flags & ABI_O_TMPFILE_BIT != 0 {
         validate_open_tmpfile_flags(flags)?;
-        if let Some(lp) = ll_path_resolved(v, b, p, flags & O_NOFOLLOW == 0) {
-            crate::landlock::check_path(&lp, crate::landlock::LANDLOCK_ACCESS_FS_MAKE_REG)?;
+        if resolve & (RESOLVE_BENEATH_FLAG | RESOLVE_IN_ROOT_FLAG) == 0 {
+            if let Some(lp) = ll_path_resolved(v, b, p, flags & O_NOFOLLOW == 0) {
+                crate::landlock::check_path(&lp, crate::landlock::LANDLOCK_ACCESS_FS_MAKE_REG)?;
+            }
         }
         let (dir_loc, _, _) = v.open_with_info_resolve(b, p, None, false, flags & O_NOFOLLOW == 0, resolve)?;
         if crate::landlock::has_rules() {
@@ -1005,9 +1007,11 @@ pub(crate) fn do_open_path_file(
     let mut ll_trunc_denied = false;
     let mut ll_ioctl_dev_denied = false;
     let follow_open = flags & O_NOFOLLOW == 0 && !(flags & O_CREAT != 0 && flags & O_EXCL != 0);
-    if let Some(lp) = ll_path_resolved(v, b, p, follow_open) {
-        let acc = open_ll_access(flags, create.is_some());
-        crate::landlock::check_path(&lp, acc)?;
+    if resolve & (RESOLVE_BENEATH_FLAG | RESOLVE_IN_ROOT_FLAG) == 0 {
+        if let Some(lp) = ll_path_resolved(v, b, p, follow_open) {
+            let acc = open_ll_access(flags, create.is_some());
+            crate::landlock::check_path(&lp, acc)?;
+        }
     }
     let want_path_open = true;
     let (l, resolved_path, open_parent, created) = {
@@ -5785,11 +5789,7 @@ pub(crate) fn sys_chroot(path: u64) -> (res: R)
         Some(c) => c,
         None => return Err(EINVAL),
     };
-    {
-        let mut fs = cur.fs.lock_irqsave();
-        fs.root = l;
-        fs.failfs_root = false;
-    }
+    process::set_proc_root(&cur, &v, l);
     cur.has_chroot.store(true);
     CHROOT_ACTIVE.store(true);
     Ok(0)
@@ -5832,11 +5832,7 @@ pub(crate) fn sys_fchroot(fd: i32, flags: u32) -> (res: R)
     if !vfs::is_dir(a.mode) { return Err(ENOTDIR); }
     crate::perm::check(&a, vfs::MAY_EXEC)?;
     require_cap(crate::nsproxy::ns_capable(&crate::nsproxy::current().user, crate::perm::CAP_SYS_CHROOT))?;
-    {
-        let mut fs = cur.fs.lock_irqsave();
-        fs.root = l;
-        fs.failfs_root = false;
-    }
+    process::set_proc_root(&cur, &v, l);
     cur.has_chroot.store(true);
     CHROOT_ACTIVE.store(true);
     Ok(0)
@@ -6097,18 +6093,15 @@ pub(crate) fn sys_copy_file_range(fin: i32, offin: u64, fout: i32, offout: u64, 
 }
 
 pub(crate) fn sys_chdir(l: Loc) -> R {
-    let a = ns().stat(l)?;
+    let v = ns();
+    let a = v.stat(l)?;
     if !vfs::is_dir(a.mode) { return Err(ENOTDIR); }
     crate::perm::check(&a, vfs::MAY_EXEC)?;
     let cur = match current_process() {
         Some(c) => c,
         None => return Err(EINVAL),
     };
-    {
-        let mut fs = cur.fs.lock_irqsave();
-        fs.cwd = l;
-        fs.failfs_cwd = false;
-    }
+    process::set_proc_cwd(&cur, &v, l);
     Ok(0)
 }
 
@@ -7359,11 +7352,7 @@ pub(crate) fn sys_pivot_root(new_root: u64, put_old: u64) -> R {
         return Err(ENOTDIR);
     }
     v.pivot_root(cur_root, new_l, old_l)?;
-    {
-        let mut f = p.fs.lock_irqsave();
-        f.root = new_l;
-        if f.cwd == cur_root { f.cwd = new_l; }
-    }
+    process::set_proc_pivot_root(&p, &v, new_l, cur_root);
     p.has_chroot.store(true);
     CHROOT_ACTIVE.store(true);
     v.bump_gen();

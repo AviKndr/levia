@@ -1286,8 +1286,7 @@ pub fn eq_bytes(a: &[u8], b: &[u8]) -> (ok: bool)
 }
 
 pub fn default_conf4_bytes(name: &[u8]) -> i32 {
-    if eq_bytes(name, b"accept_redirects")
-        || eq_bytes(name, b"send_redirects")
+    if eq_bytes(name, b"send_redirects")
         || eq_bytes(name, b"secure_redirects")
     {
         1
@@ -1300,7 +1299,6 @@ pub fn default_conf6_bytes(name: &[u8]) -> i32 {
     if eq_bytes(name, b"accept_dad")
         || eq_bytes(name, b"accept_ra")
         || eq_bytes(name, b"dad_transmits")
-        || eq_bytes(name, b"accept_redirects")
         || eq_bytes(name, b"autoconf")
     {
         1

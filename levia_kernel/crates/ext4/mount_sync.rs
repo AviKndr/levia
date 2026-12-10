@@ -48,15 +48,15 @@ impl<D: Disk> Ext4<D> {
                 Err(e) => return Err(e),
             }
         } else {
-            if j_ord_dirty {
-                if let Some(ref mut jw) = self.journal {
-                    jw.pending.ordered_data_dirty = false;
-                }
-            }
             if self.opts.barrier && (had_dirty_data || j_ord_dirty) {
                 match self.disk.flush() {
                     Ok(()) => {}
                     Err(e) => return Err(e),
+                }
+            }
+            if j_ord_dirty {
+                if let Some(ref mut jw) = self.journal {
+                    jw.pending.ordered_data_dirty = false;
                 }
             }
         }
@@ -85,20 +85,19 @@ impl<D: Disk> Ext4<D> {
         if self.journal.is_none() || self.is_datasync_meta_dirty(ino) {
             return self.fsync_inner();
         }
-        let j_ord_dirty = match &mut self.journal {
-            Some(jw) => {
-                let d = jw.pending.ordered_data_dirty;
-                if d {
-                    jw.pending.ordered_data_dirty = false;
-                }
-                d
-            }
+        let j_ord_dirty = match &self.journal {
+            Some(jw) => jw.pending.ordered_data_dirty,
             None => false,
         };
         if self.opts.barrier && (had_dirty_data || j_ord_dirty) {
             match self.disk.flush() {
                 Ok(()) => {}
                 Err(e) => return Err(e),
+            }
+        }
+        if j_ord_dirty {
+            if let Some(ref mut jw) = self.journal {
+                jw.pending.ordered_data_dirty = false;
             }
         }
         Ok(())

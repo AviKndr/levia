@@ -18,6 +18,7 @@
 //!
 //! The per-CPU callback lists and the thread that drives this are the
 //! scheduler's (the image's rcu.rs); this is the part with no arch in it.
+use crate::hooks::{self, HookOp};
 use crate::spin::{ticket_proto, RawSpinLock, TrueInv};
 #[cfg(not(verus_keep_ghost))]
 use crate::vshim::*;
@@ -584,6 +585,7 @@ impl RcuState {
         requires
             self.wf(),
     {
+        let flags = hooks::call_op(HookOp::IrqSavePreemptDisable);
         let (tok, perm) = self.lock.lock_tok();
         let s = atomic_with_ghost!(&self.gp_seq => load(); ghost g => {});
         let want = atomic_with_ghost!(&self.requested => load(); ghost g => {});
@@ -595,6 +597,7 @@ impl RcuState {
             atomic_with_ghost!(&self.gp_seq => store(next_s); ghost g => {});
         }
         self.lock.unlock_tok(tok, perm);
+        let _ = hooks::call_op(HookOp::IrqRestorePreemptEnable { flags });
         started
     }
 
@@ -613,9 +616,11 @@ impl RcuState {
         if (atomic_with_ghost!(&self.qs_pending => load(); ghost g => {}) & bit) == 0 {
             return false;
         }
+        let flags = hooks::call_op(HookOp::IrqSavePreemptDisable);
         let (tok, perm) = self.lock.lock_tok();
         let ended = self.clear_locked(bit, Ghost(tok@));
         self.lock.unlock_tok(tok, perm);
+        let _ = hooks::call_op(HookOp::IrqRestorePreemptEnable { flags });
         ended
     }
 
@@ -645,9 +650,11 @@ impl RcuState {
             Some(b) => b,
             None => return,
         };
+        let flags = hooks::call_op(HookOp::IrqSavePreemptDisable);
         let (tok, perm) = self.lock.lock_tok();
         let _ = atomic_with_ghost!(&self.online => fetch_or(bit); ghost g => {});
         self.lock.unlock_tok(tok, perm);
+        let _ = hooks::call_op(HookOp::IrqRestorePreemptEnable { flags });
     }
 
     /// A CPU goes offline: no grace period waits for it any more, including
@@ -662,10 +669,12 @@ impl RcuState {
             Some(b) => b,
             None => return false,
         };
+        let flags = hooks::call_op(HookOp::IrqSavePreemptDisable);
         let (tok, perm) = self.lock.lock_tok();
         let _ = atomic_with_ghost!(&self.online => fetch_and(!bit); ghost g => {});
         let ended = self.clear_locked(bit, Ghost(tok@));
         self.lock.unlock_tok(tok, perm);
+        let _ = hooks::call_op(HookOp::IrqRestorePreemptEnable { flags });
         ended
     }
 

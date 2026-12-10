@@ -744,7 +744,13 @@ impl LoopDev {
             return Ok(0);
         };
         match &f.kind {
-            Kind::Inode { fs, loc, .. } => {
+            Kind::Inode { ns, fs, loc } => {
+                if ns.is_ro(*loc) {
+                    return Err(EROFS);
+                }
+                if !f.writable() {
+                    return Err(EROFS);
+                }
                 let mut done = 0usize;
                 while done < want
                     invariant
@@ -766,6 +772,9 @@ impl LoopDev {
                 Ok(done)
             }
             Kind::Chr { dev, .. } => {
+                if !f.writable() {
+                    return Err(EROFS);
+                }
                 let n = dev.write(boff, &buf[..want])?;
                 if n > want { Err(EIO) } else { Ok(n) }
             }
@@ -788,7 +797,7 @@ impl LoopDev {
         if !f.readable() {
             return Err(EBADF);
         }
-        let (fs_dev, ino, rdev, path, init_sz) = match &f.kind {
+        let (fs_dev, ino, rdev, path, init_sz, ro_backing) = match &f.kind {
             Kind::Inode { ns, fs, loc } => {
                 let a = fs.getattr(loc.ino)?;
                 if vfs::is_dir(a.mode) || a.mode & vfs::S_IFMT != vfs::S_IFREG {
@@ -801,7 +810,7 @@ impl LoopDev {
                         Err(_) => String::new(),
                     },
                 };
-                (ns.mount_dev(*loc), a.ino, a.rdev as u64, p, a.size)
+                (ns.mount_dev(*loc), a.ino, a.rdev as u64, p, a.size, ns.is_ro(*loc))
             }
             Kind::Chr { ns, loc, .. } => {
                 let a = ns.stat(*loc)?;
@@ -812,7 +821,7 @@ impl LoopDev {
                         Err(_) => String::new(),
                     },
                 };
-                (ns.mount_dev(*loc), a.ino, a.rdev as u64, p, 0u64)
+                (ns.mount_dev(*loc), a.ino, a.rdev as u64, p, 0u64, false)
             }
             _ => return Err(EINVAL),
         };
@@ -833,7 +842,7 @@ impl LoopDev {
         g.offset = match cfg { Some(c) => c.lo_offset, None => 0 };
         g.sizelimit = match cfg { Some(c) => c.lo_sizelimit, None => 0 };
         let cfg_flags = match cfg { Some(c) => c.lo_flags, None => 0 };
-        g.flags = filter_bind_flags(f.writable(), cfg_flags);
+        g.flags = filter_bind_flags(f.writable() && !ro_backing, cfg_flags);
         g.backing_size_ro = if (g.flags & LO_FLAGS_READ_ONLY) != 0 { init_sz } else { 0 };
         g.block_size = match block_size {
             Some(b) if b != 0 => b,
@@ -1142,9 +1151,32 @@ fn loop_ioctl(dev: &Arc<LoopDev>, cmd: u32, arg: u64) -> vfs::Result<i64> {
             write_val_efault(arg, &ro)
         }
         BLKROSET => {
+            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) {
+                return Err(EPERM);
+            }
             let Ok(ro) = crate::uaccess::read_val::<i32>(arg) else { return Err(EFAULT); };
-            let mut g = dev.inner.lock_irqsave();
-            if ro != 0 { g.flags |= LO_FLAGS_READ_ONLY; } else { g.flags &= !LO_FLAGS_READ_ONLY; }
+            if ro != 0 {
+                let mut g = dev.inner.lock_irqsave();
+                g.flags |= LO_FLAGS_READ_ONLY;
+            } else {
+                let backing = dev.inner.lock_irqsave().backing.clone();
+                if let Some(ref f) = backing {
+                    let ro_backing = match &f.kind {
+                        Kind::Inode { ns, loc, .. } => ns.is_ro(*loc),
+                        _ => false,
+                    };
+                    if !f.writable() || ro_backing {
+                        return Err(EROFS);
+                    }
+                }
+                let mut g = dev.inner.lock_irqsave();
+                if let Some(ref f) = g.backing {
+                    if !f.writable() {
+                        return Err(EROFS);
+                    }
+                }
+                g.flags &= !LO_FLAGS_READ_ONLY;
+            }
             Ok(0)
         }
         BLKFLSBUF => {

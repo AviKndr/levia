@@ -25,8 +25,8 @@ impl<D: Disk> Ext4<D> {
         let zero = (mode & FALLOC_FL_ZERO_RANGE) != 0;
         let keep_size = (mode & FALLOC_FL_KEEP_SIZE) != 0;
         let end_off = match off.checked_add(len) {
-            Some(e) => e,
-            None => return Err(Error::Invalid),
+            Some(e) if e <= ext4_max_bytes(self.bs) => e,
+            _ => return Err(Error::FileTooBig),
         };
         let mut ind = match self.read_inode(ino) {
             Ok(i) => i,
@@ -45,7 +45,7 @@ impl<D: Disk> Ext4<D> {
             let first_blk64 = off / bs;
             let last_blk64 = (end_off - 1u64) / bs;
             if first_blk64 > (u32::MAX as u64) || last_blk64 > (u32::MAX as u64) {
-                return Err(Error::Invalid);
+                return Err(Error::FileTooBig);
             }
             let first_blk = first_blk64 as u32;
             let last_blk = last_blk64 as u32;
@@ -204,7 +204,7 @@ impl<D: Disk> Ext4<D> {
             }
             let end_blk64 = (end_off / bs) + (if (end_off % bs) != 0 { 1u64 } else { 0u64 });
             if start_blk64 > (u32::MAX as u64) || end_blk64 > (u32::MAX as u64) {
-                return Err(Error::Invalid);
+                return Err(Error::FileTooBig);
             }
             let start_blk = start_blk64 as u32;
             let end_blk = end_blk64 as u32;
@@ -303,6 +303,9 @@ impl<D: Disk> Ext4<D> {
         if (fl & FS_IMMUTABLE_FL) != 0 || ((fl & FS_APPEND_FL) != 0 && size < ind.size()) {
             return Err(Error::Invalid);
         }
+        if size > ext4_max_bytes(self.bs) {
+            return Err(Error::FileTooBig);
+        }
         let shrinking = size < ind.size();
         let mut reuse_cand: Option<(u32, u64, u64, u64)> = None;
         if size == 0u64
@@ -336,7 +339,7 @@ impl<D: Disk> Ext4<D> {
             let rem_tail = (size % bs64) != 0u64;
             let keep64 = (size / bs64) + (if rem_tail { 1u64 } else { 0u64 });
             if keep64 > (u32::MAX as u64) {
-                return Err(Error::Invalid);
+                return Err(Error::FileTooBig);
             }
             let keep = keep64 as u32;
             match self.release_blocks(&mut ind, keep) {

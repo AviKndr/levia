@@ -226,15 +226,27 @@ fn test_securebits_xattr_and_ptrace_may_access() {
 
     let c1 = base_cred(1000);
     let mut c2 = base_cred(1000);
-    assert_eq!(perm::ptrace_may_access_cred(&c1, &c2, perm::PTRACE_MODE_ATTACH, perm::SUID_DUMP_USER), Ok(()));
-    assert!(perm::ptrace_may_access_cred(&c1, &c2, perm::PTRACE_MODE_ATTACH, perm::SUID_DUMP_DISABLE).is_err());
+    assert_eq!(perm::ptrace_may_access_cred(&c1, &c2, perm::PTRACE_MODE_ATTACH, perm::SUID_DUMP_USER, false), Ok(()));
+    assert!(perm::ptrace_may_access_cred(&c1, &c2, perm::PTRACE_MODE_ATTACH, perm::SUID_DUMP_DISABLE, false).is_err());
     c2.cap_prm = 1u64 << perm::CAP_NET_RAW;
-    assert!(perm::ptrace_may_access_cred(&c1, &c2, perm::PTRACE_MODE_ATTACH, perm::SUID_DUMP_USER).is_err());
+    assert!(perm::ptrace_may_access_cred(&c1, &c2, perm::PTRACE_MODE_ATTACH, perm::SUID_DUMP_USER, false).is_err());
     let mut c1_cap = c1;
     c1_cap.cap_prm = 1u64 << perm::CAP_NET_RAW;
-    assert_eq!(perm::ptrace_may_access_cred(&c1_cap, &c2, perm::PTRACE_MODE_ATTACH, perm::SUID_DUMP_USER), Ok(()));
-    assert!(perm::ptrace_may_access_cred(&c1_cap, &c2, perm::PTRACE_MODE_ATTACH | perm::PTRACE_MODE_FSCREDS, perm::SUID_DUMP_USER).is_err());
-    assert_eq!(perm::ptrace_may_access_cred(&root, &c2, perm::PTRACE_MODE_ATTACH, perm::SUID_DUMP_DISABLE), Ok(()));
+    assert_eq!(perm::ptrace_may_access_cred(&c1_cap, &c2, perm::PTRACE_MODE_ATTACH, perm::SUID_DUMP_USER, false), Ok(()));
+    assert!(perm::ptrace_may_access_cred(&c1_cap, &c2, perm::PTRACE_MODE_ATTACH | perm::PTRACE_MODE_FSCREDS, perm::SUID_DUMP_USER, false).is_err());
+    assert_eq!(perm::ptrace_may_access_cred(&root, &c2, perm::PTRACE_MODE_ATTACH, perm::SUID_DUMP_DISABLE, false), Ok(()));
+
+    // Init-userns CAP_SYS_PTRACE reaches child userns; child-userns CAP_FULL cannot reach init-userns.
+    let mut child_c2 = base_cred(1000);
+    child_c2.userns = 1;
+    assert_eq!(perm::ptrace_may_access_cred(&root, &child_c2, perm::PTRACE_MODE_READ | perm::PTRACE_MODE_FSCREDS, perm::SUID_DUMP_USER, false), Ok(()));
+    let mut child_priv = base_cred(0);
+    child_priv.userns = 1;
+    child_priv.cap_eff = perm::CAP_FULL;
+    child_priv.cap_prm = perm::CAP_FULL;
+    assert!(perm::ptrace_may_access_cred(&child_priv, &c2, perm::PTRACE_MODE_ATTACH, perm::SUID_DUMP_USER, false).is_err());
+    assert!(perm::ptrace_may_access_cred(&c1, &child_c2, perm::PTRACE_MODE_READ | perm::PTRACE_MODE_FSCREDS, perm::SUID_DUMP_USER, false).is_err());
+    assert_eq!(perm::ptrace_may_access_cred(&c1, &child_c2, perm::PTRACE_MODE_READ | perm::PTRACE_MODE_FSCREDS, perm::SUID_DUMP_USER, true), Ok(()));
 }
 
 #[test]

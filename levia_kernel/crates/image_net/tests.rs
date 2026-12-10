@@ -558,8 +558,8 @@ fn test_tcp_wraparound_sequence_and_window_bounds() {
     assert!(tcp::seq_between(0xffff_ffff, base, 16));
     assert!(!tcp::seq_between(32, base, 16));
 
-    assert!(tcp::rst_in_window(0xffff_fffe, 0x0000_0001));
-    assert!(!tcp::rst_in_window(0xffff_fffe, 0x0010_0000));
+    assert_ne!(tcp::tcp_rst_action(0xffff_fffe, 65536, 0x0000_0001), tcp::RstAction::Drop);
+    assert_eq!(tcp::tcp_rst_action(0xffff_fffe, 65536, 0x0010_0000), tcp::RstAction::Drop);
     assert_eq!(tcp::rst_reply_ack_seq(0xffff_fffe, 4, tcp::SYN | tcp::FIN), 4);
 
     // 2. Wraparound ACK acceptance + RX in-order & OOO splicing
@@ -1141,18 +1141,18 @@ fn test_xfrm_netlink_and_engine_v4_v6() {
     auth_attr.extend_from_slice(&[0x41u8; 32]);
     sa_msg.extend_from_slice(&auth_attr);
 
-    let (_, rc) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_NEWSA, 0, 1, 100, &sa_msg);
+    let (_, rc) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_NEWSA, 0, 1, 100, &sa_msg, [0x11u8; 16]);
     assert_eq!(rc, 0);
     assert!(!eng.is_empty());
     // Duplicate NEWSA without REPLACE -> -EEXIST
-    let (_, rc_dup) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_NEWSA, 0, 2, 100, &sa_msg);
+    let (_, rc_dup) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_NEWSA, 0, 2, 100, &sa_msg, [0x22u8; 16]);
     assert_eq!(rc_dup, -xfrm::EEXIST);
     // UPDSA succeeds
-    let (_, rc_upd) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_UPDSA, 0, 3, 100, &sa_msg);
+    let (_, rc_upd) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_UPDSA, 0, 3, 100, &sa_msg, [0x33u8; 16]);
     assert_eq!(rc_upd, 0);
 
     // GETSA dump
-    let (dump, rc_g) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_GETSA, xfrm::NLM_F_DUMP, 4, 100, &[]);
+    let (dump, rc_g) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_GETSA, xfrm::NLM_F_DUMP, 4, 100, &[], [0u8; 16]);
     assert_eq!(rc_g, 0);
     assert_eq!(dump.len(), 2); // 1 SA + NLMSG_DONE
 
@@ -1163,7 +1163,7 @@ fn test_xfrm_netlink_and_engine_v4_v6() {
     spi_info[212..214].copy_from_slice(&xfrm::AF_INET.to_le_bytes());
     spi_info[224..228].copy_from_slice(&0x5000u32.to_le_bytes());
     spi_info[228..232].copy_from_slice(&0x5100u32.to_le_bytes());
-    let (alloc_rep, rc_aspi) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_ALLOCSPI, 0, 5, 100, &spi_info);
+    let (alloc_rep, rc_aspi) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_ALLOCSPI, 0, 5, 100, &spi_info, [0x44u8; 16]);
     assert_eq!(rc_aspi, 0);
     assert_eq!(alloc_rep.len(), 1);
 
@@ -1191,7 +1191,7 @@ fn test_xfrm_netlink_and_engine_v4_v6() {
         tmpl_attr.extend_from_slice(&tmpl);
         pol.extend_from_slice(&tmpl_attr);
 
-        let (_, prc) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_NEWPOLICY, 0, 6, 100, &pol);
+        let (_, prc) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_NEWPOLICY, 0, 6, 100, &pol, [0u8; 16]);
         assert_eq!(prc, 0);
     }
 
@@ -1219,8 +1219,8 @@ fn test_xfrm_netlink_and_engine_v4_v6() {
     assert!(proc_txt.contains("XfrmOutPolBlock"));
 
     // Flush everything
-    let (_, f1) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_FLUSHSA, 0, 7, 100, &[0]);
-    let (_, f2) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_FLUSHPOLICY, 0, 8, 100, &[]);
+    let (_, f1) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_FLUSHSA, 0, 7, 100, &[0], [0u8; 16]);
+    let (_, f2) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_FLUSHPOLICY, 0, 8, 100, &[], [0u8; 16]);
     assert_eq!(f1, 0);
     assert_eq!(f2, 0);
     assert!(eng.is_empty());
@@ -1287,4 +1287,53 @@ fn fib_policy_routing_and_multi_table_selection() {
     assert!(fib_rule_matches(&r_mark, 2, 0x0808_0808, 0, 0x110, 1500, 0));
     assert!(!fib_rule_matches(&r_mark, 2, 0x0808_0808, 0, 0x110, 2500, 0));
     assert!(!fib_rule_matches(&r_mark, 2, 0x0808_0808, 0, 0x001, 1500, 0));
+}
+
+#[test]
+fn m3_net_redirects_tcp_windows_and_xfrm_iv_esn_fwd() {
+    use crate::{iface, tcp, xfrm};
+
+    assert_eq!(iface::default_conf4_bytes(b"accept_redirects"), 0);
+    assert_eq!(iface::default_conf6_bytes(b"accept_redirects"), 0);
+
+    // RFC 5961 RST & ACK checks
+    assert_eq!(tcp::tcp_rst_action(1000, 4096, 1000), tcp::RstAction::Reset);
+    assert_eq!(tcp::tcp_rst_action(1000, 4096, 1500), tcp::RstAction::ChallengeAck);
+    assert_eq!(tcp::tcp_rst_action(1000, 4096, 999), tcp::RstAction::Drop);
+    assert_eq!(tcp::tcp_rst_action(1000, 4096, 5096), tcp::RstAction::Drop);
+    assert!(!tcp::tcp_seg_acceptable(1000, 4096, 5096, 10));
+    assert!(tcp::tcp_seg_acceptable(1000, 4096, 990, 20));
+    assert_eq!(tcp::tcp_check_ack(2000, 3000, 4096, 3001), tcp::AckValidity::ChallengeAck);
+    assert_eq!(tcp::tcp_check_ack(20000, 21000, 4096, 1000), tcp::AckValidity::ChallengeAck);
+    assert_eq!(tcp::tcp_check_ack(2000, 3000, 4096, 2500), tcp::AckValidity::Valid);
+
+    // XFRM IV salt uniqueness & rollover ERANGE & forward policy block
+    let mut eng = xfrm::XfrmEngine::new();
+    let mut pol = vec![0u8; xfrm::XFRM_USERPOLICY_INFO_LEN];
+    pol[40..42].copy_from_slice(&xfrm::AF_INET.to_le_bytes());
+    pol[56..120].fill(0xff);
+    pol[160] = xfrm::XFRM_POLICY_FWD;
+    pol[161] = xfrm::XFRM_POLICY_BLOCK;
+    let (_, prc) = xfrm::handle_xfrm_netlink(&mut eng, xfrm::XFRM_MSG_NEWPOLICY, 0, 1, 10, &pol, [0u8; 16]);
+    assert_eq!(prc, 0);
+    assert_eq!(
+        eng.xfrm4_forward_pkt([10, 0, 0, 1], [10, 0, 0, 2], xfrm::IPPROTO_UDP, &[0u8; 12]),
+        Err(-xfrm::EPERM)
+    );
+
+    let mut sa1 = xfrm::XfrmState::new(xfrm::AF_INET, [0; 16], [0; 16], 0x1010, xfrm::IPPROTO_ESP, xfrm::XFRM_MODE_TRANSPORT, 1);
+    sa1.iv_salt = [0x11u8; 16];
+    let mut key36 = vec![0x42u8; 32];
+    key36.extend_from_slice(&[1, 2, 3, 4]);
+    sa1.aead = Some(xfrm::XfrmAlgoSpec::new(b"rfc4106(gcm(aes))", &key36, 128));
+    let mut sa2 = sa1.clone();
+    sa2.iv_salt = [0x22u8; 16];
+    let e1 = xfrm::xfrm_esp_encrypt(&mut sa1, xfrm::IPPROTO_UDP, b"hello").unwrap();
+    let e2 = xfrm::xfrm_esp_encrypt(&mut sa2, xfrm::IPPROTO_UDP, b"hello").unwrap();
+    assert_ne!(&e1[8..16], &e2[8..16], "distinct salts must yield distinct explicit IVs");
+    sa1.oseq = u32::MAX;
+    assert_eq!(xfrm::xfrm_esp_encrypt(&mut sa1, xfrm::IPPROTO_UDP, b"hi"), Err(-xfrm::ERANGE));
+    sa1.flags |= xfrm::XFRM_STATE_ESN;
+    assert!(xfrm::xfrm_esp_encrypt(&mut sa1, xfrm::IPPROTO_UDP, b"hi").is_ok());
+    assert_eq!(sa1.oseq_hi, 1);
 }

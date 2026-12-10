@@ -2377,11 +2377,87 @@ impl FilesTable {
 pub struct FsCtx {
     pub cwd: Loc,
     pub root: Loc,
+    pub cwd_pin: Option<(vfs::FsHandle, vfs::Ino)>,
+    pub root_pin: Option<(vfs::FsHandle, vfs::Ino)>,
     pub umask: u32,
     /// Linux 7.3 `failfs` root isolation (`fchroot(FD_FAILFS_ROOT, 0)`).
     pub failfs_root: bool,
     /// Linux 7.3 `failfs` cwd isolation (`fchdir(FD_FAILFS_ROOT)`).
     pub failfs_cwd: bool,
+}
+
+impl FsCtx {
+    pub fn take_pins(&mut self) -> (Option<(vfs::FsHandle, vfs::Ino)>, Option<(vfs::FsHandle, vfs::Ino)>) {
+        (vops::mem_replace(&mut self.cwd_pin, None), vops::mem_replace(&mut self.root_pin, None))
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Drop for FsCtx {
+    fn drop(&mut self) {
+        let (c, r) = self.take_pins();
+        if let Some((fs, ino)) = c {
+            fs.release(ino);
+        }
+        if let Some((fs, ino)) = r {
+            fs.release(ino);
+        }
+    }
+}
+
+pub fn set_proc_cwd(p: &Process, v: &vfs::Vfs, l: vfs::Loc) {
+    let new_fs = v.fs(l);
+    new_fs.open_ref(l.ino);
+    let old = {
+        let mut fs = p.fs.lock_irqsave();
+        fs.cwd = l;
+        fs.failfs_cwd = false;
+        vops::mem_replace(&mut fs.cwd_pin, Some((new_fs, l.ino)))
+    };
+    if let Some((ofs, oino)) = old {
+        ofs.release(oino);
+    }
+}
+
+pub fn set_proc_root(p: &Process, v: &vfs::Vfs, l: vfs::Loc) {
+    let new_fs = v.fs(l);
+    new_fs.open_ref(l.ino);
+    let old = {
+        let mut fs = p.fs.lock_irqsave();
+        fs.root = l;
+        fs.failfs_root = false;
+        vops::mem_replace(&mut fs.root_pin, Some((new_fs, l.ino)))
+    };
+    if let Some((ofs, oino)) = old {
+        ofs.release(oino);
+    }
+}
+
+pub fn set_proc_pivot_root(p: &Process, v: &vfs::Vfs, new_root: vfs::Loc, cur_root: vfs::Loc) {
+    let new_fs = v.fs(new_root);
+    new_fs.open_ref(new_root.ino);
+    new_fs.open_ref(new_root.ino);
+    let (old_r, old_c, unused_c) = {
+        let mut fs = p.fs.lock_irqsave();
+        let old_r = vops::mem_replace(&mut fs.root_pin, Some((new_fs.clone(), new_root.ino)));
+        fs.root = new_root;
+        if fs.cwd == cur_root {
+            fs.cwd = new_root;
+            let old_c = vops::mem_replace(&mut fs.cwd_pin, Some((new_fs, new_root.ino)));
+            (old_r, old_c, None)
+        } else {
+            (old_r, None, Some((new_fs, new_root.ino)))
+        }
+    };
+    if let Some((ofs, oino)) = unused_c {
+        ofs.release(oino);
+    }
+    if let Some((ofs, oino)) = old_r {
+        ofs.release(oino);
+    }
+    if let Some((ofs, oino)) = old_c {
+        ofs.release(oino);
+    }
 }
 
 pub struct Thread {
@@ -2646,10 +2722,13 @@ exec static NEXT_PIDFD_ID: AtomicU64Cell = AtomicU64Cell::new(1);
 pub exec static PID_MAX: AtomicU32Cell = AtomicU32Cell::new(32768);
 pub exec static TOTAL_FORKS: AtomicU64Cell = AtomicU64Cell::new(0);
 
-#[verifier::exec_allows_no_decreases_clause]
-fn alloc_pid() -> u32 {
+fn alloc_pid() -> Result<u32, i32> {
     let max_pid = clamp_pid_max(PID_MAX.load());
-    loop {
+    let mut tried: u32 = 0;
+    while tried < max_pid
+        invariant 0 <= tried <= max_pid,
+        decreases max_pid - tried,
+    {
         let p = {
             let mut next = NEXT_PID.lock_irqsave();
             let (cur, nxt) = next_pid_step(*next, max_pid);
@@ -2658,9 +2737,31 @@ fn alloc_pid() -> u32 {
         };
         let in_procs = PROCS.lock_irqsave().contains_key(&p);
         if !in_procs && !TIDS.lock_irqsave().contains_key(&p) {
-            return p;
+            return Ok(p);
         }
+        tried += 1;
     }
+    Err(EAGAIN)
+}
+
+fn count_uid_tasks(ruid: u32) -> u64 {
+    let procs = PROCS.lock_irqsave();
+    let keys = vops::btree_keys(&*procs);
+    let mut total: u64 = 0;
+    let mut i: usize = 0;
+    while i < keys.len()
+        invariant 0 <= i <= keys@.len(),
+        decreases keys@.len() - i,
+    {
+        if let Some(p) = procs.get(&keys[i]) {
+            if p.cred_uid.load_relaxed() == ruid {
+                let n = p.thread_count.load() as u64;
+                total = total.saturating_add(if n > 0 { n } else { 1 });
+            }
+        }
+        i += 1;
+    }
+    total
 }
 
 fn alloc_specific_pid(req: u32) -> Result<u32, i32> {
@@ -3085,8 +3186,26 @@ pub fn exec_init(path: &str, argv: &[&str], envp: &[&str]) -> i32 {
         }
     }
     let root = ns.root();
-    let pid = alloc_pid();
-    let p = new_process(pid, mm, files, FsCtx { cwd: root, root, umask: 0o022, failfs_root: false, failfs_cwd: false },
+    let root_fs = ns.fs(root);
+    root_fs.open_ref(root.ino);
+    root_fs.open_ref(root.ino);
+    let pid = match alloc_pid() {
+        Ok(p) => p,
+        Err(e) => {
+            root_fs.release(root.ino);
+            root_fs.release(root.ino);
+            return if e > 0 { -e } else { -EINVAL };
+        }
+    };
+    let p = new_process(pid, mm, files, FsCtx {
+        cwd: root,
+        root,
+        cwd_pin: Some((root_fs.clone(), root.ino)),
+        root_pin: Some((root_fs, root.ino)),
+        umask: 0o022,
+        failfs_root: false,
+        failfs_cwd: false,
+    },
                         0, Shared::new(SpinLock::new(&SIGHAND_CLASS, empty_sighand())), pid, pid, crate::perm::Cred::root(),
                         crate::nsproxy::NsProxy::init());
     let t = new_thread(pid, p.clone(), 0);
@@ -3247,12 +3366,24 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     if child_ns.time.id != 0 {
         child_ns.time.freeze_and_init_vvar();
     }
+    {
+        let ruid = p.cred_uid.load_relaxed();
+        let nproc_lim = p.rlimits.lock_irqsave()[image_proc::process::RLIMIT_NPROC as usize][0];
+        let is_priv = crate::perm::has(crate::perm::CAP_SYS_ADMIN)
+            || crate::perm::has(crate::perm::CAP_SYS_RESOURCE);
+        if !is_priv && nproc_lim != u64::MAX {
+            let cur_tasks = count_uid_tasks(ruid);
+            if !image_proc::process::check_rlimit_nproc(cur_tasks, nproc_lim, is_priv) {
+                return Err(EAGAIN);
+            }
+        }
+    }
     if flags & CLONE_THREAD == 0 {
         crate::cgroup::try_fork_admit(p.pid, target_cg)?;
     }
     let tid = match req_tid {
         Some(r) => alloc_specific_pid(r)?,
-        None => alloc_pid(),
+        None => alloc_pid()?,
     };
     let child_vpid = child_ns.pid.register_host_id(tid)?;
     let (proc_, new_proc) = if flags & CLONE_THREAD != 0 {
@@ -3286,10 +3417,25 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         } else {
             cur_files.clone_table()
         };
-        let fs = {
+        let (fcwd, froot, cp, rp, fumask, ffr, ffc) = {
             let f = p.fs.lock_irqsave();
-            FsCtx { cwd: f.cwd, root: f.root, umask: f.umask, failfs_root: f.failfs_root, failfs_cwd: f.failfs_cwd }
+            let cp = match &f.cwd_pin {
+                Some((cfs, cino)) => Some((cfs.clone(), *cino)),
+                None => None,
+            };
+            let rp = match &f.root_pin {
+                Some((rfs, rino)) => Some((rfs.clone(), *rino)),
+                None => None,
+            };
+            (f.cwd, f.root, cp, rp, f.umask, f.failfs_root, f.failfs_cwd)
         };
+        if let Some((ref cfs, cino)) = cp {
+            cfs.open_ref(cino);
+        }
+        if let Some((ref rfs, rino)) = rp {
+            rfs.open_ref(rino);
+        }
+        let fs = FsCtx { cwd: fcwd, root: froot, cwd_pin: cp, root_pin: rp, umask: fumask, failfs_root: ffr, failfs_cwd: ffc };
         let sighand = if flags & CLONE_SIGHAND != 0 {
             p.sighand_unshared.store(false);
             p.sighand.lock_irqsave().clone()
@@ -3883,6 +4029,24 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             vfs::vops::drop_val(old_ft);
         }
         vfs::vops::drop_val(files);
+        let (old_cwd_pin, old_root_pin) = p.fs.lock_irqsave().take_pins();
+        if let Some((cfs, cino)) = old_cwd_pin {
+            cfs.release(cino);
+        }
+        if let Some((rfs, rino)) = old_root_pin {
+            rfs.release(rino);
+        }
+        let uffd_wake = {
+            let m = p.mm.lock_irqsave().clone();
+            let mut mg = m.lock();
+            match mg.uffd.take() {
+                Some(w) => w.upgrade(),
+                None => None,
+            }
+        };
+        if let Some(u) = uffd_wake {
+            u.notify_mm_exit();
+        }
         // children go to nearest live subreaper ancestor, or namespace/host init
         let kids: Vec<Arc<Process>> = {
             let mut ch = p.children.lock_irqsave();

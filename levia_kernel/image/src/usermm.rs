@@ -3631,7 +3631,19 @@ pub fn page_cache_read_sized(fs: &vfs::FsHandle, ino: Ino, file_size: u64, off: 
                 }
                 break;
             }
-            let cache_limit = got;
+            let cache_limit = if read_err.is_some() {
+                got - (got % (PAGE as usize))
+            } else {
+                got
+            };
+            if read_err.is_some() && cache_limit == 0 {
+                if done == 0 {
+                    if let Some(e) = read_err {
+                        return Err(e);
+                    }
+                }
+                break;
+            }
             let cache_pages = (cache_limit.saturating_add(PAGE as usize - 1)) / PAGE as usize;
             let mut frames: Vec<(u64, Shared<Frame>)> = Vec::with_capacity(cache_pages);
             let mut pi: usize = 0;
@@ -3768,6 +3780,11 @@ pub fn page_cache_read_sized(fs: &vfs::FsHandle, ino: Ino, file_size: u64, off: 
                 pj += 1;
             }
             if got < batch_bytes {
+                if done == 0 {
+                    if let Some(e) = read_err {
+                        return Err(e);
+                    }
+                }
                 break;
             }
             continue;
@@ -3779,6 +3796,7 @@ pub fn page_cache_read_sized(fs: &vfs::FsHandle, ino: Ino, file_size: u64, off: 
             let rem_file_pg = if file_size > pg_off { (file_size - pg_off) as usize } else { 0 };
             let limit = if rem_file_pg < PAGE as usize { rem_file_pg } else { PAGE as usize };
             let mut got = 0usize;
+            let mut read_err: Option<i32> = None;
             while got < limit
                 invariant
                     0 <= got <= limit,
@@ -3787,12 +3805,23 @@ pub fn page_cache_read_sized(fs: &vfs::FsHandle, ino: Ino, file_size: u64, off: 
             {
                 let rem_l = limit - got;
                 match fs.read(ino, pg_off.saturating_add(got as u64), &mut buf[got..limit]) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
+                    Err(e) => {
+                        read_err = Some(e);
+                        break;
+                    }
                     Ok(n) => {
                         let step = if n < rem_l { n } else { rem_l };
                         got += step;
                     }
                 }
+            }
+            if let Some(e) = read_err {
+                vfs::vops::drop_val(fr_raw);
+                if done == 0 {
+                    return Err(e);
+                }
+                break;
             }
             if got > 0 {
                 fr_raw.write_bytes(0, &buf[..got]);
@@ -15608,11 +15637,15 @@ fn shmem_backing_page_present(f: &FileRef, foff: u64, is_hugetlb: bool) -> bool 
 /// Handle a fault at `addr` for the current process, reclaiming or invoking badness-scored
 /// OOM killer + reap instead of ever returning SIGSEGV or panicking on OOM.
 pub fn handle_fault(addr: u64, write: bool, exec: bool) -> Result<(), u32> {
-    handle_fault_ex(addr, write, exec, false)
+    handle_fault_inner(addr, write, exec, false, false)
+}
+
+pub fn handle_fault_ex(addr: u64, write: bool, exec: bool, is_perm: bool) -> Result<(), u32> {
+    handle_fault_inner(addr, write, exec, is_perm, true)
 }
 
 #[verifier::exec_allows_no_decreases_clause]
-pub fn handle_fault_ex(addr: u64, write: bool, exec: bool, is_perm: bool) -> Result<(), u32> {
+fn handle_fault_inner(addr: u64, write: bool, exec: bool, is_perm: bool, from_user: bool) -> Result<(), u32> {
     let addr = crate::uaccess::untagged_user_va(addr);
     let _ = VM_EVENTS.pgfault.fetch_add_relaxed(1);
     ensure_mm_hooks();
@@ -15776,9 +15809,9 @@ pub fn handle_fault_ex(addr: u64, write: bool, exec: bool, is_perm: bool) -> Res
     }
     let _ = fast_oom;
     match action {
-        UffdFaultAction::Missing(u, extra) => return u.handle_missing_fault(page, write, extra),
-        UffdFaultAction::Wp(u) => return u.handle_wp_fault(page),
-        UffdFaultAction::Rwp(u, is_write) => return u.handle_rwp_fault(page, is_write),
+        UffdFaultAction::Missing(u, extra) => return u.handle_missing_fault(page, write, extra, from_user),
+        UffdFaultAction::Wp(u) => return u.handle_wp_fault(page, from_user),
+        UffdFaultAction::Rwp(u, is_write) => return u.handle_rwp_fault(page, is_write, from_user),
         UffdFaultAction::None => {}
     }
 
@@ -15786,11 +15819,7 @@ pub fn handle_fault_ex(addr: u64, write: bool, exec: bool, is_perm: bool) -> Res
     let mut total_iters: usize = 0;
     let mut wait_iters: usize = 0;
     while total_iters < 512 && oom_stalls < 16 {
-        let kill_cur = match crate::process::current_process() {
-            Some(p) => (p.pending.load() & (1u64 << (crate::signal::SIGKILL - 1))) != 0,
-            None => false,
-        };
-        if kill_cur {
+        if crate::signal::fatal_pending_for_current() {
             return Err(crate::signal::SIGKILL);
         }
         let res = {
@@ -16027,11 +16056,7 @@ pub fn user_fault(regs: &mut PtRegs, far: u64, esr: u64) {
     let write = !exec && !is_cm && (esr & (1 << 6)) != 0;
     let is_perm = !exec && (esr & 0x3cu64) == 0x0cu64;
     if let Err(sig) = handle_fault_ex(far, write, exec, is_perm) {
-        let kill_pending = match crate::process::current_process() {
-            Some(p) => (p.pending.load() & (1u64 << (crate::signal::SIGKILL - 1))) != 0,
-            None => false,
-        };
-        if !kill_pending {
+        if !crate::signal::fatal_pending_for_current() {
             crate::signal::force_with_esr(regs, sig, far, esr);
         }
     }

@@ -66,13 +66,15 @@ pub fn handle_netlink_xfrm_msg(
     portid: u32,
     payload: &[u8],
 ) -> (Vec<Vec<u8>>, i32) {
+    let mut iv_salt = [0u8; 16];
+    crate::random::fill(&mut iv_salt);
     let mut g = XFRM_ENGINE.lock_irqsave_inv();
     let res = {
         let opt = g.borrow_mut();
         ensure_engine_init(opt);
         match opt {
             Some(ref mut eng) => {
-                let out = handle_xfrm_netlink(eng, nlmsg_type, nlmsg_flags, seq, portid, payload);
+                let out = handle_xfrm_netlink(eng, nlmsg_type, nlmsg_flags, seq, portid, payload, iv_salt);
                 XFRM_ACTIVE.store(!eng.is_empty());
                 out
             }
@@ -125,6 +127,27 @@ pub fn xfrm4_input(
     res
 }
 
+pub fn xfrm4_forward(
+    src: [u8; 4],
+    dst: [u8; 4],
+    proto: u8,
+    payload: &[u8],
+) -> Result<Option<(u8, [u8; 4], [u8; 4], Vec<u8>)>, i32> {
+    if !XFRM_ACTIVE.load() {
+        return Ok(None);
+    }
+    let mut g = XFRM_ENGINE.lock_irqsave_inv();
+    let res = {
+        let opt = g.borrow_mut();
+        match opt {
+            Some(ref mut eng) => eng.xfrm4_forward_pkt(src, dst, proto, payload),
+            None => Ok(None),
+        }
+    };
+    g.unlock();
+    res
+}
+
 pub fn xfrm6_output(
     src: [u8; 16],
     dst: [u8; 16],
@@ -160,6 +183,27 @@ pub fn xfrm6_input(
         let opt = g.borrow_mut();
         match opt {
             Some(ref mut eng) => eng.xfrm6_input_pkt(src, dst, proto, payload),
+            None => Ok(None),
+        }
+    };
+    g.unlock();
+    res
+}
+
+pub fn xfrm6_forward(
+    src: [u8; 16],
+    dst: [u8; 16],
+    proto: u8,
+    payload: &[u8],
+) -> Result<Option<(u8, [u8; 16], [u8; 16], Vec<u8>)>, i32> {
+    if !XFRM_ACTIVE.load() {
+        return Ok(None);
+    }
+    let mut g = XFRM_ENGINE.lock_irqsave_inv();
+    let res = {
+        let opt = g.borrow_mut();
+        match opt {
+            Some(ref mut eng) => eng.xfrm6_forward_pkt(src, dst, proto, payload),
             None => Ok(None),
         }
     };

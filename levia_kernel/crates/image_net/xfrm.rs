@@ -35,6 +35,8 @@ pub const XFRM_POLICY_FWD: u8 = 2;
 pub const XFRM_POLICY_ALLOW: u8 = 0;
 pub const XFRM_POLICY_BLOCK: u8 = 1;
 
+pub const XFRM_STATE_ESN: u8 = 128;
+
 pub const AF_UNSPEC: u16 = 0;
 pub const AF_INET: u16 = 2;
 pub const AF_INET6: u16 = 10;
@@ -1739,10 +1741,12 @@ pub struct XfrmState {
     pub aead: Option<XfrmAlgoSpec>,
     pub comp: Option<XfrmAlgoSpec>,
     pub oseq: u32,
+    pub oseq_hi: u32,
     pub replay: ReplayWindow,
     pub replay_failures: u32,
     pub integrity_failed: u32,
     pub iv_counter: u64,
+    pub iv_salt: [u8; 16],
     pub encap_type: u16,
     pub encap_sport: u16,
     pub encap_dport: u16,
@@ -1783,10 +1787,12 @@ impl XfrmState {
             aead: None,
             comp: None,
             oseq: 0,
+            oseq_hi: 0,
             replay: ReplayWindow::new(64),
             replay_failures: 0,
             integrity_failed: 0,
             iv_counter: 1,
+            iv_salt: [0u8; 16],
             encap_type: 0,
             encap_sport: 0,
             encap_dport: 0,
@@ -1829,15 +1835,35 @@ impl XfrmState {
         ensures res.len() == len, final(self).wf()
     {
         let c = self.iv_counter;
-        self.iv_counter = self.iv_counter.wrapping_add(1);
+        self.iv_counter = self.iv_counter.saturating_add(1);
+        let mut seed = Vec::new();
+        let mut si: usize = 0;
+        while si < 16
+            invariant si <= 16
+            decreases 16 - si
+        {
+            seed.push(self.iv_salt[si]);
+            si += 1;
+        }
+        push_be_u32(&mut seed, self.spi);
+        if len > 8 {
+            push_be_u32(&mut seed, u64_to_u32((c >> 32) & 0xffff_ffffu64));
+            push_be_u32(&mut seed, u64_to_u32(c & 0xffff_ffffu64));
+        }
+        let digest = sha256_digest(seed.as_slice());
         let mut out = Vec::new();
         let mut i: usize = 0;
         while i < len
             invariant out.len() == i, i <= len
             decreases len - i
         {
-            let shift = (i % 8) * 8;
-            let b = u64_to_u8(((c >> shift) & 0xffu64) ^ ((i as u64).wrapping_mul(0x5au64)));
+            let db = if digest.len() > 0 { digest[i % digest.len()] } else { 0u8 };
+            let b = if len <= 8 {
+                let shift = (7usize - (i % 8usize)) * 8usize;
+                u64_to_u8((c >> shift) & 0xffu64) ^ db
+            } else {
+                db ^ u64_to_u8((c >> ((i % 8usize) * 8usize)) & 0xffu64)
+            };
             out.push(b);
             i += 1;
         }
@@ -2484,10 +2510,25 @@ pub fn xfrm_esp_encrypt(sa: &mut XfrmState, next_hdr: u8, payload: &[u8]) -> (re
     if sa.proto != IPPROTO_ESP {
         return Err(-EINVAL);
     }
-    if sa.oseq == u32::MAX {
+    let use_esn = (sa.flags & XFRM_STATE_ESN) != 0;
+    if sa.iv_counter == u64::MAX {
         return Err(-ERANGE);
     }
-    let next_seq = sa.oseq + 1;
+    let (next_seq, next_seq_hi) = if use_esn {
+        if sa.oseq == u32::MAX {
+            if sa.oseq_hi == u32::MAX {
+                return Err(-ERANGE);
+            }
+            (0u32, sa.oseq_hi + 1)
+        } else {
+            (sa.oseq + 1, sa.oseq_hi)
+        }
+    } else {
+        if sa.oseq == u32::MAX {
+            return Err(-ERANGE);
+        }
+        (sa.oseq + 1, 0u32)
+    };
     if !sa.check_hard_limit(payload.len() as u64) {
         return Err(-ERANGE);
     }
@@ -2519,6 +2560,9 @@ pub fn xfrm_esp_encrypt(sa: &mut XfrmState, next_hdr: u8, payload: &[u8]) -> (re
 
         let mut aad = Vec::new();
         push_be_u32(&mut aad, sa.spi);
+        if use_esn {
+            push_be_u32(&mut aad, next_seq_hi);
+        }
         push_be_u32(&mut aad, next_seq);
 
         let padded = build_esp_padded(payload, next_hdr, 4);
@@ -2528,6 +2572,7 @@ pub fn xfrm_esp_encrypt(sa: &mut XfrmState, next_hdr: u8, payload: &[u8]) -> (re
         };
 
         sa.oseq = next_seq;
+        sa.oseq_hi = next_seq_hi;
         sa.account_packet(payload.len() as u64);
 
         let mut pkt = Vec::new();
@@ -2575,14 +2620,24 @@ pub fn xfrm_esp_encrypt(sa: &mut XfrmState, next_hdr: u8, payload: &[u8]) -> (re
     }
 
     if let Some(auth) = sa.auth.clone() {
-        let icv = match compute_auth_icv(&auth, pkt.as_slice()) {
-            Ok(v) => v,
-            Err(e) => return Err(e),
+        let icv = if use_esn {
+            let mut auth_in = pkt.clone();
+            push_be_u32(&mut auth_in, next_seq_hi);
+            match compute_auth_icv(&auth, auth_in.as_slice()) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            }
+        } else {
+            match compute_auth_icv(&auth, pkt.as_slice()) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            }
         };
         vec_extend_from_slice(&mut pkt, icv.as_slice());
     }
 
     sa.oseq = next_seq;
+    sa.oseq_hi = next_seq_hi;
     sa.account_packet(payload.len() as u64);
     Ok(pkt)
 }
@@ -2598,7 +2653,23 @@ pub fn xfrm_esp_decrypt(sa: &mut XfrmState, esp_pkt: &[u8]) -> (res: Result<(u8,
     if spi != sa.spi {
         return Err(-ENOENT);
     }
-    let seq = read_be_u32(esp_pkt, 4) as u64;
+    let use_esn = (sa.flags & XFRM_STATE_ESN) != 0;
+    let seq_lo = read_be_u32(esp_pkt, 4);
+    let (seq, seq_hi) = if use_esn {
+        let top_lo = u64_to_u32(sa.replay.top & 0xffff_ffffu64);
+        let mut top_hi = u64_to_u32((sa.replay.top >> 32) & 0xffff_ffffu64);
+        let w = if sa.replay.window > 64 { 64u32 } else { u64_to_u32(sa.replay.window) };
+        if top_lo >= w {
+            if seq_lo < top_lo && (top_lo - seq_lo) > 0x8000_0000u32 && top_hi < u32::MAX {
+                top_hi += 1;
+            }
+        } else if seq_lo >= top_lo && (seq_lo - top_lo) > 0x8000_0000u32 && top_hi > 0 {
+            top_hi -= 1;
+        }
+        (((top_hi as u64) << 32) | (seq_lo as u64), top_hi)
+    } else {
+        (seq_lo as u64, 0u32)
+    };
     if !sa.replay.can_accept(seq) {
         sa.replay_failures = sa.replay_failures.saturating_add(1);
         return Err(-EPROTO);
@@ -2637,7 +2708,15 @@ pub fn xfrm_esp_decrypt(sa: &mut XfrmState, esp_pkt: &[u8]) -> (res: Result<(u8,
         let ct_end = esp_pkt.len() - icv_len;
         let ct = &esp_pkt[16..ct_end];
         let tag = &esp_pkt[ct_end..esp_pkt.len()];
-        let aad = &esp_pkt[0..8];
+        let mut aad_esn = Vec::new();
+        let aad: &[u8] = if use_esn {
+            push_be_u32(&mut aad_esn, spi);
+            push_be_u32(&mut aad_esn, seq_hi);
+            push_be_u32(&mut aad_esn, seq_lo);
+            aad_esn.as_slice()
+        } else {
+            &esp_pkt[0..8]
+        };
 
         let plain = match aes_gcm_decrypt(aes_key, nonce12.as_slice(), aad, ct, tag) {
             Some(v) => v,
@@ -2664,9 +2743,18 @@ pub fn xfrm_esp_decrypt(sa: &mut XfrmState, esp_pkt: &[u8]) -> (res: Result<(u8,
     }
     let auth_data_end = esp_pkt.len() - icv_len;
     if let Some(auth) = sa.auth.clone() {
-        let expected = match compute_auth_icv(&auth, &esp_pkt[0..auth_data_end]) {
-            Ok(v) => v,
-            Err(e) => return Err(e),
+        let expected = if use_esn {
+            let mut auth_in = vec_from_slice(&esp_pkt[0..auth_data_end]);
+            push_be_u32(&mut auth_in, seq_hi);
+            match compute_auth_icv(&auth, auth_in.as_slice()) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            }
+        } else {
+            match compute_auth_icv(&auth, &esp_pkt[0..auth_data_end]) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            }
         };
         let got = &esp_pkt[auth_data_end..esp_pkt.len()];
         if !ct_eq(expected.as_slice(), got) {
@@ -3044,8 +3132,9 @@ fn verify_in_policy_for_decapped(
 }
 
 impl XfrmEngine {
-    pub fn xfrm4_output_pkt(
+    fn xfrm4_dir_pkt(
         &mut self,
+        dir: u8,
         src: [u8; 4],
         dst: [u8; 4],
         proto: u8,
@@ -3057,7 +3146,7 @@ impl XfrmEngine {
         let src16 = v4_to_16(src);
         let dst16 = v4_to_16(dst);
         let (sport, dport) = extract_ports(proto, payload);
-        let pidx = match self.spd.match_policy(XFRM_POLICY_OUT, AF_INET, &src16, &dst16, proto, sport, dport) {
+        let pidx = match self.spd.match_policy(dir, AF_INET, &src16, &dst16, proto, sport, dport) {
             Some(i) => i,
             None => return Ok(None),
         };
@@ -3151,6 +3240,32 @@ impl XfrmEngine {
         }
 
         Ok(Some((cur_proto, cur_src, cur_dst, cur_payload)))
+    }
+
+    pub fn xfrm4_output_pkt(
+        &mut self,
+        src: [u8; 4],
+        dst: [u8; 4],
+        proto: u8,
+        payload: &[u8],
+    ) -> (res: Result<Option<(u8, [u8; 4], [u8; 4], Vec<u8>)>, i32>)
+        requires old(self).wf()
+        ensures final(self).wf()
+    {
+        self.xfrm4_dir_pkt(XFRM_POLICY_OUT, src, dst, proto, payload)
+    }
+
+    pub fn xfrm4_forward_pkt(
+        &mut self,
+        src: [u8; 4],
+        dst: [u8; 4],
+        proto: u8,
+        payload: &[u8],
+    ) -> (res: Result<Option<(u8, [u8; 4], [u8; 4], Vec<u8>)>, i32>)
+        requires old(self).wf()
+        ensures final(self).wf()
+    {
+        self.xfrm4_dir_pkt(XFRM_POLICY_FWD, src, dst, proto, payload)
     }
 
     pub fn xfrm4_input_pkt(
@@ -3288,8 +3403,9 @@ impl XfrmEngine {
         }
     }
 
-    pub fn xfrm6_output_pkt(
+    fn xfrm6_dir_pkt(
         &mut self,
+        dir: u8,
         src: [u8; 16],
         dst: [u8; 16],
         proto: u8,
@@ -3299,7 +3415,7 @@ impl XfrmEngine {
         ensures final(self).wf()
     {
         let (sport, dport) = extract_ports(proto, payload);
-        let pidx = match self.spd.match_policy(XFRM_POLICY_OUT, AF_INET6, &src, &dst, proto, sport, dport) {
+        let pidx = match self.spd.match_policy(dir, AF_INET6, &src, &dst, proto, sport, dport) {
             Some(i) => i,
             None => return Ok(None),
         };
@@ -3390,6 +3506,32 @@ impl XfrmEngine {
         }
 
         Ok(Some((cur_proto, cur_src, cur_dst, cur_payload)))
+    }
+
+    pub fn xfrm6_output_pkt(
+        &mut self,
+        src: [u8; 16],
+        dst: [u8; 16],
+        proto: u8,
+        payload: &[u8],
+    ) -> (res: Result<Option<(u8, [u8; 16], [u8; 16], Vec<u8>)>, i32>)
+        requires old(self).wf()
+        ensures final(self).wf()
+    {
+        self.xfrm6_dir_pkt(XFRM_POLICY_OUT, src, dst, proto, payload)
+    }
+
+    pub fn xfrm6_forward_pkt(
+        &mut self,
+        src: [u8; 16],
+        dst: [u8; 16],
+        proto: u8,
+        payload: &[u8],
+    ) -> (res: Result<Option<(u8, [u8; 16], [u8; 16], Vec<u8>)>, i32>)
+        requires old(self).wf()
+        ensures final(self).wf()
+    {
+        self.xfrm6_dir_pkt(XFRM_POLICY_FWD, src, dst, proto, payload)
     }
 
     pub fn xfrm6_input_pkt(
@@ -3658,6 +3800,12 @@ fn parse_usersa_info(payload: &[u8]) -> (res: Result<XfrmState, i32>)
             sa.oseq = read_le_u32(val, 0);
             sa.replay.top = read_le_u32(val, 4) as u64;
             sa.replay.bitmap = read_le_u32(val, 8) as u64;
+        } else if nla_type == XFRMA_REPLAY_ESN_VAL && val.len() >= 24 {
+            sa.oseq = read_le_u32(val, 4);
+            let seq_lo = read_le_u32(val, 8) as u64;
+            sa.oseq_hi = read_le_u32(val, 12);
+            let seq_hi = read_le_u32(val, 16) as u64;
+            sa.replay.top = (seq_hi << 32) | seq_lo;
         } else if nla_type == XFRMA_SRCADDR && val.len() >= 16 {
             sa.saddr = read_arr16(val, 0);
         } else if nla_type == XFRMA_ENCAP && val.len() >= 8 {
@@ -3848,15 +3996,17 @@ impl XfrmEngine {
         seq: u32,
         pid: u32,
         payload: &[u8],
+        iv_salt: [u8; 16],
     ) -> (res: (Vec<Vec<u8>>, i32))
         requires old(self).wf()
         ensures final(self).wf()
     {
         if msg_type == XFRM_MSG_NEWSA || msg_type == XFRM_MSG_UPDSA {
-            let sa = match parse_usersa_info(payload) {
+            let mut sa = match parse_usersa_info(payload) {
                 Ok(s) => s,
                 Err(e) => return (Vec::new(), e),
             };
+            sa.iv_salt = iv_salt;
             let replace = msg_type == XFRM_MSG_UPDSA || (flags & NLM_F_REPLACE) != 0;
             let rc = self.sad.insert(sa, replace);
             return (Vec::new(), rc);
@@ -3943,6 +4093,7 @@ impl XfrmEngine {
                 attempts += 1;
             }
             sa.spi = candidate;
+            sa.iv_salt = iv_salt;
             self.next_alloc_spi = if candidate == hi { lo } else { candidate.wrapping_add(1) };
             let body = encode_usersa_info(&sa);
             let rc = self.sad.insert(sa, true);
@@ -4047,9 +4198,32 @@ impl XfrmEngine {
                     }
                     let val = &payload[off + 4..off + nla_len];
                     if nla_type == XFRMA_REPLAY_VAL && val.len() >= XFRM_REPLAY_STATE_LEN {
-                        sa.oseq = read_le_u32(val, 0);
-                        sa.replay.top = read_le_u32(val, 4) as u64;
-                        sa.replay.bitmap = read_le_u32(val, 8) as u64;
+                        let new_oseq = read_le_u32(val, 0);
+                        let new_top = read_le_u32(val, 4) as u64;
+                        let new_bmp = read_le_u32(val, 8) as u64;
+                        if sa.oseq_hi == 0 && new_oseq < sa.oseq {
+                            return (Vec::new(), -EINVAL);
+                        }
+                        if new_top < sa.replay.top {
+                            return (Vec::new(), -EINVAL);
+                        }
+                        sa.oseq = new_oseq;
+                        sa.replay.top = new_top;
+                        sa.replay.bitmap = new_bmp;
+                    } else if nla_type == XFRMA_REPLAY_ESN_VAL && val.len() >= 24 {
+                        let new_oseq = read_le_u32(val, 4);
+                        let new_seq_lo = read_le_u32(val, 8) as u64;
+                        let new_oseq_hi = read_le_u32(val, 12);
+                        let new_seq_hi = read_le_u32(val, 16) as u64;
+                        let old_out64 = ((sa.oseq_hi as u64) << 32) | (sa.oseq as u64);
+                        let new_out64 = ((new_oseq_hi as u64) << 32) | (new_oseq as u64);
+                        let new_top = (new_seq_hi << 32) | new_seq_lo;
+                        if new_out64 < old_out64 || new_top < sa.replay.top {
+                            return (Vec::new(), -EINVAL);
+                        }
+                        sa.oseq = new_oseq;
+                        sa.oseq_hi = new_oseq_hi;
+                        sa.replay.top = new_top;
                     } else if nla_type == XFRMA_LTIME_VAL && val.len() >= XFRM_LIFETIME_CUR_LEN {
                         if let Some(c) = XfrmLifetimeCur::from_bytes(val) {
                             sa.curlft = c;
@@ -4091,11 +4265,12 @@ pub fn handle_xfrm_netlink(
     seq: u32,
     pid: u32,
     payload: &[u8],
+    iv_salt: [u8; 16],
 ) -> (res: (Vec<Vec<u8>>, i32))
     requires old(engine).wf()
     ensures final(engine).wf()
 {
-    engine.handle_netlink(msg_type, flags, seq, pid, payload)
+    engine.handle_netlink(msg_type, flags, seq, pid, payload, iv_salt)
 }
 
 } // verus!

@@ -2547,14 +2547,36 @@ impl FileSystem for RamFs {
     }
 
     fn rename(&self, odir: Ino, oname: &str, ndir: Ino, nname: &str) -> Result<()> {
+        if oname == "." || oname == ".." || nname == "." || nname == ".." {
+            return Err(EINVAL);
+        }
         if odir == ndir && oname == nname {
             return Ok(());
         }
-        let ino = self.lookup(odir, oname)?;
-        let moving_mode = self.getattr(ino)?.mode;
+        let mut st_guard = self.st.write();
+        let _mut_guard = ramfs_begin_mut();
+        let st = &mut *st_guard;
+        let ino = {
+            let d = match st.nodes.get(&odir) {
+                Some(d) => d,
+                None => return Err(ENOENT),
+            };
+            let ents = match &d.body {
+                Body::Dir(ents) => ents,
+                _ => return Err(ENOTDIR),
+            };
+            match vops::btree_str_get(ents, oname) {
+                Some(&(i, _)) => i,
+                None => return Err(ENOENT),
+            }
+        };
+        let moving_mode = match st.nodes.get(&ino) {
+            Some(n) => n.attr.mode,
+            None => return Err(ENOENT),
+        };
         let moving_dir = is_dir(moving_mode);
-        if moving_dir {
-            // a directory may not move into itself
+        if moving_dir && odir != ndir {
+            // Ancestor check serialized inside self.st.write(): a directory may not move into itself.
             let mut p = ndir;
             let mut step: usize = 0;
             while step < 4096
@@ -2565,28 +2587,72 @@ impl FileSystem for RamFs {
                 if p == ino {
                     return Err(EINVAL);
                 }
-                let pp = self.lookup(p, "..")?;
+                let pp = match st.nodes.get(&p) {
+                    Some(n) => n.parent,
+                    None => return Err(ENOENT),
+                };
                 if pp == p {
                     break;
                 }
                 p = pp;
                 step += 1;
             }
-        }
-        if let Ok(victim) = self.lookup(ndir, nname) {
-            let vdir = is_dir(self.getattr(victim)?.mode);
-            if vdir != moving_dir {
-                return Err(if vdir { EISDIR } else { ENOTDIR });
-            }
-            if vdir {
-                self.rmdir(ndir, nname)?;
-            } else {
-                self.unlink(ndir, nname)?;
+            if step == 4096 {
+                return Err(EINVAL);
             }
         }
-        let mut st_guard = self.st.write();
-        let _mut_guard = ramfs_begin_mut();
-        let st = &mut *st_guard;
+        let victim_opt = {
+            let d = match st.nodes.get(&ndir) {
+                Some(d) => d,
+                None => return Err(ENOENT),
+            };
+            let ents = match &d.body {
+                Body::Dir(ents) => ents,
+                _ => return Err(ENOTDIR),
+            };
+            vops::btree_str_get(ents, nname).map(|&(i, _)| i)
+        };
+        if let Some(victim) = victim_opt {
+            if victim == ino {
+                return Ok(());
+            }
+            let vdir = match st.nodes.get(&victim) {
+                Some(vn) => match &vn.body {
+                    Body::Dir(e) => {
+                        if !moving_dir {
+                            return Err(EISDIR);
+                        }
+                        if !e.is_empty() {
+                            return Err(ENOTEMPTY);
+                        }
+                        true
+                    }
+                    _ => {
+                        if moving_dir {
+                            return Err(ENOTDIR);
+                        }
+                        false
+                    }
+                },
+                None => return Err(ENOENT),
+            };
+            if let Some(d) = st.nodes.get_mut(&ndir) {
+                if let Body::Dir(ents) = &mut d.body {
+                    let _ = vops::btree_str_remove(ents, nname);
+                }
+                if vdir {
+                    d.attr.nlink = nlink_dir_remove(d.attr.nlink, true);
+                }
+            }
+            if let Some(vn) = st.nodes.get_mut(&victim) {
+                if vdir {
+                    vn.attr.nlink = 0;
+                } else if vn.attr.nlink > 0 {
+                    vn.attr.nlink -= 1;
+                }
+            }
+            maybe_free(st, victim);
+        }
         let (now, now_ns) = self.clock.now_timespec();
         let old_nlink = match st.nodes.get(&odir) {
             Some(d) => d.attr.nlink,
@@ -2628,6 +2694,9 @@ impl FileSystem for RamFs {
     }
 
     fn rename_exchange(&self, odir: Ino, oname: &str, ndir: Ino, nname: &str) -> Result<()> {
+        if oname == "." || oname == ".." || nname == "." || nname == ".." {
+            return Err(EINVAL);
+        }
         if odir == ndir && oname == nname {
             return Ok(());
         }
@@ -2673,6 +2742,44 @@ impl FileSystem for RamFs {
             None => return Err(ENOENT),
         };
         let dir2 = is_dir(m2);
+        if odir != ndir {
+            if dir1 {
+                let mut p = ndir;
+                let mut step: usize = 0;
+                while step < 4096
+                    invariant 0 <= step <= 4096,
+                    decreases 4096 - step,
+                {
+                    if p == ino1 { return Err(EINVAL); }
+                    let pp = match st.nodes.get(&p) {
+                        Some(n) => n.parent,
+                        None => return Err(ENOENT),
+                    };
+                    if pp == p { break; }
+                    p = pp;
+                    step += 1;
+                }
+                if step == 4096 { return Err(EINVAL); }
+            }
+            if dir2 {
+                let mut p = odir;
+                let mut step: usize = 0;
+                while step < 4096
+                    invariant 0 <= step <= 4096,
+                    decreases 4096 - step,
+                {
+                    if p == ino2 { return Err(EINVAL); }
+                    let pp = match st.nodes.get(&p) {
+                        Some(n) => n.parent,
+                        None => return Err(ENOENT),
+                    };
+                    if pp == p { break; }
+                    p = pp;
+                    step += 1;
+                }
+                if step == 4096 { return Err(EINVAL); }
+            }
+        }
         let old_nlink = match st.nodes.get(&odir) {
             Some(d) => d.attr.nlink,
             None => 0u32,

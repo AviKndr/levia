@@ -888,23 +888,32 @@ pub fn default_rlimits() -> (r: [[u64; 2]; 16])
         r[8][0] == STACK_MAX && r[8][1] == STACK_MAX,
 {
     [
-        [u64::MAX, u64::MAX],
-        [u64::MAX, u64::MAX],
-        [u64::MAX, u64::MAX],
-        [STACK_MAX, u64::MAX],
-        [0, u64::MAX],
-        [u64::MAX, u64::MAX],
-        [u64::MAX, u64::MAX],
-        [NOFILE as u64, NR_OPEN_MAX as u64],
-        [STACK_MAX, STACK_MAX],
-        [u64::MAX, u64::MAX],
-        [u64::MAX, u64::MAX],
-        [7788, 7788],
-        [819_200, 819_200],
-        [0, 0],
-        [0, 0],
-        [u64::MAX, u64::MAX],
+        [u64::MAX, u64::MAX], // 0 CPU
+        [u64::MAX, u64::MAX], // 1 FSIZE
+        [u64::MAX, u64::MAX], // 2 DATA
+        [STACK_MAX, u64::MAX], // 3 STACK
+        [0, u64::MAX],         // 4 CORE
+        [u64::MAX, u64::MAX], // 5 RSS
+        [7788, 7788],         // 6 NPROC
+        [NOFILE as u64, NR_OPEN_MAX as u64], // 7 NOFILE
+        [STACK_MAX, STACK_MAX], // 8 MEMLOCK
+        [u64::MAX, u64::MAX], // 9 AS
+        [u64::MAX, u64::MAX], // 10 LOCKS
+        [7788, 7788],         // 11 SIGPENDING
+        [819_200, 819_200],   // 12 MSGQUEUE
+        [0, 0],               // 13 NICE
+        [0, 0],               // 14 RTPRIO
+        [u64::MAX, u64::MAX], // 15 RTTIME
     ]
+}
+
+pub const RLIMIT_NPROC: u32 = 6;
+
+pub const fn check_rlimit_nproc(cur_count: u64, limit: u64, is_priv: bool) -> (ok: bool)
+    ensures
+        ok <==> (is_priv || limit == u64::MAX || cur_count < limit),
+{
+    is_priv || limit == u64::MAX || cur_count < limit
 }
 
 #[allow(dead_code)]

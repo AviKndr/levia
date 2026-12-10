@@ -290,6 +290,9 @@ pub fn rcv(i: &Shared<Iface>, p: &[u8]) {
     if (src >> 120) == 0xff {
         return; // martian multicast source
     }
+    if !i.is_loopback() && (src == 1 || dst == 1) {
+        return;
+    }
     if !ours(&net, i, dst) {
         let can_fwd = (net.sysctl.ip6_forwarding.load() != 0
             || net.conf6(&i.name(), "forwarding") != 0
@@ -309,15 +312,63 @@ pub fn rcv(i: &Shared<Iface>, p: &[u8]) {
             }
             return;
         }
-        let Some((out_if, nexthop, _)) = net.lookup6(dst, 0) else {
+        let mut fwd_dst = dst;
+        let mut fwd_src = src;
+        let mut fwd_nh = hdr.nh;
+        let mut fwd_xfrm_buf: Vec<u8> = Vec::new();
+        let mut fwd_use_xfrm = false;
+        if super::xfrm::XFRM_ACTIVE.load() {
+            if let ExtHdrResult::Upper { nh: inh, off: ioff } = walk_ipv6_exthdrs(p, hdr.nh) {
+                match super::xfrm::xfrm6_forward(
+                    vfs::vops::u128_to_be(src),
+                    vfs::vops::u128_to_be(dst),
+                    inh,
+                    &p[ioff..],
+                ) {
+                    Ok(Some((np, ns, nd, nbuf))) => {
+                        fwd_nh = np;
+                        fwd_src = vfs::vops::u128_from_be(ns);
+                        fwd_dst = vfs::vops::u128_from_be(nd);
+                        fwd_xfrm_buf = nbuf;
+                        fwd_use_xfrm = true;
+                    }
+                    Ok(None) => {}
+                    Err(_) => return,
+                }
+            }
+        }
+        let Some((out_if, nexthop, _)) = net.lookup6(fwd_dst, 0) else {
             icmp6_error(&net, 1, 0, p, src);
             return;
         };
-        let out_mtu = match net.route_mtu6(dst, 0) {
+        let out_mtu = match net.route_mtu6(fwd_dst, 0) {
             Some(v) => v,
             None => out_if.mtu.load(),
         } as usize;
-        if p.len() > out_mtu {
+        let fwd = if fwd_use_xfrm {
+            let plen = fwd_xfrm_buf.len();
+            if plen > u16::MAX as usize {
+                return;
+            }
+            let mut h = Vec::with_capacity(40 + plen);
+            h.push(0x60 | ((tclass >> 4) & 0x0f));
+            h.push((tclass & 0x0f) << 4);
+            h.push(0);
+            h.push(0);
+            h.push((plen >> 8) as u8);
+            h.push((plen & 0xff) as u8);
+            h.push(fwd_nh);
+            h.push(hdr.hop - 1);
+            vfs::vops::vec_extend_from_slice(&mut h, &vfs::vops::u128_to_be(fwd_src));
+            vfs::vops::vec_extend_from_slice(&mut h, &vfs::vops::u128_to_be(fwd_dst));
+            vfs::vops::vec_extend_from_slice(&mut h, fwd_xfrm_buf.as_slice());
+            h
+        } else {
+            let mut raw = vfs::vops::vec_from_slice(p);
+            vfs::vops::vec_set(&mut raw, 7, hdr.hop - 1);
+            raw
+        };
+        if fwd.len() > out_mtu {
             let mut m = vfs::vops::vec_from_slice(&[
                 2u8, 0, 0, 0,
                 (out_mtu >> 24) as u8, ((out_mtu >> 16) & 0xff) as u8, ((out_mtu >> 8) & 0xff) as u8, (out_mtu & 0xff) as u8,
@@ -326,8 +377,6 @@ pub fn rcv(i: &Shared<Iface>, p: &[u8]) {
             icmp6_send(&net, None, 0, src, m, 64);
             return;
         }
-        let mut fwd = vfs::vops::vec_from_slice(p);
-        vfs::vops::vec_set(&mut fwd, 7, hdr.hop - 1);
         deliver_ip6(&net, &out_if, nexthop, fwd, false);
         return;
     }
@@ -363,6 +412,9 @@ pub fn rcv(i: &Shared<Iface>, p: &[u8]) {
                 nh = np;
                 src = vfs::vops::u128_from_be(ns);
                 dst = vfs::vops::u128_from_be(nd);
+                if !i.is_loopback() && (src == 1 || dst == 1) {
+                    return;
+                }
                 xfrm_buf = nbuf;
                 use_xfrm = true;
             }
@@ -1235,24 +1287,40 @@ fn icmp6_rcv(net: &Shared<NetNs>, i: &Shared<Iface>, src: Addr, dst: Addr, hop: 
             }
         }
         137 => {
-            if hop != 255 || d.len() < 40 {
+            if hop != 255 || d.len() < 40 || (src >> 118) != 0x3fa {
                 return;
             }
             let ifname = i.name();
+            if net.sysctl.ip6_forwarding.load() != 0
+                || net.conf6(&ifname, "forwarding") != 0
+                || net.conf6("all", "forwarding") != 0
+            {
+                return;
+            }
             let accept = net.conf6(&ifname, "accept_redirects") != 0 || net.conf6("all", "accept_redirects") != 0;
             if !accept {
                 return;
             }
             let target = read_u128_be(d, 8);
             let rdst = read_u128_be(d, 24);
+            if target == 0 || target == 1 || (target >> 120) == 0xff
+                || rdst == 0 || rdst == 1 || (rdst >> 120) == 0xff
+            {
+                return;
+            }
+            let is_cur_gw = match net.lookup6(rdst, 0) {
+                Some((_, nh, _)) => nh == src || nh == 0,
+                None => false,
+            };
+            if !is_cur_gw {
+                return;
+            }
             if let Some(m) = lladdr(&d[40..], 2) {
                 learn(net, i, target, m);
             }
-            if target != 0 && rdst != 0 {
-                let r6 = Route6 { dst: rdst, prefix: 128, gw: target, ifindex: i.index, metric: 0, proto: 5, mtu: 0, rtype: 1, table: iface::RT_TABLE_MAIN };
-                if net.add_route6_opts(r6, true, false).is_ok() {
-                    super::netlink::notify_route6(net.id, &r6, true);
-                }
+            let r6 = Route6 { dst: rdst, prefix: 128, gw: target, ifindex: i.index, metric: 0, proto: 5, mtu: 0, rtype: 1, table: iface::RT_TABLE_MAIN };
+            if net.add_route6_opts(r6, true, false).is_ok() {
+                super::netlink::notify_route6(net.id, &r6, true);
             }
         }
         134 => {
