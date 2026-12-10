@@ -21,6 +21,7 @@ SRCS = [
     "unix.rs",
     "vsock.rs",
     "xfrm.rs",
+    "xtables.rs",
 ]
 
 avos_rust_rlib(

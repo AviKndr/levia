@@ -1909,6 +1909,9 @@ pub struct DmDisk(pub Arc<DmDevice>);
 
 impl ext4::Disk for DmDisk {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> ext4::Result<()> {
+        if crate::cgroup::throttle_io(253, self.0.minor, false, buf.len() as u64).is_err() {
+            return Err(ext4::Error::Io);
+        }
         let mut done: usize = 0;
         let blen = buf.len();
         while done < blen

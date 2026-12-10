@@ -2699,7 +2699,7 @@ pub fn prog_from_fd(fd: i32) -> Result<Arc<BpfProg>, i32> {
     }
 }
 
-pub fn run_prog(prog: &BpfProg, data: &[u8]) -> u64 {
+fn run_skb_prog_with_uid(prog: &BpfProg, data: &[u8], sk_uid: u32) -> u64 {
     if prog.prog_type == BPF_PROG_TYPE_SOCKET_FILTER
         || prog.prog_type == BPF_PROG_TYPE_SCHED_CLS
         || prog.prog_type == BPF_PROG_TYPE_SCHED_ACT
@@ -2712,15 +2712,91 @@ pub fn run_prog(prog: &BpfProg, data: &[u8]) -> u64 {
         #[verifier::truncate]
         let plen32 = pkt.len() as u32;
         p32(&mut skb, 0, plen32);
+        if !pkt.is_empty() {
+            let ver = pkt[0] >> 4u8;
+            if ver == 4 {
+                p32(&mut skb, 16, 0x0008u32);
+            } else if ver == 6 {
+                p32(&mut skb, 16, 0xdd86u32);
+            }
+        }
         let (_, dbase) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut pkt, &[]);
         p64(&mut skb, 200, dbase);
         p64(&mut skb, 208, sat_add_u64(dbase, pkt.len() as u64));
-        let res = match eval_prog_with_pkt(prog, &mut skb, &mut pkt, 0) {
-            (Ok(v), _) => v,
-            (Err(_), _) => 0,
+        let res = match eval_prog_with_sock(prog, &mut skb, &mut pkt, 0, 0, sk_uid, 0) {
+            (Ok(v), _, _, _) => v,
+            (Err(_), _, _, _) => 0,
         };
         vfs::vops::drop_val(pkt);
         res
+    } else {
+        0
+    }
+}
+
+pub fn run_pinned_xt_bpf(path: &str, data: &[u8], sk_uid: u32) -> bool {
+    let parts = split_bpffs_rel_path(path);
+    if parts.is_empty() {
+        return false;
+    }
+    let mut found_prog: Option<Arc<BpfProg>> = None;
+    {
+        let mut g_guard = BPFFS.lock_irqsave();
+        let g: &mut BpfFsTree = &mut *g_guard;
+        ensure_bpffs_root_fn(g);
+        let mut cur: Ino = 1;
+        let mut si: usize = 0;
+        let mut ok = true;
+        while si < parts.len()
+            invariant
+                0 <= si <= parts@.len(),
+            decreases parts@.len() - si,
+        {
+            if let Some(ni) = bpffs_find_node(g.nodes.as_slice(), cur) {
+                match &g.nodes[ni].1 {
+                    BpfFsNode::Dir { children, .. } => {
+                        if let Some(next_ino) = bpffs_find_child(children.as_slice(), parts[si].as_str()) {
+                            cur = next_ino;
+                            si += 1;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    BpfFsNode::Pin { .. } => {
+                        ok = false;
+                        break;
+                    }
+                }
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            if let Some(ni) = bpffs_find_node(g.nodes.as_slice(), cur) {
+                if let BpfFsNode::Pin { obj: BpfAnon::Prog(p), .. } = &g.nodes[ni].1 {
+                    found_prog = Some(Arc::clone(p));
+                }
+            }
+        }
+    }
+    if let Some(prog) = found_prog {
+        run_skb_prog_with_uid(&*prog, data, sk_uid) != 0
+    } else {
+        false
+    }
+}
+
+pub fn run_prog(prog: &BpfProg, data: &[u8]) -> u64 {
+    if prog.prog_type == BPF_PROG_TYPE_SOCKET_FILTER
+        || prog.prog_type == BPF_PROG_TYPE_SCHED_CLS
+        || prog.prog_type == BPF_PROG_TYPE_SCHED_ACT
+        || prog.prog_type == BPF_PROG_TYPE_CGROUP_SKB
+        || prog.prog_type == BPF_PROG_TYPE_SK_SKB
+        || prog.prog_type == BPF_PROG_TYPE_LWT_IN
+    {
+        run_skb_prog_with_uid(prog, data, 0)
     } else if prog.prog_type == BPF_PROG_TYPE_XDP {
         let mut xdp = vec_zeroed(40);
         let mut pkt = vec_from_slice(data);
@@ -6541,6 +6617,22 @@ pub fn run_cgroup_bpf_hook(cgroup_id: u64, attach_type: u32, ctx: &mut [u8]) -> 
     run_cgroup_bpf_sock_hook(cgroup_id, attach_type, ctx, 0, 0)
 }
 
+pub fn run_cgroup_device(raw_cg: u64, dev_type: u32, perm_mask: u32, major: u32, minor: u32) -> Result<(), i32> {
+    if (CGROUP_BPF_MASK.load_relaxed() & (1u64 << (BPF_CGROUP_DEVICE as u64))) == 0 {
+        return Ok(());
+    }
+    let cg_id = crate::cgroup::enc_dir_pub(raw_cg);
+    let mut ctx = [0u8; 12];
+    p32(&mut ctx, 0, ((perm_mask & 0xffffu32) << 16u32) | (dev_type & 0xffffu32));
+    p32(&mut ctx, 4, major);
+    p32(&mut ctx, 8, minor);
+    match run_cgroup_bpf_hook(cg_id, BPF_CGROUP_DEVICE, &mut ctx) {
+        Ok(v) if (v & 1) == 0 => Err(EPERM),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn run_cgroup_bpf_sock_hook(
     cgroup_id: u64,
     attach_type: u32,
@@ -7031,6 +7123,9 @@ pub fn attach_trace_prog(attach_kind: u32, target_id: u64, prog_id: u32) -> Resu
         reg_get_arc(&gp, prog_id)
     };
     let Some(p) = p_opt else { return Err(ENOENT); };
+    if p.prog_type == BPF_PROG_TYPE_KPROBE || attach_kind == BPF_PROG_TYPE_KPROBE {
+        return Err(EOPNOTSUPP);
+    }
     if !trace_kind_matches_prog(p.prog_type, attach_kind) {
         return Err(EINVAL);
     }
@@ -8280,8 +8375,11 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             let pfd = g32(&attr, 4) as i32;
             let attach_type = g32(&attr, 8);
             let flags = g32(&attr, 12);
-            let (target_id, is_map) = resolve_bpf_target(tfd, attach_type)?;
             let prog = prog_from_fd(pfd)?;
+            if prog.prog_type == BPF_PROG_TYPE_KPROBE && (cmd == BPF_PROG_ATTACH || attach_type == BPF_PERF_EVENT) {
+                return Err(EOPNOTSUPP);
+            }
+            let (target_id, is_map) = resolve_bpf_target(tfd, attach_type)?;
             if cmd == BPF_PROG_ATTACH && !prog_type_matches_attach(prog.prog_type, is_map, attach_type) {
                 return Err(EINVAL);
             }
@@ -8665,6 +8763,9 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             let target_fd = g32(&attr, 4) as i32;
             let prog = prog_from_fd(pfd)?;
             let attach_type = g32(&attr, 8);
+            if prog.prog_type == BPF_PROG_TYPE_KPROBE {
+                return Err(EOPNOTSUPP);
+            }
             let (target_id, is_map) = resolve_bpf_target(target_fd, attach_type)?;
             if !prog_type_matches_attach(prog.prog_type, is_map, attach_type) {
                 return Err(EINVAL);
@@ -8703,6 +8804,9 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                 let process::Kind::Anon(a) = &f.kind else { return Err(EBADF); };
                 let Some(BpfAnon::Link(link)) = a.as_bpf_aux() else { return Err(EBADF); };
                 let lr = link.get();
+                if new_prog.prog_type == BPF_PROG_TYPE_KPROBE {
+                    return Err(EOPNOTSUPP);
+                }
                 if !prog_type_matches_attach(new_prog.prog_type, lr.is_map, lr.attach_type) {
                     return Err(EINVAL);
                 }

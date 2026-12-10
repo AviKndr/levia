@@ -478,17 +478,14 @@ static int test_tracing_perf(void) {
         return fail("reset current_tracer nop");
     }
 
-    /* kprobe lifecycle */
-    if (write_file_str("/sys/kernel/tracing/kprobe_events", "p:m12a_kp do_sys_openat2\n", 1) != 0) {
-        return fail("register kprobe_events m12a_kp");
-    }
-    if (write_file_str("/sys/kernel/tracing/events/kprobes/m12a_kp/enable", "1\n", 0) != 0) {
-        return fail("enable m12a_kp");
+    /* kprobe/uprobe/dynamic_events are fail-closed (-EOPNOTSUPP) without runtime code patching */
+    if (write_file_str("/sys/kernel/tracing/kprobe_events", "p:m12a_kp do_sys_openat2\n", 1) == 0 || errno != EOPNOTSUPP) {
+        return fail("kprobe_events must fail closed with EOPNOTSUPP");
     }
     if (write_file_str("/sys/kernel/tracing/tracing_on", "1\n", 0) != 0) {
         return fail("tracing_on");
     }
-    /* trigger openat2 */
+    /* trigger openat2 under function tracer */
     int tmpfd = open("/proc/version", O_RDONLY);
     if (tmpfd >= 0) close(tmpfd);
 
@@ -505,11 +502,6 @@ static int test_tracing_perf(void) {
         return fail("read trace_pipe nonblock");
     }
     close(tpfd);
-
-    (void)write_file_str("/sys/kernel/tracing/events/kprobes/m12a_kp/enable", "0\n", 0);
-    if (write_file_str("/sys/kernel/tracing/kprobe_events", "-:m12a_kp\n", 1) != 0) {
-        return fail("delete kprobe_events m12a_kp");
-    }
 
     /* perf_event_open software counter + mmap + read */
     struct perf_event_attr pa;

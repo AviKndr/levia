@@ -90,6 +90,14 @@ pub struct TypeTransRule {
     pub new_type: String,
 }
 
+pub const AVTAB_ALLOWED: u16 = 0x0001;
+pub const AVTAB_AUDITALLOW: u16 = 0x0002;
+pub const AVTAB_AUDITDENY: u16 = 0x0004;
+pub const AVTAB_TRANSITION: u16 = 0x0010;
+pub const AVTAB_MEMBER: u16 = 0x0020;
+pub const AVTAB_CHANGE: u16 = 0x0040;
+pub const SELINUX_AVD_FLAGS_PERMISSIVE: u32 = 1;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GenfsRule {
     pub fstype: String,
@@ -99,12 +107,43 @@ pub struct GenfsRule {
 }
 
 #[derive(Clone)]
+pub struct BinClass {
+    pub name: String,
+    pub id: u16,
+    pub perms: Vec<(String, u32)>,
+}
+
+#[derive(Clone, Copy)]
+pub struct BinAvEntry {
+    pub src: u16,
+    pub dst: u16,
+    pub cls: u16,
+    pub spec: u16,
+    pub data: u32,
+}
+
+#[derive(Clone)]
 pub struct SePolicy {
     pub version: u32,
+    pub is_binary: bool,
+    pub bin_deny_unknown: bool,
+    pub bin_reject_unknown: bool,
     pub rules: Vec<TeRule>,
     pub trans: Vec<TypeTransRule>,
     pub genfs: Vec<GenfsRule>,
     pub raw_blob: Vec<u8>,
+    pub bin_classes: Vec<BinClass>,
+    pub bin_type_names: Vec<String>,
+    pub bin_type_sorted: Vec<(String, u16)>,
+    pub bin_permissive: Vec<bool>,
+    pub bin_type_attrs: Vec<Vec<u16>>,
+    pub bin_type_attr_bits: Vec<Vec<u64>>,
+    pub bin_av_by_src: Vec<Vec<BinAvEntry>>,
+    pub bin_trans_by_src: Vec<Vec<BinAvEntry>>,
+    pub kclass_ids: [u16; 22],
+    pub kfile_perm_masks: [u32; 11],
+    pub kbinder_perm_masks: [u32; 4],
+    pub ksock_connectto_masks: [u32; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,10 +159,25 @@ pub struct AvDecision {
 pub fn empty_policy() -> SePolicy {
     SePolicy {
         version: SELINUX_POLICY_VERS,
+        is_binary: false,
+        bin_deny_unknown: true,
+        bin_reject_unknown: false,
         rules: Vec::new(),
         trans: Vec::new(),
         genfs: Vec::new(),
         raw_blob: Vec::new(),
+        bin_classes: Vec::new(),
+        bin_type_names: Vec::new(),
+        bin_type_sorted: Vec::new(),
+        bin_permissive: Vec::new(),
+        bin_type_attrs: Vec::new(),
+        bin_type_attr_bits: Vec::new(),
+        bin_av_by_src: Vec::new(),
+        bin_trans_by_src: Vec::new(),
+        kclass_ids: [0u16; 22],
+        kfile_perm_masks: [0u32; 11],
+        kbinder_perm_masks: [0u32; 4],
+        ksock_connectto_masks: [0u32; 2],
     }
 }
 
@@ -424,6 +478,55 @@ fn pd_skip_ebitmap(b: &[u8], pos: &mut usize) -> (res: bool)
     pd_skip(b, pos, cnt * 12)
 }
 
+fn pd_read_ebitmap_bits(b: &[u8], pos: &mut usize, max_bit: u32) -> (res: Option<Vec<u16>>)
+    requires *old(pos) <= b@.len(),
+    ensures *final(pos) <= b@.len(),
+{
+    let mapsize = pd_u32(b, pos)?;
+    let _highbit = pd_u32(b, pos)?;
+    let cnt_u32 = pd_u32(b, pos)?;
+    let cnt = cnt_u32 as usize;
+    if cnt > 1_000_000usize || (mapsize != 64 && mapsize != 8 && cnt > 0) {
+        if cnt > 1_000_000usize {
+            return None;
+        }
+    }
+    let mut bits: Vec<u16> = Vec::new();
+    let mut i: usize = 0;
+    while i < cnt
+        invariant
+            0usize <= i <= cnt,
+            *pos <= b@.len(),
+        decreases cnt - i,
+    {
+        let startbit = pd_u32(b, pos)?;
+        let lo = pd_u32(b, pos)? as u64;
+        let hi = pd_u32(b, pos)? as u64;
+        let map = lo | (hi << 32);
+        let mut k: u32 = 0;
+        while k < 64u32
+            invariant
+                0u32 <= k <= 64u32,
+                *pos <= b@.len(),
+            decreases 64u32 - k,
+        {
+            if ((map >> (k as u64)) & 1u64) != 0u64 {
+                if let Some(bit_u32) = startbit.checked_add(k) {
+                    if bit_u32 <= max_bit && bit_u32 <= u16::MAX as u32 {
+                        if bits.try_reserve(1).is_err() {
+                            return None;
+                        }
+                        bits.push(bit_u32 as u16);
+                    }
+                }
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    Some(bits)
+}
+
 fn pd_read_mls_level(b: &[u8], pos: &mut usize) -> (res: Option<u32>)
     requires *old(pos) <= b@.len(),
     ensures *final(pos) <= b@.len(),
@@ -493,31 +596,326 @@ fn pd_skip_expr(b: &[u8], pos: &mut usize, ver: u32) -> (res: bool)
     true
 }
 
-fn pd_skip_avtab_entries(b: &[u8], pos: &mut usize, nel: usize) -> (res: bool)
-    requires *old(pos) <= b@.len(),
-    ensures *final(pos) <= b@.len(),
+fn pd_read_avtab_into(
+    b: &[u8],
+    pos: &mut usize,
+    nel: usize,
+    keep: bool,
+    max_type_id: usize,
+    max_cls_id: u16,
+    av_by_src: &mut Vec<Vec<BinAvEntry>>,
+    trans_by_src: &mut Vec<Vec<BinAvEntry>>,
+) -> (res: bool)
+    requires
+        *old(pos) <= b@.len(),
+        old(av_by_src)@.len() == max_type_id + 1usize,
+        old(trans_by_src)@.len() == max_type_id + 1usize,
+    ensures
+        *final(pos) <= b@.len(),
+        final(av_by_src)@.len() == max_type_id + 1usize,
+        final(trans_by_src)@.len() == max_type_id + 1usize,
 {
+    if nel > 2_000_000usize {
+        return false;
+    }
     let mut i: usize = 0;
     while i < nel
         invariant
             0usize <= i <= nel,
             *pos <= b@.len(),
+            av_by_src@.len() == max_type_id + 1usize,
+            trans_by_src@.len() == max_type_id + 1usize,
         decreases nel - i,
     {
-        if pd_u16(b, pos).is_none() || pd_u16(b, pos).is_none() || pd_u16(b, pos).is_none() {
-            return false;
-        }
+        let Some(src) = pd_u16(b, pos) else { return false; };
+        let Some(dst) = pd_u16(b, pos) else { return false; };
+        let Some(cls) = pd_u16(b, pos) else { return false; };
         let Some(spec) = pd_u16(b, pos) else { return false; };
         if (spec & 0x0700u16) != 0 {
             if !pd_skip(b, pos, 34) {
                 return false;
             }
-        } else if !pd_skip(b, pos, 4) {
-            return false;
+        } else {
+            let Some(data) = pd_u32(b, pos) else { return false; };
+            if keep {
+                if src == 0 || (src as usize) > max_type_id || dst == 0 || (dst as usize) > max_type_id || cls == 0 || cls > max_cls_id {
+                    return false;
+                }
+                let ent = BinAvEntry { src, dst, cls, spec, data };
+                if (spec & 0x0007u16) != 0 {
+                    let slot = &mut av_by_src[src as usize];
+                    if slot.try_reserve(1).is_err() {
+                        return false;
+                    }
+                    slot.push(ent);
+                }
+                if (spec & 0x0070u16) != 0 {
+                    let tslot = &mut trans_by_src[src as usize];
+                    if tslot.try_reserve(1).is_err() {
+                        return false;
+                    }
+                    tslot.push(ent);
+                }
+            }
         }
         i += 1;
     }
     true
+}
+
+fn cmp_str_bytes(a: &str, b: &str) -> i32 {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() };
+    let mut i: usize = 0;
+    while i < min_len
+        invariant 0usize <= i <= min_len, min_len <= ab@.len(), min_len <= bb@.len(),
+        decreases min_len - i,
+    {
+        if ab[i] < bb[i] {
+            return -1;
+        }
+        if ab[i] > bb[i] {
+            return 1;
+        }
+        i += 1;
+    }
+    if ab.len() < bb.len() { -1 } else if ab.len() > bb.len() { 1 } else { 0 }
+}
+
+fn sift_down_types(v: &mut Vec<(String, u16)>, start: usize, end: usize)
+    requires start <= end <= old(v)@.len(),
+    ensures final(v)@.len() == old(v)@.len(),
+{
+    let mut root = start;
+    while root < end
+        invariant
+            root <= end <= v@.len(),
+            v@.len() == old(v)@.len(),
+        decreases end - root,
+    {
+        let left = match root.checked_mul(2) {
+            Some(x) => match x.checked_add(1) {
+                Some(y) => y,
+                None => break,
+            },
+            None => break,
+        };
+        if left >= end {
+            break;
+        }
+        let mut best = root;
+        if cmp_str_bytes(v[best].0.as_str(), v[left].0.as_str()) < 0 {
+            best = left;
+        }
+        let right = left + 1;
+        if right < end && cmp_str_bytes(v[best].0.as_str(), v[right].0.as_str()) < 0 {
+            best = right;
+        }
+        if best == root {
+            break;
+        }
+        v.swap(root, best);
+        root = best;
+    }
+}
+
+fn sort_type_pairs(v: &mut Vec<(String, u16)>)
+    ensures final(v)@.len() == old(v)@.len(),
+{
+    let n = v.len();
+    if n <= 1 {
+        return;
+    }
+    let mut start = n / 2;
+    while start > 0
+        invariant 0usize <= start <= n, v@.len() == n,
+        decreases start,
+    {
+        start -= 1;
+        sift_down_types(v, start, n);
+    }
+    let mut end = n;
+    while end > 1
+        invariant 1usize <= end <= n, v@.len() == n,
+        decreases end,
+    {
+        end -= 1;
+        v.swap(0, end);
+        sift_down_types(v, 0, end);
+    }
+}
+
+fn lookup_bin_type_id(sorted: &Vec<(String, u16)>, name: &str) -> Option<u16> {
+    let mut lo: usize = 0;
+    let mut hi: usize = sorted.len();
+    while lo < hi
+        invariant 0usize <= lo <= hi <= sorted@.len(),
+        decreases hi - lo,
+    {
+        let mid = lo + (hi - lo) / 2;
+        let c = cmp_str_bytes(sorted[mid].0.as_str(), name);
+        if c == 0 {
+            return Some(sorted[mid].1);
+        } else if c < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+fn set_attr_bit(bits: &mut Vec<u64>, attr_id: u16) -> bool {
+    if attr_id == 0 {
+        return true;
+    }
+    let idx = (attr_id as usize) - 1;
+    let word = idx / 64usize;
+    let bit = (idx % 64usize) as u64;
+    if word >= bits.len() {
+        let old_len = bits.len();
+        let need = (word + 1usize) - old_len;
+        if bits.try_reserve(need).is_err() {
+            return false;
+        }
+        let mut z: usize = 0;
+        while z < need
+            invariant
+                0usize <= z <= need,
+                bits@.len() == old_len + z,
+                old_len + need == word + 1usize,
+            decreases need - z,
+        {
+            bits.push(0u64);
+            z += 1;
+        }
+    }
+    bits[word] |= 1u64 << bit;
+    true
+}
+
+fn push_unique_u16(v: &mut Vec<u16>, val: u16) -> bool {
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant 0usize <= i <= v@.len(),
+        decreases v@.len() - i,
+    {
+        if v[i] == val {
+            return true;
+        }
+        i += 1;
+    }
+    if v.try_reserve(1).is_err() {
+        return false;
+    }
+    v.push(val);
+    true
+}
+
+fn dst_matches_rule(attr_bits: &Vec<Vec<u64>>, concrete_dst: u16, rule_dst: u16) -> bool {
+    if concrete_dst == rule_dst {
+        return true;
+    }
+    if rule_dst == 0 {
+        return false;
+    }
+    let d = concrete_dst as usize;
+    if d >= attr_bits.len() {
+        return false;
+    }
+    let idx = (rule_dst as usize) - 1;
+    let word = idx / 64usize;
+    let bit = (idx % 64usize) as u64;
+    if word >= attr_bits[d].len() {
+        return false;
+    }
+    (attr_bits[d][word] & (1u64 << bit)) != 0
+}
+
+fn find_bin_perm_bit(cls: &BinClass, pname: &str) -> u32 {
+    let mut i: usize = 0;
+    while i < cls.perms.len()
+        invariant 0usize <= i <= cls.perms@.len(),
+        decreases cls.perms@.len() - i,
+    {
+        if vfs::vops::str_eq(cls.perms[i].0.as_str(), pname) {
+            return cls.perms[i].1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn find_bin_class_by_name<'a>(classes: &'a Vec<BinClass>, cname: &str) -> Option<&'a BinClass> {
+    let mut i: usize = 0;
+    while i < classes.len()
+        invariant 0usize <= i <= classes@.len(),
+        decreases classes@.len() - i,
+    {
+        if vfs::vops::str_eq(classes[i].name.as_str(), cname) {
+            return Some(&classes[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn compute_bin_kernel_tables(classes: &Vec<BinClass>) -> ([u16; 22], [u32; 11], [u32; 4], [u32; 2]) {
+    let mut kcls = [0u16; 22];
+    let mut kfile = [0u32; 11];
+    let mut kbinder = [0u32; 4];
+    let mut ksock = [0u32; 2];
+
+    let mut ci: usize = 0;
+    while ci < SE_CLASSES.len()
+        invariant 0usize <= ci <= SE_CLASSES@.len(),
+        decreases SE_CLASSES@.len() - ci,
+    {
+        let (cname, kid) = SE_CLASSES[ci];
+        if (kid as usize) < 22 {
+            if let Some(bc) = find_bin_class_by_name(classes, cname) {
+                kcls[kid as usize] = bc.id;
+            }
+        }
+        ci += 1;
+    }
+
+    if let Some(fcls) = find_bin_class_by_name(classes, "file") {
+        let names: [&str; 11] = [
+            "read", "write", "create", "getattr", "setattr",
+            "unlink", "open", "execute", "ioctl", "map", "append",
+        ];
+        let mut fi: usize = 0;
+        while fi < 11
+            invariant 0usize <= fi <= 11usize,
+            decreases 11usize - fi,
+        {
+            kfile[fi] = find_bin_perm_bit(fcls, names[fi]);
+            fi += 1;
+        }
+    }
+
+    if let Some(bcls) = find_bin_class_by_name(classes, "binder") {
+        let bnames: [&str; 4] = ["impersonate", "call", "set_context_mgr", "transfer"];
+        let mut bi: usize = 0;
+        while bi < 4
+            invariant 0usize <= bi <= 4usize,
+            decreases 4usize - bi,
+        {
+            kbinder[bi] = find_bin_perm_bit(bcls, bnames[bi]);
+            bi += 1;
+        }
+    }
+
+    if let Some(scls) = find_bin_class_by_name(classes, "unix_stream_socket") {
+        ksock[0] = find_bin_perm_bit(scls, "connectto");
+    }
+    if let Some(dcls) = find_bin_class_by_name(classes, "unix_dgram_socket") {
+        ksock[1] = find_bin_perm_bit(dcls, "connectto");
+    }
+
+    (kcls, kfile, kbinder, ksock)
 }
 
 fn format_ctx_ids(
@@ -553,76 +951,159 @@ fn format_ctx_ids(
     out
 }
 
-pub fn parse_policydb_genfs(b: &[u8]) -> Vec<GenfsRule> {
+pub fn parse_policydb_binary(b: &[u8]) -> Result<SePolicy, i32> {
     let mut pos: usize = 0;
-    let Some(magic) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(magic) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
     if magic != SELINUX_POLICYDB_MAGIC {
-        return Vec::new();
+        return Err(EINVAL);
     }
-    let Some(slen) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    if slen > 64 || !pd_skip(b, &mut pos, slen as usize) {
-        return Vec::new();
+    let Some(slen) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    if slen == 0 || slen > 64 {
+        return Err(EINVAL);
     }
-    let Some(ver) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    let Some(cfg) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    let Some(nsym) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    let Some(nocon) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    if nsym != 8 || ver < 15 || ver > 32 || nocon > 16 {
-        return Vec::new();
+    let Some(hdr_str) = pd_str(b, &mut pos, slen as usize) else { return Err(EINVAL); };
+    if !vfs::vops::str_eq(hdr_str.as_str(), "SE Linux") {
+        return Err(EINVAL);
+    }
+    let Some(ver) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    let Some(cfg) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    let Some(nsym) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    let Some(nocon) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    if nsym != 8 || ver < 15 || ver > 33 || nocon > 16 {
+        return Err(EINVAL);
     }
     let mls = (cfg & 1u32) != 0;
+    let bin_reject_unknown = (cfg & 2u32) != 0;
+    let bin_deny_unknown = (cfg & 4u32) == 0;
     if ver >= 22 && !pd_skip_ebitmap(b, &mut pos) {
-        return Vec::new();
+        return Err(EINVAL);
     }
-    if ver >= 23 && !pd_skip_ebitmap(b, &mut pos) {
-        return Vec::new();
-    }
+    let perm_bits = if ver >= 23 {
+        let Some(pb) = pd_read_ebitmap_bits(b, &mut pos, u16::MAX as u32) else {
+            return Err(EINVAL);
+        };
+        pb
+    } else {
+        Vec::new()
+    };
 
-    // Symtab 0: commons
-    let Some(_c_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    let Some(c_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    // Symtab 0: commons (store name -> perm list)
+    let mut commons: Vec<(String, Vec<(String, u32)>)> = Vec::new();
+    let Some(_c_nprim) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    let Some(c_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    if (c_nel as usize) > 16384usize {
+        return Err(EINVAL);
+    }
     let mut ci: usize = 0;
     while ci < (c_nel as usize)
         invariant 0usize <= ci <= (c_nel as usize), pos <= b@.len(),
         decreases (c_nel as usize) - ci,
     {
-        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() { return Vec::new(); }
-        let Some(p_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        if !pd_skip(b, &mut pos, kl as usize) { return Vec::new(); }
+        let Some(kl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() { return Err(EINVAL); }
+        let Some(p_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if kl > 256 || (p_nel as usize) > 64usize {
+            return Err(EINVAL);
+        }
+        let Some(cname) = pd_str(b, &mut pos, kl as usize) else { return Err(EINVAL); };
+        let mut cperms: Vec<(String, u32)> = Vec::new();
         let mut pi: usize = 0;
         while pi < (p_nel as usize)
             invariant 0usize <= pi <= (p_nel as usize), pos <= b@.len(),
             decreases (p_nel as usize) - pi,
         {
-            let Some(pkl) = pd_u32(b, &mut pos) else { return Vec::new(); };
-            if pd_u32(b, &mut pos).is_none() || !pd_skip(b, &mut pos, pkl as usize) { return Vec::new(); }
+            let Some(pkl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+            let Some(pval) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+            if pkl > 256 {
+                return Err(EINVAL);
+            }
+            let Some(pname) = pd_str(b, &mut pos, pkl as usize) else { return Err(EINVAL); };
+            if pval >= 1 && pval <= 32 {
+                if cperms.try_reserve(1).is_err() {
+                    return Err(ENOMEM);
+                }
+                cperms.push((pname, 1u32 << (pval - 1)));
+            }
             pi += 1;
         }
+        if commons.try_reserve(1).is_err() {
+            return Err(ENOMEM);
+        }
+        commons.push((cname, cperms));
         ci += 1;
     }
 
     // Symtab 1: classes
-    let Some(_cl_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    let Some(cl_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let mut bin_classes: Vec<BinClass> = Vec::new();
+    let mut max_cls_id: u16 = 0;
+    let Some(_cl_nprim) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    let Some(cl_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    if (cl_nel as usize) > 16384usize {
+        return Err(EINVAL);
+    }
     let mut cli: usize = 0;
     while cli < (cl_nel as usize)
         invariant 0usize <= cli <= (cl_nel as usize), pos <= b@.len(),
         decreases (cl_nel as usize) - cli,
     {
-        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        let Some(cl) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() { return Vec::new(); }
-        let Some(p_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        let Some(cn_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        if !pd_skip(b, &mut pos, kl as usize) || !pd_skip(b, &mut pos, cl as usize) { return Vec::new(); }
+        let Some(kl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        let Some(cl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        let Some(cval) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if pd_u32(b, &mut pos).is_none() { return Err(EINVAL); }
+        let Some(p_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        let Some(cn_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if kl > 256 || cl > 256 || cval == 0 || cval > u16::MAX as u32 || (p_nel as usize) > 64usize || (cn_nel as usize) > 65536usize {
+            return Err(EINVAL);
+        }
+        let Some(cls_name) = pd_str(b, &mut pos, kl as usize) else { return Err(EINVAL); };
+        let comm_name = if cl > 0 {
+            let Some(cn) = pd_str(b, &mut pos, cl as usize) else { return Err(EINVAL); };
+            Some(cn)
+        } else {
+            None
+        };
+        let mut perms: Vec<(String, u32)> = Vec::new();
+        if let Some(ref cn) = comm_name {
+            let mut kci: usize = 0;
+            while kci < commons.len()
+                invariant 0usize <= kci <= commons@.len(),
+                decreases commons@.len() - kci,
+            {
+                if vfs::vops::str_eq(commons[kci].0.as_str(), cn.as_str()) {
+                    let cplist = &commons[kci].1;
+                    let mut cpi: usize = 0;
+                    while cpi < cplist.len()
+                        invariant 0usize <= cpi <= cplist@.len(),
+                        decreases cplist@.len() - cpi,
+                    {
+                        if perms.try_reserve(1).is_err() {
+                            return Err(ENOMEM);
+                        }
+                        perms.push((cplist[cpi].0.clone(), cplist[cpi].1));
+                        cpi += 1;
+                    }
+                    break;
+                }
+                kci += 1;
+            }
+        }
         let mut pi: usize = 0;
         while pi < (p_nel as usize)
             invariant 0usize <= pi <= (p_nel as usize), pos <= b@.len(),
             decreases (p_nel as usize) - pi,
         {
-            let Some(pkl) = pd_u32(b, &mut pos) else { return Vec::new(); };
-            if pd_u32(b, &mut pos).is_none() || !pd_skip(b, &mut pos, pkl as usize) { return Vec::new(); }
+            let Some(pkl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+            let Some(pval) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+            if pkl > 256 {
+                return Err(EINVAL);
+            }
+            let Some(pname) = pd_str(b, &mut pos, pkl as usize) else { return Err(EINVAL); };
+            if pval >= 1 && pval <= 32 {
+                if perms.try_reserve(1).is_err() {
+                    return Err(ENOMEM);
+                }
+                perms.push((pname, 1u32 << (pval - 1)));
+            }
             pi += 1;
         }
         let mut cni: usize = 0;
@@ -630,134 +1111,177 @@ pub fn parse_policydb_genfs(b: &[u8]) -> Vec<GenfsRule> {
             invariant 0usize <= cni <= (cn_nel as usize), pos <= b@.len(),
             decreases (cn_nel as usize) - cni,
         {
-            if pd_u32(b, &mut pos).is_none() || !pd_skip_expr(b, &mut pos, ver) { return Vec::new(); }
+            if pd_u32(b, &mut pos).is_none() || !pd_skip_expr(b, &mut pos, ver) { return Err(EINVAL); }
             cni += 1;
         }
         if ver >= 19 {
-            let Some(vn_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+            let Some(vn_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+            if (vn_nel as usize) > 65536usize {
+                return Err(EINVAL);
+            }
             let mut vni: usize = 0;
             while vni < (vn_nel as usize)
                 invariant 0usize <= vni <= (vn_nel as usize), pos <= b@.len(),
                 decreases (vn_nel as usize) - vni,
             {
-                if !pd_skip_expr(b, &mut pos, ver) { return Vec::new(); }
+                if !pd_skip_expr(b, &mut pos, ver) { return Err(EINVAL); }
                 vni += 1;
             }
         }
         if ver >= 27 {
             if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() {
-                return Vec::new();
+                return Err(EINVAL);
             }
         }
         if ver >= 28 && pd_u32(b, &mut pos).is_none() {
-            return Vec::new();
+            return Err(EINVAL);
         }
+        let c_u16 = cval as u16;
+        if c_u16 > max_cls_id {
+            max_cls_id = c_u16;
+        }
+        if bin_classes.try_reserve(1).is_err() {
+            return Err(ENOMEM);
+        }
+        bin_classes.push(BinClass { name: cls_name, id: c_u16, perms });
         cli += 1;
     }
 
     // Symtab 2: roles
     let mut roles: BTreeMap<u32, String> = BTreeMap::new();
-    let Some(_r_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    let Some(r_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(_r_nprim) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    let Some(r_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    if (r_nel as usize) > 65535usize {
+        return Err(EINVAL);
+    }
     let mut ri: usize = 0;
     while ri < (r_nel as usize)
         invariant 0usize <= ri <= (r_nel as usize), pos <= b@.len(),
         decreases (r_nel as usize) - ri,
     {
-        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        let Some(val) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        if ver >= 24 && pd_u32(b, &mut pos).is_none() { return Vec::new(); }
+        let Some(kl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        let Some(val) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if ver >= 24 && pd_u32(b, &mut pos).is_none() { return Err(EINVAL); }
         if kl <= 128 {
-            let Some(k) = pd_str(b, &mut pos, kl as usize) else { return Vec::new(); };
+            let Some(k) = pd_str(b, &mut pos, kl as usize) else { return Err(EINVAL); };
             roles.insert(val, k);
         } else if !pd_skip(b, &mut pos, kl as usize) {
-            return Vec::new();
+            return Err(EINVAL);
         }
         if !pd_skip_ebitmap(b, &mut pos) || !pd_skip_ebitmap(b, &mut pos) {
-            return Vec::new();
+            return Err(EINVAL);
         }
         ri += 1;
     }
 
     // Symtab 3: types
     let mut types: BTreeMap<u32, String> = BTreeMap::new();
-    let Some(_t_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    let Some(t_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let mut type_pairs: Vec<(String, u16)> = Vec::new();
+    let mut type_is_alias: Vec<bool> = Vec::new();
+    let Some(t_nprim) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    let Some(t_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    if (t_nprim as usize) > 65535usize || (t_nel as usize) > 65535usize {
+        return Err(EINVAL);
+    }
+    let mut max_type_id: usize = t_nprim as usize;
     let mut ti: usize = 0;
     while ti < (t_nel as usize)
-        invariant 0usize <= ti <= (t_nel as usize), pos <= b@.len(),
+        invariant
+            0usize <= ti <= (t_nel as usize),
+            pos <= b@.len(),
+            max_type_id <= 65535usize,
+            type_is_alias@.len() == type_pairs@.len(),
         decreases (t_nel as usize) - ti,
     {
-        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        let Some(val) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        if pd_u32(b, &mut pos).is_none() { return Vec::new(); }
-        if ver >= 24 && pd_u32(b, &mut pos).is_none() { return Vec::new(); }
-        if kl <= 256 {
-            let Some(k) = pd_str(b, &mut pos, kl as usize) else { return Vec::new(); };
-            types.insert(val, k);
-        } else if !pd_skip(b, &mut pos, kl as usize) {
-            return Vec::new();
+        let Some(kl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        let Some(val) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        let Some(props) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if ver >= 24 && pd_u32(b, &mut pos).is_none() { return Err(EINVAL); }
+        if val == 0 || val > 65535u32 || kl > 256u32 {
+            return Err(EINVAL);
         }
+        let Some(k) = pd_str(b, &mut pos, kl as usize) else { return Err(EINVAL); };
+        if (val as usize) > max_type_id {
+            max_type_id = val as usize;
+        }
+        let is_alias = (props & 2u32) != 0;
+        if !is_alias || !types.contains_key(&val) {
+            types.insert(val, k.clone());
+        }
+        if type_pairs.try_reserve(1).is_err() || type_is_alias.try_reserve(1).is_err() {
+            return Err(ENOMEM);
+        }
+        type_pairs.push((k, val as u16));
+        type_is_alias.push(is_alias);
         ti += 1;
     }
 
     // Symtab 4: users
     let mut users: BTreeMap<u32, String> = BTreeMap::new();
-    let Some(_u_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    let Some(u_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(_u_nprim) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    let Some(u_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    if (u_nel as usize) > 65535usize {
+        return Err(EINVAL);
+    }
     let mut ui: usize = 0;
     while ui < (u_nel as usize)
         invariant 0usize <= ui <= (u_nel as usize), pos <= b@.len(),
         decreases (u_nel as usize) - ui,
     {
-        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        let Some(val) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        if ver >= 24 && pd_u32(b, &mut pos).is_none() { return Vec::new(); }
+        let Some(kl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        let Some(val) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if ver >= 24 && pd_u32(b, &mut pos).is_none() { return Err(EINVAL); }
         if kl <= 128 {
-            let Some(k) = pd_str(b, &mut pos, kl as usize) else { return Vec::new(); };
+            let Some(k) = pd_str(b, &mut pos, kl as usize) else { return Err(EINVAL); };
             users.insert(val, k);
         } else if !pd_skip(b, &mut pos, kl as usize) {
-            return Vec::new();
+            return Err(EINVAL);
         }
-        if !pd_skip_ebitmap(b, &mut pos) { return Vec::new(); }
+        if !pd_skip_ebitmap(b, &mut pos) { return Err(EINVAL); }
         if mls && (pd_read_mls_range(b, &mut pos).is_none() || pd_read_mls_level(b, &mut pos).is_none()) {
-            return Vec::new();
+            return Err(EINVAL);
         }
         ui += 1;
     }
 
     // Symtab 5: bools
-    let Some(_b_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    let Some(b_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(_b_nprim) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    let Some(b_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    if (b_nel as usize) > 65535usize {
+        return Err(EINVAL);
+    }
     let mut bi: usize = 0;
     while bi < (b_nel as usize)
         invariant 0usize <= bi <= (b_nel as usize), pos <= b@.len(),
         decreases (b_nel as usize) - bi,
     {
-        if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() { return Vec::new(); }
-        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        if !pd_skip(b, &mut pos, kl as usize) { return Vec::new(); }
+        if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() { return Err(EINVAL); }
+        let Some(kl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if !pd_skip(b, &mut pos, kl as usize) { return Err(EINVAL); }
         bi += 1;
     }
 
     // Symtab 6: levels
     let mut levels: BTreeMap<u32, String> = BTreeMap::new();
-    let Some(_l_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    let Some(l_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(_l_nprim) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    let Some(l_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    if (l_nel as usize) > 65535usize {
+        return Err(EINVAL);
+    }
     let mut li: usize = 0;
     while li < (l_nel as usize)
         invariant 0usize <= li <= (l_nel as usize), pos <= b@.len(),
         decreases (l_nel as usize) - li,
     {
-        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        let Some(isalias) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        let Some(kl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        let Some(isalias) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
         let k_opt = if isalias == 0 && kl <= 128 {
             pd_str(b, &mut pos, kl as usize)
         } else {
-            if !pd_skip(b, &mut pos, kl as usize) { return Vec::new(); }
+            if !pd_skip(b, &mut pos, kl as usize) { return Err(EINVAL); }
             None
         };
-        let Some(sens) = pd_read_mls_level(b, &mut pos) else { return Vec::new(); };
+        let Some(sens) = pd_read_mls_level(b, &mut pos) else { return Err(EINVAL); };
         if let Some(k) = k_opt {
             levels.insert(sens, k);
         }
@@ -765,67 +1289,125 @@ pub fn parse_policydb_genfs(b: &[u8]) -> Vec<GenfsRule> {
     }
 
     // Symtab 7: cats
-    let Some(_ca_nprim) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    let Some(ca_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(_ca_nprim) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    let Some(ca_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    if (ca_nel as usize) > 65535usize {
+        return Err(EINVAL);
+    }
     let mut cai: usize = 0;
     while cai < (ca_nel as usize)
         invariant 0usize <= cai <= (ca_nel as usize), pos <= b@.len(),
         decreases (ca_nel as usize) - cai,
     {
-        let Some(kl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        let Some(kl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
         if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() || !pd_skip(b, &mut pos, kl as usize) {
-            return Vec::new();
+            return Err(EINVAL);
         }
         cai += 1;
     }
 
+    let n_slots = max_type_id + 1usize;
+    let mut av_by_src: Vec<Vec<BinAvEntry>> = Vec::new();
+    let mut trans_by_src: Vec<Vec<BinAvEntry>> = Vec::new();
+    if av_by_src.try_reserve(n_slots).is_err() || trans_by_src.try_reserve(n_slots).is_err() {
+        return Err(ENOMEM);
+    }
+    let mut si: usize = 0;
+    while si < n_slots
+        invariant 0usize <= si <= n_slots, av_by_src@.len() == si, trans_by_src@.len() == si,
+        decreases n_slots - si,
+    {
+        av_by_src.push(Vec::new());
+        trans_by_src.push(Vec::new());
+        si += 1;
+    }
+
     // avtab
-    let Some(av_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
-    if !pd_skip_avtab_entries(b, &mut pos, av_nel as usize) {
-        return Vec::new();
+    let Some(av_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    if !pd_read_avtab_into(b, &mut pos, av_nel as usize, true, max_type_id, max_cls_id, &mut av_by_src, &mut trans_by_src) {
+        return Err(EINVAL);
     }
 
     // cond_list
-    let Some(cond_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(cond_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    if (cond_nel as usize) > 200_000usize {
+        return Err(EINVAL);
+    }
     let mut coi: usize = 0;
     while coi < (cond_nel as usize)
-        invariant 0usize <= coi <= (cond_nel as usize), pos <= b@.len(),
+        invariant
+            0usize <= coi <= (cond_nel as usize),
+            pos <= b@.len(),
+            n_slots == max_type_id + 1usize,
+            av_by_src@.len() == n_slots,
+            trans_by_src@.len() == n_slots,
         decreases (cond_nel as usize) - coi,
     {
-        if pd_u32(b, &mut pos).is_none() { return Vec::new(); }
-        let Some(elen) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        if (elen as usize) > 100_000usize || !pd_skip(b, &mut pos, (elen as usize) * 8) { return Vec::new(); }
-        let Some(t_nel2) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        if !pd_skip_avtab_entries(b, &mut pos, t_nel2 as usize) { return Vec::new(); }
-        let Some(f_nel2) = pd_u32(b, &mut pos) else { return Vec::new(); };
-        if !pd_skip_avtab_entries(b, &mut pos, f_nel2 as usize) { return Vec::new(); }
+        let Some(cur_state) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        let Some(elen) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if (elen as usize) > 100_000usize || !pd_skip(b, &mut pos, (elen as usize) * 8) {
+            return Err(EINVAL);
+        }
+        let cond_true = cur_state != 0u32;
+        let Some(t_nel2) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if !pd_read_avtab_into(b, &mut pos, t_nel2 as usize, cond_true, max_type_id, max_cls_id, &mut av_by_src, &mut trans_by_src) {
+            return Err(EINVAL);
+        }
+        let Some(f_nel2) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if !pd_read_avtab_into(b, &mut pos, f_nel2 as usize, !cond_true, max_type_id, max_cls_id, &mut av_by_src, &mut trans_by_src) {
+            return Err(EINVAL);
+        }
         coi += 1;
     }
 
     // role_trans
-    let Some(rt_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(rt_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
     let rt_sz: usize = if ver >= 26 { 16 } else { 12 };
     if (rt_nel as usize) > 1_000_000usize || !pd_skip(b, &mut pos, (rt_nel as usize) * rt_sz) {
-        return Vec::new();
+        return Err(EINVAL);
     }
 
     // role_allow
-    let Some(ra_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+    let Some(ra_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
     if (ra_nel as usize) > 1_000_000usize || !pd_skip(b, &mut pos, (ra_nel as usize) * 8) {
-        return Vec::new();
+        return Err(EINVAL);
     }
 
     // filename_trans
     if ver >= 25 {
-        let Some(ft_nel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        let Some(ft_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if (ft_nel as usize) > 1_000_000usize {
+            return Err(EINVAL);
+        }
         let mut fti: usize = 0;
         while fti < (ft_nel as usize)
             invariant 0usize <= fti <= (ft_nel as usize), pos <= b@.len(),
             decreases (ft_nel as usize) - fti,
         {
-            let Some(nl) = pd_u32(b, &mut pos) else { return Vec::new(); };
-            if !pd_skip(b, &mut pos, nl as usize) || !pd_skip(b, &mut pos, 16) {
-                return Vec::new();
+            let Some(nl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+            if !pd_skip(b, &mut pos, nl as usize) {
+                return Err(EINVAL);
+            }
+            if ver >= 33 {
+                if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() {
+                    return Err(EINVAL);
+                }
+                let Some(ndatum) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+                if (ndatum as usize) > 100_000usize {
+                    return Err(EINVAL);
+                }
+                let mut di: usize = 0;
+                while di < (ndatum as usize)
+                    invariant 0usize <= di <= (ndatum as usize), pos <= b@.len(),
+                    decreases (ndatum as usize) - di,
+                {
+                    if !pd_skip_ebitmap(b, &mut pos) || pd_u32(b, &mut pos).is_none() {
+                        return Err(EINVAL);
+                    }
+                    di += 1;
+                }
+            } else if !pd_skip(b, &mut pos, 16) {
+                return Err(EINVAL);
             }
             fti += 1;
         }
@@ -837,44 +1419,61 @@ pub fn parse_policydb_genfs(b: &[u8]) -> Vec<GenfsRule> {
         invariant 0u32 <= oi <= nocon, pos <= b@.len(),
         decreases nocon - oi,
     {
-        let Some(onel) = pd_u32(b, &mut pos) else { return Vec::new(); };
+        let Some(onel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if (onel as usize) > 200_000usize {
+            return Err(EINVAL);
+        }
         let mut oii: usize = 0;
         while oii < (onel as usize)
             invariant 0usize <= oii <= (onel as usize), pos <= b@.len(),
             decreases (onel as usize) - oii,
         {
             if oi == 0 {
-                if pd_u32(b, &mut pos).is_none() || pd_read_context(b, &mut pos, mls).is_none() { return Vec::new(); }
+                if pd_u32(b, &mut pos).is_none() || pd_read_context(b, &mut pos, mls).is_none() { return Err(EINVAL); }
             } else if oi == 1 || oi == 3 {
-                let Some(nl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+                let Some(nl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
                 if !pd_skip(b, &mut pos, nl as usize)
                     || pd_read_context(b, &mut pos, mls).is_none()
                     || pd_read_context(b, &mut pos, mls).is_none()
                 {
-                    return Vec::new();
+                    return Err(EINVAL);
                 }
             } else if oi == 2 {
                 if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none()
                     || pd_read_context(b, &mut pos, mls).is_none()
                 {
-                    return Vec::new();
+                    return Err(EINVAL);
                 }
             } else if oi == 4 {
                 if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none()
                     || pd_read_context(b, &mut pos, mls).is_none()
                 {
-                    return Vec::new();
+                    return Err(EINVAL);
                 }
             } else if oi == 5 {
-                if pd_u32(b, &mut pos).is_none() { return Vec::new(); }
-                let Some(nl) = pd_u32(b, &mut pos) else { return Vec::new(); };
+                if pd_u32(b, &mut pos).is_none() { return Err(EINVAL); }
+                let Some(nl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
                 if !pd_skip(b, &mut pos, nl as usize) || pd_read_context(b, &mut pos, mls).is_none() {
-                    return Vec::new();
+                    return Err(EINVAL);
                 }
             } else if oi == 6 {
                 if !pd_skip(b, &mut pos, 32) || pd_read_context(b, &mut pos, mls).is_none() {
-                    return Vec::new();
+                    return Err(EINVAL);
                 }
+            } else if oi == 7 {
+                if !pd_skip(b, &mut pos, 24) || pd_read_context(b, &mut pos, mls).is_none() {
+                    return Err(EINVAL);
+                }
+            } else if oi == 8 {
+                let Some(nl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+                if pd_u32(b, &mut pos).is_none()
+                    || !pd_skip(b, &mut pos, nl as usize)
+                    || pd_read_context(b, &mut pos, mls).is_none()
+                {
+                    return Err(EINVAL);
+                }
+            } else {
+                return Err(EINVAL);
             }
             oii += 1;
         }
@@ -882,32 +1481,225 @@ pub fn parse_policydb_genfs(b: &[u8]) -> Vec<GenfsRule> {
     }
 
     // genfs
-    let mut out: Vec<GenfsRule> = Vec::new();
-    let Some(g_nel) = pd_u32(b, &mut pos) else { return out; };
+    let mut genfs: Vec<GenfsRule> = Vec::new();
+    let Some(g_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+    if (g_nel as usize) > 100_000usize {
+        return Err(EINVAL);
+    }
     let mut gi: usize = 0;
     while gi < (g_nel as usize)
         invariant 0usize <= gi <= (g_nel as usize), pos <= b@.len(),
         decreases (g_nel as usize) - gi,
     {
-        let Some(fl) = pd_u32(b, &mut pos) else { break; };
-        let Some(fstype) = pd_str(b, &mut pos, fl as usize) else { break; };
-        let Some(enel) = pd_u32(b, &mut pos) else { break; };
+        let Some(fl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if fl > 256 {
+            return Err(EINVAL);
+        }
+        let Some(fstype) = pd_str(b, &mut pos, fl as usize) else { return Err(EINVAL); };
+        let Some(enel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if (enel as usize) > 200_000usize {
+            return Err(EINVAL);
+        }
         let mut ei: usize = 0;
         while ei < (enel as usize)
             invariant 0usize <= ei <= (enel as usize), pos <= b@.len(),
             decreases (enel as usize) - ei,
         {
-            let Some(nl) = pd_u32(b, &mut pos) else { return out; };
-            let Some(path) = pd_str(b, &mut pos, nl as usize) else { return out; };
-            let Some(sclass) = pd_u32(b, &mut pos) else { return out; };
-            let Some((u, r, t, s)) = pd_read_context(b, &mut pos, mls) else { return out; };
+            let Some(nl) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+            if nl > 4096 {
+                return Err(EINVAL);
+            }
+            let Some(path) = pd_str(b, &mut pos, nl as usize) else { return Err(EINVAL); };
+            let Some(sclass) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+            let Some((u, r, t, s)) = pd_read_context(b, &mut pos, mls) else { return Err(EINVAL); };
             let context = format_ctx_ids(&users, &roles, &types, &levels, u, r, t, s);
-            out.push(GenfsRule { fstype: fstype.clone(), path, sclass, context });
+            if genfs.try_reserve(1).is_err() {
+                return Err(ENOMEM);
+            }
+            genfs.push(GenfsRule { fstype: fstype.clone(), path, sclass, context });
             ei += 1;
         }
         gi += 1;
     }
-    out
+
+    // range_trans (ver >= 18) if not already at EOF
+    if ver >= 18 && pos < b.len() {
+        let Some(rt2_nel) = pd_u32(b, &mut pos) else { return Err(EINVAL); };
+        if (rt2_nel as usize) > 1_000_000usize {
+            return Err(EINVAL);
+        }
+        let mut r2i: usize = 0;
+        while r2i < (rt2_nel as usize)
+            invariant 0usize <= r2i <= (rt2_nel as usize), pos <= b@.len(),
+            decreases (rt2_nel as usize) - r2i,
+        {
+            if pd_u32(b, &mut pos).is_none() || pd_u32(b, &mut pos).is_none() {
+                return Err(EINVAL);
+            }
+            if ver >= 21 && pd_u32(b, &mut pos).is_none() {
+                return Err(EINVAL);
+            }
+            if pd_read_mls_range(b, &mut pos).is_none() {
+                return Err(EINVAL);
+            }
+            r2i += 1;
+        }
+    }
+
+    // type_attr_map (ver >= 20)
+    let mut bin_type_attrs: Vec<Vec<u16>> = Vec::new();
+    let mut bin_type_attr_bits: Vec<Vec<u64>> = Vec::new();
+    if bin_type_attrs.try_reserve(n_slots).is_err() || bin_type_attr_bits.try_reserve(n_slots).is_err() {
+        return Err(ENOMEM);
+    }
+    let mut ai: usize = 0;
+    while ai < n_slots
+        invariant 0usize <= ai <= n_slots, bin_type_attrs@.len() == ai, bin_type_attr_bits@.len() == ai,
+        decreases n_slots - ai,
+    {
+        bin_type_attrs.push(Vec::new());
+        bin_type_attr_bits.push(Vec::new());
+        ai += 1;
+    }
+
+    if ver >= 20 && pos < b.len() {
+        let mut tai: usize = 0;
+        while tai < (t_nprim as usize)
+            invariant
+                0usize <= tai <= (t_nprim as usize),
+                pos <= b@.len(),
+                max_type_id <= 65535usize,
+                n_slots == max_type_id + 1usize,
+                bin_type_attrs@.len() == n_slots,
+                bin_type_attr_bits@.len() == n_slots,
+            decreases (t_nprim as usize) - tai,
+        {
+            let Some(eb) = pd_read_ebitmap_bits(b, &mut pos, max_type_id as u32) else {
+                return Err(EINVAL);
+            };
+            let t_id_usize = tai + 1;
+            if t_id_usize < n_slots {
+                let mut bi2: usize = 0;
+                while bi2 < eb.len()
+                    invariant
+                        0usize <= bi2 <= eb@.len(),
+                        max_type_id <= 65535usize,
+                        t_id_usize < bin_type_attrs@.len(),
+                        t_id_usize < bin_type_attr_bits@.len(),
+                        bin_type_attrs@.len() == n_slots,
+                        bin_type_attr_bits@.len() == n_slots,
+                    decreases eb@.len() - bi2,
+                {
+                    let bit0 = eb[bi2];
+                    if (bit0 as usize) < max_type_id && bit0 < u16::MAX {
+                        let attr_id = bit0 + 1u16;
+                        if !push_unique_u16(&mut bin_type_attrs[t_id_usize], attr_id)
+                            || !set_attr_bit(&mut bin_type_attr_bits[t_id_usize], attr_id)
+                        {
+                            return Err(ENOMEM);
+                        }
+                    }
+                    bi2 += 1;
+                }
+            }
+            tai += 1;
+        }
+    }
+
+    // Ensure every type always contains itself in type_attrs/attr_bits
+    let mut tself: usize = 1;
+    while tself < n_slots
+        invariant
+            1usize <= tself <= n_slots,
+            n_slots <= 65536usize,
+            bin_type_attrs@.len() == n_slots,
+            bin_type_attr_bits@.len() == n_slots,
+        decreases n_slots - tself,
+    {
+        if tself <= u16::MAX as usize {
+            if !push_unique_u16(&mut bin_type_attrs[tself], tself as u16)
+                || !set_attr_bit(&mut bin_type_attr_bits[tself], tself as u16)
+            {
+                return Err(ENOMEM);
+            }
+        }
+        tself += 1;
+    }
+
+    // Build bin_type_names & sorted lookup table
+    let mut bin_type_names: Vec<String> = Vec::new();
+    let mut bin_permissive: Vec<bool> = Vec::new();
+    if bin_type_names.try_reserve(n_slots).is_err() || bin_permissive.try_reserve(n_slots).is_err() {
+        return Err(ENOMEM);
+    }
+    let mut nti: usize = 0;
+    while nti < n_slots
+        invariant 0usize <= nti <= n_slots, bin_type_names@.len() == nti, bin_permissive@.len() == nti,
+        decreases n_slots - nti,
+    {
+        bin_type_names.push(String::new());
+        bin_permissive.push(false);
+        nti += 1;
+    }
+    let mut tpi: usize = 0;
+    while tpi < type_pairs.len()
+        invariant
+            0usize <= tpi <= type_pairs@.len(),
+            type_is_alias@.len() == type_pairs@.len(),
+            bin_type_names@.len() == n_slots,
+        decreases type_pairs@.len() - tpi,
+    {
+        let tid = type_pairs[tpi].1 as usize;
+        if tid < n_slots && (bin_type_names[tid].is_empty() || !type_is_alias[tpi]) {
+            bin_type_names[tid] = type_pairs[tpi].0.clone();
+        }
+        tpi += 1;
+    }
+    sort_type_pairs(&mut type_pairs);
+
+    let mut pbi: usize = 0;
+    while pbi < perm_bits.len()
+        invariant 0usize <= pbi <= perm_bits@.len(), bin_permissive@.len() == n_slots,
+        decreases perm_bits@.len() - pbi,
+    {
+        let pid = perm_bits[pbi] as usize;
+        if pid < n_slots {
+            bin_permissive[pid] = true;
+        }
+        pbi += 1;
+    }
+
+    let (kclass_ids, kfile_perm_masks, kbinder_perm_masks, ksock_connectto_masks) =
+        compute_bin_kernel_tables(&bin_classes);
+
+    let mut raw_blob: Vec<u8> = Vec::new();
+    if raw_blob.try_reserve(b.len()).is_err() {
+        return Err(ENOMEM);
+    }
+    raw_blob = vfs::vops::vec_from_slice(b);
+
+    Ok(SePolicy {
+        version: ver,
+        is_binary: true,
+        bin_deny_unknown,
+        bin_reject_unknown,
+        rules: Vec::new(),
+        trans: Vec::new(),
+        genfs,
+        raw_blob,
+        bin_classes,
+        bin_type_names,
+        bin_type_sorted: type_pairs,
+        bin_permissive,
+        bin_type_attrs,
+        bin_type_attr_bits,
+        bin_av_by_src: av_by_src,
+        bin_trans_by_src: trans_by_src,
+        kclass_ids,
+        kfile_perm_masks,
+        kbinder_perm_masks,
+        ksock_connectto_masks,
+    })
 }
 
 pub fn lookup_genfs(policy: &SePolicy, fstype: &str, rel_path: &str) -> Option<String> {
@@ -942,22 +1734,8 @@ pub fn parse_policy_load(data: &[u8]) -> Result<SePolicy, i32> {
     if data.is_empty() {
         return Err(EINVAL);
     }
-    if data.len() >= 16usize && read_u32_le(data, 0) == SELINUX_POLICYDB_MAGIC {
-        let ver = if data.len() >= 20usize && read_u32_le(data, 4) == 8 && vfs::vops::bytes_eq(&data[8..16], b"SE Linux") {
-            let v = read_u32_le(data, 16);
-            if v >= 15 && v <= 64 { v } else { SELINUX_POLICY_VERS }
-        } else {
-            let v = read_u32_le(data, 12);
-            if v >= 15 && v <= 64 { v } else { SELINUX_POLICY_VERS }
-        };
-        let genfs = parse_policydb_genfs(data);
-        return Ok(SePolicy {
-            version: ver,
-            rules: Vec::new(),
-            trans: Vec::new(),
-            genfs,
-            raw_blob: vfs::vops::vec_from_slice(data),
-        });
+    if data.len() >= 4usize && read_u32_le(data, 0) == SELINUX_POLICYDB_MAGIC {
+        return parse_policydb_binary(data);
     }
 
     let mut rules: Vec<TeRule> = Vec::new();
@@ -1046,10 +1824,25 @@ pub fn parse_policy_load(data: &[u8]) -> Result<SePolicy, i32> {
     }
     Ok(SePolicy {
         version: SELINUX_POLICY_VERS,
+        is_binary: false,
+        bin_deny_unknown: true,
+        bin_reject_unknown: false,
         rules,
         trans,
         genfs: Vec::new(),
         raw_blob: vfs::vops::vec_from_slice(data),
+        bin_classes: Vec::new(),
+        bin_type_names: Vec::new(),
+        bin_type_sorted: Vec::new(),
+        bin_permissive: Vec::new(),
+        bin_type_attrs: Vec::new(),
+        bin_type_attr_bits: Vec::new(),
+        bin_av_by_src: Vec::new(),
+        bin_trans_by_src: Vec::new(),
+        kclass_ids: [0u16; 22],
+        kfile_perm_masks: [0u32; 11],
+        kbinder_perm_masks: [0u32; 4],
+        ksock_connectto_masks: [0u32; 2],
     })
 }
 
@@ -1057,7 +1850,21 @@ fn ty_matches(pat: &str, actual: &str) -> bool {
     vfs::vops::str_eq(pat, "*") || vfs::vops::str_eq(pat, actual)
 }
 
-/// Evaluate SELinux Access Vector (`compute_av` / AVC).
+fn class_id_known_in_binary(policy: &SePolicy, class_id: u16) -> bool {
+    let mut i: usize = 0;
+    while i < policy.bin_classes.len()
+        invariant 0usize <= i <= policy.bin_classes@.len(),
+        decreases policy.bin_classes@.len() - i,
+    {
+        if policy.bin_classes[i].id == class_id {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Evaluate SELinux Access Vector (`compute_av` / AVC) in policy-native class/perm IDs.
 pub fn compute_access(
     policy: &SePolicy,
     enforcing: bool,
@@ -1081,16 +1888,97 @@ pub fn compute_access(
             flags: 0,
         };
     }
-    if policy.rules.is_empty() && !deny_unknown {
+    if policy.is_binary {
+        let eff_deny_unknown = deny_unknown || policy.bin_deny_unknown;
+        let Some(src_id) = lookup_bin_type_id(&policy.bin_type_sorted, src_ty) else {
+            let fallback = if eff_deny_unknown { 0 } else { requested };
+            return AvDecision {
+                allowed: fallback,
+                decided: u32::MAX,
+                auditallow: 0,
+                auditdeny: !fallback,
+                seqno,
+                flags: 0,
+            };
+        };
+        if (src_id as usize) < policy.bin_permissive.len() && policy.bin_permissive[src_id as usize] {
+            return AvDecision {
+                allowed: u32::MAX,
+                decided: u32::MAX,
+                auditallow: 0,
+                auditdeny: 0,
+                seqno,
+                flags: SELINUX_AVD_FLAGS_PERMISSIVE,
+            };
+        }
+        let Some(dst_id) = lookup_bin_type_id(&policy.bin_type_sorted, dst_ty) else {
+            let fallback = if eff_deny_unknown { 0 } else { requested };
+            return AvDecision {
+                allowed: fallback,
+                decided: u32::MAX,
+                auditallow: 0,
+                auditdeny: !fallback,
+                seqno,
+                flags: 0,
+            };
+        };
+        if !class_id_known_in_binary(policy, class_id) {
+            let fallback = if eff_deny_unknown || policy.bin_reject_unknown { 0 } else { requested };
+            return AvDecision {
+                allowed: fallback,
+                decided: u32::MAX,
+                auditallow: 0,
+                auditdeny: !fallback,
+                seqno,
+                flags: 0,
+            };
+        }
+        let mut allowed: u32 = 0;
+        let mut auditallow: u32 = 0;
+        let mut auditdeny: u32 = u32::MAX;
+        if (src_id as usize) < policy.bin_type_attrs.len() {
+            let attrs = &policy.bin_type_attrs[src_id as usize];
+            let mut ai: usize = 0;
+            while ai < attrs.len()
+                invariant 0usize <= ai <= attrs@.len(),
+                decreases attrs@.len() - ai,
+            {
+                let sa = attrs[ai] as usize;
+                if sa < policy.bin_av_by_src.len() {
+                    let entries = &policy.bin_av_by_src[sa];
+                    let mut ei: usize = 0;
+                    while ei < entries.len()
+                        invariant 0usize <= ei <= entries@.len(),
+                        decreases entries@.len() - ei,
+                    {
+                        let e = &entries[ei];
+                        if e.cls == class_id && dst_matches_rule(&policy.bin_type_attr_bits, dst_id, e.dst) {
+                            if (e.spec & AVTAB_ALLOWED) != 0 {
+                                allowed |= e.data;
+                            }
+                            if (e.spec & AVTAB_AUDITALLOW) != 0 {
+                                auditallow |= e.data;
+                            }
+                            if (e.spec & AVTAB_AUDITDENY) != 0 {
+                                auditdeny &= e.data;
+                            }
+                        }
+                        ei += 1;
+                    }
+                }
+                ai += 1;
+            }
+        }
         return AvDecision {
-            allowed: requested,
+            allowed,
             decided: u32::MAX,
-            auditallow: 0,
-            auditdeny: !requested,
+            auditallow,
+            auditdeny,
             seqno,
             flags: 0,
         };
     }
+
     let mut allow_mask: u32 = 0;
     let mut deny_mask: u32 = 0;
     let mut i: usize = 0;
@@ -1122,6 +2010,97 @@ pub fn compute_access(
     }
 }
 
+pub fn map_kernel_perm_mask(policy: &SePolicy, kclass_id: u16, kperm_mask: u32) -> (u16, u32) {
+    if !policy.is_binary {
+        return (kclass_id, kperm_mask);
+    }
+    if (kclass_id as usize) >= policy.kclass_ids.len() {
+        return (0, 0);
+    }
+    let bin_cls = policy.kclass_ids[kclass_id as usize];
+    if bin_cls == 0 {
+        return (0, 0);
+    }
+    let mut bin_req: u32 = 0;
+    if kclass_id == SECCLASS_BINDER {
+        let mut bi: usize = 0;
+        while bi < 4
+            invariant 0usize <= bi <= 4usize,
+            decreases 4usize - bi,
+        {
+            if (kperm_mask & (1u32 << (bi as u32))) != 0 {
+                bin_req |= policy.kbinder_perm_masks[bi];
+            }
+            bi += 1;
+        }
+    } else if kclass_id == SECCLASS_UNIX_STREAM_SOCKET {
+        if (kperm_mask & SOCK_PERM_CONNECTTO) != 0 {
+            bin_req |= policy.ksock_connectto_masks[0];
+        }
+    } else if kclass_id == SECCLASS_UNIX_DGRAM_SOCKET {
+        if (kperm_mask & SOCK_PERM_CONNECTTO) != 0 {
+            bin_req |= policy.ksock_connectto_masks[1];
+        }
+    } else {
+        let mut fi: usize = 0;
+        while fi < 11
+            invariant 0usize <= fi <= 11usize,
+            decreases 11usize - fi,
+        {
+            if (kperm_mask & (1u32 << (fi as u32))) != 0 {
+                bin_req |= policy.kfile_perm_masks[fi];
+            }
+            fi += 1;
+        }
+    }
+    (bin_cls, bin_req)
+}
+
+/// Evaluate SELinux Access Vector using kernel-internal `SECCLASS_*` / `*_PERM_*` constants.
+pub fn compute_kernel_access(
+    policy: &SePolicy,
+    enforcing: bool,
+    deny_unknown: bool,
+    src_ty: &str,
+    dst_ty: &str,
+    kclass_id: u16,
+    krequested: u32,
+    seqno: u32,
+) -> AvDecision {
+    if !enforcing || !policy.is_binary {
+        return compute_access(policy, enforcing, deny_unknown, src_ty, dst_ty, kclass_id, krequested, seqno);
+    }
+    let (bin_cls, bin_req) = map_kernel_perm_mask(policy, kclass_id, krequested);
+    let eff_deny = deny_unknown || policy.bin_deny_unknown;
+    if bin_cls == 0 || bin_req == 0 {
+        let allow_k = if eff_deny || policy.bin_reject_unknown { 0 } else { krequested };
+        return AvDecision {
+            allowed: allow_k,
+            decided: u32::MAX,
+            auditallow: 0,
+            auditdeny: !allow_k,
+            seqno,
+            flags: 0,
+        };
+    }
+    let av = compute_access(policy, true, eff_deny, src_ty, dst_ty, bin_cls, bin_req, seqno);
+    if av.flags & SELINUX_AVD_FLAGS_PERMISSIVE != 0 {
+        return av;
+    }
+    let mut k_allowed: u32 = 0;
+    if (av.allowed & bin_req) == bin_req {
+        k_allowed = krequested;
+    }
+    AvDecision {
+        allowed: k_allowed,
+        decided: av.decided,
+        auditallow: av.auditallow,
+        auditdeny: av.auditdeny,
+        seqno: av.seqno,
+        flags: av.flags,
+    }
+}
+
 /// Compute newly created object/process security context (`type_transition` or default inheritance).
 pub fn compute_create_context(
     policy: &SePolicy,
@@ -1132,22 +2111,83 @@ pub fn compute_create_context(
     let src = validate_sec_context(src_ctx.as_bytes())?;
     let dst = validate_sec_context(dst_ctx.as_bytes())?;
     let mut new_ty = dst.ty.clone();
-    let mut i: usize = 0;
-    while i < policy.trans.len()
-        invariant 0usize <= i <= policy.trans@.len(),
-        decreases policy.trans@.len() - i,
-    {
-        let tr = &policy.trans[i];
-        if tr.class_id == class_id
-            && ty_matches(tr.src_type.as_str(), src.ty.as_str())
-            && ty_matches(tr.dst_type.as_str(), dst.ty.as_str())
-        {
-            new_ty = tr.new_type.clone();
-            break;
+    let proc_cls = if policy.is_binary {
+        policy.kclass_ids[SECCLASS_PROCESS as usize]
+    } else {
+        SECCLASS_PROCESS
+    };
+    if policy.is_binary {
+        if let (Some(src_id), Some(dst_id)) = (
+            lookup_bin_type_id(&policy.bin_type_sorted, src.ty.as_str()),
+            lookup_bin_type_id(&policy.bin_type_sorted, dst.ty.as_str()),
+        ) {
+            if (src_id as usize) < policy.bin_type_attrs.len() {
+                let attrs = &policy.bin_type_attrs[src_id as usize];
+                let mut best_score: u8 = 0;
+                let mut best_new: u16 = 0;
+                let mut ai: usize = 0;
+                while ai < attrs.len()
+                    invariant 0usize <= ai <= attrs@.len(),
+                    decreases attrs@.len() - ai,
+                {
+                    let sa = attrs[ai] as usize;
+                    if sa < policy.bin_trans_by_src.len() {
+                        let entries = &policy.bin_trans_by_src[sa];
+                        let mut ei: usize = 0;
+                        while ei < entries.len()
+                            invariant 0usize <= ei <= entries@.len(),
+                            decreases entries@.len() - ei,
+                        {
+                            let e = &entries[ei];
+                            if e.cls == class_id
+                                && (e.spec & AVTAB_TRANSITION) != 0
+                                && dst_matches_rule(&policy.bin_type_attr_bits, dst_id, e.dst)
+                            {
+                                let score: u8 = if e.src == src_id && e.dst == dst_id {
+                                    4
+                                } else if e.src == src_id {
+                                    3
+                                } else if e.dst == dst_id {
+                                    2
+                                } else {
+                                    1
+                                };
+                                if score > best_score && (e.data as usize) < policy.bin_type_names.len() {
+                                    best_score = score;
+                                    best_new = e.data as u16;
+                                }
+                            }
+                            ei += 1;
+                        }
+                    }
+                    ai += 1;
+                }
+                if best_score > 0 && (best_new as usize) < policy.bin_type_names.len() {
+                    let cand = policy.bin_type_names[best_new as usize].as_str();
+                    if !cand.is_empty() {
+                        new_ty = policy.bin_type_names[best_new as usize].clone();
+                    }
+                }
+            }
         }
-        i += 1;
+    } else {
+        let mut i: usize = 0;
+        while i < policy.trans.len()
+            invariant 0usize <= i <= policy.trans@.len(),
+            decreases policy.trans@.len() - i,
+        {
+            let tr = &policy.trans[i];
+            if tr.class_id == class_id
+                && ty_matches(tr.src_type.as_str(), src.ty.as_str())
+                && ty_matches(tr.dst_type.as_str(), dst.ty.as_str())
+            {
+                new_ty = tr.new_type.clone();
+                break;
+            }
+            i += 1;
+        }
     }
-    let role = if class_id == SECCLASS_PROCESS {
+    let role = if proc_cls != 0 && class_id == proc_cls {
         src.role.as_str()
     } else {
         "object_r"

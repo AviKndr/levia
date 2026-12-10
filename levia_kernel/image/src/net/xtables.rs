@@ -4,7 +4,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use image_net::sock::ENOPROTOOPT;
+use image_net::sock::{ENOPROTOOPT, EPROTONOSUPPORT};
 use vfs::errno::*;
 
 #[cfg(verus_keep_ghost)]
@@ -12,9 +12,22 @@ use vstd::prelude::*;
 #[cfg(not(verus_keep_ghost))]
 use verus_erase::verus;
 
+use sync::hooks::{AtomicBoolCell, AtomicUsizeCell};
 use super::iface::NetNs;
+pub use image_net::xtables::{
+    apply_add_counters, eval_xt_table, validate_xt_table, xt_match_supported,
+    xt_match_supported_rev, xt_target_supported, xt_target_supported_rev, IP6T_ENTRY_HDR_LEN,
+    IPT_ENTRY_HDR_LEN, XT_ERR_TARGET_LEN, XT_EXT_NAME_LEN, XT_STATE_ESTABLISHED, XT_STATE_NEW,
+    XT_STD_TARGET_LEN, XT_VERDICT_ACCEPT, XtBpfHook, XtPktMeta, XtVerdict,
+};
 
 verus! {
+
+pub const XT_HOOK_PRE_ROUTING: usize = 0;
+pub const XT_HOOK_LOCAL_IN: usize = 1;
+pub const XT_HOOK_FORWARD: usize = 2;
+pub const XT_HOOK_LOCAL_OUT: usize = 3;
+pub const XT_HOOK_POST_ROUTING: usize = 4;
 
 pub const XT_SO_SET_REPLACE: u32 = 64;
 pub const XT_SO_SET_ADD_COUNTERS: u32 = 65;
@@ -29,12 +42,9 @@ pub const XT6_SO_GET_REVISION_TARGET: u32 = 69;
 pub const XT_MAX_BLOB: usize = 4 * 1024 * 1024;
 
 const XT_TABLE_NAME_LEN: usize = 32;
-const XT_EXT_NAME_LEN: usize = 29;
-const XT_STD_TARGET_LEN: usize = 40;
-const XT_ERR_TARGET_LEN: usize = 64;
-const IPT_ENTRY_HDR_LEN: usize = 112;
-const IP6T_ENTRY_HDR_LEN: usize = 168;
-const XT_VERDICT_ACCEPT: u32 = 0xffff_fffe_u32; // -NF_ACCEPT - 1
+
+pub exec static XTABLES_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static NONTRIVIAL_XT_COUNT: AtomicUsizeCell = AtomicUsizeCell::new(0);
 
 pub struct XtTable {
     pub valid_hooks: u32,
@@ -42,11 +52,22 @@ pub struct XtTable {
     pub underflow: [u32; 5],
     pub num_entries: u32,
     pub entries: Vec<u8>,
+    pub nontrivial: bool,
 }
+
+const XT_CT_MAX_ENTRIES: usize = 4096;
 
 pub struct XtNsTables {
     pub v4: BTreeMap<String, XtTable>,
     pub v6: BTreeMap<String, XtTable>,
+    pub ct: BTreeMap<(bool, u8, u128, u128, u16, u16), (u32, bool, u128)>,
+}
+
+struct KernelXtBpfHook;
+impl XtBpfHook for KernelXtBpfHook {
+    fn eval_bpf_pinned(&self, path: &str, pkt: &[u8], uid: u32) -> bool {
+        crate::bpf::run_pinned_xt_bpf(path, pkt, uid)
+    }
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> (v: u32)
@@ -174,6 +195,25 @@ fn build_initial_table(is_v6: bool, valid_hooks: u32) -> XtTable {
         underflow,
         num_entries: (hook_cnt + 1) as u32,
         entries,
+        nontrivial: false,
+    }
+}
+
+pub fn dec_nontrivial_count(n: usize) {
+    if n > 0 {
+        let prev = NONTRIVIAL_XT_COUNT.fetch_sub(n);
+        if prev <= n {
+            XTABLES_ACTIVE.store(false);
+        }
+    }
+}
+
+fn adjust_nontrivial(old_v: bool, new_v: bool) {
+    if !old_v && new_v {
+        NONTRIVIAL_XT_COUNT.fetch_add(1);
+        XTABLES_ACTIVE.store(true);
+    } else if old_v && !new_v {
+        dec_nontrivial_count(1);
     }
 }
 
@@ -202,7 +242,32 @@ impl XtNsTables {
         let mut v6 = BTreeMap::new();
         insert_standard_tables(&mut v4, false);
         insert_standard_tables(&mut v6, true);
-        XtNsTables { v4, v6 }
+        XtNsTables { v4, v6, ct: BTreeMap::new() }
+    }
+
+    pub fn drop_inner(&mut self) {
+        let names: [&str; 5] = ["filter", "mangle", "nat", "raw", "security"];
+        let mut drop_cnt: usize = 0;
+        let mut i: usize = 0;
+        while i < 5
+            invariant
+                0usize <= i <= 5usize,
+            decreases 5usize - i,
+        {
+            let key = String::from(names[i]);
+            if let Some(t) = self.v4.get(&key) {
+                if t.nontrivial {
+                    drop_cnt = drop_cnt.saturating_add(1);
+                }
+            }
+            if let Some(t) = self.v6.get(&key) {
+                if t.nontrivial {
+                    drop_cnt = drop_cnt.saturating_add(1);
+                }
+            }
+            i += 1;
+        }
+        dec_nontrivial_count(drop_cnt);
     }
 }
 
@@ -285,24 +350,68 @@ pub fn getsockopt(ns: &NetNs, is_v6: bool, optname: u32, input: &[u8], out_cap: 
             vfs::vops::slice_copy(&mut out.as_mut_slice()[40..40 + esz], t.entries.as_slice());
             Ok(out)
         }
-        XT_SO_GET_REVISION_MATCH | XT_SO_GET_REVISION_TARGET => {
+        XT_SO_GET_REVISION_MATCH => {
             if is_v6 {
                 return Err(ENOPROTOOPT);
             }
             if input.len() < 30 {
                 return Err(EINVAL);
             }
-            let _ext = parse_cstr_name(input, XT_EXT_NAME_LEN)?;
+            let ext = parse_cstr_name(input, XT_EXT_NAME_LEN)?;
+            if !xt_match_supported(false, ext.as_str()) {
+                return Err(ENOENT);
+            }
+            if !xt_match_supported_rev(false, ext.as_str(), input[29]) {
+                return Err(EPROTONOSUPPORT);
+            }
             Ok(vfs::vops::vec_from_slice(input))
         }
-        XT6_SO_GET_REVISION_MATCH | XT6_SO_GET_REVISION_TARGET => {
+        XT_SO_GET_REVISION_TARGET => {
+            if is_v6 {
+                return Err(ENOPROTOOPT);
+            }
+            if input.len() < 30 {
+                return Err(EINVAL);
+            }
+            let ext = parse_cstr_name(input, XT_EXT_NAME_LEN)?;
+            if !xt_target_supported(false, ext.as_str()) {
+                return Err(ENOENT);
+            }
+            if !xt_target_supported_rev(false, ext.as_str(), input[29]) {
+                return Err(EPROTONOSUPPORT);
+            }
+            Ok(vfs::vops::vec_from_slice(input))
+        }
+        XT6_SO_GET_REVISION_MATCH => {
             if !is_v6 {
                 return Err(ENOPROTOOPT);
             }
             if input.len() < 30 {
                 return Err(EINVAL);
             }
-            let _ext = parse_cstr_name(input, XT_EXT_NAME_LEN)?;
+            let ext = parse_cstr_name(input, XT_EXT_NAME_LEN)?;
+            if !xt_match_supported(true, ext.as_str()) {
+                return Err(ENOENT);
+            }
+            if !xt_match_supported_rev(true, ext.as_str(), input[29]) {
+                return Err(EPROTONOSUPPORT);
+            }
+            Ok(vfs::vops::vec_from_slice(input))
+        }
+        XT6_SO_GET_REVISION_TARGET => {
+            if !is_v6 {
+                return Err(ENOPROTOOPT);
+            }
+            if input.len() < 30 {
+                return Err(EINVAL);
+            }
+            let ext = parse_cstr_name(input, XT_EXT_NAME_LEN)?;
+            if !xt_target_supported(true, ext.as_str()) {
+                return Err(ENOENT);
+            }
+            if !xt_target_supported_rev(true, ext.as_str(), input[29]) {
+                return Err(EPROTONOSUPPORT);
+            }
             Ok(vfs::vops::vec_from_slice(input))
         }
         _ => Err(ENOPROTOOPT),
@@ -338,6 +447,14 @@ pub fn setsockopt(ns: &NetNs, is_v6: bool, optname: u32, val: &[u8]) -> Result<(
                 underflow[h] = read_u32_le(val, 64 + h * 4);
                 h += 1;
             }
+            let new_nontrivial = validate_xt_table(
+                is_v6,
+                valid_hooks,
+                &hook_entry,
+                &underflow,
+                num_entries,
+                &val[96..96 + size],
+            )?;
             let new_entries = vfs::vops::vec_from_slice(&val[96..96 + size]);
             let mut g = ns.xtables.lock_irqsave();
             if g.is_none() {
@@ -353,10 +470,12 @@ pub fn setsockopt(ns: &NetNs, is_v6: bool, optname: u32, val: &[u8]) -> Result<(
             if valid_hooks != t.valid_hooks {
                 return Err(EINVAL);
             }
+            adjust_nontrivial(t.nontrivial, new_nontrivial);
             t.hook_entry = hook_entry;
             t.underflow = underflow;
             t.num_entries = num_entries;
             t.entries = new_entries;
+            t.nontrivial = new_nontrivial;
             Ok(())
         }
         XT_SO_SET_ADD_COUNTERS => {
@@ -368,16 +487,425 @@ pub fn setsockopt(ns: &NetNs, is_v6: bool, optname: u32, val: &[u8]) -> Result<(
             if g.is_none() {
                 *g = Some(XtNsTables::new());
             }
-            let Some(ref tables) = *g else {
+            let Some(ref mut tables) = *g else {
                 return Err(ENOENT);
             };
-            let map = if is_v6 { &tables.v6 } else { &tables.v4 };
-            if !map.contains_key(&name) {
+            let map = if is_v6 { &mut tables.v6 } else { &mut tables.v4 };
+            let Some(t) = map.get_mut(&name) else {
                 return Err(ENOENT);
-            }
-            Ok(())
+            };
+            apply_add_counters(is_v6, t.entries.as_mut_slice(), t.num_entries, val)
         }
         _ => Err(ENOPROTOOPT),
+    }
+}
+
+fn fill_ifname(dst: &mut [u8; 16], name: &str) {
+    let nb = name.as_bytes();
+    let n = if nb.len() < 15 { nb.len() } else { 15 };
+    let mut i: usize = 0;
+    while i < n
+        invariant 0usize <= i <= n <= 15usize, n <= nb@.len(),
+        decreases n - i,
+    {
+        dst[i] = nb[i];
+        i += 1;
+    }
+}
+
+fn fill_l4_meta(meta: &mut XtPktMeta, proto: u8, l4: &[u8]) {
+    meta.proto = proto;
+    if (proto == 6 || proto == 17) && l4.len() >= 4 {
+        meta.sport = ((l4[0] as u16) << 8u16) | (l4[1] as u16);
+        meta.dport = ((l4[2] as u16) << 8u16) | (l4[3] as u16);
+        if proto == 6 && l4.len() >= 14 {
+            meta.tcp_flags = l4[13] & 0x3f;
+        }
+    } else if (proto == 1 || proto == 58) && l4.len() >= 2 {
+        meta.icmp_type = l4[0];
+        meta.icmp_code = l4[1];
+    }
+}
+
+fn write_be16(dst: &mut [u8; 128], off: usize, v: u16)
+    requires off + 2 <= 128,
+{
+    #[verifier::truncate]
+    let b0 = (v >> 8u16) as u8;
+    #[verifier::truncate]
+    let b1 = v as u8;
+    dst[off] = b0;
+    dst[off + 1] = b1;
+}
+
+fn write_be32(dst: &mut [u8; 128], off: usize, v: u32)
+    requires off + 4 <= 128,
+{
+    #[verifier::truncate]
+    let b0 = (v >> 24u32) as u8;
+    #[verifier::truncate]
+    let b1 = (v >> 16u32) as u8;
+    #[verifier::truncate]
+    let b2 = (v >> 8u32) as u8;
+    #[verifier::truncate]
+    let b3 = v as u8;
+    dst[off] = b0;
+    dst[off + 1] = b1;
+    dst[off + 2] = b2;
+    dst[off + 3] = b3;
+}
+
+fn write_be128(dst: &mut [u8; 128], off: usize, v: u128)
+    requires off + 16 <= 128,
+{
+    let mut i: usize = 0;
+    while i < 16
+        invariant
+            0usize <= i <= 16usize,
+            off + 16usize <= 128usize,
+        decreases 16usize - i,
+    {
+        let shift: u32 = ((15usize - i) * 8usize) as u32;
+        #[verifier::truncate]
+        let b = (v >> shift) as u8;
+        dst[off + i] = b;
+        i += 1;
+    }
+}
+
+fn fill_pkt_head_v4(meta: &mut XtPktMeta, src: u32, dst: u32, proto: u8, tos: u8, pkt_len: u64, l4: &[u8]) {
+    meta.pkt_head[0] = 0x45;
+    meta.pkt_head[1] = tos;
+    #[verifier::truncate]
+    let tlen16: u16 = if pkt_len > 65535 { 65535 } else { pkt_len as u16 };
+    write_be16(&mut meta.pkt_head, 2, tlen16);
+    meta.pkt_head[8] = 64;
+    meta.pkt_head[9] = proto;
+    write_be32(&mut meta.pkt_head, 12, src);
+    write_be32(&mut meta.pkt_head, 16, dst);
+    let copy_len = if l4.len() <= 108usize { l4.len() } else { 108usize };
+    let mut i: usize = 0;
+    while i < copy_len
+        invariant
+            0usize <= i <= copy_len <= 108usize,
+            copy_len <= l4@.len(),
+        decreases copy_len - i,
+    {
+        meta.pkt_head[20 + i] = l4[i];
+        i += 1;
+    }
+    meta.pkt_head_len = 20 + copy_len;
+}
+
+fn fill_pkt_head_v6(meta: &mut XtPktMeta, src: u128, dst: u128, nh: u8, tclass: u8, pkt_len: u64, l4: &[u8]) {
+    meta.pkt_head[0] = 0x60 | ((tclass >> 4u8) & 0x0f);
+    meta.pkt_head[1] = (tclass & 0x0f) << 4u8;
+    #[verifier::truncate]
+    let plen16: u16 = if pkt_len > 40 {
+        let p = pkt_len - 40;
+        if p > 65535 { 65535 } else { p as u16 }
+    } else {
+        0
+    };
+    write_be16(&mut meta.pkt_head, 4, plen16);
+    meta.pkt_head[6] = nh;
+    meta.pkt_head[7] = 64;
+    write_be128(&mut meta.pkt_head, 8, src);
+    write_be128(&mut meta.pkt_head, 24, dst);
+    let copy_len = if l4.len() <= 88usize { l4.len() } else { 88usize };
+    let mut i: usize = 0;
+    while i < copy_len
+        invariant
+            0usize <= i <= copy_len <= 88usize,
+            copy_len <= l4@.len(),
+        decreases copy_len - i,
+    {
+        meta.pkt_head[40 + i] = l4[i];
+        i += 1;
+    }
+    meta.pkt_head_len = 40 + copy_len;
+}
+
+fn ct_key(is_v6: bool, meta: &XtPktMeta) -> (bool, u8, u128, u128, u16, u16) {
+    let a = if is_v6 { meta.src_v6 } else { meta.src_v4 as u128 };
+    let b = if is_v6 { meta.dst_v6 } else { meta.dst_v4 as u128 };
+    if a < b || (a == b && meta.sport <= meta.dport) {
+        (is_v6, meta.proto, a, b, meta.sport, meta.dport)
+    } else {
+        (is_v6, meta.proto, b, a, meta.dport, meta.sport)
+    }
+}
+
+fn ct_prepare_meta(is_v6: bool, tables: &XtNsTables, meta: &mut XtPktMeta) -> ((bool, u8, u128, u128, u16, u16), u128) {
+    let key = ct_key(is_v6, meta);
+    let pkt_src = if is_v6 { meta.src_v6 } else { meta.src_v4 as u128 };
+    let non_syn_ack = meta.proto == 6 && (meta.tcp_flags & 0x10) != 0 && (meta.tcp_flags & 0x02) == 0;
+    if let Some((saved_mark, saved_est, first_src)) = tables.ct.get(&key) {
+        meta.ct_mark = *saved_mark;
+        let is_reply = pkt_src != *first_src;
+        let est = *saved_est || is_reply || non_syn_ack;
+        meta.ct_state = if est { XT_STATE_ESTABLISHED } else { XT_STATE_NEW };
+    } else {
+        meta.ct_state = if non_syn_ack { XT_STATE_ESTABLISHED } else { XT_STATE_NEW };
+    }
+    (key, pkt_src)
+}
+
+fn ct_commit_meta(
+    tables: &mut XtNsTables,
+    key: (bool, u8, u128, u128, u16, u16),
+    pkt_src: u128,
+    meta: &XtPktMeta,
+) {
+    if !tables.ct.contains_key(&key) && tables.ct.len() >= XT_CT_MAX_ENTRIES {
+        tables.ct = BTreeMap::new();
+    }
+    let first_src = match tables.ct.get(&key) {
+        Some((_, _, fs)) => *fs,
+        None => pkt_src,
+    };
+    let is_est = meta.ct_state == XT_STATE_ESTABLISHED;
+    tables.ct.insert(key, (meta.ct_mark, is_est, first_src));
+}
+
+pub fn build_meta_v4_parts(
+    src: u32,
+    dst: u32,
+    proto: u8,
+    tos: u8,
+    is_frag: bool,
+    l4: &[u8],
+    pkt_len: u64,
+    in_if: &str,
+    out_if: &str,
+    fwmark: u32,
+    uid: u32,
+    gid: u32,
+    has_owner: bool,
+) -> XtPktMeta {
+    let mut m = XtPktMeta::empty_v4();
+    m.src_v4 = src;
+    m.dst_v4 = dst;
+    m.tos = tos;
+    m.is_frag = is_frag;
+    m.pkt_len = pkt_len;
+    m.fwmark = fwmark;
+    m.uid = uid;
+    m.gid = gid;
+    m.has_owner = has_owner;
+    if !in_if.is_empty() {
+        fill_ifname(&mut m.in_if, in_if);
+    }
+    if !out_if.is_empty() {
+        fill_ifname(&mut m.out_if, out_if);
+    }
+    if !is_frag {
+        fill_l4_meta(&mut m, proto, l4);
+        fill_pkt_head_v4(&mut m, src, dst, proto, tos, pkt_len, l4);
+    } else {
+        m.proto = proto;
+        fill_pkt_head_v4(&mut m, src, dst, proto, tos, pkt_len, &[]);
+    }
+    m
+}
+
+pub fn build_meta_v6_parts(
+    src: u128,
+    dst: u128,
+    nh: u8,
+    tclass: u8,
+    is_frag: bool,
+    l4: &[u8],
+    pkt_len: u64,
+    in_if: &str,
+    out_if: &str,
+    fwmark: u32,
+    uid: u32,
+    gid: u32,
+    has_owner: bool,
+) -> XtPktMeta {
+    let mut m = XtPktMeta::empty_v6();
+    m.src_v6 = src;
+    m.dst_v6 = dst;
+    m.tos = tclass;
+    m.is_frag = is_frag;
+    m.pkt_len = pkt_len;
+    m.fwmark = fwmark;
+    m.uid = uid;
+    m.gid = gid;
+    m.has_owner = has_owner;
+    if !in_if.is_empty() {
+        fill_ifname(&mut m.in_if, in_if);
+    }
+    if !out_if.is_empty() {
+        fill_ifname(&mut m.out_if, out_if);
+    }
+    if !is_frag {
+        fill_l4_meta(&mut m, nh, l4);
+        fill_pkt_head_v6(&mut m, src, dst, nh, tclass, pkt_len, l4);
+    } else {
+        m.proto = nh;
+        fill_pkt_head_v6(&mut m, src, dst, nh, tclass, pkt_len, &[]);
+    }
+    m
+}
+
+pub fn eval_hook_v4(ns: &NetNs, hook: usize, meta: &mut XtPktMeta) -> XtVerdict {
+    if !XTABLES_ACTIVE.load_relaxed() {
+        return XtVerdict::Accept;
+    }
+    let mut g = ns.xtables.lock_irqsave();
+    let Some(ref mut tables) = *g else {
+        return XtVerdict::Accept;
+    };
+    let (ct_k, pkt_src) = ct_prepare_meta(false, tables, meta);
+    let bpf_hook = KernelXtBpfHook;
+    let names: [&str; 4] = ["raw", "mangle", "filter", "security"];
+    let mut verdict = XtVerdict::Accept;
+    let mut ti: usize = 0;
+    while ti < 4
+        invariant 0usize <= ti <= 4usize,
+        decreases 4usize - ti,
+    {
+        let key = String::from(names[ti]);
+        if let Some(t) = tables.v4.get_mut(&key) {
+            if t.nontrivial {
+                let v = eval_xt_table(
+                    false,
+                    hook,
+                    t.valid_hooks,
+                    &t.hook_entry,
+                    &t.underflow,
+                    t.entries.as_mut_slice(),
+                    meta,
+                    &bpf_hook,
+                );
+                if v != XtVerdict::Accept {
+                    verdict = v;
+                    break;
+                }
+            }
+        }
+        ti += 1;
+    }
+    if verdict == XtVerdict::Accept {
+        ct_commit_meta(tables, ct_k, pkt_src, meta);
+    }
+    verdict
+}
+
+pub fn eval_hook_v6(ns: &NetNs, hook: usize, meta: &mut XtPktMeta) -> XtVerdict {
+    if !XTABLES_ACTIVE.load_relaxed() {
+        return XtVerdict::Accept;
+    }
+    let mut g = ns.xtables.lock_irqsave();
+    let Some(ref mut tables) = *g else {
+        return XtVerdict::Accept;
+    };
+    let (ct_k, pkt_src) = ct_prepare_meta(true, tables, meta);
+    let bpf_hook = KernelXtBpfHook;
+    let names: [&str; 4] = ["raw", "mangle", "filter", "security"];
+    let mut verdict = XtVerdict::Accept;
+    let mut ti: usize = 0;
+    while ti < 4
+        invariant 0usize <= ti <= 4usize,
+        decreases 4usize - ti,
+    {
+        let key = String::from(names[ti]);
+        if let Some(t) = tables.v6.get_mut(&key) {
+            if t.nontrivial {
+                let v = eval_xt_table(
+                    true,
+                    hook,
+                    t.valid_hooks,
+                    &t.hook_entry,
+                    &t.underflow,
+                    t.entries.as_mut_slice(),
+                    meta,
+                    &bpf_hook,
+                );
+                if v != XtVerdict::Accept {
+                    verdict = v;
+                    break;
+                }
+            }
+        }
+        ti += 1;
+    }
+    if verdict == XtVerdict::Accept {
+        ct_commit_meta(tables, ct_k, pkt_src, meta);
+    }
+    verdict
+}
+
+pub fn eval_pkt_v4(
+    ns: &NetNs,
+    hook: usize,
+    src: u32,
+    dst: u32,
+    proto: u8,
+    tos: u8,
+    is_frag: bool,
+    l4: &[u8],
+    pkt_len: usize,
+    in_if: &str,
+    out_if: &str,
+    fwmark: &mut u32,
+    uid: u32,
+    gid: u32,
+    has_owner: bool,
+) -> Result<(), i32> {
+    if !XTABLES_ACTIVE.load_relaxed() {
+        return Ok(());
+    }
+    let mut xm = build_meta_v4_parts(
+        src, dst, proto, tos, is_frag, l4, pkt_len as u64,
+        in_if, out_if, *fwmark, uid, gid, has_owner,
+    );
+    let v = eval_hook_v4(ns, hook, &mut xm);
+    *fwmark = xm.fwmark;
+    match v {
+        XtVerdict::Accept => Ok(()),
+        XtVerdict::Drop | XtVerdict::Reject => Err(EPERM),
+    }
+}
+
+pub fn eval_pkt_v6(
+    ns: &NetNs,
+    hook: usize,
+    src: u128,
+    dst: u128,
+    nh: u8,
+    tclass: u8,
+    is_frag: bool,
+    l4: &[u8],
+    pkt_len: usize,
+    in_if: &str,
+    out_if: &str,
+    fwmark: &mut u32,
+    uid: u32,
+    gid: u32,
+    has_owner: bool,
+) -> Result<(), i32> {
+    if !XTABLES_ACTIVE.load_relaxed() {
+        return Ok(());
+    }
+    let mut xm = build_meta_v6_parts(
+        src, dst, nh, tclass, is_frag, l4, pkt_len as u64,
+        in_if, out_if, *fwmark, uid, gid, has_owner,
+    );
+    let v = eval_hook_v6(ns, hook, &mut xm);
+    *fwmark = xm.fwmark;
+    match v {
+        XtVerdict::Accept => Ok(()),
+        XtVerdict::Drop | XtVerdict::Reject => Err(EPERM),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Drop for XtNsTables {
+    fn drop(&mut self) {
+        self.drop_inner();
     }
 }
 

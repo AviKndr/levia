@@ -57,7 +57,8 @@ exec static NEXT_TX_ID: AtomicU64Cell = AtomicU64Cell::new(1);
 
 exec static ENFORCING: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static POLICYLOAD: AtomicU32Cell = AtomicU32Cell::new(0);
-exec static DENY_UNKNOWN: AtomicU32Cell = AtomicU32Cell::new(0);
+exec static DENY_UNKNOWN: AtomicU32Cell = AtomicU32Cell::new(1);
+exec static REJECT_UNKNOWN: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static CHECKREQPROT: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static SEQ_NO: AtomicU32Cell = AtomicU32Cell::new(0);
 
@@ -280,20 +281,21 @@ fn policy_regulates_domain(pol: &SePolicy, src_ty: &str, class_id: u16) -> bool 
     false
 }
 
+pub fn is_binary_policy_loaded() -> bool {
+    ensure_policy_loaded().is_binary
+}
+
 pub fn check_access_ctx(src_ctx: &str, dst_ctx: &str, class_id: u16, perm_bit: u32) -> Result<(), i32> {
     if !is_enforcing() {
         return Ok(());
     }
-    let Ok(s) = validate_sec_context(src_ctx.as_bytes()) else { return Ok(()); };
-    let Ok(d) = validate_sec_context(dst_ctx.as_bytes()) else { return Ok(()); };
+    let Ok(s) = validate_sec_context(src_ctx.as_bytes()) else { return Err(EACCES); };
+    let Ok(d) = validate_sec_context(dst_ctx.as_bytes()) else { return Err(EACCES); };
     let pol = ensure_policy_loaded();
-    if pol.rules.is_empty() && DENY_UNKNOWN.load() == 0 {
+    if !pol.is_binary && !pol.rules.is_empty() && !policy_regulates_domain(&*pol, s.ty.as_str(), class_id) {
         return Ok(());
     }
-    if !policy_regulates_domain(&*pol, s.ty.as_str(), class_id) {
-        return Ok(());
-    }
-    let av = compute_access(
+    let av = compute_kernel_access(
         &*pol,
         true,
         DENY_UNKNOWN.load() != 0,
@@ -657,9 +659,9 @@ fn se_attr(ino: Ino, mode: u32, nlink: u32, size: u64) -> Attr {
     }
 }
 
-fn dec_class_ino(ino: Ino) -> (res: Option<(usize, usize)>)
+fn dec_class_ino(ino: Ino, pol: &SePolicy) -> (res: Option<(usize, usize)>)
     ensures
-        res.is_some() ==> res.unwrap().0 < SE_CLASSES@.len(),
+        res.is_some() ==> res.unwrap().0 < (if pol.is_binary && pol.bin_classes@.len() > 0 { pol.bin_classes@.len() } else { SE_CLASSES@.len() }),
 {
     if ino < INO_CLASS_BASE {
         return None;
@@ -667,7 +669,12 @@ fn dec_class_ino(ino: Ino) -> (res: Option<(usize, usize)>)
     let rel = ino - INO_CLASS_BASE;
     let ci = (rel / INO_CLASS_STRIDE) as usize;
     let sub = (rel % INO_CLASS_STRIDE) as usize;
-    if ci < SE_CLASSES.len() {
+    let cnt = if pol.is_binary && !pol.bin_classes.is_empty() {
+        pol.bin_classes.len()
+    } else {
+        SE_CLASSES.len()
+    };
+    if ci < cnt {
         Some((ci, sub))
     } else {
         None
@@ -685,7 +692,7 @@ fn se_read_static_bytes(ino: Ino) -> Option<Vec<u8>> {
         INO_MLS => { s.push('1'); }
         INO_POLICYVERS => { vfs::vops::push_dec_u64(&mut s, SELINUX_POLICY_VERS as u64); }
         INO_DENY_UNKNOWN => { vfs::vops::push_dec_u64(&mut s, DENY_UNKNOWN.load() as u64); }
-        INO_REJECT_UNKNOWN => { s.push('0'); }
+        INO_REJECT_UNKNOWN => { vfs::vops::push_dec_u64(&mut s, REJECT_UNKNOWN.load() as u64); }
         INO_CHECKREQPROT => { vfs::vops::push_dec_u64(&mut s, CHECKREQPROT.load() as u64); }
         INO_INIT_KERNEL => { s.push_str("u:r:kernel:s0\0"); }
         INO_INIT_FILE => { s.push_str("u:object_r:labeledfs:s0\0"); }
@@ -700,29 +707,55 @@ fn se_read_static_bytes(ino: Ino) -> Option<Vec<u8>> {
             return Some(vfs::vops::vec_from_slice(&b));
         }
         _ => {
-            if let Some((ci, sub)) = dec_class_ino(ino) {
-                let cid = SE_CLASSES[ci].1;
-                if sub == 1 {
-                    vfs::vops::push_dec_u64(&mut s, cid as u64);
-                } else if sub >= 10 {
-                    let plist = class_perms_list(cid);
-                    let pi = sub - 10;
-                    if pi < plist.len() {
-                        let bit_val = plist[pi].1;
-                        let mut bit_idx: u32 = 1;
-                        let mut b = bit_val;
-                        while b > 1
-                            decreases b,
-                        {
-                            b = b / 2;
-                            bit_idx = bit_idx.saturating_add(1);
+            let pol = ensure_policy_loaded();
+            if let Some((ci, sub)) = dec_class_ino(ino, &*pol) {
+                if pol.is_binary && !pol.bin_classes.is_empty() {
+                    let bc = &pol.bin_classes[ci];
+                    if sub == 1 {
+                        vfs::vops::push_dec_u64(&mut s, bc.id as u64);
+                    } else if sub >= 10 {
+                        let pi = sub - 10;
+                        if pi < bc.perms.len() {
+                            let bit_val = bc.perms[pi].1;
+                            let mut bit_idx: u32 = 1;
+                            let mut b = bit_val;
+                            while b > 1
+                                decreases b,
+                            {
+                                b = b / 2;
+                                bit_idx = bit_idx.saturating_add(1);
+                            }
+                            vfs::vops::push_dec_u64(&mut s, bit_idx as u64);
+                        } else {
+                            return None;
                         }
-                        vfs::vops::push_dec_u64(&mut s, bit_idx as u64);
                     } else {
                         return None;
                     }
                 } else {
-                    return None;
+                    let cid = SE_CLASSES[ci].1;
+                    if sub == 1 {
+                        vfs::vops::push_dec_u64(&mut s, cid as u64);
+                    } else if sub >= 10 {
+                        let plist = class_perms_list(cid);
+                        let pi = sub - 10;
+                        if pi < plist.len() {
+                            let bit_val = plist[pi].1;
+                            let mut bit_idx: u32 = 1;
+                            let mut b = bit_val;
+                            while b > 1
+                                decreases b,
+                            {
+                                b = b / 2;
+                                bit_idx = bit_idx.saturating_add(1);
+                            }
+                            vfs::vops::push_dec_u64(&mut s, bit_idx as u64);
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        return None;
+                    }
                 }
             } else {
                 return None;
@@ -742,7 +775,8 @@ impl FileSystem for SelinuxFs {
             return Ok(dir);
         }
         if vfs::vops::str_eq(name, "..") {
-            if let Some((ci, sub)) = dec_class_ino(dir) {
+            let pol = ensure_policy_loaded();
+            if let Some((ci, sub)) = dec_class_ino(dir, &*pol) {
                 return if sub == 0 { Ok(INO_CLASS_DIR) } else { Ok(enc_class_ino(ci, 0)) };
             }
             return Ok(INO_ROOT);
@@ -775,37 +809,68 @@ impl FileSystem for SelinuxFs {
                 else { Err(ENOENT) }
             }
             INO_CLASS_DIR => {
-                let mut i: usize = 0;
-                while i < SE_CLASSES.len()
-                    invariant 0usize <= i <= SE_CLASSES@.len(),
-                    decreases SE_CLASSES@.len() - i,
-                {
-                    if vfs::vops::str_eq(name, SE_CLASSES[i].0) {
-                        return Ok(enc_class_ino(i, 0));
+                let pol = ensure_policy_loaded();
+                if pol.is_binary && !pol.bin_classes.is_empty() {
+                    let mut i: usize = 0;
+                    while i < pol.bin_classes.len()
+                        invariant 0usize <= i <= pol.bin_classes@.len(),
+                        decreases pol.bin_classes@.len() - i,
+                    {
+                        if vfs::vops::str_eq(name, pol.bin_classes[i].name.as_str()) {
+                            return Ok(enc_class_ino(i, 0));
+                        }
+                        i += 1;
                     }
-                    i += 1;
+                    Err(ENOENT)
+                } else {
+                    let mut i: usize = 0;
+                    while i < SE_CLASSES.len()
+                        invariant 0usize <= i <= SE_CLASSES@.len(),
+                        decreases SE_CLASSES@.len() - i,
+                    {
+                        if vfs::vops::str_eq(name, SE_CLASSES[i].0) {
+                            return Ok(enc_class_ino(i, 0));
+                        }
+                        i += 1;
+                    }
+                    Err(ENOENT)
                 }
-                Err(ENOENT)
             }
             _ => {
-                let Some((ci, sub)) = dec_class_ino(dir) else { return Err(ENOTDIR); };
+                let pol = ensure_policy_loaded();
+                let Some((ci, sub)) = dec_class_ino(dir, &*pol) else { return Err(ENOTDIR); };
                 if sub == 0 {
                     if vfs::vops::str_eq(name, "index") { Ok(enc_class_ino(ci, 1)) }
                     else if vfs::vops::str_eq(name, "perms") { Ok(enc_class_ino(ci, 2)) }
                     else { Err(ENOENT) }
                 } else if sub == 2 {
-                    let plist = class_perms_list(SE_CLASSES[ci].1);
-                    let mut pi: usize = 0;
-                    while pi < plist.len()
-                        invariant 0usize <= pi <= plist@.len(),
-                        decreases plist@.len() - pi,
-                    {
-                        if vfs::vops::str_eq(name, plist[pi].0) {
-                            return Ok(enc_class_ino(ci, 10usize.saturating_add(pi)));
+                    if pol.is_binary && !pol.bin_classes.is_empty() {
+                        let perms = &pol.bin_classes[ci].perms;
+                        let mut pi: usize = 0;
+                        while pi < perms.len()
+                            invariant 0usize <= pi <= perms@.len(),
+                            decreases perms@.len() - pi,
+                        {
+                            if vfs::vops::str_eq(name, perms[pi].0.as_str()) {
+                                return Ok(enc_class_ino(ci, 10usize.saturating_add(pi)));
+                            }
+                            pi += 1;
                         }
-                        pi += 1;
+                        Err(ENOENT)
+                    } else {
+                        let plist = class_perms_list(SE_CLASSES[ci].1);
+                        let mut pi: usize = 0;
+                        while pi < plist.len()
+                            invariant 0usize <= pi <= plist@.len(),
+                            decreases plist@.len() - pi,
+                        {
+                            if vfs::vops::str_eq(name, plist[pi].0) {
+                                return Ok(enc_class_ino(ci, 10usize.saturating_add(pi)));
+                            }
+                            pi += 1;
+                        }
+                        Err(ENOENT)
                     }
-                    Err(ENOENT)
                 } else {
                     Err(ENOTDIR)
                 }
@@ -817,12 +882,17 @@ impl FileSystem for SelinuxFs {
         if ino == INO_ROOT || ino == INO_INIT_CTX_DIR || ino == INO_CLASS_DIR {
             return Ok(se_attr(ino, S_IFDIR | 0o555, 2, 0));
         }
-        if let Some((ci, sub)) = dec_class_ino(ino) {
+        let pol = ensure_policy_loaded();
+        if let Some((ci, sub)) = dec_class_ino(ino, &*pol) {
             if sub == 0 || sub == 2 {
                 return Ok(se_attr(ino, S_IFDIR | 0o555, 2, 0));
             }
-            let plist = class_perms_list(SE_CLASSES[ci].1);
-            if sub != 1 && (sub < 10 || sub - 10 >= plist.len()) {
+            let plen = if pol.is_binary && !pol.bin_classes.is_empty() {
+                pol.bin_classes[ci].perms.len()
+            } else {
+                class_perms_list(SE_CLASSES[ci].1).len()
+            };
+            if sub != 1 && (sub < 10 || sub - 10 >= plen) {
                 return Err(ENOENT);
             }
             let sz = match se_read_static_bytes(ino) {
@@ -913,6 +983,13 @@ impl FileSystem for SelinuxFs {
             }
             let pol = Arc::new(parse_policy_load(buf)?);
             GENFS_ACTIVE.store(!pol.genfs.is_empty());
+            if pol.is_binary {
+                DENY_UNKNOWN.store(if pol.bin_deny_unknown { 1 } else { 0 });
+                REJECT_UNKNOWN.store(if pol.bin_reject_unknown { 1 } else { 0 });
+            } else {
+                DENY_UNKNOWN.store(1);
+                REJECT_UNKNOWN.store(0);
+            }
             let _old = {
                 let mut g = SE_POLICY.lock();
                 let prev = match &*g {
@@ -968,36 +1045,62 @@ impl FileSystem for SelinuxFs {
             v.push(DirEntry { ino: INO_INIT_UNLABELED, name: String::from("unlabeled"), dtype: 8 });
             Ok(v)
         } else if dir == INO_CLASS_DIR {
-            let mut i: usize = 0;
-            while i < SE_CLASSES.len()
-                invariant 0usize <= i <= SE_CLASSES@.len(),
-                decreases SE_CLASSES@.len() - i,
-            {
-                v.push(DirEntry { ino: enc_class_ino(i, 0), name: String::from(SE_CLASSES[i].0), dtype: 4 });
-                i += 1;
+            let pol = ensure_policy_loaded();
+            if pol.is_binary && !pol.bin_classes.is_empty() {
+                let mut i: usize = 0;
+                while i < pol.bin_classes.len()
+                    invariant 0usize <= i <= pol.bin_classes@.len(),
+                    decreases pol.bin_classes@.len() - i,
+                {
+                    v.push(DirEntry { ino: enc_class_ino(i, 0), name: pol.bin_classes[i].name.clone(), dtype: 4 });
+                    i += 1;
+                }
+            } else {
+                let mut i: usize = 0;
+                while i < SE_CLASSES.len()
+                    invariant 0usize <= i <= SE_CLASSES@.len(),
+                    decreases SE_CLASSES@.len() - i,
+                {
+                    v.push(DirEntry { ino: enc_class_ino(i, 0), name: String::from(SE_CLASSES[i].0), dtype: 4 });
+                    i += 1;
+                }
             }
             Ok(v)
-        } else if let Some((ci, sub)) = dec_class_ino(dir) {
+        } else {
+            let pol = ensure_policy_loaded();
+            let Some((ci, sub)) = dec_class_ino(dir, &*pol) else {
+                return Err(ENOTDIR);
+            };
             if sub == 0 {
                 v.push(DirEntry { ino: enc_class_ino(ci, 1), name: String::from("index"), dtype: 8 });
                 v.push(DirEntry { ino: enc_class_ino(ci, 2), name: String::from("perms"), dtype: 4 });
                 Ok(v)
             } else if sub == 2 {
-                let plist = class_perms_list(SE_CLASSES[ci].1);
-                let mut pi: usize = 0;
-                while pi < plist.len()
-                    invariant 0usize <= pi <= plist@.len(),
-                    decreases plist@.len() - pi,
-                {
-                    v.push(DirEntry { ino: enc_class_ino(ci, 10usize.saturating_add(pi)), name: String::from(plist[pi].0), dtype: 8 });
-                    pi += 1;
+                if pol.is_binary && !pol.bin_classes.is_empty() {
+                    let perms = &pol.bin_classes[ci].perms;
+                    let mut pi: usize = 0;
+                    while pi < perms.len()
+                        invariant 0usize <= pi <= perms@.len(),
+                        decreases perms@.len() - pi,
+                    {
+                        v.push(DirEntry { ino: enc_class_ino(ci, 10usize.saturating_add(pi)), name: perms[pi].0.clone(), dtype: 8 });
+                        pi += 1;
+                    }
+                } else {
+                    let plist = class_perms_list(SE_CLASSES[ci].1);
+                    let mut pi: usize = 0;
+                    while pi < plist.len()
+                        invariant 0usize <= pi <= plist@.len(),
+                        decreases plist@.len() - pi,
+                    {
+                        v.push(DirEntry { ino: enc_class_ino(ci, 10usize.saturating_add(pi)), name: String::from(plist[pi].0), dtype: 8 });
+                        pi += 1;
+                    }
                 }
                 Ok(v)
             } else {
                 Err(ENOTDIR)
             }
-        } else {
-            Err(ENOTDIR)
         }
     }
 

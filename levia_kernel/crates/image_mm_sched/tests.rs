@@ -1242,3 +1242,30 @@ fn test_schedutil_and_adpf_controller() {
     assert!(sched::dl_params_valid(rt, dl, per));
     assert_eq!(per, 8_333_333);
 }
+
+#[test]
+fn a63_cgroup_v2_weight_mem_high_and_io_max_helpers() {
+    use crate::{cgroup, sched};
+
+    // cpu.weight EEVDF scaling
+    assert_eq!(sched::cgroup_weighted_delta(1_000_000, 100), 1_000_000);
+    assert_eq!(sched::cgroup_weighted_delta(0, 900), 0);
+    assert!(sched::cgroup_weighted_delta(900_000, 900) < sched::cgroup_weighted_delta(900_000, 100));
+    assert!(sched::cgroup_weighted_delta(900_000, 50) > sched::cgroup_weighted_delta(900_000, 100));
+
+    // memory.high proportional delay
+    assert_eq!(cgroup::mem_high_delay_ns(0, 4096), 0);
+    let d_lo = cgroup::mem_high_delay_ns(4096, 1024 * 1024);
+    let d_hi = cgroup::mem_high_delay_ns(1024 * 1024, 1024 * 1024);
+    assert!(d_lo >= 200_000 && d_hi == 5_000_000 && d_hi >= d_lo);
+
+    // io.max token bucket (1 MB/s limit, 512 KB burst should sleep ~500ms clamped <= 250ms)
+    let (tb, ti, _, w0) = cgroup::io_throttle_step(1_048_576, 100, 0, 0, Some(1_048_576), Some(100), 524_288);
+    assert_eq!(w0, 0);
+    assert_eq!(tb, 524_288);
+    assert_eq!(ti, 99);
+
+    let (tb2, _, _, w1) = cgroup::io_throttle_step(0, 10, 1_000_000_000, 1_000_000_000, Some(1_000_000), None, 200_000);
+    assert_eq!(tb2, 0);
+    assert!(w1 >= 150_000_000 && w1 <= 250_000_000);
+}

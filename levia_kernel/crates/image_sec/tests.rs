@@ -956,14 +956,13 @@ fn test_selinux_policy_context_and_avc() {
     assert!(validate_sec_context(b"invalid").is_err());
     assert!(validate_sec_context(b"").is_err());
 
-    // Binary policydb magic blob.
+    // Truncated binary policydb magic blob must fail closed with EINVAL.
     let mut blob = alloc::vec![0u8; 20];
     blob[0..4].copy_from_slice(&SELINUX_POLICYDB_MAGIC.to_le_bytes());
     blob[4..8].copy_from_slice(&8u32.to_le_bytes());
     blob[8..16].copy_from_slice(b"SE Linux");
     blob[16..20].copy_from_slice(&33u32.to_le_bytes());
-    let bin_pol = parse_policy_load(&blob).expect("bin policydb");
-    assert_eq!(bin_pol.version, 33);
+    assert_eq!(parse_policy_load(&blob).err(), Some(vfs::errno::EINVAL));
 
     // Compact text TE policy + enforcing AVC + type_transition.
     let te = b"allow shell app_data:file { read write };\ndeny shell secret:file write;\ntype_transition shell tmp_t:file shell_tmp_t;\n";
@@ -979,6 +978,10 @@ fn test_selinux_policy_context_and_avc() {
     assert_eq!(new_ctx, "u:object_r:shell_tmp_t:s0");
 }
 
+fn push_u16(v: &mut alloc::vec::Vec<u8>, x: u16) {
+    v.extend_from_slice(&x.to_le_bytes());
+}
+
 fn push_u32(v: &mut alloc::vec::Vec<u8>, x: u32) {
     v.extend_from_slice(&x.to_le_bytes());
 }
@@ -987,6 +990,133 @@ fn push_empty_ebitmap(v: &mut alloc::vec::Vec<u8>) {
     push_u32(v, 8);
     push_u32(v, 0);
     push_u32(v, 0);
+}
+
+fn push_single_ebitmap(v: &mut alloc::vec::Vec<u8>, bit: u32) {
+    let startbit = bit & !63u32;
+    let map: u64 = 1u64 << (bit - startbit);
+    push_u32(v, 64);
+    push_u32(v, startbit + 64);
+    push_u32(v, 1);
+    push_u32(v, startbit);
+    push_u32(v, map as u32);
+    push_u32(v, (map >> 32) as u32);
+}
+
+fn build_test_binary_policy(ver: u32, cfg: u32) -> alloc::vec::Vec<u8> {
+    use selinux::SELINUX_POLICYDB_MAGIC;
+    let mut b = alloc::vec::Vec::new();
+    push_u32(&mut b, SELINUX_POLICYDB_MAGIC);
+    push_u32(&mut b, 8);
+    b.extend_from_slice(b"SE Linux");
+    push_u32(&mut b, ver);
+    push_u32(&mut b, cfg); // bit0=MLS, bit1=reject_unknown, bit2=allow_unknown
+    push_u32(&mut b, 8); // nsym
+    push_u32(&mut b, 7); // nocon
+    push_empty_ebitmap(&mut b); // policycaps
+    push_single_ebitmap(&mut b, 4); // permissive_map: type_id 4 (1-indexed!) = perm_dom
+
+    // sym 0: commons (1 common "file" with read=1, write=2, open=19)
+    push_u32(&mut b, 1); push_u32(&mut b, 1);
+    push_u32(&mut b, 4); push_u32(&mut b, 1); push_u32(&mut b, 3); push_u32(&mut b, 3);
+    b.extend_from_slice(b"file");
+    for (pname, pval) in [("read", 1u32), ("write", 2u32), ("open", 19u32)] {
+        push_u32(&mut b, pname.len() as u32);
+        push_u32(&mut b, pval);
+        b.extend_from_slice(pname.as_bytes());
+    }
+
+    // sym 1: classes (2 classes: id=10 "file" inherits "file", id=11 "dir" inherits "file" + own "search"=20)
+    push_u32(&mut b, 2); push_u32(&mut b, 2);
+    // class "file" (id=10, common="file")
+    push_u32(&mut b, 4); push_u32(&mut b, 4); push_u32(&mut b, 10); push_u32(&mut b, 19);
+    push_u32(&mut b, 0); push_u32(&mut b, 0);
+    b.extend_from_slice(b"file"); b.extend_from_slice(b"file");
+    push_u32(&mut b, 0); // vn_nel (ver>=19)
+    push_u32(&mut b, 0); push_u32(&mut b, 0); push_u32(&mut b, 0); // defaults
+    push_u32(&mut b, 0); // ver>=28 default_range
+    // class "dir" (id=11, common="file")
+    push_u32(&mut b, 3); push_u32(&mut b, 4); push_u32(&mut b, 11); push_u32(&mut b, 20);
+    push_u32(&mut b, 1); push_u32(&mut b, 0);
+    b.extend_from_slice(b"dir"); b.extend_from_slice(b"file");
+    push_u32(&mut b, 6); push_u32(&mut b, 20); b.extend_from_slice(b"search");
+    push_u32(&mut b, 0);
+    push_u32(&mut b, 0); push_u32(&mut b, 0); push_u32(&mut b, 0);
+    push_u32(&mut b, 0);
+
+    // sym 2: roles (1: 1 -> object_r)
+    push_u32(&mut b, 1); push_u32(&mut b, 1);
+    push_u32(&mut b, 8); push_u32(&mut b, 1); push_u32(&mut b, 0);
+    b.extend_from_slice(b"object_r");
+    push_empty_ebitmap(&mut b); push_empty_ebitmap(&mut b);
+
+    // sym 3: types (5 types: 1=attr_dom, 2=untrusted_app, 3=target_file, 4=perm_dom, 5=new_dir)
+    push_u32(&mut b, 5); push_u32(&mut b, 5);
+    for (tid, tname, props) in [
+        (1u32, "attr_dom", 1u32),
+        (2u32, "untrusted_app", 0u32),
+        (3u32, "target_file", 0u32),
+        (4u32, "perm_dom", 0u32),
+        (5u32, "new_dir", 0u32),
+    ] {
+        push_u32(&mut b, tname.len() as u32);
+        push_u32(&mut b, tid);
+        push_u32(&mut b, props);
+        push_u32(&mut b, 0);
+        b.extend_from_slice(tname.as_bytes());
+    }
+
+    // sym 4: users (1: u)
+    push_u32(&mut b, 1); push_u32(&mut b, 1);
+    push_u32(&mut b, 1); push_u32(&mut b, 1); push_u32(&mut b, 0);
+    b.extend_from_slice(b"u");
+    push_empty_ebitmap(&mut b);
+    push_u32(&mut b, 1); push_u32(&mut b, 1); push_empty_ebitmap(&mut b);
+    push_u32(&mut b, 1); push_empty_ebitmap(&mut b);
+
+    // sym 5: bools (0)
+    push_u32(&mut b, 0); push_u32(&mut b, 0);
+    // sym 6: levels (s0 -> 1)
+    push_u32(&mut b, 1); push_u32(&mut b, 1);
+    push_u32(&mut b, 2); push_u32(&mut b, 0); b.extend_from_slice(b"s0");
+    push_u32(&mut b, 1); push_empty_ebitmap(&mut b);
+    // sym 7: cats (0)
+    push_u32(&mut b, 0); push_u32(&mut b, 0);
+
+    // avtab (2 entries):
+    // 1) attr_dom (1) -> target_file (3), class=10 ("file"), AVTAB_ALLOWED (1): read(1<<0) | open(1<<18)
+    // 2) attr_dom (1) -> target_file (3), class=11 ("dir"), AVTAB_TRANSITION (16): new_dir (5)
+    push_u32(&mut b, 2);
+    push_u16(&mut b, 1); push_u16(&mut b, 3); push_u16(&mut b, 10); push_u16(&mut b, 0x0001);
+    push_u32(&mut b, (1u32 << 0) | (1u32 << 18));
+    push_u16(&mut b, 1); push_u16(&mut b, 3); push_u16(&mut b, 11); push_u16(&mut b, 0x0010);
+    push_u32(&mut b, 5);
+
+    // cond_list (0), role_trans (0), role_allow (0)
+    push_u32(&mut b, 0); push_u32(&mut b, 0); push_u32(&mut b, 0);
+    // filename_trans
+    if ver >= 33 {
+        push_u32(&mut b, 1);
+        push_u32(&mut b, 3); b.extend_from_slice(b"foo");
+        push_u32(&mut b, 3); push_u32(&mut b, 10); push_u32(&mut b, 1);
+        push_single_ebitmap(&mut b, 1);
+        push_u32(&mut b, 5);
+    } else {
+        push_u32(&mut b, 0);
+    }
+    // ocontexts (7 empty)
+    for _ in 0..7 { push_u32(&mut b, 0); }
+    // genfs (0)
+    push_u32(&mut b, 0);
+    // range_trans (0)
+    push_u32(&mut b, 0);
+    // type_attr_map (5 ebitmaps, 0-indexed! type_id 2 ("untrusted_app", idx 1) -> attr_dom (idx 0))
+    push_empty_ebitmap(&mut b); // 1 (attr_dom)
+    push_single_ebitmap(&mut b, 0); // 2 (untrusted_app -> attr_dom=1)
+    push_empty_ebitmap(&mut b); // 3 (target_file)
+    push_empty_ebitmap(&mut b); // 4 (perm_dom)
+    push_empty_ebitmap(&mut b); // 5 (new_dir)
+    b
 }
 
 #[test]
@@ -1055,6 +1185,11 @@ fn test_selinux_policydb_genfs_and_lookup() {
     push_u32(&mut b, 1); push_u32(&mut b, 1); push_u32(&mut b, 2);
     push_u32(&mut b, 1); push_u32(&mut b, 1); push_empty_ebitmap(&mut b);
 
+    // range_trans (0) + type_attr_map (2 identity ebitmaps)
+    push_u32(&mut b, 0);
+    push_single_ebitmap(&mut b, 0);
+    push_single_ebitmap(&mut b, 1);
+
     let pol = parse_policy_load(&b).expect("parse v30 genfs");
     assert_eq!(pol.version, 30);
     assert_eq!(pol.genfs.len(), 2);
@@ -1063,5 +1198,52 @@ fn test_selinux_policydb_genfs_and_lookup() {
     assert_eq!(lookup_genfs(&pol, "bpf", "/net_shared/prog_clatd").as_deref(), Some("u:object_r:fs_bpf_net_shared:s0"));
     assert_eq!(lookup_genfs(&pol, "bpf", "/net_shared2").as_deref(), Some("u:object_r:fs_bpf:s0"));
     assert_eq!(lookup_genfs(&pol, "proc", "/").as_deref(), None);
+}
+
+#[test]
+fn test_selinux_binary_policydb_enforcement_and_fail_closed() {
+    use selinux::*;
+    for ver in [30u32, 33u32] {
+        // cfg = 1 (MLS=1, reject_unknown=0, deny_unknown=1 because bit 2 is 0)
+        let blob = build_test_binary_policy(ver, 1);
+        let pol = parse_policy_load(&blob).expect("parse full binary policydb");
+        assert!(pol.is_binary);
+        assert!(pol.bin_deny_unknown);
+        assert_eq!(pol.version, ver);
+
+        // Fail-closed for denied write on target_file, allowed for read|open via attr_dom + type_attr_map.
+        let rd_ok = compute_kernel_access(
+            &pol, true, true, "untrusted_app", "target_file",
+            SECCLASS_FILE, FILE_PERM_READ | FILE_PERM_OPEN, 1,
+        );
+        assert_eq!(rd_ok.allowed, FILE_PERM_READ | FILE_PERM_OPEN);
+
+        let wr_deny = compute_kernel_access(
+            &pol, true, true, "untrusted_app", "target_file",
+            SECCLASS_FILE, FILE_PERM_WRITE, 2,
+        );
+        assert_eq!(wr_deny.allowed, 0);
+
+        // Unknown types / classes fail closed.
+        let unk_deny = compute_kernel_access(
+            &pol, true, true, "unknown_dom", "target_file",
+            SECCLASS_FILE, FILE_PERM_READ, 3,
+        );
+        assert_eq!(unk_deny.allowed, 0);
+
+        // Permissive domain (perm_dom = 4 in permissive_map) is allowed with PERMISSIVE flag.
+        let perm_ok = compute_kernel_access(
+            &pol, true, true, "perm_dom", "target_file",
+            SECCLASS_FILE, FILE_PERM_WRITE, 4,
+        );
+        assert_eq!(perm_ok.allowed, u32::MAX);
+        assert_ne!(perm_ok.flags & SELINUX_AVD_FLAGS_PERMISSIVE, 0);
+
+        // Native class_id transition (dir class_id = 11).
+        let new_ctx = compute_create_context(
+            &pol, "u:r:untrusted_app:s0", "u:object_r:target_file:s0", 11,
+        ).expect("binary transition");
+        assert_eq!(new_ctx, "u:object_r:new_dir:s0");
+    }
 }
 

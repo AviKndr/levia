@@ -1223,6 +1223,9 @@ impl ext4::Disk for BlkDisk {
         if blk_validate_range(off, buf.len(), self.0.capacity).is_none() {
             return Err(ext4::Error::Io);
         }
+        if crate::cgroup::throttle_io(254, 0, false, buf.len() as u64).is_err() {
+            return Err(ext4::Error::Io);
+        }
         let mut done: usize = 0;
         while done < buf.len()
             invariant
@@ -1314,6 +1317,9 @@ impl ext4::Disk for BlkDisk {
 
     fn write_at(&self, off: u64, buf: &[u8]) -> ext4::Result<()> {
         if self.0.read_only || blk_validate_range(off, buf.len(), self.0.capacity).is_none() {
+            return Err(ext4::Error::Io);
+        }
+        if crate::cgroup::throttle_io(254, 0, true, buf.len() as u64).is_err() {
             return Err(ext4::Error::Io);
         }
         let mut done: usize = 0;

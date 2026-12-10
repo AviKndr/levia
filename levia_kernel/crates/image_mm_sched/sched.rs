@@ -2286,6 +2286,26 @@ pub const fn autogroup_weighted_delta(
     }
 }
 
+/// Scale an EEVDF vruntime delta by `100 / cg_weight` (identity when `cg_weight == 100`).
+pub const fn cgroup_weighted_delta(dv: u64, cg_weight: u32) -> (out: u64)
+    ensures
+        dv == 0u64 ==> out == 0u64,
+{
+    if dv == 0 || cg_weight == 100 || cg_weight == 0 {
+        return dv;
+    }
+    let w: u128 = if cg_weight > 10000 { 10000u128 } else { cg_weight as u128 };
+    let num: u128 = (dv as u128) * 100u128;
+    let q: u128 = num / w;
+    if q > (u64::MAX as u128) {
+        u64::MAX
+    } else if q == 0 {
+        1
+    } else {
+        q as u64
+    }
+}
+
 pub const fn validate_sched_rt_period(period_us: i32, cur_runtime_us: i32) -> (res: Result<i32, i32>)
     ensures
         res.is_ok() <==> (period_us > 0i32 && (cur_runtime_us < 0i32 || cur_runtime_us <= period_us)),

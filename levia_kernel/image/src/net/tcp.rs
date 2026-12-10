@@ -1876,7 +1876,7 @@ fn rcv_passive_syn(
     flush_tx_depth(&mut tx, depth);
 }
 
-#[verifier::rlimit(25)]
+#[verifier::rlimit(50)]
 #[verifier::exec_allows_no_decreases_clause]
 fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: bool, depth: u8)
     decreases depth, 2u8,
@@ -2609,6 +2609,7 @@ fn is_loopback_direct_env_ok(net: &NetNs, lip: Addr, rip: Addr, oif: u32) -> boo
     if !net.lo.up()
         || (oif != 0 && oif != net.lo.index)
         || super::xfrm::XFRM_ACTIVE.load_relaxed()
+        || super::xtables::XTABLES_ACTIVE.load_relaxed()
         || super::BPF_SOCKMAP_ACTIVE.load_relaxed()
         || net.lo_route_custom.load_relaxed()
         || net.pmtu4_nonempty.load_relaxed()

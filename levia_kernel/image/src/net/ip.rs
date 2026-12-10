@@ -453,6 +453,7 @@ fn try_deliver_loop_udp_v4(net_opt: Option<&NetNs>, i: &Shared<Iface>, p: &[u8])
         || super::packet::PKT_LO_IPV4.load_relaxed()
         || super::raw::RAW4_UDP_ACTIVE.load_relaxed() != 0
         || super::xfrm::XFRM_ACTIVE.load_relaxed()
+        || super::xtables::XTABLES_ACTIVE.load_relaxed()
         || crate::sched::in_atomic_uaccess()
         || !i.up()
     {
@@ -501,6 +502,7 @@ fn try_deliver_loop_udp_v6(net_opt: Option<&NetNs>, i: &Shared<Iface>, p: &[u8])
         || super::packet::PKT_LO_IPV6.load_relaxed()
         || super::raw::RAW6_UDP_ACTIVE.load_relaxed() != 0
         || super::xfrm::XFRM_ACTIVE.load_relaxed()
+        || super::xtables::XTABLES_ACTIVE.load_relaxed()
         || crate::sched::in_atomic_uaccess()
         || !i.up()
     {
@@ -2052,6 +2054,7 @@ pub(super) fn try_loopback_tcp_fast(
         || super::packet::PKT_LO_IPV4.load_relaxed()
         || super::raw::RAW4_TCP_ACTIVE.load_relaxed() != 0
         || super::xfrm::XFRM_ACTIVE.load_relaxed()
+        || super::xtables::XTABLES_ACTIVE.load_relaxed()
         || crate::sched::in_atomic_uaccess()
     {
         return None;
@@ -2208,7 +2211,28 @@ fn output_opts_full_depth(
     let nexthop = if (dst >> 28) == 0xe { dst } else { nexthop };
     let set_df = if !forbid_frag && net.sysctl.ip_no_pmtu_disc.load() != 0 { false } else { set_df };
     net.snmp.ip_out_requests.fetch_add(1);
+    let mut fwmark = fwmark;
     let src = if src != 0 { src } else { rsrc };
+    if xfrm_depth == 6 && super::xtables::XTABLES_ACTIVE.load_relaxed() {
+        let cur_gid = crate::perm::current().gid;
+        super::xtables::eval_pkt_v4(
+            net,
+            super::xtables::XT_HOOK_LOCAL_OUT,
+            src,
+            dst,
+            proto,
+            tos,
+            false,
+            payload,
+            20usize.saturating_add(payload.len()),
+            "",
+            &i.name(),
+            &mut fwmark,
+            uid,
+            cur_gid,
+            true,
+        )?;
+    }
     if xfrm_depth > 0 && super::xfrm::XFRM_ACTIVE.load_relaxed() && proto != 50 && proto != 51 && proto != 108 {
         match super::xfrm::xfrm4_output(
             vfs::vops::u32_to_be(src),
@@ -2255,6 +2279,27 @@ fn output_opts_full_depth(
     };
     let base_mtu = if dev_mtu < route_mtu { dev_mtu } else { route_mtu };
     let mtu = net.effective_pmtu(dst as u128, true, base_mtu) as usize;
+    if super::xtables::XTABLES_ACTIVE.load_relaxed() {
+        let cur_gid = crate::perm::current().gid;
+        let mut post_mark = fwmark;
+        super::xtables::eval_pkt_v4(
+            net,
+            super::xtables::XT_HOOK_POST_ROUTING,
+            src,
+            dst,
+            proto,
+            tos,
+            false,
+            payload,
+            20usize.saturating_add(ip_opts.len()).saturating_add(payload.len()),
+            "",
+            &i.name(),
+            &mut post_mark,
+            uid,
+            cur_gid,
+            true,
+        )?;
+    }
     if ip_opts.is_empty() && i.is_loopback() && payload.len() <= 300 && 20 + payload.len() <= mtu {
         let tot = 20 + payload.len();
         let id = IP_ID.fetch_add(1);
@@ -2655,6 +2700,29 @@ fn ipv4_rcv(i: &Shared<Iface>, p: &[u8]) {
         net.snmp.ip_in_addr_errors.fetch_add(1);
         return;
     }
+    let mut xt_fwmark: u32 = 0;
+    if super::xtables::XTABLES_ACTIVE.load_relaxed() {
+        let l4 = if ihl <= tot && tot <= p.len() { &p[ihl..tot] } else { &[] };
+        if super::xtables::eval_pkt_v4(
+            &net,
+            super::xtables::XT_HOOK_PRE_ROUTING,
+            src,
+            dst,
+            proto,
+            p[1],
+            (frag & 0x3fff) != 0,
+            l4,
+            tot,
+            &i.name(),
+            "",
+            &mut xt_fwmark,
+            0,
+            0,
+            false,
+        ).is_err() {
+            return;
+        }
+    }
     if BOOTP_LISTENING.load_relaxed() && net.id == 0 && proto == PROTO_UDP && (frag & 0x3fff) == 0 && tot >= ihl + 8 {
         let dp = read_u16_be(p, ihl + 2);
         if dp == 68 {
@@ -2718,6 +2786,29 @@ fn ipv4_rcv(i: &Shared<Iface>, p: &[u8]) {
             icmp_unreach(&net, 1, &p[..tot], src);
             return;
         };
+        if super::xtables::XTABLES_ACTIVE.load_relaxed() {
+            let l4 = if ihl <= tot && tot <= p.len() { &p[ihl..tot] } else { &[] };
+            let mut fwd_mark = xt_fwmark;
+            if super::xtables::eval_pkt_v4(
+                &net,
+                super::xtables::XT_HOOK_FORWARD,
+                src,
+                dst,
+                proto,
+                p[1],
+                (frag & 0x3fff) != 0,
+                l4,
+                tot,
+                &i.name(),
+                &out_if.name(),
+                &mut fwd_mark,
+                0,
+                0,
+                false,
+            ).is_err() {
+                return;
+            }
+        }
         let out_mtu = match net.route_mtu(fwd_dst) {
             Some(v) => v,
             None => out_if.mtu.load(),
@@ -2852,6 +2943,28 @@ fn ipv4_rcv(i: &Shared<Iface>, p: &[u8]) {
         }
     }
     let data: &[u8] = if use_xfrm { xfrm_buf.as_slice() } else { &pkt[pi..] };
+    if super::xtables::XTABLES_ACTIVE.load_relaxed() {
+        let mut in_mark = xt_fwmark;
+        if super::xtables::eval_pkt_v4(
+            &net,
+            super::xtables::XT_HOOK_LOCAL_IN,
+            src,
+            dst,
+            proto,
+            tos,
+            false,
+            data,
+            20usize.saturating_add(data.len()),
+            &i.name(),
+            "",
+            &mut in_mark,
+            0,
+            0,
+            false,
+        ).is_err() {
+            return;
+        }
+    }
     net.snmp.ip_in_delivers.fetch_add(1);
     super::raw::deliver_if(&net, proto, pkt, src, dst, i.index);
     let (s, d) = (inet::v4(src), inet::v4(dst));

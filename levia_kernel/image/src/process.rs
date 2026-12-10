@@ -2614,6 +2614,11 @@ pub struct Process {
     pub cg_v2_raw: AtomicU64Cell,
     /// Number of threads currently parked inside `cgroup::park_if_frozen()`.
     pub cg_parked_threads: AtomicU32Cell,
+    /// Cgroup v2 `cpu.max` throttle deadline (monotonic ns, 0 if unthrottled).
+    pub cg_cpu_throttle_until: AtomicU64Cell,
+    /// Cgroup v2 `memory.high` last observed overage and threshold in bytes.
+    pub cg_mem_high_over: AtomicU64Cell,
+    pub cg_mem_high_limit: AtomicU64Cell,
     /// Lock-free mirror of `PR_SET_TIMERSLACK` / `/proc/<pid>/timerslack_ns` (default 50,000 ns).
     pub timerslack_ns: AtomicU64Cell,
     pub uclamp_min: AtomicU32Cell,
@@ -3080,6 +3085,9 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         cg_frozen: AtomicBoolCell::new(false),
         cg_v2_raw: AtomicU64Cell::new(0),
         cg_parked_threads: AtomicU32Cell::new(0),
+        cg_cpu_throttle_until: AtomicU64Cell::new(0),
+        cg_mem_high_over: AtomicU64Cell::new(0),
+        cg_mem_high_limit: AtomicU64Cell::new(0),
         timerslack_ns: AtomicU64Cell::new(50_000),
         minflt: AtomicU64Cell::new(0),
         majflt: AtomicU64Cell::new(0),

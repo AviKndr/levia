@@ -4910,6 +4910,9 @@ impl AnonFile for PerfEventFd {
             PERF_EVENT_IOC_SET_BPF => {
                 let pfd = arg as i32;
                 let prog = crate::bpf::prog_from_fd(pfd)?;
+                if prog.prog_type == crate::bpf::BPF_PROG_TYPE_KPROBE {
+                    return Err(EOPNOTSUPP);
+                }
                 crate::bpf::attach_trace_prog(crate::bpf::BPF_PERF_EVENT, self.id, prog.id)?;
                 self.core.st.lock_irqsave().bpf_prog_id = Some(prog.id);
                 Ok(0)

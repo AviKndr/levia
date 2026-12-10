@@ -9171,6 +9171,7 @@ pub extern "C" fn exit_to_user_mode(regs: &mut PtRegs) {
         let sflags = sched::current_syscall_fast_flags();
         if !sched::CPUS.this().need_resched.load_relaxed()
             && (sflags & (sched::SFLAG_EXIT_WORK | sched::SFLAG_PTRACED | sched::SFLAG_FROZEN)) == 0
+            && !crate::cgroup::cpu_or_mem_throttle_pending()
             && crate::ptrace::SS_CPU_MASK.val.load_relaxed() == 0
         {
             return;
@@ -9179,6 +9180,8 @@ pub extern "C" fn exit_to_user_mode(regs: &mut PtRegs) {
     let mut first = true;
     loop {
         crate::sysreg::enable_irqs();
+        crate::cgroup::maybe_throttle_current_cpu();
+        crate::usermm::handle_cgroup_mem_high();
         if crate::cgroup::is_current_frozen() && !signal::fatal_pending_for_current() {
             crate::cgroup::park_if_frozen();
         }

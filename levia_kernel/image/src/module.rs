@@ -1809,9 +1809,15 @@ fn load_module(blob: &[u8], uargs: &str) -> (res: Result<(), i32>) {
 
 // ---- Syscalls, /proc/modules & /sys/module ---------------------------------------------
 
+exec static LOADABLE_MODULES_SUPPORTED: sync::hooks::AtomicBoolCell =
+    sync::hooks::AtomicBoolCell::new(false);
+
 pub fn sys_init_module(umod: u64, len: usize, uargs: u64) -> (res: Result<i64, i32>) {
     if !crate::perm::has(crate::perm::CAP_SYS_MODULE) {
         return Err(EPERM);
+    }
+    if !LOADABLE_MODULES_SUPPORTED.load_relaxed() {
+        return Err(ENOSYS);
     }
     if len < 64 || len > MAX_MOD_BYTES {
         return Err(EINVAL);
@@ -1829,6 +1835,9 @@ pub fn sys_finit_module(fd: i32, uargs: u64, flags: u32) -> (res: Result<i64, i3
     if !crate::perm::has(crate::perm::CAP_SYS_MODULE) {
         return Err(EPERM);
     }
+    if !LOADABLE_MODULES_SUPPORTED.load_relaxed() {
+        return Err(ENOSYS);
+    }
     if flags & !7 != 0 {
         return Err(EINVAL);
     }
@@ -1841,6 +1850,9 @@ pub fn sys_finit_module(fd: i32, uargs: u64, flags: u32) -> (res: Result<i64, i3
 pub fn sys_delete_module(name_ptr: u64, _flags: u32) -> (res: Result<i64, i32>) {
     if !crate::perm::has(crate::perm::CAP_SYS_MODULE) {
         return Err(EPERM);
+    }
+    if !LOADABLE_MODULES_SUPPORTED.load_relaxed() {
+        return Err(ENOSYS);
     }
     let raw = read_cstr(name_ptr, 128)?;
     if raw.is_empty() {

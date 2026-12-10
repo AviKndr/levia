@@ -16,6 +16,7 @@ pub mod udp;
 pub mod unix;
 pub mod vsock;
 pub mod xfrm;
+pub mod xtables;
 
 #[cfg(all(test, not(verus_keep_ghost)))]
 mod tests;

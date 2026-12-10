@@ -912,6 +912,110 @@ pub const fn cpu_quota_throttle(used_ns: u64, quota_us: Option<u64>, _period_us:
     }
 }
 
+/// Compute proportional throttle sleep duration (`200us..5ms`) when cgroup memory exceeds `memory.high`.
+pub const fn mem_high_delay_ns(over_bytes: u64, high_bytes: u64) -> (ns: u64)
+    ensures
+        over_bytes == 0u64 ==> ns == 0u64,
+{
+    if over_bytes == 0 {
+        return 0;
+    }
+    let den: u128 = if high_bytes == 0 { 1u128 } else { high_bytes as u128 };
+    proof {
+        assert(((over_bytes as int) * 5_000_000) <= (u128::MAX as int)) by (nonlinear_arith)
+            requires 0 <= (over_bytes as int) <= (u64::MAX as int);
+    }
+    let scaled: u128 = ((over_bytes as u128) * 5_000_000u128) / den;
+    if scaled < 200_000u128 {
+        200_000u64
+    } else if scaled > 5_000_000u128 {
+        5_000_000u64
+    } else {
+        scaled as u64
+    }
+}
+
+/// Token-bucket state step for cgroup v2 `io.max` throttling (`bps` and `iops`).
+/// Returns `(next_tokens_bytes, next_tokens_iops, next_last_ns, wait_ns)`.
+pub fn io_throttle_step(
+    tokens_bytes: u64,
+    tokens_iops: u64,
+    last_ns: u64,
+    now_ns: u64,
+    bps_limit: Option<u64>,
+    iops_limit: Option<u64>,
+    req_bytes: u64,
+) -> (u64, u64, u64, u64) {
+    let elapsed: u64 = if now_ns > last_ns { now_ns - last_ns } else { 0u64 };
+    let mut wait_ns: u64 = 0;
+
+    let next_b: u64 = match bps_limit {
+        None => 0u64,
+        Some(lim) => {
+            if lim == 0 {
+                0u64
+            } else {
+                let cap_clamped: u64 = if lim > req_bytes { lim } else { req_bytes };
+                let refill_clamped: u64 = match (elapsed as u128).checked_mul(lim as u128) {
+                    Some(prod) => {
+                        let r = prod / 1_000_000_000u128;
+                        if r > (cap_clamped as u128) { cap_clamped } else { r as u64 }
+                    }
+                    None => cap_clamped,
+                };
+                let avail_s: u64 = tokens_bytes.saturating_add(refill_clamped);
+                let avail: u64 = if avail_s > cap_clamped { cap_clamped } else { avail_s };
+                if avail >= req_bytes {
+                    avail - req_bytes
+                } else {
+                    let deficit: u64 = req_bytes - avail;
+                    proof {
+                        assert(((deficit as int) * 1_000_000_000) <= (u128::MAX as int)) by (nonlinear_arith)
+                            requires 0 <= (deficit as int) <= (u64::MAX as int);
+                    }
+                    let w_raw: u128 = ((deficit as u128) * 1_000_000_000u128) / (lim as u128);
+                    let w: u64 = if w_raw >= 250_000_000u128 { 250_000_000u64 } else { (w_raw as u64) + 1u64 };
+                    if w > wait_ns {
+                        wait_ns = w;
+                    }
+                    0u64
+                }
+            }
+        }
+    };
+
+    let next_i: u64 = match iops_limit {
+        None => 0u64,
+        Some(lim) => {
+            if lim == 0 {
+                0u64
+            } else {
+                let refill_clamped: u64 = match (elapsed as u128).checked_mul(lim as u128) {
+                    Some(prod) => {
+                        let r = prod / 1_000_000_000u128;
+                        if r > (lim as u128) { lim } else { r as u64 }
+                    }
+                    None => lim,
+                };
+                let avail_s: u64 = tokens_iops.saturating_add(refill_clamped);
+                let avail: u64 = if avail_s > lim { lim } else { avail_s };
+                if avail >= 1u64 {
+                    avail - 1u64
+                } else {
+                    let w_raw: u128 = 1_000_000_000u128 / (lim as u128);
+                    let w: u64 = if w_raw >= 250_000_000u128 { 250_000_000u64 } else { (w_raw as u64) + 1u64 };
+                    if w > wait_ns {
+                        wait_ns = w;
+                    }
+                    0u64
+                }
+            }
+        }
+    };
+
+    (next_b, next_i, now_ns, wait_ns)
+}
+
 /// Parses Linux cpulist syntax (e.g. `"0-3,5,7-7\n"`, or empty `""` -> `0`) into a `u64` bitmap.
 pub fn parse_cpuset_list(b: &[u8], max_id: u32) -> (res: core::result::Result<u64, i32>)
     requires

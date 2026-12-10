@@ -1086,7 +1086,19 @@ pub(crate) fn do_open_path_file(
             }
             let src_ctx = crate::selinux::current_proc_ctx();
             let dst_ctx = selinux_inode_ctx(v, l);
-            crate::selinux::check_access_ctx(src_ctx.as_str(), dst_ctx.as_str(), crate::selinux::SECCLASS_FILE, req_perm)?;
+            let kclass = if crate::selinux::is_binary_policy_loaded() {
+                match fmt {
+                    vfs::S_IFDIR => crate::selinux::SECCLASS_DIR,
+                    vfs::S_IFCHR => crate::selinux::SECCLASS_CHR_FILE,
+                    vfs::S_IFBLK => crate::selinux::SECCLASS_BLK_FILE,
+                    vfs::S_IFSOCK => crate::selinux::SECCLASS_SOCK_FILE,
+                    vfs::S_IFIFO => crate::selinux::SECCLASS_FIFO_FILE,
+                    _ => crate::selinux::SECCLASS_FILE,
+                }
+            } else {
+                crate::selinux::SECCLASS_FILE
+            };
+            crate::selinux::check_access_ctx(src_ctx.as_str(), dst_ctx.as_str(), kclass, req_perm)?;
         }
     }
     if created {
@@ -4688,6 +4700,9 @@ pub(crate) fn sys_mknodat(dirfd: i32, path: u64, mode: u32, dev: u32) -> (res: R
     let kind = if mode & vfs::S_IFMT == 0 { vfs::S_IFREG } else { mode & vfs::S_IFMT };
     if kind == vfs::S_IFCHR || kind == vfs::S_IFBLK {
         require_cap(crate::perm::has(crate::perm::CAP_MKNOD))?;
+        let maj = (dev >> 8u32) & 0xfffu32;
+        let min = (dev & 0xffu32) | ((dev >> 12u32) & 0xfff00u32);
+        crate::cgroup::check_device_allowed(kind == vfs::S_IFBLK, maj, min, crate::cgroup::CHECK_DEV_MKNOD)?;
     }
     if kind != vfs::S_IFREG && kind != vfs::S_IFCHR && kind != vfs::S_IFBLK && kind != vfs::S_IFIFO && kind != vfs::S_IFSOCK { return Err(EINVAL); }
     let v = ns();

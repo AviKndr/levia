@@ -173,6 +173,8 @@ struct CgNode {
     cpu_weight_val: u32,
     cpu_max_quota_us: Option<u64>,
     cpu_max_period_us: u64,
+    cpu_period_start_ns: u64,
+    cpu_throttled_in_period: bool,
     cpu_usage_ns: u64,
     cpu_period_usage_ns: u64,
     cpu_nr_periods: u64,
@@ -562,15 +564,33 @@ fn parse_blkio_throttle_line(b: &[u8]) -> Result<(u32, u32, u64)> {
     Ok((maj64 as u32, min64 as u32, rate))
 }
 
+pub const CHECK_DEV_MKNOD: u32 = u32::MAX;
+
 pub fn check_device_allowed(is_blk: bool, major: u32, minor: u32, open_flags: u32) -> core::result::Result<(), i32> {
-    if !DEVICES_RESTRICTED.load() {
+    let is_mknod = open_flags == CHECK_DEV_MKNOD;
+    if !is_mknod && (open_flags & 0o1000_0000) != 0 {
         return Ok(());
     }
-    let acc = open_flags & 3;
-    let want_r = acc == 0 || acc == 2;
-    let want_w = acc == 1 || acc == 2 || (open_flags & 0o1000) != 0;
-    let need_perms: u8 = (if want_r { 1u8 } else { 0u8 }) | (if want_w { 2u8 } else { 0u8 });
-    if need_perms == 0 {
+    let (need_perms, bpf_acc): (u8, u32) = if is_mknod {
+        (4u8, 1u32)
+    } else {
+        let acc = open_flags & 3;
+        let want_r = acc == 0 || acc == 2 || acc == 3;
+        let want_w = acc == 1 || acc == 2 || acc == 3 || (open_flags & 0o1000) != 0;
+        let np = (if want_r { 1u8 } else { 0u8 }) | (if want_w { 2u8 } else { 0u8 });
+        let bp = (if want_r { 2u32 } else { 0u32 }) | (if want_w { 4u32 } else { 0u32 });
+        (np, bp)
+    };
+    if (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & (1u64 << (crate::bpf::BPF_CGROUP_DEVICE as u64))) != 0 {
+        let raw_cg = if crate::sched::STARTED.load_relaxed() {
+            crate::sched::current_cg_v2_raw()
+        } else {
+            0
+        };
+        let dev_type = if is_blk { 1u32 } else { 2u32 };
+        crate::bpf::run_cgroup_device(raw_cg, dev_type, bpf_acc, major, minor)?;
+    }
+    if !DEVICES_RESTRICTED.load() || need_perms == 0 {
         return Ok(());
     }
     let pid = match crate::process::current_process() {
@@ -781,6 +801,8 @@ fn default_cg_node(
         cpu_weight_val: 100,
         cpu_max_quota_us: None,
         cpu_max_period_us: CPU_PERIOD_DEFAULT_US,
+        cpu_period_start_ns: 0,
+        cpu_throttled_in_period: false,
         cpu_usage_ns: 0,
         cpu_period_usage_ns: 0,
         cpu_nr_periods: 0,
@@ -1056,12 +1078,39 @@ struct State {
     v1_mounts: BTreeMap<String, String>,
     proc_anon: BTreeMap<u32, u64>,
     tmpfs_files: BTreeMap<(usize, u64), (u64, u64)>,
+    io_throttle_buckets: BTreeMap<(u64, u32, u32, bool), (u64, u64, u64)>,
 }
 
 exec static CG_CLASS: LockClass = LockClass::new("cgroup2");
 exec static CG_STATE: SpinLock<Option<State>> = SpinLock::new(&CG_CLASS, None);
 exec static FREEZE_WQ_CLASS: LockClass = LockClass::new("cgroup_freeze_wq");
 exec static FREEZE_WQ: crate::sched::WaitQueue = crate::sched::WaitQueue::with_class(&FREEZE_WQ_CLASS);
+exec static CPU_THROTTLE_WQ_CLASS: LockClass = LockClass::new("cgroup_cpu_throttle_wq");
+exec static CPU_THROTTLE_WQ: crate::sched::WaitQueue = crate::sched::WaitQueue::with_class(&CPU_THROTTLE_WQ_CLASS);
+exec static MEM_HIGH_WQ_CLASS: LockClass = LockClass::new("cgroup_mem_high_wq");
+exec static MEM_HIGH_WQ: crate::sched::WaitQueue = crate::sched::WaitQueue::with_class(&MEM_HIGH_WQ_CLASS);
+exec static IO_THROTTLE_WQ_CLASS: LockClass = LockClass::new("cgroup_io_throttle_wq");
+exec static IO_THROTTLE_WQ: crate::sched::WaitQueue = crate::sched::WaitQueue::with_class(&IO_THROTTLE_WQ_CLASS);
+pub exec static CPU_WEIGHT_CUSTOM: AtomicBoolCell = AtomicBoolCell::new(false);
+pub exec static IO_MAX_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static CG_CPU_WEIGHTS: [AtomicU64Cell; 64] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+];
 exec static MEM_LIMIT_COUNT: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static PIDS_LIMIT_COUNT: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static V1_PIDS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
@@ -1884,7 +1933,37 @@ fn init_state_cold(slot: &mut Option<State>) {
         v1_mounts: BTreeMap::new(),
         proc_anon: BTreeMap::new(),
         tmpfs_files: BTreeMap::new(),
+        io_throttle_buckets: BTreeMap::new(),
     });
+}
+
+fn set_cg_cpu_weight_fast(cg: u64, w: u32) {
+    if w != 100 {
+        CPU_WEIGHT_CUSTOM.store(true);
+    }
+    if cg >= 256u64 {
+        return;
+    }
+    let idx = cg as usize;
+    let wi = idx / 4usize;
+    let shift = ((idx % 4usize) * 16usize) as u64;
+    let lane_mask = !(0xffffu64 << shift);
+    let val16 = (w & 0xffffu32) as u64;
+    let cur = CG_CPU_WEIGHTS[wi].load_relaxed();
+    CG_CPU_WEIGHTS[wi].store((cur & lane_mask) | (val16 << shift));
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn cpu_weight_of_raw(raw_cg: u64) -> u32 {
+    if !CPU_WEIGHT_CUSTOM.load_relaxed() || raw_cg >= 256u64 {
+        return 100;
+    }
+    let idx = raw_cg as usize;
+    let wi = idx / 4usize;
+    let shift = ((idx % 4usize) * 16usize) as u64;
+    #[verifier::truncate]
+    let w16 = ((CG_CPU_WEIGHTS[wi].load_relaxed() >> shift) & 0xffffu64) as u32;
+    if w16 == 0 { 100 } else { w16 }
 }
 
 fn ensure_state(slot: &mut Option<State>) {
@@ -2281,7 +2360,7 @@ pub fn move_pid(pid: u32, cg: u64) {
     }
 }
 
-fn charge_in_state(st: &mut State, pid: u32, bytes: u64, check: bool) -> core::result::Result<(), u64> {
+fn charge_in_state(st: &mut State, pid: u32, bytes: u64, check: bool) -> core::result::Result<(u64, u64), u64> {
     let cg = match st.v2.pid_to_cg.get(&pid) {
         Some(&c) => c,
         None => 0,
@@ -2299,6 +2378,8 @@ fn charge_in_state(st: &mut State, pid: u32, bytes: u64, check: bool) -> core::r
         Some(n) => n.charged_bytes,
         None => 0,
     };
+    let mut max_high_over: u64 = 0;
+    let mut max_high_lim: u64 = 0;
     match charge_anon_step(cur_proc, cur_cg, bytes) {
         Ok((new_proc, new_cg)) => {
             st.proc_anon.insert(pid, new_proc);
@@ -2348,6 +2429,13 @@ fn charge_in_state(st: &mut State, pid: u32, bytes: u64, check: bool) -> core::r
                         );
                         if (ev & MEM_EV_HIGH) != 0 {
                             n.ev_high = n.ev_high.saturating_add(1);
+                            if let Some(hb) = n.memory_high_bytes {
+                                let ov = cur_tot.saturating_sub(hb);
+                                if ov > max_high_over {
+                                    max_high_over = ov;
+                                    max_high_lim = hb;
+                                }
+                            }
                         }
                         if (ev & MEM_EV_LOW) != 0 {
                             n.ev_low = n.ev_low.saturating_add(1);
@@ -2376,6 +2464,13 @@ fn charge_in_state(st: &mut State, pid: u32, bytes: u64, check: bool) -> core::r
                         );
                         if (ev & MEM_EV_HIGH) != 0 {
                             n.ev_high = n.ev_high.saturating_add(1);
+                            if let Some(hb) = n.memory_high_bytes {
+                                let ov = cur_tot.saturating_sub(hb);
+                                if ov > max_high_over {
+                                    max_high_over = ov;
+                                    max_high_lim = hb;
+                                }
+                            }
                         }
                         if (ev & MEM_EV_LOW) != 0 {
                             n.ev_low = n.ev_low.saturating_add(1);
@@ -2407,7 +2502,7 @@ fn charge_in_state(st: &mut State, pid: u32, bytes: u64, check: bool) -> core::r
                     hi += 1;
                 }
             }
-            Ok(())
+            Ok((max_high_over, max_high_lim))
         }
         Err(_) => Err(0u64),
     }
@@ -2491,23 +2586,12 @@ pub fn charge_anon(pid: u32, bytes: u64) -> core::result::Result<(), i32> {
             MEM_SLOW_PATH.store(true);
         }
     }
-    let use_stock = can_stock_4k;
-    if use_stock {
-        let s = MEMCG_STOCK.this();
-        let cur = s.packed.load_relaxed();
-        if want_pages <= 512u64 && (cur & !0xf_ffffu64) == want_tag && (cur & 0xf_ffffu64) >= want_pages {
-            let next = if (cur & 0xf_ffffu64) == want_pages { 0u64 } else { cur.saturating_sub(want_pages) };
-            if s.packed.compare_exchange(cur, next).is_ok() {
-                return Ok(());
-            }
-        }
-    }
-    let want = if use_stock && bytes < MEMCG_STOCK_BATCH { MEMCG_STOCK_BATCH } else { bytes };
+    let use_stock = false;
     let first_res = {
         let mut cg_g = CG_STATE.lock_irqsave();
         ensure_state(&mut *cg_g);
         let Some(ref mut st) = *cg_g else { return Ok(()) };
-        if use_stock {
+        if can_stock_4k {
             let prev = MEMCG_STOCK.this().packed.swap(0);
             let prev_pages = prev & 0xf_ffffu64;
             if prev_pages > 0 {
@@ -2517,63 +2601,49 @@ pub fn charge_anon(pid: u32, bytes: u64) -> core::result::Result<(), i32> {
                 uncharge_in_state_v2(st, prev_pid, prev_pages << 12u64);
             }
         }
-        charge_in_state(st, pid, want, check)
+        charge_in_state(st, pid, bytes, check)
     };
     let oom = match first_res {
-        Ok(()) => {
-            if want > bytes {
-                let excess_pages = (want - bytes) >> 12u64;
-                let stored = if !V1_MEM_ACTIVE.load_relaxed()
-                    && excess_pages > 0
-                    && excess_pages <= 512u64
-                    && MEMCG_STOCK_GEN.load_relaxed() == cur_gen
-                {
-                    let s = MEMCG_STOCK.this();
-                    if s.packed.compare_exchange(0, want_tag | excess_pages).is_ok() {
-                        if MEMCG_STOCK_NONEMPTY.load_relaxed() == 0 {
-                            MEMCG_STOCK_NONEMPTY.store(1);
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if !stored {
-                    let mut cg_g = CG_STATE.lock_irqsave();
-                    ensure_state(&mut *cg_g);
-                    if let Some(ref mut st) = *cg_g {
-                        uncharge_in_state_v2(st, pid, want - bytes);
-                    }
-                }
-            }
-            Ok(())
+        Ok((over, lim)) => {
+            let _ = (use_stock, cur_gen, want_tag, want_pages);
+            Ok((over, lim))
         }
         Err(lim) => {
-            if want > bytes || MEMCG_STOCK_NONEMPTY.load_relaxed() > 0 {
+            if MEMCG_STOCK_NONEMPTY.load_relaxed() > 0 {
                 drain_all_memcg_stocks();
                 let mut cg_g = CG_STATE.lock_irqsave();
                 ensure_state(&mut *cg_g);
                 match *cg_g {
                     Some(ref mut st) => charge_in_state(st, pid, bytes, check),
-                    None => Ok(()),
+                    None => Ok((0u64, 0u64)),
                 }
             } else {
                 Err(lim)
             }
         }
     };
-    if let Err(limit) = oom {
-        if limit != 0 {
-            if let Some(p) = crate::process::current_process() {
-                log_oom_kill(&p, limit);
-                crate::signal::send_process(&p, crate::signal::SIGKILL);
+    match oom {
+        Ok((over, lim)) => {
+            if over > 0 {
+                if let Some(p) = crate::process::current_process() {
+                    if p.pid == pid {
+                        p.cg_mem_high_over.store_relaxed(over);
+                        p.cg_mem_high_limit.store_relaxed(lim);
+                    }
+                }
             }
+            Ok(())
         }
-        return Err(ENOMEM);
+        Err(limit) => {
+            if limit != 0 {
+                if let Some(p) = crate::process::current_process() {
+                    log_oom_kill(&p, limit);
+                    crate::signal::send_process(&p, crate::signal::SIGKILL);
+                }
+            }
+            Err(ENOMEM)
+        }
     }
-    Ok(())
 }
 
 pub fn uncharge_anon(pid: u32, bytes: u64) {
@@ -2871,15 +2941,17 @@ pub fn uncharge_tmpfs(fs_id: usize, ino: u64, new_size: u64) {
     }
 }
 
-/// Accounts CPU execution time in `delta_ns` and returns `true` if `cpu.max` quota is currently throttled.
-pub fn account_cpu_ns(pid: u32, delta_ns: u64) -> bool {
+/// Accounts CPU execution time in `delta_ns` and returns `Some(throttle_until_ns)` if `cpu.max` quota is exceeded.
+pub fn account_cpu_ns(pid: u32, delta_ns: u64) -> Option<u64> {
     if delta_ns == 0 {
-        return false;
+        return None;
     }
     let uj = crate::obs::opp_power_mw(crate::percpu::this_cpu()).saturating_mul(delta_ns) / 1_000_000;
     if !V1_CPU_ACTIVE.load_relaxed() {
         let fast_cg = if !IO_MULTI_CG.load_relaxed() {
             Some(0u64)
+        } else if crate::sched::STARTED.load_relaxed() && crate::sched::current_pid_fast() == pid {
+            Some(crate::sched::current_cg_v2_raw())
         } else {
             pid_cg_cache_get(pid)
         };
@@ -2889,20 +2961,21 @@ pub fn account_cpu_ns(pid: u32, delta_ns: u64) -> bool {
                     let s = ROOT_CG_STATS.this();
                     let _ = s.cpu_ns.fetch_add_relaxed(delta_ns);
                     let _ = s.energy_uj.fetch_add_relaxed(uj);
-                    return false;
+                    return None;
                 }
                 if (cg as usize) < CG_FAST_N {
                     let fs = &CG_FAST_STATS[cg as usize];
                     let _ = fs.cpu_ns.fetch_add(delta_ns);
                     let _ = fs.energy_uj.fetch_add(uj);
-                    return false;
+                    return None;
                 }
             }
         }
     }
+    let now = crate::time::now_ns();
     let mut cg_g = CG_STATE.lock_irqsave();
     ensure_state(&mut *cg_g);
-    let Some(ref mut st) = *cg_g else { return false };
+    let Some(ref mut st) = *cg_g else { return None };
     let cg = match st.v2.pid_to_cg.get(&pid) {
         Some(&c) => c,
         None => 0,
@@ -2913,13 +2986,13 @@ pub fn account_cpu_ns(pid: u32, delta_ns: u64) -> bool {
             let s = ROOT_CG_STATS.this();
             let _ = s.cpu_ns.fetch_add(delta_ns);
             let _ = s.energy_uj.fetch_add(uj);
-            return false;
+            return None;
         }
         if (cg as usize) < CG_FAST_N {
             let fs = &CG_FAST_STATS[cg as usize];
             let _ = fs.cpu_ns.fetch_add(delta_ns);
             let _ = fs.energy_uj.fetch_add(uj);
-            return false;
+            return None;
         }
     }
     if let Some(n) = st.v2.nodes.get_mut(&cg) {
@@ -2928,23 +3001,35 @@ pub fn account_cpu_ns(pid: u32, delta_ns: u64) -> bool {
     }
     let mut ancs = Vec::new();
     st.v2.collect_ancestors(cg, &mut ancs);
-    let mut throttled = false;
+    let mut max_until: u64 = 0;
     let mut ai: usize = 0;
     while ai < ancs.len()
         decreases ancs.len() - ai,
     {
         let a = ancs[ai];
         if let Some(n) = st.v2.nodes.get_mut(&a) {
-            n.cpu_period_usage_ns = n.cpu_period_usage_ns.saturating_add(delta_ns);
-            let period_ns = n.cpu_max_period_us.saturating_mul(1000);
-            if period_ns > 0 && n.cpu_period_usage_ns >= period_ns {
-                n.cpu_nr_periods = n.cpu_nr_periods.saturating_add(1);
-                n.cpu_period_usage_ns = n.cpu_period_usage_ns % period_ns;
-            }
-            if cpu_quota_throttle(n.cpu_period_usage_ns, n.cpu_max_quota_us, n.cpu_max_period_us) {
-                n.cpu_nr_throttled = n.cpu_nr_throttled.saturating_add(1);
-                n.cpu_throttled_ns = n.cpu_throttled_ns.saturating_add(delta_ns);
-                throttled = true;
+            if let Some(q_us) = n.cpu_max_quota_us {
+                let raw_p = n.cpu_max_period_us.saturating_mul(1000);
+                let period_ns = if raw_p < 1_000_000 { 1_000_000 } else { raw_p };
+                if n.cpu_period_start_ns == 0 || now >= n.cpu_period_start_ns.saturating_add(period_ns) {
+                    n.cpu_period_start_ns = now;
+                    n.cpu_period_usage_ns = 0;
+                    n.cpu_throttled_in_period = false;
+                    n.cpu_nr_periods = n.cpu_nr_periods.saturating_add(1);
+                }
+                n.cpu_period_usage_ns = n.cpu_period_usage_ns.saturating_add(delta_ns);
+                if cpu_quota_throttle(n.cpu_period_usage_ns, Some(q_us), n.cpu_max_period_us) {
+                    if !n.cpu_throttled_in_period {
+                        n.cpu_throttled_in_period = true;
+                        n.cpu_nr_throttled = n.cpu_nr_throttled.saturating_add(1);
+                    }
+                    let until = n.cpu_period_start_ns.saturating_add(period_ns);
+                    let rem = until.saturating_sub(now);
+                    n.cpu_throttled_ns = n.cpu_throttled_ns.saturating_add(if rem > 0 { rem } else { delta_ns });
+                    if until > max_until {
+                        max_until = until;
+                    }
+                }
             }
         }
         ai += 1;
@@ -2967,7 +3052,126 @@ pub fn account_cpu_ns(pid: u32, delta_ns: u64) -> bool {
         }
         hi += 1;
     }
-    throttled
+    if max_until > 0 { Some(max_until) } else { None }
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn cpu_or_mem_throttle_pending() -> bool {
+    let Some(p) = crate::sched::current_process_fast() else { return false; };
+    p.cg_cpu_throttle_until.load_relaxed() != 0 || p.cg_mem_high_over.load_relaxed() != 0
+}
+
+pub fn maybe_throttle_current_cpu() {
+    let Some(p) = crate::process::current_process() else { return; };
+    let until = p.cg_cpu_throttle_until.load_relaxed();
+    if until == 0 {
+        return;
+    }
+    if crate::signal::fatal_pending_for_current() || crate::time::now_ns() >= until {
+        p.cg_cpu_throttle_until.store_relaxed(0);
+        return;
+    }
+    if crate::sched::locks_held() == 0 && crate::sched::preempt_count() == 0 {
+        let mut iter: usize = 0;
+        while iter < 1024
+            invariant 0usize <= iter <= 1024usize,
+            decreases 1024usize - iter,
+        {
+            let now = crate::time::now_ns();
+            if now >= until || crate::signal::fatal_pending_for_current() {
+                break;
+            }
+            let _ = CPU_THROTTLE_WQ.wait_until_deadline(
+                || crate::time::now_ns() >= until || crate::signal::fatal_pending_for_current(),
+                Some(until),
+                true,
+            );
+            iter += 1;
+        }
+        p.cg_cpu_throttle_until.store_relaxed(0);
+    }
+}
+
+pub fn sleep_mem_high(delay_ns: u64) {
+    if delay_ns == 0 || crate::sched::locks_held() != 0 || crate::sched::preempt_count() != 0 {
+        return;
+    }
+    let deadline = crate::time::now_ns().saturating_add(delay_ns);
+    let _ = MEM_HIGH_WQ.wait_until_deadline(
+        || crate::time::now_ns() >= deadline || crate::signal::fatal_pending_for_current(),
+        Some(deadline),
+        true,
+    );
+}
+
+pub fn throttle_io(major: u32, minor: u32, is_write: bool, bytes: u64) -> core::result::Result<(), i32> {
+    if !IO_MAX_ACTIVE.load_relaxed() || bytes == 0 {
+        return Ok(());
+    }
+    let pid = match crate::process::current_process() {
+        Some(p) => p.pid,
+        None => return Ok(()),
+    };
+    let now = crate::time::now_ns();
+    let max_wait = {
+        let mut cg_g = CG_STATE.lock_irqsave();
+        ensure_state(&mut *cg_g);
+        let Some(ref mut st) = *cg_g else { return Ok(()) };
+        let mut wait_ns: u64 = 0;
+        let cg = match st.v2.pid_to_cg.get(&pid) {
+            Some(&c) => c,
+            None => 0,
+        };
+        let mut ancs = Vec::new();
+        st.v2.collect_ancestors(cg, &mut ancs);
+        let mut ai: usize = 0;
+        while ai < ancs.len()
+            invariant 0usize <= ai <= ancs@.len(),
+            decreases ancs@.len() - ai,
+        {
+            let a = ancs[ai];
+            let rule_opt = match st.v2.nodes.get(&a) {
+                Some(n) => match n.io_max_rules.get(&(major, minor)) {
+                    Some(&r) => Some(r),
+                    None => None,
+                },
+                None => None,
+            };
+            if let Some((rb, wb, ri, wi)) = rule_opt {
+                let (bps_lim, iops_lim) = if is_write { (wb, wi) } else { (rb, ri) };
+                if bps_lim.is_some() || iops_lim.is_some() {
+                    let bkey = (a, major, minor, is_write);
+                    let (tb, ti, last_ns) = match st.io_throttle_buckets.get(&bkey) {
+                        Some(&s) => s,
+                        None => (
+                            match bps_lim { Some(l) => l, None => 0 },
+                            match iops_lim { Some(l) => l, None => 0 },
+                            now,
+                        ),
+                    };
+                    let (nb, ni, nlast, w) = io_throttle_step(tb, ti, last_ns, now, bps_lim, iops_lim, bytes);
+                    st.io_throttle_buckets.insert(bkey, (nb, ni, nlast));
+                    if w > wait_ns {
+                        wait_ns = w;
+                    }
+                }
+            }
+            ai += 1;
+        }
+        wait_ns
+    };
+    if max_wait > 0 && crate::sched::locks_held() == 0 && crate::sched::preempt_count() == 0 {
+        let deadline = crate::time::now_ns().saturating_add(max_wait);
+        let _ = IO_THROTTLE_WQ.wait_until_deadline(
+            || crate::time::now_ns() >= deadline || crate::signal::fatal_pending_for_current(),
+            Some(deadline),
+            true,
+        );
+        if crate::signal::fatal_pending_for_current() {
+            return Err(EINTR);
+        }
+    }
+    Ok(())
 }
 
 pub fn account_zram_refault(pid: u32, ns: u64) {
@@ -5101,6 +5305,9 @@ impl FileSystem for CgroupFs {
                     let w = parse_cpu_weight(buf)?;
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.cpu_weight_val = w;
+                    if hid == 0 {
+                        set_cg_cpu_weight_fast(cg, w);
+                    }
                 }
                 19 => {
                     let (q, p) = parse_cpu_max(buf)?;
@@ -5109,6 +5316,9 @@ impl FileSystem for CgroupFs {
                         let n = h.nodes.get_mut(&cg).ok_or(ENOENT)?;
                         n.cpu_max_quota_us = q;
                         n.cpu_max_period_us = p;
+                        n.cpu_period_start_ns = 0;
+                        n.cpu_period_usage_ns = 0;
+                        n.cpu_throttled_in_period = false;
                     }
                     if hid == 0 {
                         rebuild_cpu_quota_bits(&st.v2);
@@ -5176,6 +5386,9 @@ impl FileSystem for CgroupFs {
                     };
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.cpu_weight_val = w;
+                    if hid == 0 {
+                        set_cg_cpu_weight_fast(cg, w);
+                    }
                 }
                 43 => {
                     if vfs::vops::bytes_eq(s, b"0") {
@@ -5189,6 +5402,11 @@ impl FileSystem for CgroupFs {
                     let (maj, min, rb, wb, ri, wi) = parse_io_max_line(buf)?;
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.io_max_rules.insert((maj, min), (rb, wb, ri, wi));
+                    if rb.is_some() || wb.is_some() || ri.is_some() || wi.is_some() {
+                        IO_MAX_ACTIVE.store(true);
+                    }
+                    st.io_throttle_buckets.remove(&(cg, maj, min, false));
+                    st.io_throttle_buckets.remove(&(cg, maj, min, true));
                 }
                 50 => {
                     let ncpus = crate::smp::online_mask().max(1);
@@ -5284,6 +5502,9 @@ impl FileSystem for CgroupFs {
                         (prev.0, prev.1, prev.2, val)
                     };
                     n.io_max_rules.insert((maj, min), next);
+                    if next.0.is_some() || next.1.is_some() || next.2.is_some() || next.3.is_some() {
+                        IO_MAX_ACTIVE.store(true);
+                    }
                 }
                 79 | 80 | 81 => {
                     let _ = crate::psi::parse_psi_trigger(buf, true)?;
@@ -5349,6 +5570,7 @@ impl FileSystem for CgroupFs {
             if let Some(p) = crate::process::find_process(mp) {
                 p.cg_v2_raw.store_relaxed(mc);
             }
+            pid_cg_cache_set(mp, mc);
             uclamp_sync_cgs.push((mc, mp));
         }
         let mut ui: usize = 0;

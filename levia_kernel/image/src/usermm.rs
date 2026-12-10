@@ -4803,6 +4803,10 @@ fn reclaim_mm_anon_pages(g: &mut Mm, target: usize, reclaimed: &mut usize, buf: 
                 vfs::vops::drop_val(old_fr);
                 *reclaimed = reclaimed.saturating_add(1);
                 let _ = VM_EVENTS.pgsteal.fetch_add(1);
+                if g.cg_owner_pid != 0 && g.cg_charged_bytes >= PAGE {
+                    g.cg_charged_bytes -= PAGE;
+                    crate::cgroup::uncharge_anon(g.cg_owner_pid, PAGE);
+                }
             }
             swap_ref_inc(swap_pte);
             g.swap_pages.insert(va, swap_pte);
@@ -4832,6 +4836,24 @@ pub fn reclaim_pages(target: usize) -> usize {
     }
     RECLAIM_IN_PROGRESS.store(false);
     reclaimed
+}
+
+pub fn handle_cgroup_mem_high() {
+    let Some(p) = crate::process::current_process() else { return; };
+    let over = p.cg_mem_high_over.swap(0);
+    if over == 0 {
+        return;
+    }
+    let lim = p.cg_mem_high_limit.load_relaxed();
+    if crate::sched::locks_held() == 0 && crate::sched::preempt_count() == 0 {
+        let pages = over / PAGE;
+        let goal = if pages < 4 { 4 } else if pages > 32 { 32 } else { pages as usize };
+        let _ = reclaim_pages(goal);
+        if !crate::signal::fatal_pending_for_current() {
+            let delay = crate::cgroup::mem_high_delay_ns(over, lim);
+            crate::cgroup::sleep_mem_high(delay);
+        }
+    }
 }
 
 fn page_cache_evict_keys(keys: &Vec<(usize, Ino, u64)>, target: usize) -> usize {
@@ -12094,6 +12116,10 @@ impl Mm {
         if sw_dt > 0 {
             crate::psi::record_stall_ns(crate::psi::PsiResource::Memory, 0, sw_dt, sw_dt);
         }
+        let charge_pid = self.cg_owner_pid;
+        if charge_pid != 0 && crate::cgroup::charge_anon(charge_pid, PAGE).is_err() {
+            return Err(crate::signal::SIGKILL);
+        }
         let _ = VM_EVENTS.pgmajfault.fetch_add(1);
         if let Some(p) = crate::sched::current_process_fast() {
             p.majflt.fetch_add(1);
@@ -12110,8 +12136,14 @@ impl Mm {
         self.swap_pages.remove(&page);
         let ok = self.map_frame_ex(page, Shared::new(frame), eff_prot, (eff_prot & PROT_EXEC) != 0);
         if ok {
+            if charge_pid != 0 {
+                self.cg_charged_bytes = self.cg_charged_bytes.saturating_add(PAGE);
+            }
             self.record_maxrss(maxrss_kb_opt);
             return Ok(());
+        }
+        if charge_pid != 0 {
+            crate::cgroup::uncharge_anon(charge_pid, PAGE);
         }
         Err(SIG_OOM_RETRY)
     }
@@ -15805,6 +15837,9 @@ fn handle_fault_inner(addr: u64, write: bool, exec: bool, is_perm: bool, from_us
     }
     vfs::vops::drop_val(pre_frame);
     if let Some(r) = fast_res {
+        if r.is_ok() {
+            handle_cgroup_mem_high();
+        }
         return r;
     }
     let _ = fast_oom;
@@ -15827,7 +15862,10 @@ fn handle_fault_inner(addr: u64, write: bool, exec: bool, is_perm: bool, from_us
             g.fault_in(addr, write, exec)
         };
         match res {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                handle_cgroup_mem_high();
+                return Ok(());
+            }
             Err(SIG_OOM_RETRY) => {
                 let (min_rsv, _low_wmark, high_wmark) = zone_watermarks();
                 let cur_free = crate::memory::ZONE_FREE_PAGES.load();

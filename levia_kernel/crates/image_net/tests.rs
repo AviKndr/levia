@@ -1337,3 +1337,174 @@ fn m3_net_redirects_tcp_windows_and_xfrm_iv_esn_fwd() {
     assert!(xfrm::xfrm_esp_encrypt(&mut sa1, xfrm::IPPROTO_UDP, b"hi").is_ok());
     assert_eq!(sa1.oseq_hi, 1);
 }
+
+#[test]
+fn a62_xtables_validation_and_packet_filtering() {
+    use crate::xtables::*;
+
+    assert!(xt_match_supported(false, "udp"));
+    assert!(xt_match_supported(false, "tcp"));
+    assert!(xt_match_supported(false, "icmp"));
+    assert!(!xt_match_supported(false, "icmp6"));
+    assert!(xt_match_supported(true, "icmp6"));
+    assert!(!xt_match_supported(false, "conntrack_unknown"));
+    assert!(xt_target_supported(false, "REJECT"));
+    assert!(xt_target_supported(false, "MARK"));
+    assert!(!xt_target_supported(false, "TPROXY"));
+
+    // Build an IPv4 filter table with INPUT (hook 1) matching UDP dport 5555 -> DROP, default -> ACCEPT
+    // Entry 0 (offset 0): ipt_entry(112) + xt_udp match(48 = 32+16) + xt_std_target(40) = 200 (8B aligned!)
+    // Entry 1 (offset 200): underflow ACCEPT rule = 112 + 40 = 152
+    // Entry 2 (offset 352): ERROR rule = 112 + 64 = 176
+    let mut entries = vec![0u8; 200 + 152 + 176];
+    // Entry 0
+    entries[80..82].copy_from_slice(&17u16.to_le_bytes()); // proto = UDP
+    entries[88..90].copy_from_slice(&(112 + 48u16).to_le_bytes()); // target_offset = 160
+    entries[90..92].copy_from_slice(&200u16.to_le_bytes()); // next_offset = 200
+    // xt_udp match at 112..160
+    entries[112..114].copy_from_slice(&48u16.to_le_bytes());
+    entries[114..117].copy_from_slice(b"udp");
+    entries[112 + 32..112 + 34].copy_from_slice(&0u16.to_le_bytes()); // spts[0]
+    entries[112 + 34..112 + 36].copy_from_slice(&65535u16.to_le_bytes()); // spts[1]
+    entries[112 + 36..112 + 38].copy_from_slice(&5555u16.to_le_bytes()); // dpts[0]
+    entries[112 + 38..112 + 40].copy_from_slice(&5555u16.to_le_bytes()); // dpts[1]
+    // xt_standard_target at 160..200: DROP (-1)
+    entries[160..162].copy_from_slice(&(XT_STD_TARGET_LEN as u16).to_le_bytes());
+    entries[160 + 32..160 + 36].copy_from_slice(&(XT_VERDICT_DROP as u32).to_le_bytes());
+
+    // Entry 1 (offset 200): underflow ACCEPT
+    entries[200 + 88..200 + 90].copy_from_slice(&112u16.to_le_bytes());
+    entries[200 + 90..200 + 92].copy_from_slice(&152u16.to_le_bytes());
+    entries[200 + 112..200 + 114].copy_from_slice(&(XT_STD_TARGET_LEN as u16).to_le_bytes());
+    entries[200 + 112 + 32..200 + 112 + 36].copy_from_slice(&(XT_VERDICT_ACCEPT as u32).to_le_bytes());
+
+    // Entry 2 (offset 352): ERROR
+    entries[352 + 88..352 + 90].copy_from_slice(&112u16.to_le_bytes());
+    entries[352 + 90..352 + 92].copy_from_slice(&176u16.to_le_bytes());
+    entries[352 + 112..352 + 114].copy_from_slice(&(XT_ERR_TARGET_LEN as u16).to_le_bytes());
+    entries[352 + 112 + 2..352 + 112 + 7].copy_from_slice(b"ERROR");
+
+    let hook_entry = [200, 0, 200, 200, 200];
+    let underflow = [200, 200, 200, 200, 200];
+    let nontrivial = validate_xt_table(false, 0x0e, &hook_entry, &underflow, 3, &entries).expect("valid v4 table");
+    assert!(nontrivial);
+
+    let mut m_drop = XtPktMeta::empty_v4();
+    m_drop.proto = 17;
+    m_drop.sport = 12345;
+    m_drop.dport = 5555;
+    m_drop.pkt_len = 64;
+    assert_eq!(eval_xt_table(false, 1, 0x0e, &hook_entry, &underflow, &mut entries, &mut m_drop, &NoBpfHook), XtVerdict::Drop);
+    assert_eq!(u64::from_le_bytes(entries[96..104].try_into().unwrap()), 1);
+    assert_eq!(u64::from_le_bytes(entries[104..112].try_into().unwrap()), 64);
+
+    let mut m_ok = XtPktMeta::empty_v4();
+    m_ok.proto = 17;
+    m_ok.dport = 5556;
+    m_ok.pkt_len = 100;
+    assert_eq!(eval_xt_table(false, 1, 0x0e, &hook_entry, &underflow, &mut entries, &mut m_ok, &NoBpfHook), XtVerdict::Accept);
+    assert_eq!(u64::from_le_bytes(entries[200 + 96..200 + 104].try_into().unwrap()), 1);
+
+    // Unsupported target must fail validation with -ENOENT.
+    entries[160 + 2..160 + 9].copy_from_slice(b"BADTARG");
+    assert_eq!(validate_xt_table(false, 0x0e, &hook_entry, &underflow, 3, &entries), Err(vfs::errno::ENOENT));
+}
+
+#[test]
+fn a62_xtables_android_netd_extensions() {
+    use crate::xtables::*;
+
+    // Revision checks required by Android netd iptables-restore
+    assert!(xt_match_supported_rev(false, "connmark", 0));
+    assert!(xt_match_supported_rev(false, "connmark", 1));
+    assert!(xt_match_supported_rev(false, "state", 0));
+    assert!(xt_match_supported_rev(false, "u32", 0));
+    assert!(xt_match_supported_rev(false, "bpf", 1));
+    assert!(!xt_match_supported_rev(false, "bpf", 0));
+    assert!(xt_target_supported_rev(false, "CONNMARK", 1));
+    assert!(xt_target_supported_rev(false, "CONNMARK", 2));
+    assert!(!xt_target_supported_rev(false, "CONNMARK", 0));
+    assert!(xt_target_supported_rev(false, "TCPMSS", 0));
+    assert!(xt_target_supported_rev(false, "NFLOG", 0));
+
+    // Entry 0 (0..2264): u32 TLS ClientHello check + connmark=0/0 -> CONNMARK SET(or 0x1000000) rev 1
+    // hdr(112) + xt_u32(32 + 1984 = 2016) + xt_connmark_mt1(32 + 16 = 48) + CONNMARK_tg1(32 + 16 = 48) = 2224
+    // Entry 1 (2224..2376): underflow ACCEPT (112 + 40 = 152)
+    // Entry 2 (2376..2552): ERROR (112 + 64 = 176)
+    let e0_sz = 112 + 2016 + 48 + 48;
+    let mut entries = vec![0u8; e0_sz + 152 + 176];
+    entries[80..82].copy_from_slice(&6u16.to_le_bytes()); // TCP
+    entries[88..90].copy_from_slice(&((112 + 2016 + 48) as u16).to_le_bytes());
+    entries[90..92].copy_from_slice(&(e0_sz as u16).to_le_bytes());
+
+    // u32 match at 112..2128: check offset 40 & 0xffff_0000 == 0x1603_0000
+    // Test 0: loc[0]={0, RIGHTSH(2)}, loc[1]={22, AND(0)}, loc[2]={0x3c, AT(3)},
+    //         loc[3]={12, RIGHTSH(2)}, loc[4]={26, AND(0)}, loc[5]={0x3c, AT(3)},
+    //         loc[6]={0, AND(0)}, loc[7]={0xffff0000, 0}; val[0]={0x16030000, 0x16030000}
+    let m0 = 112usize;
+    entries[m0..m0 + 2].copy_from_slice(&2016u16.to_le_bytes());
+    entries[m0 + 2..m0 + 5].copy_from_slice(b"u32");
+    let u0 = m0 + 32;
+    let locs: [(u32, u32); 8] = [
+        (0, 2), (22, 0), (0x3c, 3), (12, 2), (26, 0), (0x3c, 3), (0, 0), (0xffff_0000, 0),
+    ];
+    for (i, (num, op)) in locs.iter().enumerate() {
+        entries[u0 + i * 8..u0 + i * 8 + 4].copy_from_slice(&num.to_le_bytes());
+        entries[u0 + i * 8 + 4..u0 + i * 8 + 8].copy_from_slice(&op.to_le_bytes());
+    }
+    entries[u0 + 88..u0 + 92].copy_from_slice(&0x1603_0000u32.to_le_bytes());
+    entries[u0 + 92..u0 + 96].copy_from_slice(&0x1603_0000u32.to_le_bytes());
+    entries[u0 + 176] = 8; // nnums
+    entries[u0 + 177] = 1; // nvals
+    entries[u0 + 1980] = 1; // ntests
+
+    // connmark match at 112+2016
+    let m1 = 112 + 2016;
+    entries[m1..m1 + 2].copy_from_slice(&48u16.to_le_bytes());
+    entries[m1 + 2..m1 + 10].copy_from_slice(b"connmark");
+    entries[m1 + 31] = 1; // rev 1
+    entries[m1 + 32 + 4..m1 + 32 + 8].copy_from_slice(&0x0100_0000u32.to_le_bytes()); // mask
+
+    // CONNMARK SET target (or 0x0100_0000) rev 1 at 112+2016+48
+    let tp = 112 + 2016 + 48;
+    entries[tp..tp + 2].copy_from_slice(&48u16.to_le_bytes());
+    entries[tp + 2..tp + 10].copy_from_slice(b"CONNMARK");
+    entries[tp + 31] = 1;
+    entries[tp + 32..tp + 36].copy_from_slice(&0x0100_0000u32.to_le_bytes()); // ctmark
+    entries[tp + 36..tp + 40].copy_from_slice(&0x0100_0000u32.to_le_bytes()); // ctmask (or-mark!)
+
+    // Underflow ACCEPT
+    entries[e0_sz + 88..e0_sz + 90].copy_from_slice(&112u16.to_le_bytes());
+    entries[e0_sz + 90..e0_sz + 92].copy_from_slice(&152u16.to_le_bytes());
+    entries[e0_sz + 112..e0_sz + 114].copy_from_slice(&(XT_STD_TARGET_LEN as u16).to_le_bytes());
+    entries[e0_sz + 112 + 32..e0_sz + 112 + 36].copy_from_slice(&(XT_VERDICT_ACCEPT as u32).to_le_bytes());
+
+    // ERROR
+    let err_off = e0_sz + 152;
+    entries[err_off + 88..err_off + 90].copy_from_slice(&112u16.to_le_bytes());
+    entries[err_off + 90..err_off + 92].copy_from_slice(&176u16.to_le_bytes());
+    entries[err_off + 112..err_off + 114].copy_from_slice(&(XT_ERR_TARGET_LEN as u16).to_le_bytes());
+    entries[err_off + 112 + 2..err_off + 112 + 7].copy_from_slice(b"ERROR");
+
+    let hook_entry = [e0_sz as u32, 0, e0_sz as u32, e0_sz as u32, e0_sz as u32];
+    let underflow = [e0_sz as u32, e0_sz as u32, e0_sz as u32, e0_sz as u32, e0_sz as u32];
+    assert_eq!(validate_xt_table(false, 0x0e, &hook_entry, &underflow, 3, &entries), Ok(true));
+
+    let mut meta = XtPktMeta::empty_v4();
+    meta.proto = 6;
+    meta.pkt_head[0] = 0x45; // IPv4 IHL=20
+    meta.pkt_head[9] = 6;    // TCP
+    meta.pkt_head[20 + 12] = 0x50; // TCP doff=20
+    meta.pkt_head[40] = 0x16; // TLS handshake
+    meta.pkt_head[41] = 0x03;
+    meta.pkt_head_len = 48;
+    assert_eq!(eval_xt_table(false, 1, 0x0e, &hook_entry, &underflow, &mut entries, &mut meta, &NoBpfHook), XtVerdict::Accept);
+    assert_eq!(meta.ct_mark, 0x0100_0000);
+
+    // Non-matching payload leaves ct_mark untouched.
+    let mut meta2 = meta;
+    meta2.ct_mark = 0;
+    meta2.pkt_head[40] = 0x47; // 'G'ET
+    assert_eq!(eval_xt_table(false, 1, 0x0e, &hook_entry, &underflow, &mut entries, &mut meta2, &NoBpfHook), XtVerdict::Accept);
+    assert_eq!(meta2.ct_mark, 0);
+}

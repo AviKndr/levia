@@ -4097,15 +4097,9 @@ impl Socket for Netlink {
             loop
                 invariant 0 <= o <= data@.len(),
             {
-                let Some((_ty, flags, seq, start, end, next_o)) = parse_nlmsg_hdr(data, o) else { break; };
+                let Some((_ty, _flags, seq, start, end, next_o)) = parse_nlmsg_hdr(data, o) else { break; };
                 let req = &data[start..end];
-                if (flags & F_DUMP) == F_DUMP {
-                    let mut d = NlPkt::new(NLMSG_DONE, F_MULTI, seq, pid);
-                    d.put(&[0u8; 4]);
-                    self.push(d.done());
-                } else if (flags & F_ACK) != 0 {
-                    self.push(nl_err_msg(0, req, seq, pid));
-                }
+                self.push(nl_err_msg(super::EOPNOTSUPP, req, seq, pid));
                 o = next_o;
             }
             self.common.wake();

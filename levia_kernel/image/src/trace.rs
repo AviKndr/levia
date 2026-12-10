@@ -3889,24 +3889,8 @@ impl FileSystem for TraceFs {
     }
 
     fn write(&self, ino: Ino, off: u64, buf: &[u8]) -> (res: vfs::Result<usize>) {
-        if let Some((is_kp, idx, 1)) = decode_probe_ino(ino) {
-            let s_owned = match bytes_slice_to_utf8_string(buf) {
-                Ok(v) => v,
-                Err(_) => return Err(EINVAL),
-            };
-            let sb = bytes_trim(s_owned.as_str().as_bytes());
-            let v = match parse_u64_dec(sb) {
-                Some(x) if x <= u32::MAX as u64 => x as u32,
-                _ => return Err(EINVAL),
-            };
-            {
-                let mut cfg = CFG.lock_irqsave();
-                let list = if is_kp { &mut cfg.kprobes } else { &mut cfg.uprobes };
-                if idx >= list.len() { return Err(ENOENT); }
-                list[idx].enabled = v != 0;
-            }
-            trace_recompute_mask();
-            return Ok(buf.len());
+        if let Some((_is_kp, _idx, 1)) = decode_probe_ino(ino) {
+            return Err(EOPNOTSUPP);
         }
         let (inst, kind, a, b) = match unpack_tfs_ino(ino) {
             Some(v) => v,
@@ -4313,6 +4297,8 @@ impl FileSystem for TraceFs {
                 }
                 trace_recompute_mask();
             } else if a == 19 || a == 20 || a == 22 {
+                return Err(EOPNOTSUPP);
+            } else if false {
                 let is_kprobe = if a == 19 {
                     find_bytes_sub(sb, b"/").is_none()
                         || bytes_starts_with(sb, b"p:")
@@ -4744,19 +4730,7 @@ impl FileSystem for TraceFs {
                 }
             }
         } else if kind == KIND_PROBE_EXTRA {
-            let mut cfg = CFG.lock_irqsave();
-            let list = if b < 2 { &mut cfg.kprobes } else { &mut cfg.uprobes };
-            if (a as usize) >= list.len() { return Err(ENOENT); }
-            let val = if str_eq(s, "0") || str_eq(s, "none") || s.is_empty() {
-                String::new()
-            } else {
-                String::from(s)
-            };
-            if (b & 1) == 1 {
-                list[a as usize].trigger = val;
-            } else {
-                list[a as usize].filter = val;
-            }
+            return Err(EOPNOTSUPP);
         } else if kind == KIND_CPU_FILE && b == 0 {
             let c = if (a as usize) < MAX_CPUS { a as usize } else { MAX_CPUS - 1 };
             inst_clear_cpu_ring(inst, c);

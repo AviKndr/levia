@@ -688,6 +688,9 @@ impl LoopDev {
         let Some((boff, want)) = loop_io_plan(bsz, base_off, sizelimit, off, buf.len()) else {
             return Ok(0);
         };
+        if want > 0 && crate::cgroup::throttle_io(7, self.idx, false, want as u64).is_err() {
+            return Err(EINTR);
+        }
         match &f.kind {
             Kind::Inode { fs, loc, .. } => {
                 let mut done = 0usize;
@@ -743,6 +746,9 @@ impl LoopDev {
         let Some((boff, want)) = loop_io_plan(bsz, base_off, sizelimit, off, buf.len()) else {
             return Ok(0);
         };
+        if want > 0 && crate::cgroup::throttle_io(7, self.idx, true, want as u64).is_err() {
+            return Err(EINTR);
+        }
         match &f.kind {
             Kind::Inode { ns, fs, loc } => {
                 if ns.is_ro(*loc) {

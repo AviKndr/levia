@@ -4584,13 +4584,20 @@ pub fn schedule() {
             }
         } else if prev_cls == SCHED_CLASS_FAIR {
             let ag_en = SCHED_AUTOGROUP_ENABLED.load_relaxed() != 0;
-            let dv = autogroup_weighted_delta(
+            let mut dv = autogroup_weighted_delta(
                 ran,
                 prev.nice.load_relaxed(),
                 prev.autogroup_nice.load_relaxed(),
                 ag_en,
                 1,
             );
+            if crate::cgroup::CPU_WEIGHT_CUSTOM.load_relaxed() {
+                let cg_w = match prev.thread() {
+                    Some(t) => crate::cgroup::cpu_weight_of_raw(t.process.cg_v2_raw.load_relaxed()),
+                    None => 100,
+                };
+                dv = cgroup_weighted_delta(dv, cg_w);
+            }
             let next_vr = advance_vruntime(prev.vruntime.load_relaxed(), dv, 0);
             prev.vruntime.store_relaxed(next_vr);
         }
@@ -5284,7 +5291,8 @@ pub fn tick() {
 
     if let Some(t) = cur.thread() {
         let p = &t.process;
-        if crate::cgroup::account_cpu_ns(p.pid, tick_ns) {
+        if let Some(until) = crate::cgroup::account_cpu_ns(p.pid, tick_ns) {
+            p.cg_cpu_throttle_until.store_relaxed(until);
             c.need_resched.store(true);
         }
         let soft = p.rlimit_cpu_soft.load();
@@ -5395,13 +5403,20 @@ pub fn tick() {
                 cur.runtime_ns.fetch_add_relaxed(ran_t);
                 c.busy_ns.fetch_add_relaxed(ran_t);
                 let ag_en = SCHED_AUTOGROUP_ENABLED.load() != 0;
-                let dv = autogroup_weighted_delta(
+                let mut dv = autogroup_weighted_delta(
                     ran_t,
                     cur.nice.load_relaxed(),
                     cur.autogroup_nice.load_relaxed(),
                     ag_en,
                     1,
                 );
+                if crate::cgroup::CPU_WEIGHT_CUSTOM.load_relaxed() {
+                    let cg_w = match cur.thread() {
+                        Some(t) => crate::cgroup::cpu_weight_of_raw(t.process.cg_v2_raw.load_relaxed()),
+                        None => 100,
+                    };
+                    dv = cgroup_weighted_delta(dv, cg_w);
+                }
                 let nvr = advance_vruntime(cur.vruntime.load_relaxed(), dv, 0);
                 cur.vruntime.store_relaxed(nvr);
                 c.cur_vruntime.store_relaxed(nvr);
@@ -5663,6 +5678,8 @@ impl WaitQueue {
             }
             let me = current_arc();
             let mut park_now = false;
+            let mut ret_val: Option<bool> = None;
+            preempt_disable();
             {
                 let mut w = self.waiters.lock_irqsave();
                 let _ = self.waiter_count.fetch_add(1);
@@ -5683,14 +5700,19 @@ impl WaitQueue {
                     if !ok && frz && !expired && !crate::signal::pending_for_current() {
                         park_now = true;
                     } else {
-                        return ok;
+                        ret_val = Some(ok);
                     }
                 } else {
                     w.push_back(me.clone());
                     self.queued_count.store(w.len() as u32);
                 }
             }
+            if let Some(rv) = ret_val {
+                preempt_enable();
+                return rv;
+            }
             if park_now {
+                preempt_enable();
                 vfs::vops::drop_val(me);
                 crate::cgroup::park_if_frozen();
                 continue;
@@ -5703,6 +5725,8 @@ impl WaitQueue {
                 None
             };
             vfs::vops::drop_val(me);
+            let _ = arch_sched_op(ArchSchedOp::CompilerFenceSeqCst);
+            let _ = arch_sched_op(ArchSchedOp::CurPreemptSub);
             schedule();
             if let Some((tcpu, tseq)) = timer_handle {
                 let _ = crate::time::cancel_timer(tcpu, tseq);

@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Milestone M4a (Phase A6) honest feature enforcement regression harness."""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VM_OUT = os.environ.get("LEVIA_OUT_DIR", os.path.join(REPO_ROOT, ".build", "vm"))
+DANGER_RE = re.compile(
+    r"Kernel panic|Oops:|Internal error:|Unable to handle kernel|BUG:|avos-rust: PANIC|Unhandled|"
+    r"CircularDependency|possible circular locking|possible recursive locking|RecursiveLocking|SleepingInAtomic|BadUnlock"
+)
+CASE_RE = re.compile(r"^M4_CASE\s+(\S+)\s+(PASS|FAIL)\s+detail=(.*)$")
+
+EXPECTED_CASES = [
+    "a61_selinux_binary_policydb",
+    "a62_iptables_packet_filtering",
+    "a62_fail_closed_stubs",
+    "a63_cgroup_device_bpf",
+    "a63_cgroup_cpu_weight_and_max",
+    "a63_cgroup_mem_high_and_io_max",
+]
+
+
+def make_overlay_initrd(base_initrd, probe_bin, autorun_script, out_initrd):
+    with tempfile.TemporaryDirectory(prefix="levia_m4_ovl_") as td:
+        os.makedirs(os.path.join(td, "bin"), exist_ok=True)
+        shutil.copy2(probe_bin, os.path.join(td, "bin", "test_m4_enforcement"))
+        os.chmod(os.path.join(td, "bin", "test_m4_enforcement"), 0o755)
+        ap = os.path.join(td, "autorun.sh")
+        with open(ap, "w", encoding="utf-8") as f:
+            f.write(autorun_script)
+        os.chmod(ap, 0o755)
+        ovl_gz = os.path.join(td, "ovl.cpio.gz")
+        subprocess.run(
+            f"(cd '{td}' && find bin autorun.sh | cpio -o -H newc --quiet | gzip -1) > '{ovl_gz}'",
+            shell=True,
+            check=True,
+        )
+        with open(out_initrd, "wb") as out_f:
+            with open(base_initrd, "rb") as bf:
+                shutil.copyfileobj(bf, out_f)
+            with open(ovl_gz, "rb") as of:
+                shutil.copyfileobj(of, out_f)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tcg", action="store_true", help="Use TCG -cpu max instead of HVF -cpu host")
+    ap.add_argument("--timeout", type=int, default=90)
+    args = ap.parse_args()
+
+    os.makedirs(VM_OUT, exist_ok=True)
+    kernel_img = os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image")
+    base_initrd = os.path.join(VM_OUT, "test-initramfs.cpio.gz")
+    ext4_fixture = os.path.join(REPO_ROOT, "levia_kernel", "crates", "ext4", "testdata", "small.ext4")
+    if not os.path.isfile(kernel_img):
+        sys.exit(f"Missing kernel image: {kernel_img}")
+    if not os.path.isfile(base_initrd):
+        sys.exit(f"Missing base initrd: {base_initrd}")
+    if not os.path.isfile(ext4_fixture):
+        sys.exit(f"Missing ext4 fixture: {ext4_fixture}")
+
+    src = os.path.join(REPO_ROOT, "tools", "test_m4_enforcement.c")
+    bin_path = os.path.join(VM_OUT, "test_m4_enforcement")
+    subprocess.run(
+        [
+            os.path.join(REPO_ROOT, "tools", "aarch64-cc.sh"),
+            src,
+            "-O2",
+            "-pthread",
+            "-Wall",
+            "-Wextra",
+            "-o",
+            bin_path,
+        ],
+        check=True,
+    )
+
+    disk_copy = os.path.join(VM_OUT, "m4-test.ext4")
+    shutil.copy2(ext4_fixture, disk_copy)
+
+    autorun = (
+        "#!/bin/sh\n"
+        "/bin/test_m4_enforcement\n"
+        "echo M4_RC=$?\n"
+        "poweroff -f\n"
+    )
+    initrd_path = os.path.join(VM_OUT, "m4-initramfs.cpio.gz")
+    make_overlay_initrd(base_initrd, bin_path, autorun, initrd_path)
+
+    accel = ["-accel", "tcg", "-cpu", "max"] if args.tcg else ["-accel", "hvf", "-cpu", "host"]
+    qemu_cmd = [
+        "qemu-system-aarch64",
+        "-M",
+        "virt",
+        *accel,
+        "-smp",
+        "4",
+        "-m",
+        "4096",
+        "-nographic",
+        "-kernel",
+        kernel_img,
+        "-initrd",
+        initrd_path,
+        "-drive",
+        f"file={disk_copy},format=raw,if=none,id=d0",
+        "-device",
+        "virtio-blk-pci,drive=d0",
+        "-append",
+        "console=ttyAMA0 quiet root=/dev/ram0 rw rdinit=/init",
+    ]
+    try:
+        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
+        out = proc.stdout + "\n" + proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        out_s = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_s = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        print(f"FAIL: QEMU timed out after {args.timeout}s\n--- STDOUT ---\n{out_s}\n--- STDERR ---\n{err_s}")
+        sys.exit(124)
+
+    if DANGER_RE.search(out):
+        print(out)
+        sys.exit("FAIL: Kernel panic / lockdep / fatal error detected")
+
+    results = {}
+    for line in out.splitlines():
+        m = CASE_RE.match(line.strip())
+        if m:
+            results[m.group(1)] = (m.group(2), m.group(3))
+
+    failed = False
+    for name in EXPECTED_CASES:
+        if name not in results:
+            print(f"MISSING {name}")
+            failed = True
+        else:
+            st, det = results[name]
+            print(f"{st:4s} {name}: {det}")
+            if st != "PASS":
+                failed = True
+
+    if failed:
+        print("\n--- VM OUTPUT ---")
+        print(out)
+        sys.exit(1)
+    print(f"\nMilestone M4a verification PASSED ({len(EXPECTED_CASES)}/{len(EXPECTED_CASES)})")
+
+
+if __name__ == "__main__":
+    main()

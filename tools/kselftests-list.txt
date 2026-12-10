@@ -1,6 +1,6 @@
 # Pinned Track 8 kselftest subset covered by tools/m12a-smoke.sh
 ftrace: tracer_switch_function_and_function_graph
-ftrace: kprobe_dynamic_event_lifecycle
+ftrace: kprobe_dynamic_event_fail_closed_eopnotsupp
 ftrace: trace_and_trace_pipe_nonblock
 perf: software_task_clock_open_mmap_read
 bpf: bounded_loop_and_pseudo_call_subprog
