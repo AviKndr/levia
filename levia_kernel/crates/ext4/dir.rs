@@ -27,16 +27,15 @@ fn htree_sorted_leaf_entries(
     hash_unsigned: bool,
     hash_seed: &[u32; 4],
     dots_first: bool,
-) -> (res: Vec<(usize, u32, usize, u8)>)
+) -> (res: Result<Vec<(usize, u32, usize, u8)>>)
     requires
         bs == blk@.len(),
         1024 <= bs && bs <= 65536,
     ensures
-        forall|k: int| 0 <= k < res@.len() ==> ({
-            let ent = #[trigger] res@[k];
+        res matches Ok(v) ==> forall|k: int| 0 <= k < v@.len() ==> ({
+            let ent = #[trigger] v@[k];
             ent.1 != 0u32 && ent.2 > 0usize && ent.2 <= 255usize && ent.0 + 8 + ent.2 <= bs
         }),
-
 {
     let mut dot_ent: Option<(u32, u32, usize, u32, usize, u8)> = None;
     let mut dotdot_ent: Option<(u32, u32, usize, u32, usize, u8)> = None;
@@ -119,7 +118,7 @@ fn htree_sorted_leaf_entries(
     } else {
         n
     };
-    let mut out: Vec<(usize, u32, usize, u8)> = Vec::with_capacity(total);
+    let mut out: Vec<(usize, u32, usize, u8)> = try_vec_with_capacity(total)?;
     if dots_first {
         if let Some((_, _, o, ino, nl, ft)) = dot_ent {
             out.push((o, ino, nl, ft));
@@ -146,7 +145,7 @@ fn htree_sorted_leaf_entries(
         out.push((o, ino, nl, ft));
         ei += 1usize;
     }
-    out
+    Ok(out)
 }
 
 impl<D: Disk> Ext4<D> {
@@ -364,7 +363,7 @@ impl<D: Disk> Ext4<D> {
             Ok(s) => s,
             Err(e) => return Err(e),
         };
-        let sorted = htree_sorted_leaf_entries(blk, bs, hv, hu, hseed, dots_first);
+        let sorted = htree_sorted_leaf_entries(blk, bs, hv, hu, hseed, dots_first)?;
         let arc = Arc::new(sorted);
         if self.dir_sort_cache.len() >= 64usize {
             self.dir_sort_cache.clear();

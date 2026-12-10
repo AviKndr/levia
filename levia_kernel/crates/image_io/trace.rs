@@ -782,6 +782,7 @@ pub const KIND_PROBE_EXTRA: u8 = 20;
 pub const KIND_DEBUG_WAKEUP: u8 = 21;
 pub const KIND_DEBUG_CLK_DIR: u8 = 22;
 pub const KIND_DEBUG_CLK_SUMMARY: u8 = 23;
+pub const KIND_DEBUG_WX_CHECK: u8 = 24;
 
 pub fn pack_tfs_ino(inst: u8, kind: u8, a: u16, b: u8) -> (ino: u64)
     ensures

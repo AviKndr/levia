@@ -361,7 +361,28 @@ impl Socket for VsockSocket {
             };
             {
                 let mut pg = peer.inner.lock_irqsave_inv();
-                pg.borrow_mut().rx_dgram.push_back((src, vfs::vops::vec_from_slice(data)));
+                let cur_cnt = pg.borrow().rx_dgram.len();
+                let mut cur_bytes: usize = 0;
+                if cur_cnt < 256usize {
+                    let q = &pg.borrow().rx_dgram;
+                    let mut qi: usize = 0;
+                    while qi < q.len()
+                        invariant 0 <= qi <= q@.len(),
+                        decreases q@.len() - qi,
+                    {
+                        cur_bytes = cur_bytes.saturating_add(q[qi].1.len());
+                        qi += 1;
+                    }
+                }
+                if cur_cnt >= 256usize || cur_bytes.saturating_add(data.len()) > 2 * 1024 * 1024 {
+                    pg.unlock();
+                    return Err(super::EAGAIN);
+                }
+                let Some(pkt) = vfs::vops::try_vec_from_slice(data) else {
+                    pg.unlock();
+                    return Err(vfs::errno::ENOMEM);
+                };
+                pg.borrow_mut().rx_dgram.push_back((src, pkt));
                 pg.unlock();
             }
             peer.common.wake();
@@ -394,11 +415,30 @@ impl Socket for VsockSocket {
             }
             if self.ty == SOCK_SEQPACKET {
                 let src = VsockAddr { cid: VMADDR_CID_LOCAL, port: 0 };
-                pref.rx_dgram.push_back((src, vfs::vops::vec_from_slice(data)));
-            } else {
-                if data.len() > usize::MAX - 2 * super::QPAGE || pref.rx_stream.len() > usize::MAX - 2 * super::QPAGE - data.len() {
+                let mut cur_bytes: usize = 0;
+                if pref.rx_dgram.len() < 256usize {
+                    let mut qi: usize = 0;
+                    while qi < pref.rx_dgram.len()
+                        invariant 0 <= qi <= pref.rx_dgram@.len(),
+                        decreases pref.rx_dgram@.len() - qi,
+                    {
+                        cur_bytes = cur_bytes.saturating_add(pref.rx_dgram[qi].1.len());
+                        qi += 1;
+                    }
+                }
+                if pref.rx_dgram.len() >= 256usize || cur_bytes.saturating_add(data.len()) > 2 * 1024 * 1024 {
                     pg.unlock();
-                    return Err(super::EMSGSIZE);
+                    return Err(super::EAGAIN);
+                }
+                let Some(pkt) = vfs::vops::try_vec_from_slice(data) else {
+                    pg.unlock();
+                    return Err(vfs::errno::ENOMEM);
+                };
+                pref.rx_dgram.push_back((src, pkt));
+            } else {
+                if data.len() > 2 * 1024 * 1024 || pref.rx_stream.len().saturating_add(data.len()) > 2 * 1024 * 1024 {
+                    pg.unlock();
+                    return Err(super::EAGAIN);
                 }
                 pref.rx_stream.push(data);
             }

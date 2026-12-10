@@ -160,7 +160,7 @@ fn vma_mprotect_write_bytes_one(v: &Vma, addr: u64, end: u64) -> Result<u64, i32
     Ok(0)
 }
 
-fn vmas_mprotect_check_write(vmas: &BTreeMap<u64, Vma>, addr: u64, end: u64) -> Result<u64, i32> {
+pub(crate) fn vmas_mprotect_check_write(vmas: &BTreeMap<u64, Vma>, addr: u64, end: u64) -> Result<u64, i32> {
     if addr >= end || vmas.is_empty() {
         return Ok(0);
     }
@@ -319,6 +319,9 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
         len == 0u64 ==> res.is_err(),
 {
     use usermm::{MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_GROWSDOWN};
+    if (prot & image_mm_sched::mm_ext::PROT_MTE) != 0u32 && !crate::numa_mm::hw_mte_supported() {
+        return Err(EINVAL);
+    }
     let is_shared = validate_mmap_pre_fd(flags, off)?;
     let f_opt = if flags & MAP_ANONYMOUS == 0 {
         Some(file(fd)?)
@@ -349,11 +352,14 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
         if is_shared && !f.writable() {
             may_write = false;
         }
-        match &f.kind {
+        let (fref, sp) = match &f.kind {
             Kind::Inode { fs, loc, .. } => {
                 if vfs::vops::str_eq(fs.name(), "selinuxfs") && crate::selinux::is_status_ino(loc.ino) {
                     if prot & PROT_WRITE != 0 {
                         return Err(EACCES);
+                    }
+                    if off != 0 {
+                        return Err(EINVAL);
                     }
                     may_write = false;
                     let Some(frames) = crate::selinux::status_mmap_frames() else {
@@ -361,8 +367,11 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
                     };
                     (None, Some(("[selinux-status]", frames, 0)))
                 } else {
-                    if is_shared && prot & PROT_WRITE != 0 && memfd_seals(fs, loc.ino) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
-                        return Err(EPERM);
+                    if is_shared && memfd_seals(fs, loc.ino) & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+                        if prot & PROT_WRITE != 0 {
+                            return Err(EPERM);
+                        }
+                        may_write = false;
                     }
                     let path = match &f.path {
                         Some(p) => p.clone(),
@@ -401,9 +410,18 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
                     let res = match crate::drm::mmap_chr(dev, off, len) {
                         Some(r) => r,
                         None => match crate::drm::mmap_ashmem_chr(dev, off, len, prot) {
-                            Some(r) => r,
+                            Some(r) => match r {
+                                Ok((tag, frames, idx, ashmem_wr)) => {
+                                    if !ashmem_wr {
+                                        may_write = false;
+                                    }
+                                    Ok((tag, frames, idx))
+                                }
+                                Err(e) => Err(e),
+                            },
                             None => match crate::binder::mmap_chr(dev, off, len, prot) {
                                 Some(r) => {
+                                    may_write = false;
                                     binder_chr_dev = Some(dev.clone());
                                     r
                                 }
@@ -443,7 +461,14 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
                 (None, Some(crate::net::mmap_socket(&sk.0, off, len)?))
             }
             _ => return Err(ENODEV),
+        };
+        if sp.is_some() && !f.writable() {
+            if prot & PROT_WRITE != 0 {
+                return Err(EACCES);
+            }
+            may_write = false;
         }
+        (fref, sp)
     } else if is_shared {
         // shared anonymous memory: an unlinked shmem (or hugetlbfs) file, so fork shares it
         let fr = if is_hugetlb {
@@ -758,46 +783,60 @@ pub(crate) fn sys_mincore(addr: u64, len: u64, vec_ptr: u64) -> R {
         Some(m) => m,
         None => return Err(ENOMEM),
     };
-    let out = {
-        let g = mm.lock();
-        if !g.is_mapped(addr, end) {
-            return Err(ENOMEM);
-        }
-        let n = pages as usize;
-        let mut out = vfs::vops::vec_zeroed(n);
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                0 <= i <= n,
-                out@.len() == n,
-            decreases n - i,
+    let total = pages as usize;
+    let mut chunk = [0u8; 4096];
+    let mut done: usize = 0;
+    while done < total
+        invariant
+            0 <= done <= total,
+            chunk@.len() == 4096usize,
+        decreases total - done,
+    {
+        let rem = total - done;
+        let take = if rem < 4096usize { rem } else { 4096usize };
         {
-            let va = match addr.checked_add((i as u64).saturating_mul(PAGE)) {
-                Some(v) => v,
-                None => return Err(ENOMEM),
-            };
-            let resident = if g.has_page(va) {
-                true
-            } else {
-                match g.find(va) {
-                    Some(v) => match v.file {
-                        Some((ref f, off)) => usermm::file_page_resident(f, off.saturating_add(va.saturating_sub(v.start))),
-                        None => false,
-                    },
-                    None => false,
-                }
-            };
-            if resident {
-                vfs::vops::vec_set(&mut out, i, 1u8);
+            let g = mm.lock();
+            if !g.is_mapped(addr, end) {
+                return Err(ENOMEM);
             }
-            i += 1;
+            let mut i: usize = 0;
+            while i < take
+                invariant
+                    0 <= i <= take <= 4096usize,
+                    done + take <= total,
+                    chunk@.len() == 4096usize,
+                decreases take - i,
+            {
+                let idx = done + i;
+                let va = match addr.checked_add((idx as u64).saturating_mul(PAGE)) {
+                    Some(v) => v,
+                    None => return Err(ENOMEM),
+                };
+                let resident = if g.has_page(va) {
+                    true
+                } else {
+                    match g.find(va) {
+                        Some(v) => match v.file {
+                            Some((ref f, off)) => usermm::file_page_resident(f, off.saturating_add(va.saturating_sub(v.start))),
+                            None => false,
+                        },
+                        None => false,
+                    }
+                };
+                chunk[i] = if resident { 1u8 } else { 0u8 };
+                i += 1;
+            }
         }
-        out
-    };
-    match copy_to_user(vec_ptr, &out) {
-        Ok(()) => Ok(0),
-        Err(()) => Err(efault(())),
+        let dst = match vec_ptr.checked_add(done as u64) {
+            Some(p) => p,
+            None => return Err(efault(())),
+        };
+        if copy_to_user(dst, &chunk[..take]).is_err() {
+            return Err(efault(()));
+        }
+        done += take;
     }
+    Ok(0)
 }
 
 pub(crate) fn sys_fadvise64(fd: i32, off: i64, len: i64, advice: u32) -> R {
@@ -958,6 +997,9 @@ pub(crate) fn sys_mprotect(addr: u64, len: u64, prot: u32) -> (res: R)
         Some(e) => e,
         None => return Ok(0),
     };
+    if (prot & image_mm_sched::mm_ext::PROT_MTE) != 0u32 && !crate::numa_mm::hw_mte_supported() {
+        return Err(EINVAL);
+    }
     let mm = match process::current_mm() {
         Some(m) => m,
         None => return Err(EINVAL),
@@ -1363,6 +1405,15 @@ pub(crate) fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_a
         Some(found) => found.clone_meta(),
         None => return Err(EFAULT),
     };
+    if old_end > v.end {
+        return Err(EFAULT);
+    }
+    if ol == 0 && (!v.shared || v.special.is_some()) {
+        return Err(EINVAL);
+    }
+    if v.special.is_some() && nl > ol {
+        return Err(EFAULT);
+    }
     if v.hugetlb {
         let m = usermm::HUGE_PAGE_SIZE - 1;
         if (old & m) != 0 || (ol & m) != 0 || (nl & m) != 0 || (flags & MREMAP_FIXED != 0 && (new_addr & m) != 0) {

@@ -472,14 +472,38 @@ fn deliver_ip6(net: &NetNs, i: &Shared<Iface>, nexthop: u128, pk: Vec<u8>, mc_lo
             let (hit, first) = {
                 let mut t = net.nd.lock_irqsave();
                 if !t.contains_key(&nexthop) {
-                    t.insert(nexthop, Neigh6 { mac: None, pending: Vec::new(), tries: 0, next: 0, ifindex: i.index, state: ip::NUD_INCOMPLETE });
+                    if t.len() >= 1024usize {
+                        let ks = vfs::vops::btree_keys(&*t);
+                        let mut vic: Option<u128> = None;
+                        let mut best_t: u64 = u64::MAX;
+                        let mut vi: usize = 0;
+                        while vi < ks.len()
+                            invariant vi <= ks@.len(),
+                            decreases ks@.len() - vi,
+                        {
+                            let ka = ks[vi];
+                            if let Some(kn) = t.get(&ka) {
+                                if (kn.state & ip::NUD_PERMANENT) == 0 && (vic.is_none() || kn.next < best_t) {
+                                    best_t = kn.next;
+                                    vic = Some(ka);
+                                }
+                            }
+                            vi += 1;
+                        }
+                        if let Some(vk) = vic {
+                            t.remove(&vk);
+                        }
+                    }
+                    if t.len() < 1024usize {
+                        t.insert(nexthop, Neigh6 { mac: None, pending: Vec::new(), tries: 0, next: 0, ifindex: i.index, state: ip::NUD_INCOMPLETE });
+                    }
                 }
                 match t.get_mut(&nexthop) {
                     Some(n) => {
                         if let Some(m) = n.mac {
                             (Some(m), false)
                         } else {
-                            if n.pending.len() < 64 {
+                            if n.pending.len() < 16usize {
                                 n.pending.push(pk);
                             }
                             let is_first = n.tries == 0;
@@ -928,7 +952,31 @@ fn learn(net: &NetNs, i: &Iface, a: Addr, mac: [u8; 6]) {
     let pending = {
         let mut t = net.nd.lock_irqsave();
         if !t.contains_key(&a) {
-            t.insert(a, Neigh6 { mac: None, pending: Vec::new(), tries: 0, next: now.saturating_add(reach_ns), ifindex: i.index, state: ip::NUD_REACHABLE });
+            if t.len() >= 1024usize {
+                let ks = vfs::vops::btree_keys(&*t);
+                let mut vic: Option<u128> = None;
+                let mut best_t: u64 = u64::MAX;
+                let mut vi: usize = 0;
+                while vi < ks.len()
+                    invariant vi <= ks@.len(),
+                    decreases ks@.len() - vi,
+                {
+                    let ka = ks[vi];
+                    if let Some(kn) = t.get(&ka) {
+                        if (kn.state & ip::NUD_PERMANENT) == 0 && (vic.is_none() || kn.next < best_t) {
+                            best_t = kn.next;
+                            vic = Some(ka);
+                        }
+                    }
+                    vi += 1;
+                }
+                if let Some(vk) = vic {
+                    t.remove(&vk);
+                }
+            }
+            if t.len() < 1024usize {
+                t.insert(a, Neigh6 { mac: None, pending: Vec::new(), tries: 0, next: now.saturating_add(reach_ns), ifindex: i.index, state: ip::NUD_REACHABLE });
+            }
         }
         match t.get_mut(&a) {
             Some(n) => {

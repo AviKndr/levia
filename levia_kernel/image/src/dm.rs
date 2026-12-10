@@ -1896,6 +1896,10 @@ impl ext4::Disk for DmDisk {
     fn flush(&self) -> ext4::Result<()> {
         Ok(())
     }
+
+    fn size_bytes(&self) -> u64 {
+        self.0.size_bytes()
+    }
 }
 
 pub fn register(ns: &Vfs) {

@@ -783,7 +783,10 @@ fn aio_submit_one(
             decreases 2 - wi,
         {
             let inner = ctx.inner.clone();
-            crate::sched::spawn("aio_wrk", 0, move || aio_worker_loop(inner));
+            if crate::sched::spawn("aio_wrk", 0, move || aio_worker_loop(inner)).is_err() && wi == 0 {
+                ctx.inner.state.lock_irqsave().workers_started = false;
+                return Err(ENOMEM);
+            }
             wi += 1;
         }
     }

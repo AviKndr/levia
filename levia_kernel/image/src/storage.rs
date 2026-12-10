@@ -2530,7 +2530,7 @@ CONFIG_MEMORY_FAILURE=y
 CONFIG_MEMORY_HOTPLUG=y
 CONFIG_SWIOTLB=y
 CONFIG_ARM64_BTI=y
-CONFIG_ARM64_MTE=y
+# CONFIG_ARM64_MTE is not set
 CONFIG_ARCH_HAS_PKEYS=y
 ";
 
@@ -3440,6 +3440,67 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
     proc_.text("sys/kernel/overflowuid", || fmt_u64_nl(crate::nsproxy::OVERFLOW_ID as u64));
     proc_.text("sys/kernel/overflowgid", || fmt_u64_nl(crate::nsproxy::OVERFLOW_ID as u64));
     proc_.text("sys/kernel/cap_last_cap", || String::from(crate::nsproxy::CAP_LAST_CAP_PROC));
+    proc_.rw(
+        "sys/kernel/panic",
+        || {
+            let v = crate::memory::PANIC_TIMEOUT_SECS.load();
+            let mut s = String::new();
+            if v < 0 {
+                s.push('-');
+                vfs::vops::push_dec_u64(&mut s, (-(v as i64)) as u64);
+            } else {
+                vfs::vops::push_dec_u64(&mut s, v as u64);
+            }
+            s.push('\n');
+            s
+        },
+        |b: &[u8]| -> vfs::Result<usize> {
+            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) {
+                return Err(vfs::errno::EPERM);
+            }
+            let s = vfs::vops::bytes_as_utf8_str(b)?;
+            let tr = vfs::vops::str_trim(s).as_bytes();
+            if tr.is_empty() {
+                return Err(vfs::errno::EINVAL);
+            }
+            let mut neg = false;
+            let mut i: usize = 0;
+            if tr[0] == b'-' {
+                neg = true;
+                i = 1;
+            } else if tr[0] == b'+' {
+                i = 1;
+            }
+            if i >= tr.len() {
+                return Err(vfs::errno::EINVAL);
+            }
+            let mut acc: i64 = 0;
+            while i < tr.len()
+                invariant
+                    0 <= i <= tr@.len(),
+                    0 <= acc <= 20_000_000_000i64,
+                decreases tr@.len() - i,
+            {
+                let c = tr[i];
+                if c < b'0' || c > b'9' {
+                    return Err(vfs::errno::EINVAL);
+                }
+                let d = (c - b'0') as i64;
+                if acc > 1_000_000_000i64 {
+                    acc = 10_000_000_000i64;
+                } else {
+                    acc = acc * 10 + d;
+                }
+                i += 1;
+            }
+            let v = if neg { -acc } else { acc };
+            if v < (i32::MIN as i64) || v > (i32::MAX as i64) {
+                return Err(vfs::errno::EINVAL);
+            }
+            crate::memory::PANIC_TIMEOUT_SECS.store(v as i32);
+            Ok(b.len())
+        },
+    );
     proc_.rw(
         "sys/kernel/sched_autogroup_enabled",
         crate::sched::sysctl_sched_autogroup_read,

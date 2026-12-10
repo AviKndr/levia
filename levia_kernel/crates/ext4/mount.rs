@@ -38,7 +38,7 @@ impl<D: Disk> Ext4<D> {
                 _ => {}
             }
         }
-        let mut sb = vec![0u8; 1024];
+        let mut sb = try_vec_zeroed(1024)?;
         match disk.read_at(1024, &mut sb) {
             Ok(()) => {}
             Err(e) => return Err(e),
@@ -47,25 +47,47 @@ impl<D: Disk> Ext4<D> {
             Ok(p) => p,
             Err(e) => return Err(e),
         };
-        let mut gdt_raw = vec![0u8; parsed.gdt_alloc_bytes];
+        let disk_sz = disk.size_bytes();
+        if parsed.block_size == 0
+            || parsed.blocks_count > u64::MAX / (parsed.block_size as u64)
+            || parsed.gdt_block > parsed.blocks_count
+        {
+            return Err(Error::Corrupt("ext4 geometry overflow"));
+        }
+        proof {
+            assert((parsed.blocks_count as int) * (parsed.block_size as int) <= u64::MAX as int)
+                by (nonlinear_arith)
+                requires parsed.blocks_count <= u64::MAX / (parsed.block_size as u64), parsed.block_size > 0;
+        }
+        let fs_bytes = parsed.blocks_count * (parsed.block_size as u64);
+        if disk_sz < fs_bytes {
+            return Err(Error::Corrupt("ext4 geometry exceeds disk size"));
+        }
+        if parsed.gdt_alloc_bytes > 64usize * 1024usize * 1024usize {
+            return Err(Error::NoMem);
+        }
+        let mut gdt_raw = try_vec_zeroed(parsed.gdt_alloc_bytes)?;
         proof {
             assert((parsed.gdt_block as int) * (parsed.block_size as int) <= (parsed.blocks_count as int) * (parsed.block_size as int))
                 by (nonlinear_arith)
                 requires parsed.gdt_block <= parsed.blocks_count, parsed.block_size > 0;
         }
         let gdt_off = parsed.gdt_block * (parsed.block_size as u64);
+        if gdt_off > disk_sz || (parsed.gdt_alloc_bytes as u64) > disk_sz - gdt_off {
+            return Err(Error::Corrupt("ext4 gdt exceeds disk size"));
+        }
         match disk.read_at(gdt_off, &mut gdt_raw) {
             Ok(()) => {}
             Err(e) => return Err(e),
         }
-        let gdt = slice_to_vec(&gdt_raw[..parsed.gdt_bytes]);
+        let gdt = try_slice_to_vec(&gdt_raw[..parsed.gdt_bytes])?;
         let errors_behavior = match opts.errors {
             Some(e) => e,
             None => errors_from_sb(&sb),
         };
         let init_fb = crate::superblock::sb_free_blocks(&sb);
         let init_fi = crate::superblock::sb_free_inodes(&sb);
-        let gdt_committed = slice_to_vec(gdt.as_slice());
+        let gdt_committed = try_slice_to_vec(gdt.as_slice())?;
         let mut fs = Ext4 {
             disk,
             bs: parsed.block_size,

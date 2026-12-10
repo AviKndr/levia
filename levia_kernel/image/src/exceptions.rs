@@ -7,7 +7,7 @@
 //! `struct pt_regs` -- the same `uapi::PtRegs` the layout oracle checks --
 //! then calls one Rust function with the frame and the entry index. There is
 //! no userspace yet, so anything but an IRQ from the current EL is an oops.
-use crate::{gic, psci};
+use crate::gic;
 extern crate alloc;
 use sync::hooks::{AtomicBoolCell, AtomicU64Cell, AtomicU8Cell};
 use uapi::PtRegs;
@@ -22,6 +22,8 @@ verus! {
 #[allow(dead_code)]
 pub const ESR_EC_UNKNOWN: u64 = 0x00;
 pub const ESR_EC_FP_SIMD: u64 = 0x07;
+#[allow(dead_code)]
+pub const ESR_EC_BTI: u64 = 0x0d;
 #[allow(dead_code)]
 pub const ESR_EC_ILLEGAL: u64 = 0x0e;
 pub const ESR_EC_SVC64: u64 = 0x15;
@@ -85,6 +87,7 @@ pub fn esr_ec(esr: u64) -> (ec: u64)
 pub fn ec_name(esr: u64) -> (name: &'static str) {
     match esr_ec(esr) {
         0x00 => "unknown",
+        0x0d => "bti",
         0x0e => "illegal execution state",
         0x15 => "svc (AArch64)",
         0x18 => "msr/mrs trap",
@@ -147,6 +150,7 @@ pub fn classify_el0_sync(esr: u64) -> (act: El0SyncAction)
         | ESR_EC_SOFTSTP_CUR | ESR_EC_WATCHPT_LOW | ESR_EC_WATCHPT_CUR => {
             El0SyncAction::BreakpointTrap
         }
+        ESR_EC_BTI => El0SyncAction::Illegal,
         _ => El0SyncAction::Illegal,
     }
 }
@@ -203,7 +207,8 @@ pub fn emulate_arm64_mrs(esr: u64, ids: &Arm64IdRegs) -> (res: Option<(usize, u6
     } else if key == esr_sysreg_key(3, 0, 0, 4, 0) {
         ids.pfr0 & 0xff0f_0000_0ff0_000f
     } else if key == esr_sysreg_key(3, 0, 0, 4, 1) {
-        ids.pfr1 & 0x0000_f000_0000_0fff
+        // Mask out MTE [11:8] (and unenabled fields above SSBS/BTI) until MTE is implemented.
+        ids.pfr1 & 0x0000_0000_0000_00ff
     } else if key == esr_sysreg_key(3, 0, 0, 4, 2) {
         ids.pfr2 & 0x0000_000f_0000_0000
     } else if key == esr_sysreg_key(3, 0, 0, 4, 4) {
@@ -303,7 +308,7 @@ pub fn compute_arm64_hwcaps(ids: &Arm64IdRegs) -> (caps: (u64, u64)) {
     if nibble(ids.isar1, 24) >= 1 || nibble(ids.isar1, 28) >= 1 || nibble(ids.isar2, 8) >= 1 {
         c1 |= 1u64 << 31; // HWCAP_PACG
     }
-    if nibble(ids.pfr1, 8) >= 2 { c2 |= 1u64 << 18; } // HWCAP2_MTE
+    // Omit HWCAP2_MTE until hardware MAIR/SCTLR/tag switching is implemented.
     // Omit HWCAP2_MOPS until SCTLR_EL1.MSCEn (bit 33) and EC=0x1e MOPS fixups are enabled.
     if nibble(ids.isar2, 20) >= 1 { c2 |= 1u64 << 44; } // HWCAP2_HBC
     if nibble(ids.isar2, 52) >= 1 { c2 |= 1u64 << 34; } // HWCAP2_CSSC
@@ -638,8 +643,7 @@ fn oops(regs: &PtRegs, kind: u64) -> ! {
     use crate::console::{raw_hex, raw_str};
     let cpu = crate::percpu::this_cpu();
     if cpu < crate::percpu::MAX_CPUS && IN_OOPS[cpu].swap(true) {
-        raw_str("Kernel panic - not syncing: Recursive oops\n");
-        psci::system_off(true)
+        crate::memory::kernel_panic_halt("Recursive oops")
     }
     let esr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadEsrEl1, 0);
     let far = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadFarEl1, 0);
@@ -709,8 +713,7 @@ fn oops(regs: &PtRegs, kind: u64) -> ! {
         crate::sysreg::enable_irqs();
         crate::process::exit_thread(crate::signal::SIGKILL as i32, false);
     }
-    raw_str("Kernel panic - not syncing: Fatal exception\n");
-    psci::system_off(true)
+    crate::memory::kernel_panic_halt("Fatal exception")
 }
 
 } // verus!

@@ -67,6 +67,7 @@ pub open spec fn spec_ext4_error_to_errno(x: E) -> i32 {
         E::NameTooLong => ENAMETOOLONG,
         E::Unsupported(_) => EOPNOTSUPP,
         E::Invalid => EINVAL,
+        E::NoMem => ENOMEM,
     }
 }
 
@@ -88,6 +89,7 @@ pub fn ext4_error_to_errno(x: E) -> (err: i32)
         E::NameTooLong => ENAMETOOLONG,
         E::Unsupported(_) => EOPNOTSUPP,
         E::Invalid => EINVAL,
+        E::NoMem => ENOMEM,
     }
 }
 

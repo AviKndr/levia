@@ -24,6 +24,7 @@ pub enum Error {
     NameTooLong,
     Unsupported(&'static str),
     Invalid,
+    NoMem,
 }
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -670,6 +671,64 @@ pub trait Disk {
     fn write_at(&self, off: u64, buf: &[u8]) -> Result<()>;
     fn flush(&self) -> Result<()>;
     fn discard(&self, _off: u64, _len: u64) -> Result<()> { Ok(()) }
+    fn size_bytes(&self) -> u64 { u64::MAX }
+}
+
+pub fn try_vec_with_capacity<T>(cap: usize) -> (res: Result<Vec<T>>)
+    ensures
+        res matches Ok(v) ==> v@.len() == 0usize,
+{
+    let mut v: Vec<T> = Vec::new();
+    if cap > 0 && v.try_reserve_exact(cap).is_err() {
+        return Err(Error::NoMem);
+    }
+    Ok(v)
+}
+
+pub fn try_vec_zeroed(n: usize) -> (res: Result<Vec<u8>>)
+    ensures
+        res matches Ok(v) ==> (v@.len() == n && forall|i: int| 0 <= i < n ==> v@[i] == 0u8),
+{
+    let mut v: Vec<u8> = Vec::new();
+    if n > 0 && v.try_reserve_exact(n).is_err() {
+        return Err(Error::NoMem);
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            v@.len() == i,
+            forall|k: int| 0 <= k < i ==> v@[k] == 0u8,
+        decreases n - i,
+    {
+        v.push(0u8);
+        i += 1;
+    }
+    Ok(v)
+}
+
+pub fn try_slice_to_vec(b: &[u8]) -> (res: Result<Vec<u8>>)
+    ensures
+        res matches Ok(v) ==> v@ =~= b@,
+{
+    let n = b.len();
+    let mut v: Vec<u8> = Vec::new();
+    if n > 0 && v.try_reserve_exact(n).is_err() {
+        return Err(Error::NoMem);
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            n == b@.len(),
+            0 <= i <= n,
+            v@.len() == i,
+            forall|k: int| 0 <= k < i ==> v@[k] == b@[k],
+        decreases n - i,
+    {
+        v.push(b[i]);
+        i += 1;
+    }
+    Ok(v)
 }
 
 /// Environment hooks for wall-clock timestamps, `errors=panic`, and lossy UTF-8 decoding.

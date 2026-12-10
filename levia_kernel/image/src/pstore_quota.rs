@@ -35,8 +35,68 @@ pub const PSTORE_MAX_RECORDS: usize = 64;
 pub const PSTORE_MAX_BYTES: usize = 262_144;
 
 exec static PSTORE_CLASS: LockClass = LockClass::new("pstore_ring");
+exec static PANIC_NOALLOC_CLASS: LockClass = LockClass::new("pstore_panic_noalloc");
 exec static PSTORE_FS_CLASS: LockClass = LockClass::new("pstore_fs");
 exec static QUOTA_CLASS: LockClass = LockClass::new("vfs_quota");
+
+const PANIC_OOPS_CAP: usize = 4096;
+const PANIC_OOPS_INO: Ino = u64::MAX;
+
+struct PanicNoAllocBuf {
+    data: [u8; PANIC_OOPS_CAP],
+    len: usize,
+}
+
+impl PanicNoAllocBuf {
+    const fn new() -> Self {
+        PanicNoAllocBuf { data: [0u8; PANIC_OOPS_CAP], len: 0 }
+    }
+
+    fn append(&mut self, text: &[u8]) {
+        if self.len >= PANIC_OOPS_CAP {
+            return;
+        }
+        let cap_rem = PANIC_OOPS_CAP - self.len;
+        let take = if text.len() < cap_rem { text.len() } else { cap_rem };
+        let mut i: usize = 0;
+        while i < take
+            invariant
+                0 <= i <= take <= text@.len(),
+                self.len + take <= PANIC_OOPS_CAP,
+            decreases take - i,
+        {
+            self.data[self.len + i] = text[i];
+            i += 1;
+        }
+        self.len += take;
+        if self.len < PANIC_OOPS_CAP {
+            self.data[self.len] = b'\n';
+            self.len += 1;
+        }
+    }
+}
+
+exec static PANIC_OOPS_BUF: SpinLock<PanicNoAllocBuf> =
+    SpinLock::new(&PANIC_NOALLOC_CLASS, PanicNoAllocBuf::new());
+
+struct KernelPanicSinkHook;
+impl crate::memory::PanicSinkHook for KernelPanicSinkHook {
+    fn on_panic(&self, line: &[u8]) {
+        record_panic_noalloc(line);
+        crate::procfs::flush_kmsg_console_panic();
+    }
+}
+exec static PANIC_SINK_HOOK_IMPL: KernelPanicSinkHook = KernelPanicSinkHook;
+
+pub fn register_panic_sink() {
+    crate::memory::set_panic_sink_hook(&PANIC_SINK_HOOK_IMPL);
+}
+
+pub fn record_panic_noalloc(text: &[u8]) {
+    if let Some(mut g) = PANIC_OOPS_BUF.try_lock_irqsave() {
+        g.append(text);
+    }
+}
 
 pub exec static QUOTA_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 
@@ -230,6 +290,13 @@ impl FileSystem for PstoreFs {
         if bytes_eq(name.as_bytes(), b".") || bytes_eq(name.as_bytes(), b"..") {
             return Ok(1);
         }
+        if bytes_eq(name.as_bytes(), b"dmesg-ramoops-panic") {
+            let pb = PANIC_OOPS_BUF.lock_irqsave();
+            if pb.len > 0 {
+                return Ok(PANIC_OOPS_INO);
+            }
+            return Err(ENOENT);
+        }
         let g = PSTORE_RING.lock_irqsave();
         let recs = &g.records;
         let mut found: Option<usize> = None;
@@ -264,6 +331,27 @@ impl FileSystem for PstoreFs {
                 rdev: 0,
                 size: 0,
                 blocks: 0,
+                blksize: 4096,
+                atime: 0,
+                mtime: 0,
+                ctime: 0,
+            });
+        }
+        if ino == PANIC_OOPS_INO {
+            let pb = PANIC_OOPS_BUF.lock_irqsave();
+            if pb.len == 0 {
+                return Err(ENOENT);
+            }
+            let sz = pb.len as u64;
+            return Ok(Attr {
+                ino,
+                mode: S_IFREG | 0o444,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                rdev: 0,
+                size: sz,
+                blocks: sz.saturating_add(511) / 512,
                 blksize: 4096,
                 atime: 0,
                 mtime: 0,
@@ -317,6 +405,38 @@ impl FileSystem for PstoreFs {
     fn read(&self, ino: Ino, off: u64, buf: &mut [u8]) -> vfs::Result<usize> {
         if ino == 1 {
             return Err(EISDIR);
+        }
+        if ino == PANIC_OOPS_INO {
+            let pb_g = PANIC_OOPS_BUF.lock_irqsave();
+            let pb = pb_g.borrow();
+            if pb.len == 0 {
+                return Err(ENOENT);
+            }
+            let rlen = if pb.len <= PANIC_OOPS_CAP { pb.len } else { PANIC_OOPS_CAP };
+            let buflen = buf.len();
+            if off >= (rlen as u64) || buflen == 0 {
+                return Ok(0);
+            }
+            let start = off as usize;
+            if start >= rlen {
+                return Ok(0);
+            }
+            let avail = rlen - start;
+            let take = if avail < buflen { avail } else { buflen };
+            let mut i: usize = 0;
+            while i < take
+                invariant
+                    0 <= i <= take,
+                    buflen == buf@.len(),
+                    start + take <= rlen,
+                    rlen <= PANIC_OOPS_CAP,
+                    take <= buflen,
+                decreases take - i,
+            {
+                buf[i] = pb.data[start + i];
+                i += 1;
+            }
+            return Ok(take);
         }
         if ino < 2 {
             return Err(ENOENT);
@@ -405,6 +525,13 @@ impl FileSystem for PstoreFs {
                 dtype: vfs::dtype_of(S_IFREG),
             });
             i += 1;
+        }
+        if PANIC_OOPS_BUF.lock_irqsave().len > 0 {
+            out.push(DirEntry {
+                ino: PANIC_OOPS_INO,
+                name: String::from("dmesg-ramoops-panic"),
+                dtype: vfs::dtype_of(S_IFREG),
+            });
         }
         Ok(out)
     }

@@ -1148,6 +1148,7 @@ pub fn sys_kexec_reboot() -> Result<i64, i32> {
 
     let boot_l0_va = sysreg::cpu_op(CpuOp::BootL0Va, 0);
     let boot_l0_pa = memory::v2p(boot_l0_va);
+    crate::highmap::kexec_allow_boot_exec(tramp_blk.pa);
     let _ = sysreg::cpu_op(
         CpuOp::KexecJump {
             trampoline_pa: tramp_blk.pa,

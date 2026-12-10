@@ -374,7 +374,7 @@ impl CharDevice for Console {
                 if vfs::vops::vecdeque_is_empty(self.input.lock_irqsave().borrow()) && !crate::signal::pending_for_current() { return Ok(0); }
                 continue;
             }
-            self.wq.wait_until(|| !vfs::vops::vecdeque_is_empty(self.input.lock_irqsave().borrow()) || self.hungup.load() || crate::signal::pending_for_current());
+            self.wq.wait_until_interruptible(|| !vfs::vops::vecdeque_is_empty(self.input.lock_irqsave().borrow()) || self.hungup.load() || crate::signal::pending_for_current());
         }
     }
     fn write(&self, _off: u64, buf: &[u8]) -> vfs::Result<usize> {
@@ -773,7 +773,7 @@ impl CharDevice for KmsgFile {
                     vfs::vops::drop_val(stg);
                     if nb { return Err(EAGAIN); }
                     if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-                    KMSG_WQ.wait_until(|| {
+                    KMSG_WQ.wait_until_interruptible(|| {
                         KMSG_RING.lock_irqsave().next_seq > wait_seq
                             || crate::signal::pending_for_current()
                     });
@@ -1356,7 +1356,7 @@ impl CharDevice for TunFile {
             }
             if nonblock { return Err(EAGAIN); }
             if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-            q.wq.wait_until(|| q.has_rx() || crate::signal::pending_for_current());
+            q.wq.wait_until_interruptible(|| q.has_rx() || crate::signal::pending_for_current());
         }
     }
 

@@ -132,6 +132,29 @@ pub fn create(ty: u32, proto: u32) -> Result<super::SocketHandle, i32> {
     Ok(super::SocketHandle::Netlink(s))
 }
 
+const MAX_NL_RX_MSGS: usize = 512;
+const MAX_NL_RX_BYTES: usize = 4 * 1024 * 1024;
+
+fn nl_rx_push_bounded(q: &mut VecDeque<NlMsg>, msg: NlMsg) -> bool {
+    if q.len() >= MAX_NL_RX_MSGS {
+        return false;
+    }
+    let mut total: usize = msg.data.len();
+    let mut i: usize = 0;
+    while i < q.len()
+        invariant 0 <= i <= q@.len(),
+        decreases q@.len() - i,
+    {
+        total = total.saturating_add(q[i].data.len());
+        if total > MAX_NL_RX_BYTES {
+            return false;
+        }
+        i += 1;
+    }
+    q.push_back(msg);
+    true
+}
+
 fn broadcast_rtnl(ns_id: u32, group: u32, payload: &[u8]) {
     let Some(bit) = nl_group_bit(group) else { return; };
     let live = upgrade_live_nl_weaks(&ROUTE_SOCKS);
@@ -141,16 +164,19 @@ fn broadcast_rtnl(ns_id: u32, group: u32, payload: &[u8]) {
     {
         let s = &live[k];
         if s.common.ns.id == ns_id && (s.groups.load() & bit) != 0 {
-            s.rx.lock_irqsave().push_back(NlMsg {
-                data: vfs::vops::vec_from_slice(payload),
-                src_pid: 0,
-                src_groups: bit,
-                dst_group: group,
-                cred_pid: 0,
-                cred_uid: 0,
-                cred_gid: 0,
-            });
-            s.common.wake();
+            if let Some(data) = vfs::vops::try_vec_from_slice(payload) {
+                if nl_rx_push_bounded(&mut *s.rx.lock_irqsave(), NlMsg {
+                    data,
+                    src_pid: 0,
+                    src_groups: bit,
+                    dst_group: group,
+                    cred_pid: 0,
+                    cred_uid: 0,
+                    cred_gid: 0,
+                }) {
+                    s.common.wake();
+                }
+            }
         }
         k += 1;
     }
@@ -165,16 +191,19 @@ pub fn broadcast_uevent(payload: &[u8]) {
     {
         let s = &live[k];
         if (s.groups.load() & 1) != 0 {
-            s.rx.lock_irqsave().push_back(NlMsg {
-                data: vfs::vops::vec_from_slice(payload),
-                src_pid: 0,
-                src_groups: 1,
-                dst_group: 1,
-                cred_pid: 0,
-                cred_uid: 0,
-                cred_gid: 0,
-            });
-            s.common.wake();
+            if let Some(data) = vfs::vops::try_vec_from_slice(payload) {
+                if nl_rx_push_bounded(&mut *s.rx.lock_irqsave(), NlMsg {
+                    data,
+                    src_pid: 0,
+                    src_groups: 1,
+                    dst_group: 1,
+                    cred_pid: 0,
+                    cred_uid: 0,
+                    cred_gid: 0,
+                }) {
+                    s.common.wake();
+                }
+            }
         }
         k += 1;
     }
@@ -1246,7 +1275,7 @@ fn check_net_admin(net: &NetNs) -> Result<(), i32> {
 
 impl Netlink {
     fn push(&self, m: Vec<u8>) {
-        self.rx.lock_irqsave().push_back(NlMsg { data: m, src_pid: 0, src_groups: 0, dst_group: 0, cred_pid: 0, cred_uid: 0, cred_gid: 0 });
+        let _ = nl_rx_push_bounded(&mut *self.rx.lock_irqsave(), NlMsg { data: m, src_pid: 0, src_groups: 0, dst_group: 0, cred_pid: 0, cred_uid: 0, cred_gid: 0 });
     }
 
     #[verifier::exec_allows_no_decreases_clause]
@@ -3324,7 +3353,7 @@ impl Netlink {
 
 impl Netlink {
     pub fn deliver_raw(&self, data: Vec<u8>) {
-        self.rx.lock_irqsave().push_back(NlMsg {
+        if nl_rx_push_bounded(&mut *self.rx.lock_irqsave(), NlMsg {
             data,
             src_pid: 0,
             src_groups: 0,
@@ -3332,8 +3361,9 @@ impl Netlink {
             cred_pid: 0,
             cred_uid: 0,
             cred_gid: 0,
-        });
-        self.common.wake();
+        }) {
+            self.common.wake();
+        }
     }
 
     fn drop_inner(&mut self) {
@@ -3432,15 +3462,18 @@ impl Socket for Netlink {
                 let gmatch = dst_groups != 0 && (s.groups.load() & dst_groups) != 0;
                 let pmatch = dst_groups == 0 && dst_pid != 0 && *s.pid.lock_irqsave() == dst_pid;
                 if gmatch || pmatch {
-                    s.rx.lock_irqsave().push_back(NlMsg {
-                        data: vfs::vops::vec_from_slice(data),
+                    let Some(buf) = vfs::vops::try_vec_from_slice(data) else { return Err(ENOMEM); };
+                    if !nl_rx_push_bounded(&mut *s.rx.lock_irqsave(), NlMsg {
+                        data: buf,
                         src_pid,
                         src_groups: dst_groups,
                         dst_group: first_set_bit_1based(dst_groups),
                         cred_pid: scred.0,
                         cred_uid: scred.1,
                         cred_gid: scred.2,
-                    });
+                    }) {
+                        return Err(super::ENOBUFS);
+                    }
                     s.common.wake();
                 }
             }

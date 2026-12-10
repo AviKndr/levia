@@ -3408,6 +3408,29 @@ fn apply_freeze_updates(updates: &[(u32, bool)]) {
         FREEZE_WQ.wake_all();
     }
     if any_froze {
+        let mut wi: usize = 0;
+        while wi < updates.len()
+            invariant 0 <= wi <= updates@.len(),
+            decreases updates@.len() - wi,
+        {
+            let (pid, frz) = updates[wi];
+            if frz {
+                if let Some(p) = crate::process::find_process(pid) {
+                    let ths = p.threads.lock_irqsave().clone();
+                    let mut ti: usize = 0;
+                    while ti < ths.len()
+                        invariant 0 <= ti <= ths@.len(),
+                        decreases ths@.len() - ti,
+                    {
+                        if let Some(task) = ths[ti].task_get() {
+                            let _ = crate::sched::wake_up(&task);
+                        }
+                        ti += 1;
+                    }
+                }
+            }
+            wi += 1;
+        }
         crate::sched::resched_all_other_online();
     }
 }
@@ -3449,6 +3472,20 @@ pub fn is_current_frozen() -> bool {
     (crate::sched::current_syscall_fast_flags() & crate::sched::SFLAG_FROZEN) != 0
 }
 
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn should_freeze_current() -> bool {
+    if crate::signal::fatal_pending_for_current() {
+        return false;
+    }
+    if is_current_frozen() {
+        return true;
+    }
+    match crate::process::current_process() {
+        Some(p) => p.cg_frozen.load(),
+        None => false,
+    }
+}
+
 /// Zero-wakeup cgroup freezer park: sleeps uninterruptibly without any timer
 /// (zero wakeups/sec and zero hung-task warnings) until thawed or killed.
 pub fn park_if_frozen() {
@@ -3458,10 +3495,8 @@ pub fn park_if_frozen() {
     }
     let _ = p.cg_parked_threads.fetch_add(1);
     crate::sysreg::fence_seq_cst();
-    let _ = FREEZE_WQ.wait_until_deadline(
+    FREEZE_WQ.wait_until_no_hung_task(
         || !p.cg_frozen.load() || crate::signal::fatal_pending_for_current(),
-        None,
-        false,
     );
     let _ = p.cg_parked_threads.fetch_sub(1);
 }

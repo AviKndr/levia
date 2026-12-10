@@ -1326,6 +1326,10 @@ impl ext4::Disk for LoopDisk {
             Err(_) => Err(ext4::Error::Io),
         }
     }
+
+    fn size_bytes(&self) -> u64 {
+        self.0.effective_size()
+    }
 }
 
 pub fn register(ns: &Vfs) {

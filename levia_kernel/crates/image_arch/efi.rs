@@ -28,7 +28,7 @@ pub const EFI_MEMORY_WB: u64 = 1 << 3;
 
 pub const EFI_MEM_DESC_MIN_SIZE: usize = 40;
 pub const EFI_RAM_BASE_MIN: u64 = 0x4000_0000;
-pub const EFI_LINEAR_RAM_CAP: u64 = 0x1_4000_0000;
+pub const EFI_LINEAR_RAM_CAP: u64 = 0x40_0000_0000;
 pub const EFI_KERNEL_DST_BASE: u64 = 0x4020_0000;
 pub const EFI_BOOT_INFO_MIN_SIZE: usize = 216;
 pub const EFI_MAX_FW_VENDOR_LEN: usize = 64;

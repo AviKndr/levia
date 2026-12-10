@@ -68,8 +68,12 @@ pub use image_sec::bpf::{
     BPF_MAP_TYPE_SOCKMAP, BPF_MAP_UPDATE_ELEM, BPF_MEM, BPF_MEMSX, BPF_MOV, BPF_NOEXIST,
     BPF_OBJ_GET, BPF_OBJ_GET_INFO_BY_FD, BPF_OBJ_PIN, BPF_PERF_EVENT, BPF_PROG_ATTACH,
     BPF_PROG_DETACH, BPF_PROG_GET_FD_BY_ID, BPF_PROG_GET_NEXT_ID, BPF_PROG_LOAD, BPF_PROG_QUERY,
-    BPF_PROG_TEST_RUN, BPF_PROG_TYPE_CGROUP_SKB, BPF_PROG_TYPE_KPROBE,
-    BPF_PROG_TYPE_SK_SKB, BPF_PROG_TYPE_SOCKET_FILTER, BPF_PROG_TYPE_TRACEPOINT, BPF_PSEUDO_CALL,
+    BPF_PROG_TEST_RUN, BPF_PROG_TYPE_CGROUP_DEVICE, BPF_PROG_TYPE_CGROUP_SKB,
+    BPF_PROG_TYPE_CGROUP_SOCK, BPF_PROG_TYPE_CGROUP_SOCKOPT, BPF_PROG_TYPE_CGROUP_SOCK_ADDR,
+    BPF_PROG_TYPE_KPROBE, BPF_PROG_TYPE_LWT_IN, BPF_PROG_TYPE_PERF_EVENT,
+    BPF_PROG_TYPE_RAW_TRACEPOINT, BPF_PROG_TYPE_SCHED_ACT, BPF_PROG_TYPE_SCHED_CLS,
+    BPF_PROG_TYPE_SK_MSG, BPF_PROG_TYPE_SK_SKB, BPF_PROG_TYPE_SOCKET_FILTER,
+    BPF_PROG_TYPE_SOCK_OPS, BPF_PROG_TYPE_TRACEPOINT, BPF_PROG_TYPE_XDP, BPF_PSEUDO_CALL,
     BPF_PSEUDO_FUNC, BPF_PSEUDO_MAP_FD, BPF_PSEUDO_MAP_VALUE, BPF_SK_MSG_VERDICT,
     BPF_SK_SKB_STREAM_PARSER, BPF_SK_SKB_STREAM_VERDICT, BPF_ST, BPF_STX, BPF_SUB,
     MAX_BPF_ARRAY_BYTES, MAX_BPF_ENTRIES, MAX_BPF_INSNS, MAX_BPF_KEY_SIZE, MAX_BPF_STACK,
@@ -92,10 +96,21 @@ pub exec static BPF_JIT_LIMIT: AtomicU32Cell = AtomicU32Cell::new(268_435_456);
 
 #[allow(dead_code)]
 
-pub const BPF_JIT_VA_BASE: u64 = 0xffff_0600_0000_0000;
-pub const BPF_JIT_VA_LIMIT: u64 = 0xffff_0700_0000_0000;
+pub const BPF_JIT_VA_BASE: u64 = 0xffff_0c00_0000_0000;
+pub const BPF_JIT_VA_LIMIT: u64 = 0xffff_0d00_0000_0000;
 exec static BPF_JIT_VA_NEXT: sync::hooks::AtomicU64Cell =
     sync::hooks::AtomicU64Cell::new(BPF_JIT_VA_BASE);
+exec static BPF_JIT_LIVE_BYTES: sync::hooks::AtomicU64Cell =
+    sync::hooks::AtomicU64Cell::new(0);
+exec static BPF_JIT_LAST_LIVE_VA: sync::hooks::AtomicU64Cell =
+    sync::hooks::AtomicU64Cell::new(0);
+exec static BPF_JIT_FREE_CLASS: sync::lockdep::LockClass = sync::lockdep::LockClass::new("bpf_jit_va");
+exec static BPF_JIT_FREE_VA: sync::spin::SpinLock<Vec<(u64, u64)>> =
+    sync::spin::SpinLock::new(&BPF_JIT_FREE_CLASS, Vec::new());
+
+pub fn sample_live_jit_va() -> u64 {
+    BPF_JIT_LAST_LIVE_VA.load()
+}
 
 pub struct JitImage {
     pub base: u64,
@@ -116,6 +131,52 @@ pub open spec fn spec_jit_image_sound(img: JitImage) -> bool {
     &&& img.base + img.map_bytes + 4096u64 <= BPF_JIT_VA_LIMIT
 }
 
+fn alloc_jit_va_range(span: u64) -> (res: Option<u64>)
+    requires
+        span >= 8192u64,
+        span <= 266_240u64,
+    ensures
+        res.is_some() ==> ({
+            let va = res.unwrap();
+            va >= BPF_JIT_VA_BASE
+                && va <= u64::MAX - span
+                && va + span <= BPF_JIT_VA_LIMIT
+        }),
+{
+    {
+        let mut fv_g = BPF_JIT_FREE_VA.lock_irqsave();
+        let fv = fv_g.borrow_mut();
+        let mut fi: usize = 0;
+        while fi < fv.len()
+            invariant 0 <= fi <= fv@.len(),
+            decreases fv@.len() - fi,
+        {
+            let (fva, fspan) = fv[fi];
+            if fspan == span
+                && fva >= BPF_JIT_VA_BASE
+                && fva <= u64::MAX - span
+                && fva + span <= BPF_JIT_VA_LIMIT
+            {
+                let _ = fv.remove(fi);
+                return Some(fva);
+            }
+            fi += 1;
+        }
+    }
+    let rx_va = BPF_JIT_VA_NEXT.fetch_add(span);
+    if rx_va < BPF_JIT_VA_BASE || rx_va > u64::MAX - span || rx_va + span > BPF_JIT_VA_LIMIT {
+        return None;
+    }
+    Some(rx_va)
+}
+
+fn free_jit_va_range(va: u64, span: u64) {
+    let mut fv = BPF_JIT_FREE_VA.lock_irqsave();
+    if fv.len() < 1024 && fv.try_reserve(1).is_ok() {
+        fv.push((va, span));
+    }
+}
+
 fn map_jit_rx_zone(z: &mut mm::buddy::Zone, rx_va: u64, pa: u64, map_bytes: u64) -> (ok: bool)
     requires
         old(z).spec_wf(),
@@ -124,6 +185,19 @@ fn map_jit_rx_zone(z: &mut mm::buddy::Zone, rx_va: u64, pa: u64, map_bytes: u64)
 {
     let mut pt = crate::highmap::kernel_tables();
     pt.map(z, rx_va, pa, map_bytes, crate::highmap::kernel_bti_text_attrs())
+}
+
+fn zero_jit_rw_pages(rw_base: u64, map_bytes: u64) {
+    let mut off: u64 = 0;
+    while off <= map_bytes && map_bytes - off >= 8u64
+        invariant off <= map_bytes,
+        decreases map_bytes - off,
+    {
+        if let Some(addr) = rw_base.checked_add(off) {
+            crate::sysreg::mmio_write64(addr, 0);
+        }
+        off += 8u64;
+    }
 }
 
 fn jit_emit_buffer(code: &[u32]) -> (res: Option<JitImage>)
@@ -141,10 +215,30 @@ fn jit_emit_buffer(code: &[u32]) -> (res: Option<JitImage>)
 {
     let n = code.len();
     let bytes = n * 4;
-    let order = jit_calc_order(bytes)?;
-    let rw_base = crate::memory::alloc_pages(order)?;
-    if rw_base > u64::MAX - (bytes as u64) {
+    let map_bytes = (((bytes + 4095) / 4096) * 4096) as u64;
+    let limit_bytes = (BPF_JIT_LIMIT.load_relaxed() as u64).max(4096u64);
+    let prev_live = BPF_JIT_LIVE_BYTES.fetch_add(map_bytes);
+    if prev_live.saturating_add(map_bytes) > limit_bytes {
+        let _ = BPF_JIT_LIVE_BYTES.fetch_sub(map_bytes);
+        return None;
+    }
+    let order = match jit_calc_order(bytes) {
+        Some(o) => o,
+        None => {
+            let _ = BPF_JIT_LIVE_BYTES.fetch_sub(map_bytes);
+            return None;
+        }
+    };
+    let rw_base = match crate::memory::alloc_pages(order) {
+        Some(b) => b,
+        None => {
+            let _ = BPF_JIT_LIVE_BYTES.fetch_sub(map_bytes);
+            return None;
+        }
+    };
+    if rw_base > u64::MAX - (bytes as u64) || rw_base > u64::MAX - map_bytes {
         crate::memory::free_pages(rw_base, order);
+        let _ = BPF_JIT_LIVE_BYTES.fetch_sub(map_bytes);
         return None;
     }
     let mut idx: usize = 0;
@@ -169,11 +263,12 @@ fn jit_emit_buffer(code: &[u32]) -> (res: Option<JitImage>)
     let pa = match crate::highmap::linear_v2p(rw_base) {
         Some(p) => p,
         None => {
+            zero_jit_rw_pages(rw_base, map_bytes);
             crate::memory::free_pages(rw_base, order);
+            let _ = BPF_JIT_LIVE_BYTES.fetch_sub(map_bytes);
             return None;
         }
     };
-    let map_bytes = (((bytes + 4095) / 4096) * 4096) as u64;
     let _cap_bytes = (4096usize << order) as u64;
     proof {
         assert(
@@ -196,25 +291,55 @@ fn jit_emit_buffer(code: &[u32]) -> (res: Option<JitImage>)
                 (_cap_bytes % 4096u64) == 0u64,
                 map_bytes == ((((bytes + 4095) / 4096) * 4096) as u64);
     }
+    let span = map_bytes + 4096u64;
     // Reserve map_bytes + 4KB unmapped guard page from dedicated W^X JIT VA slice.
-    let rx_va = BPF_JIT_VA_NEXT.fetch_add(map_bytes + 4096u64);
-    if rx_va > u64::MAX - (map_bytes + 4096u64) || rx_va + map_bytes + 4096u64 > BPF_JIT_VA_LIMIT {
-        crate::memory::free_pages(rw_base, order);
-        return None;
-    }
+    let rx_va = match alloc_jit_va_range(span) {
+        Some(v) => v,
+        None => {
+            zero_jit_rw_pages(rw_base, map_bytes);
+            crate::memory::free_pages(rw_base, order);
+            let _ = BPF_JIT_LIVE_BYTES.fetch_sub(map_bytes);
+            return None;
+        }
+    };
     crate::highmap::flush_icache_range(rw_base, bytes);
     let mapped = crate::memory::with_zone!(|z| map_jit_rx_zone(z, rx_va, pa, map_bytes));
     if !mapped {
+        let mut l3s = Vec::new();
+        crate::memory::with_zone!(|z| unmap_jit_rx_zone(z, rx_va, map_bytes, &mut l3s));
+        crate::highmap::tlbi_vmalle1is();
+        free_detached_l3_pfns(&l3s);
+        free_jit_va_range(rx_va, span);
+        zero_jit_rw_pages(rw_base, map_bytes);
         crate::memory::free_pages(rw_base, order);
+        let _ = BPF_JIT_LIVE_BYTES.fetch_sub(map_bytes);
         return None;
     }
     crate::sysreg::dsb_ish();
     crate::sysreg::isb();
     crate::highmap::flush_icache_range(rx_va, bytes);
+    BPF_JIT_LAST_LIVE_VA.store(rx_va);
     Some(JitImage { base: rx_va, rw_base, order, len: bytes, map_bytes })
 }
 
-fn unmap_jit_rx_zone(z: &mut mm::buddy::Zone, base: u64, map_bytes: u64)
+fn free_detached_l3_pfns(pfns: &Vec<usize>) {
+    let mut i: usize = 0;
+    while i < pfns.len()
+        invariant 0 <= i <= pfns@.len(),
+        decreases pfns@.len() - i,
+    {
+        let va = crate::memory::p2v((pfns[i] as u64).saturating_mul(mm::PAGE_SIZE as u64));
+        crate::memory::free_pages(va, 0);
+        i += 1;
+    }
+}
+
+fn unmap_jit_rx_zone(
+    z: &mut mm::buddy::Zone,
+    base: u64,
+    map_bytes: u64,
+    detached_l3s: &mut Vec<usize>,
+)
     requires
         old(z).spec_wf(),
     ensures
@@ -228,17 +353,39 @@ fn unmap_jit_rx_zone(z: &mut mm::buddy::Zone, base: u64, map_bytes: u64)
             z.spec_wf(),
         decreases map_bytes - off,
     {
-        let _ = pt.unmap_page(z, base.wrapping_add(off));
+        let va = base.wrapping_add(off);
+        let _ = pt.unmap_page(z, va);
+        if (va & 0x1f_ffffu64) == 0u64 || (map_bytes - off <= 4096u64) {
+            if let Some(pfn) = pt.detach_empty_l3_at(z, va) {
+                if detached_l3s.try_reserve(1).is_ok() {
+                    detached_l3s.push(pfn);
+                }
+            }
+        }
         off = if map_bytes - off >= 4096u64 { off + 4096u64 } else { map_bytes };
+    }
+    if map_bytes > 0u64 {
+        if let Some(pfn) = pt.detach_empty_l3_at(z, base.wrapping_add(map_bytes.saturating_sub(4096u64))) {
+            if detached_l3s.try_reserve(1).is_ok() {
+                detached_l3s.push(pfn);
+            }
+        }
     }
 }
 
 impl JitImage {
     fn cleanup(&mut self) {
         if self.rw_base != 0 {
-            crate::memory::with_zone!(|z| unmap_jit_rx_zone(z, self.base, self.map_bytes));
+            let _ = BPF_JIT_LAST_LIVE_VA.compare_exchange(self.base, 0);
+            let mut l3s = Vec::new();
+            crate::memory::with_zone!(|z| unmap_jit_rx_zone(z, self.base, self.map_bytes, &mut l3s));
             crate::highmap::tlbi_vmalle1is();
+            free_detached_l3_pfns(&l3s);
+            zero_jit_rw_pages(self.rw_base, self.map_bytes);
             crate::memory::free_pages(self.rw_base, self.order);
+            free_jit_va_range(self.base, self.map_bytes.saturating_add(4096u64));
+            let _ = BPF_JIT_LIVE_BYTES.fetch_sub(self.map_bytes);
+            self.rw_base = 0;
         }
     }
 }
@@ -250,11 +397,11 @@ impl Drop for JitImage {
     }
 }
 
-pub fn jit_emit(insns: &[BpfInsn]) -> (res: Option<JitImage>)
+pub fn jit_emit_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Option<JitImage>)
     ensures
         res.is_some() ==> spec_jit_image_sound(res.unwrap()),
 {
-    let code = jit_encode(insns)?;
+    let code = jit_encode_with_maps(insns, map_tokens)?;
     jit_emit_buffer(&code)
 }
 
@@ -276,14 +423,14 @@ pub proof fn theorem_jit_emit_soundness(code: Seq<u32>, img: JitImage)
 {
 }
 
-fn jit_compile(insns: &[BpfInsn]) -> (res: Option<JitImage>)
+fn jit_compile_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Option<JitImage>)
     ensures
         res.is_some() ==> spec_jit_image_sound(res.unwrap()),
 {
     if BPF_JIT_ENABLE.load() == 0 {
         return None;
     }
-    jit_emit(insns)
+    jit_emit_with_maps(insns, map_tokens)
 }
 
 fn g32(b: &[u8], off: usize) -> (r: u32) {
@@ -1223,6 +1370,7 @@ pub struct BpfLink {
     pub link_type: u32,
     pub target_id: u64,
     pub attach_type: u32,
+    pub is_map: bool,
     pub prog_id: AtomicU32Cell,
 }
 
@@ -2553,8 +2701,11 @@ pub fn prog_from_fd(fd: i32) -> Result<Arc<BpfProg>, i32> {
 
 pub fn run_prog(prog: &BpfProg, data: &[u8]) -> u64 {
     if prog.prog_type == BPF_PROG_TYPE_SOCKET_FILTER
-        || prog.prog_type == BPF_PROG_TYPE_SK_SKB
+        || prog.prog_type == BPF_PROG_TYPE_SCHED_CLS
+        || prog.prog_type == BPF_PROG_TYPE_SCHED_ACT
         || prog.prog_type == BPF_PROG_TYPE_CGROUP_SKB
+        || prog.prog_type == BPF_PROG_TYPE_SK_SKB
+        || prog.prog_type == BPF_PROG_TYPE_LWT_IN
     {
         let mut skb = vec_zeroed(256);
         let mut pkt = vec_from_slice(data);
@@ -2562,21 +2713,43 @@ pub fn run_prog(prog: &BpfProg, data: &[u8]) -> u64 {
         let plen32 = pkt.len() as u32;
         p32(&mut skb, 0, plen32);
         let (_, dbase) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut pkt, &[]);
-        p64(&mut skb, 76, dbase);
-        p64(&mut skb, 80, sat_add_u64(dbase, pkt.len() as u64));
+        p64(&mut skb, 200, dbase);
+        p64(&mut skb, 208, sat_add_u64(dbase, pkt.len() as u64));
         let res = match eval_prog_with_pkt(prog, &mut skb, &mut pkt, 0) {
             (Ok(v), _) => v,
             (Err(_), _) => 0,
         };
         vfs::vops::drop_val(pkt);
         res
-    } else {
-        let mut scratch = vec_from_slice(data);
-        let mut empty_pkt: [u8; 0] = [];
-        match eval_prog_with_pkt(prog, &mut scratch, &mut empty_pkt, 0) {
+    } else if prog.prog_type == BPF_PROG_TYPE_XDP {
+        let mut xdp = vec_zeroed(40);
+        let mut pkt = vec_from_slice(data);
+        let (_, dbase) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut pkt, &[]);
+        p64(&mut xdp, 24, dbase);
+        p64(&mut xdp, 32, sat_add_u64(dbase, pkt.len() as u64));
+        let res = match eval_prog_with_pkt(prog, &mut xdp, &mut pkt, 0) {
             (Ok(v), _) => v,
             (Err(_), _) => 0,
-        }
+        };
+        vfs::vops::drop_val(pkt);
+        res
+    } else if prog.prog_type == BPF_PROG_TYPE_SK_MSG {
+        let mut msg = vec_zeroed(72);
+        let mut pkt = vec_from_slice(data);
+        #[verifier::truncate]
+        let plen32 = pkt.len() as u32;
+        let (_, dbase) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut pkt, &[]);
+        p64(&mut msg, 0, dbase);
+        p64(&mut msg, 8, sat_add_u64(dbase, pkt.len() as u64));
+        p32(&mut msg, 52, plen32);
+        let res = match eval_prog_with_pkt(prog, &mut msg, &mut pkt, 0) {
+            (Ok(v), _) => v,
+            (Err(_), _) => 0,
+        };
+        vfs::vops::drop_val(pkt);
+        res
+    } else {
+        0
     }
 }
 
@@ -2606,6 +2779,7 @@ struct JitRtState {
     map_bufs: Vec<(Arc<BpfMap>, Vec<u8>, Vec<u8>, u64)>,
     rb_resvs: Vec<(Arc<BpfMap>, Vec<u8>, u64)>,
     cb_bufs: Vec<(Vec<u8>, u64)>,
+    retired_bufs: Vec<Vec<u8>>,
     decision: SockMapDecision,
 }
 
@@ -2775,6 +2949,24 @@ fn rt_entry_addr_in_bounds(rt: &JitRtState, addr: u64, sz: usize) -> bool {
             return true;
         }
         cbi += 1;
+    }
+    false
+}
+
+fn rt_pkt_in_bounds(addr: u64, sz: usize, rt_id: u64) -> bool {
+    let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+    let g = &*g_lock;
+    let mut i: usize = 0;
+    while i < g.len()
+        invariant
+            0 <= i <= g@.len(),
+        decreases g@.len() - i,
+    {
+        if g[i].0 == rt_id {
+            let rt = &g[i].1;
+            return rt.pkt_base != 0 && in_mem_region(addr, sz, rt.pkt_base, rt.pkt_end);
+        }
+        i += 1;
     }
     false
 }
@@ -3046,10 +3238,11 @@ pub(crate) extern "C" fn jit_helper_trampoline(
             r2
         };
         let pbase = rt_pkt_base(rt_id);
-        if pbase == 0 || (sz != 1 && sz != 2 && sz != 4) {
+        let addr = sat_add_u64(pbase, off);
+        if pbase == 0 || (sz != 1 && sz != 2 && sz != 4) || !rt_pkt_in_bounds(addr, sz, rt_id) {
             return 0;
         }
-        let Ok(bytes) = verified_mem_rw(sat_add_u64(pbase, off), sz, rt_id, None, None) else {
+        let Ok(bytes) = verified_mem_rw(addr, sz, rt_id, None, None) else {
             return 0;
         };
         if bytes.len() < sz {
@@ -3255,7 +3448,8 @@ pub(crate) extern "C" fn jit_helper_trampoline(
                     decreases g@.len() - i,
                 {
                     if g[i].0 == rt_id {
-                        let mbufs = &mut g[i].1.map_bufs;
+                        let rt = &mut g[i].1;
+                        let mbufs = &mut rt.map_bufs;
                         let mut j: usize = 0;
                         while j < mbufs.len()
                             invariant
@@ -3263,7 +3457,8 @@ pub(crate) extern "C" fn jit_helper_trampoline(
                             decreases mbufs@.len() - j,
                         {
                             if mbufs[j].0.id == m.id && bytes_eq(mbufs[j].1.as_slice(), key.as_slice()) {
-                                mbufs.remove(j);
+                                let (_, _, vb, _) = mbufs.remove(j);
+                                rt.retired_bufs.push(vb);
                             } else {
                                 j += 1;
                             }
@@ -3430,6 +3625,19 @@ pub(crate) extern "C" fn jit_helper_trampoline(
             };
             if let Some((m, b)) = removed {
                 let _ = ringbuf_emit(&m, &b, discard);
+                let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+                let g = &mut *g_lock;
+                let mut i: usize = 0;
+                while i < g.len()
+                    invariant 0 <= i <= g@.len(),
+                    decreases g@.len() - i,
+                {
+                    if g[i].0 == rt_id {
+                        g[i].1.retired_bufs.push(b);
+                        break;
+                    }
+                    i += 1;
+                }
             }
             0
         }
@@ -3475,21 +3683,31 @@ pub(crate) extern "C" fn jit_helper_trampoline(
         }
         BPF_FUNC_SKB_LOAD_BYTES | BPF_FUNC_SKB_LOAD_BYTES_RELATIVE => {
             let pbase = rt_pkt_base(rt_id);
-            if pbase == 0 { return bpf_neg_err(EFAULT); }
+            if pbase == 0 || r2 > (u32::MAX as u64) || r4 > (MAX_BPF_STACK as u64) {
+                return bpf_neg_err(EFAULT);
+            }
             let off = r2 as usize;
             let len = r4 as usize;
             let src = sat_add_u64(pbase, off as u64);
+            if !rt_pkt_in_bounds(src, len, rt_id) {
+                return bpf_neg_err(EFAULT);
+            }
             let Ok(data) = verified_mem_rw(src, len, rt_id, None, None) else { return bpf_neg_err(EFAULT); };
             let _ = verified_mem_rw(r3, len, rt_id, None, Some(&data));
             0
         }
         BPF_FUNC_SKB_STORE_BYTES => {
             let pbase = rt_pkt_base(rt_id);
-            if pbase == 0 { return bpf_neg_err(EFAULT); }
+            if pbase == 0 || r2 > (u32::MAX as u64) || r4 > (MAX_BPF_VALUE_SIZE as u64) {
+                return bpf_neg_err(EFAULT);
+            }
             let off = r2 as usize;
             let len = r4 as usize;
-            let Ok(data) = verified_mem_rw(r3, len, rt_id, None, None) else { return bpf_neg_err(EFAULT); };
             let dst = sat_add_u64(pbase, off as u64);
+            if !rt_pkt_in_bounds(dst, len, rt_id) {
+                return bpf_neg_err(EFAULT);
+            }
+            let Ok(data) = verified_mem_rw(r3, len, rt_id, None, None) else { return bpf_neg_err(EFAULT); };
             match verified_mem_rw(dst, len, rt_id, None, Some(&data)) {
                 Ok(_) => 0,
                 Err(e) => bpf_neg_err(e),
@@ -4581,7 +4799,14 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
                 let addr = (regs[ins.src()] as i64).wrapping_add(ins.off as i64) as u64;
                 let tag = addr & TAG_MASK;
                 let raw_r: Result<u64, i32> = if tag == CTX_TAG && addr >= CTX_TAG && (addr - CTX_TAG) < 0x1000_0000u64 {
-                    fast_read_buf(ctx, (addr - CTX_TAG) as usize, sz)
+                    let coff = (addr - CTX_TAG) as usize;
+                    if is_net_skb_prog(prog.prog_type) && (coff == 76 || coff == 80) && (sz == 4 || sz == 8) {
+                        Ok(if coff == 76 { PKT_TAG } else { sat_add_u64(PKT_TAG, pkt.len() as u64) })
+                    } else if prog.prog_type == BPF_PROG_TYPE_XDP && (coff == 0 || coff == 8) && (sz == 4 || sz == 8) {
+                        Ok(if coff == 0 { PKT_TAG } else { sat_add_u64(PKT_TAG, pkt.len() as u64) })
+                    } else {
+                        fast_read_buf(ctx, coff, sz)
+                    }
                 } else if tag == STK_TAG && addr >= STK_TAG && (addr - STK_TAG) < 512u64 {
                     fast_read_buf(&stack, (addr - STK_TAG) as usize, sz)
                 } else if tag == PKT_TAG && addr >= PKT_TAG && (addr - PKT_TAG) < 0x1000_0000u64 {
@@ -5451,18 +5676,35 @@ fn eval_bpf_interp_at(
                     }
                 };
                 let addr = (regs[ins.src()] as i64).wrapping_add(ins.off as i64) as u64;
-                let bytes = match verified_mem_rw(addr, sz, rt_id, None, None) {
+                let (cbase, cend) = rt_ctx_bounds(rt_id);
+                let (eff_addr, eff_sz) = if cbase != 0 && addr >= cbase && addr < cend {
+                    let coff = addr - cbase;
+                    if is_net_skb_prog(prog.prog_type) && (sz == 4 || sz == 8) && coff == 76 {
+                        (sat_add_u64(cbase, 200), 8usize)
+                    } else if is_net_skb_prog(prog.prog_type) && (sz == 4 || sz == 8) && coff == 80 {
+                        (sat_add_u64(cbase, 208), 8usize)
+                    } else if prog.prog_type == BPF_PROG_TYPE_XDP && (sz == 4 || sz == 8) && coff == 0 {
+                        (sat_add_u64(cbase, 24), 8usize)
+                    } else if prog.prog_type == BPF_PROG_TYPE_XDP && (sz == 4 || sz == 8) && coff == 8 {
+                        (sat_add_u64(cbase, 32), 8usize)
+                    } else {
+                        (addr, sz)
+                    }
+                } else {
+                    (addr, sz)
+                };
+                let bytes = match verified_mem_rw(eff_addr, eff_sz, rt_id, None, None) {
                     Ok(b) => b,
                     Err(e) => {
                         ires = Err(e);
                         break 'vm;
                     }
                 };
-                if bytes.len() < sz {
+                if bytes.len() < eff_sz {
                     ires = Err(EFAULT);
                     break 'vm;
                 }
-                let raw = match sz {
+                let raw = match eff_sz {
                     1 => bytes[0] as u64,
                     2 => u16_from_le([bytes[0], bytes[1]]) as u64,
                     4 => u32_from_le([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64,
@@ -5566,11 +5808,12 @@ fn eval_bpf_interp_at(
                     let uimm = ins.imm as u32;
                     uimm as u64
                 };
-                if pkt_base == 0 {
+                let paddr = sat_add_u64(pkt_base, off);
+                if pkt_base == 0 || !rt_pkt_in_bounds(paddr, sz, rt_id) {
                     ires = Err(EFAULT);
                     break 'vm;
                 }
-                let bytes = match verified_mem_rw(sat_add_u64(pkt_base, off), sz, rt_id, None, None) {
+                let bytes = match verified_mem_rw(paddr, sz, rt_id, None, None) {
                     Ok(b) => b,
                     Err(e) => {
                         ires = Err(e);
@@ -5708,13 +5951,15 @@ fn eval_bpf_interp_at(
                                         reg_get_arc(&gp, tid)
                                     };
                                     if let Some(tp) = tp_opt {
-                                        let (cbase, cend) = rt_ctx_bounds(rt_id);
-                                        let clen = sat_sub_u64(cend, cbase) as usize;
-                                        if let Ok(mut ccopy) = verified_mem_rw(cbase, clen, rt_id, None, None) {
-                                            let mut empty_pkt: [u8; 0] = [];
-                                            let (tr, _, _, _) = eval_prog_with_sock(&tp, &mut ccopy, &mut empty_pkt, tail_depth + 1, 0, 0, 0);
-                                            ires = tr;
-                                            tailed = true;
+                                        if tp.prog_type == prog.prog_type {
+                                            let (cbase, cend) = rt_ctx_bounds(rt_id);
+                                            let clen = sat_sub_u64(cend, cbase) as usize;
+                                            if let Ok(mut ccopy) = verified_mem_rw(cbase, clen, rt_id, None, None) {
+                                                let mut empty_pkt: [u8; 0] = [];
+                                                let (tr, _, _, _) = eval_prog_with_sock(&tp, &mut ccopy, &mut empty_pkt, tail_depth + 1, 0, 0, 0);
+                                                ires = tr;
+                                                tailed = true;
+                                            }
                                         }
                                     }
                                 }
@@ -5913,6 +6158,7 @@ fn eval_prog_with_sock(
                 map_bufs: Vec::new(),
                 rb_resvs: Vec::new(),
                 cb_bufs: Vec::new(),
+                retired_bufs: Vec::new(),
                 decision: SOCKMAP_PASS,
             },
         ));
@@ -6731,7 +6977,63 @@ pub fn run_cgroup_skb_fast(cgroup_id: u64, attach_type: u32, payload_len: u32, f
     run_cgroup_bpf_hook(cgroup_id, attach_type, &mut ctx256)
 }
 
+fn trace_kind_matches_prog(prog_type: u32, attach_kind: u32) -> bool {
+    match attach_kind {
+        BPF_PERF_EVENT => {
+            prog_type == BPF_PROG_TYPE_PERF_EVENT
+                || prog_type == BPF_PROG_TYPE_KPROBE
+                || prog_type == BPF_PROG_TYPE_TRACEPOINT
+                || prog_type == BPF_PROG_TYPE_RAW_TRACEPOINT
+        }
+        BPF_PROG_TYPE_KPROBE => prog_type == BPF_PROG_TYPE_KPROBE,
+        BPF_PROG_TYPE_TRACEPOINT => prog_type == BPF_PROG_TYPE_TRACEPOINT,
+        BPF_PROG_TYPE_RAW_TRACEPOINT => prog_type == BPF_PROG_TYPE_RAW_TRACEPOINT,
+        _ => false,
+    }
+}
+
+fn prog_type_matches_attach(prog_type: u32, is_map: bool, attach_type: u32) -> bool {
+    if is_map {
+        match attach_type {
+            BPF_SK_MSG_VERDICT => prog_type == BPF_PROG_TYPE_SK_MSG,
+            BPF_SK_SKB_STREAM_PARSER | BPF_SK_SKB_STREAM_VERDICT => prog_type == BPF_PROG_TYPE_SK_SKB,
+            _ => false,
+        }
+    } else {
+        match attach_type {
+            BPF_CGROUP_INET_INGRESS | BPF_CGROUP_INET_EGRESS => prog_type == BPF_PROG_TYPE_CGROUP_SKB,
+            BPF_CGROUP_INET_SOCK_CREATE | BPF_CGROUP_INET_SOCK_RELEASE => prog_type == BPF_PROG_TYPE_CGROUP_SOCK,
+            BPF_CGROUP_SOCK_OPS => prog_type == BPF_PROG_TYPE_SOCK_OPS,
+            BPF_CGROUP_DEVICE => prog_type == BPF_PROG_TYPE_CGROUP_DEVICE,
+            BPF_CGROUP_INET4_BIND
+            | BPF_CGROUP_INET6_BIND
+            | BPF_CGROUP_INET4_CONNECT
+            | BPF_CGROUP_INET6_CONNECT
+            | BPF_CGROUP_UDP4_SENDMSG
+            | BPF_CGROUP_UDP6_SENDMSG
+            | BPF_CGROUP_UDP4_RECVMSG
+            | BPF_CGROUP_UDP6_RECVMSG => prog_type == BPF_PROG_TYPE_CGROUP_SOCK_ADDR,
+            BPF_CGROUP_GETSOCKOPT | BPF_CGROUP_SETSOCKOPT => prog_type == BPF_PROG_TYPE_CGROUP_SOCKOPT,
+            BPF_PERF_EVENT => {
+                prog_type == BPF_PROG_TYPE_PERF_EVENT
+                    || prog_type == BPF_PROG_TYPE_KPROBE
+                    || prog_type == BPF_PROG_TYPE_TRACEPOINT
+                    || prog_type == BPF_PROG_TYPE_RAW_TRACEPOINT
+            }
+            _ => false,
+        }
+    }
+}
+
 pub fn attach_trace_prog(attach_kind: u32, target_id: u64, prog_id: u32) -> Result<(), i32> {
+    let p_opt = {
+        let gp = BPF_PROGS.lock_irqsave();
+        reg_get_arc(&gp, prog_id)
+    };
+    let Some(p) = p_opt else { return Err(ENOENT); };
+    if !trace_kind_matches_prog(p.prog_type, attach_kind) {
+        return Err(EINVAL);
+    }
     bpf_set_attach(true, BPF_LINK_TYPE_TRACING, target_id, false, attach_kind, prog_id, 0)
 }
 
@@ -6931,8 +7233,8 @@ pub fn bpf_sockmap_eval_skb(sock_cookie: u64, payload: &[u8]) -> SockMapDecision
     #[verifier::truncate]
     let plen32 = pkt.len() as u32;
     p32(&mut skb, 0, plen32);
-    p64(&mut skb, 76, pbase);
-    p64(&mut skb, 80, sat_add_u64(pbase, pkt.len() as u64));
+    p64(&mut skb, 200, pbase);
+    p64(&mut skb, 208, sat_add_u64(pbase, pkt.len() as u64));
     let mut d = SOCKMAP_PASS;
     if let Some(ppid) = parser_opt {
         let p_opt = {
@@ -7605,6 +7907,18 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             let mut maps: Vec<(usize, Arc<BpfMap>)> = Vec::new();
             let mut bound_maps: Vec<u32> = Vec::new();
             let mut map_metas: Vec<BpfMapMeta> = Vec::new();
+            let mut map_id_to_meta: Vec<(u32, usize)> = Vec::new();
+            let mut map_tokens: Vec<u64> = Vec::with_capacity(insns.len());
+            let mut mti_init: usize = 0;
+            while mti_init < insns.len()
+                invariant
+                    0 <= mti_init <= insns@.len(),
+                    map_tokens@.len() == mti_init,
+                decreases insns@.len() - mti_init,
+            {
+                map_tokens.push(0u64);
+                mti_init += 1;
+            }
             let mut idx_i: usize = 0;
             while idx_i < insns.len()
                 invariant
@@ -7612,6 +7926,8 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                     insns@.len() <= MAX_BPF_INSNS,
                     is_ld_imm_hi@.len() == insns@.len(),
                     pc_to_map@.len() == insns@.len(),
+                    map_tokens@.len() == insns@.len(),
+                    map_id_to_meta@.len() == map_metas@.len(),
                     forall|k: int| 0 <= k < map_metas@.len() ==> (#[trigger] map_metas@[k]).spec_valid(),
                 decreases insns@.len() - idx_i,
             {
@@ -7649,16 +7965,38 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                         {
                             return Err(EINVAL);
                         }
-                        let idx = maps.len();
-                        map_metas.push(BpfMapMeta {
-                            map_type: arc.map_type,
-                            key_size: arc.key_size,
-                            value_size: arc.value_size,
-                            max_entries: meta_me,
-                        });
+                        let mut existing_idx: Option<usize> = None;
+                        let mut mii: usize = 0;
+                        while mii < map_id_to_meta.len() && existing_idx.is_none()
+                            invariant
+                                0 <= mii <= map_id_to_meta@.len(),
+                                map_id_to_meta@.len() == map_metas@.len(),
+                                existing_idx.is_some() ==> existing_idx.unwrap() < map_metas@.len(),
+                            decreases map_id_to_meta@.len() - mii,
+                        {
+                            if map_id_to_meta[mii].0 == arc.id && map_id_to_meta[mii].1 < map_metas.len() {
+                                existing_idx = Some(map_id_to_meta[mii].1);
+                            }
+                            mii += 1;
+                        }
+                        let idx = match existing_idx {
+                            Some(ei) => ei,
+                            None => {
+                                let ni = map_metas.len();
+                                map_metas.push(BpfMapMeta {
+                                    map_type: arc.map_type,
+                                    key_size: arc.key_size,
+                                    value_size: arc.value_size,
+                                    max_entries: meta_me,
+                                });
+                                map_id_to_meta.push((arc.id, ni));
+                                ni
+                            }
+                        };
                         if !vec_contains_u32(&bound_maps, arc.id) {
                             bound_maps.push(arc.id);
                         }
+                        map_tokens[idx_i] = encode_map_token(arc.id);
                         maps.push((idx_i, arc));
                         pc_to_map[idx_i] = idx;
                     } else if ins.src() == BPF_PSEUDO_FUNC {
@@ -7676,7 +8014,8 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                 idx_i += 1;
             }
             let mut log_bytes = Vec::new();
-            let verified_insns = match verify_program_core(&insns, &is_ld_imm_hi, &pc_to_map, &map_metas, prog_type, &mut log_bytes) {
+            let mut ctx_pkt_ldx: Vec<u8> = Vec::new();
+            let verified_insns = match verify_program_core_ex(&insns, &is_ld_imm_hi, &pc_to_map, &map_metas, prog_type, &mut log_bytes, &mut ctx_pkt_ldx) {
                 Ok(v) => v,
                 Err(e) => {
                     if log_buf != 0 && log_size > 0 {
@@ -7801,7 +8140,39 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                 fii += 1;
             }
             let fast_cg_acct = compile_fast_cgroup_acct(prog_type, &insns, &maps, fast_array_only);
-            let jit = jit_compile(&insns);
+            let mut jit_ok_ctx = true;
+            let mut jit_insns: Vec<BpfInsn> = Vec::with_capacity(insns.len());
+            let mut ji: usize = 0;
+            while ji < insns.len()
+                invariant
+                    0 <= ji <= insns@.len(),
+                decreases insns@.len() - ji,
+            {
+                let mut ins = insns[ji];
+                let k = if ji < ctx_pkt_ldx.len() { ctx_pkt_ldx[ji] } else { 0u8 };
+                if k == 0xffu8 {
+                    jit_ok_ctx = false;
+                } else if k == 1u8 {
+                    ins.code = BPF_LDX | BPF_MEM | 0x18;
+                    ins.off = 200;
+                } else if k == 2u8 {
+                    ins.code = BPF_LDX | BPF_MEM | 0x18;
+                    ins.off = 208;
+                } else if k == 3u8 {
+                    ins.code = BPF_LDX | BPF_MEM | 0x18;
+                    ins.off = 24;
+                } else if k == 4u8 {
+                    ins.code = BPF_LDX | BPF_MEM | 0x18;
+                    ins.off = 32;
+                }
+                jit_insns.push(ins);
+                ji += 1;
+            }
+            let jit = if jit_ok_ctx {
+                jit_compile_with_maps(&jit_insns, &map_tokens)
+            } else {
+                None
+            };
             let id = NEXT_ID.fetch_add(1);
             let prog = Arc::new(BpfProg {
                 id,
@@ -7911,6 +8282,9 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             let flags = g32(&attr, 12);
             let (target_id, is_map) = resolve_bpf_target(tfd, attach_type)?;
             let prog = prog_from_fd(pfd)?;
+            if cmd == BPF_PROG_ATTACH && !prog_type_matches_attach(prog.prog_type, is_map, attach_type) {
+                return Err(EINVAL);
+            }
             bpf_set_attach(cmd == BPF_PROG_ATTACH, 0, target_id, is_map, attach_type, prog.id, flags)?;
             Ok(0)
         }
@@ -7994,6 +8368,12 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                 reg_get_arc(&gp, prog_id)
             };
             let Some(prog) = prog_opt else { return Err(EBADF); };
+            if !(is_net_skb_prog(prog.prog_type)
+                || prog.prog_type == BPF_PROG_TYPE_XDP
+                || prog.prog_type == BPF_PROG_TYPE_SK_MSG)
+            {
+                return Err(EOPNOTSUPP);
+            }
             let mut pkt = vec_zeroed(min_usize(size_in, 65536));
             if !pkt.is_empty() && data_in != 0 {
                 if copy_from_user(&mut pkt, data_in).is_err() {
@@ -8124,7 +8504,31 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                     None => usize::MAX,
                 };
                 if jited_ptr != 0 && want_jited_len > 0 && jlen > 0 {
-                    if let Some(words) = jit_encode(&p.insns) {
+                    let mut info_toks: Vec<u64> = Vec::with_capacity(p.insns.len());
+                    let mut iz: usize = 0;
+                    while iz < p.insns.len()
+                        invariant
+                            0 <= iz <= p.insns@.len(),
+                            info_toks@.len() == iz,
+                        decreases p.insns@.len() - iz,
+                    {
+                        info_toks.push(0u64);
+                        iz += 1;
+                    }
+                    let mut mti: usize = 0;
+                    while mti < p.maps.len()
+                        invariant
+                            0 <= mti <= p.maps@.len(),
+                            info_toks@.len() == p.insns@.len(),
+                        decreases p.maps@.len() - mti,
+                    {
+                        let mpc = p.maps[mti].0;
+                        if mpc < info_toks.len() {
+                            info_toks[mpc] = encode_map_token(p.maps[mti].1.id);
+                        }
+                        mti += 1;
+                    }
+                    if let Some(words) = jit_encode_with_maps(&p.insns, &info_toks) {
                         let jcap = match mul_checked_usize(words.len(), 4) {
                             Some(c) => c,
                             None => 0,
@@ -8262,6 +8666,9 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             let prog = prog_from_fd(pfd)?;
             let attach_type = g32(&attr, 8);
             let (target_id, is_map) = resolve_bpf_target(target_fd, attach_type)?;
+            if !prog_type_matches_attach(prog.prog_type, is_map, attach_type) {
+                return Err(EINVAL);
+            }
             let link_type = if !is_map && is_cgroup_attach_type(attach_type) {
                 BPF_LINK_TYPE_CGROUP
             } else if attach_type == BPF_PERF_EVENT {
@@ -8276,6 +8683,7 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                 link_type,
                 target_id,
                 attach_type,
+                is_map,
                 prog_id: AtomicU32Cell::new(prog.id),
             });
             {
@@ -8290,16 +8698,19 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             #[verifier::truncate]
             let pfd = g32(&attr, 4) as i32;
             let new_prog = prog_from_fd(pfd)?;
-            let (old_pid, lt, tid, at) = {
+            let (old_pid, lt, tid, at, is_map) = {
                 let f = file(lfd)?;
                 let process::Kind::Anon(a) = &f.kind else { return Err(EBADF); };
                 let Some(BpfAnon::Link(link)) = a.as_bpf_aux() else { return Err(EBADF); };
                 let lr = link.get();
+                if !prog_type_matches_attach(new_prog.prog_type, lr.is_map, lr.attach_type) {
+                    return Err(EINVAL);
+                }
                 let old = lr.prog_id.swap(new_prog.id);
-                (old, lr.link_type, lr.target_id, lr.attach_type)
+                (old, lr.link_type, lr.target_id, lr.attach_type, lr.is_map)
             };
-            let _ = bpf_set_attach(false, lt, tid, false, at, old_pid, 0);
-            bpf_set_attach(true, lt, tid, false, at, new_prog.id, 0)?;
+            let _ = bpf_set_attach(false, lt, tid, is_map, at, old_pid, 0);
+            bpf_set_attach(true, lt, tid, is_map, at, new_prog.id, 0)?;
             Ok(0)
         }
         BPF_MAP_FREEZE => {

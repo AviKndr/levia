@@ -991,6 +991,9 @@ pub fn sleep_until_interruptible(deadline: u64) -> bool {
     {
         if sched::locks_held() == 0 {
             crate::signal::maybe_stop_current();
+            if crate::cgroup::should_freeze_current() {
+                crate::cgroup::park_if_frozen();
+            }
         }
         let now = now_ns();
         if now >= deadline {
@@ -1013,6 +1016,13 @@ pub fn sleep_until_interruptible(deadline: u64) -> bool {
             me.state.store(sched::RUNNING);
             crate::sysreg::irq_restore(f);
             return false;
+        }
+        if sched::locks_held() == 0 && crate::cgroup::should_freeze_current() {
+            me.state.store(sched::RUNNING);
+            crate::sysreg::irq_restore(f);
+            vfs::vops::drop_val(me);
+            crate::cgroup::park_if_frozen();
+            continue;
         }
         let rem = deadline.saturating_sub(now_ns());
         if rem == 0 {

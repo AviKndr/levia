@@ -44,6 +44,7 @@ core::arch::global_asm!(
     .globl __kunit_fault_probe
     .globl __kunit_fault_fixup
 __kunit_fault_probe:
+    bti     c
     ldr     x0, [x0]
 __kunit_fault_fixup:
     ret
@@ -968,7 +969,7 @@ fn try_catch_run<F: FnOnce() + Send + 'static>(f: F) -> (res: i32)
 {
     let rc = Arc::new(AtomicI32Cell::new(0));
     let rc2 = rc.clone();
-    let th = sched::spawn("kunit_try_catch", 0, move || {
+    let Ok(th) = sched::spawn("kunit_try_catch", 0, move || {
         let tid = sched::current().id;
         KUNIT_FAULT_CAUGHT.store(false);
         KUNIT_FAULT_TID.store(tid);
@@ -977,7 +978,9 @@ fn try_catch_run<F: FnOnce() + Send + 'static>(f: F) -> (res: i32)
         if KUNIT_FAULT_CAUGHT.swap(false) {
             rc2.store(-4); // -EINTR from try_fault
         }
-    });
+    }) else {
+        return -12; // -ENOMEM
+    };
     sched::join(&th);
     rc.load()
 }
@@ -1305,9 +1308,15 @@ pub(crate) fn run_case(suite: &str, case: &str, t: &mut Kunit) {
     } else if str_eq(suite, "backtrace-suppression-test") && str_eq(case, "backtrace_suppression_test_cross_kthread") {
         let other_caught = Arc::new(AtomicBoolCell::new(false));
         let oc = other_caught.clone();
-        let th = sched::spawn("bt_suppress_other", 0, move || {
+        let th = match sched::spawn("bt_suppress_other", 0, move || {
             oc.store(current_test_ptr() != 0);
-        });
+        }) {
+            Ok(x) => x,
+            Err(_) => {
+                t.expect_true(false, "cross kthread isolated: spawn failed");
+                return;
+            }
+        };
         sched::join(&th);
         t.expect_true(!other_caught.load(), "cross kthread isolated");
 
@@ -1610,9 +1619,15 @@ pub(crate) fn run_case(suite: &str, case: &str, t: &mut Kunit) {
     } else if str_eq(suite, "kunit_current") && str_eq(case, "kunit_current_fail_test") {
         let got = Arc::new(AtomicUsizeCell::new(999));
         let gc = got.clone();
-        let th = sched::spawn("kunit_curr_child", 0, move || {
+        let th = match sched::spawn("kunit_curr_child", 0, move || {
             gc.store(current_test_ptr());
-        });
+        }) {
+            Ok(x) => x,
+            Err(_) => {
+                t.expect_true(false, "unrelated kthread has no current kunit: spawn failed");
+                return;
+            }
+        };
         sched::join(&th);
         t.expect_eq_usize(got.load(), 0, "unrelated kthread has no current kunit");
 

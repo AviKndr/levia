@@ -174,7 +174,7 @@ impl<D: Disk> Ext4<D> {
                                     by (nonlinear_arith)
                                     requires p < self.blocks_count, bs == self.bs, bs > 0;
                             }
-                            let mut raw = vec![0u8; k * bs];
+                            let mut raw = try_vec_zeroed(k * bs)?;
                             let off_b = p * (bs as u64);
                             match self.disk.read_at(off_b, raw.as_mut_slice()) {
                                 Ok(()) => {}
@@ -775,7 +775,7 @@ impl<D: Disk> Ext4<D> {
             return Ok(self.decode_str(&ind.root()[..size]));
         }
         let bs = self.bs;
-        let mut v = vec![0u8; size];
+        let mut v = try_vec_zeroed(size)?;
         let mut done: usize = 0;
         while done < size
             invariant

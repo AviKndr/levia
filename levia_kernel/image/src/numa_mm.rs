@@ -1287,6 +1287,9 @@ pub fn sys_pkey_mprotect(addr: u64, len: u64, prot: u32, pkey: i32) -> Result<i6
     if (addr & (PAGE - 1u64)) != 0u64 {
         return Err(EINVAL);
     }
+    if (prot & PROT_MTE) != 0u32 && !hw_mte_supported() {
+        return Err(EINVAL);
+    }
     let valid_prot: u32 =
         PROT_READ | PROT_WRITE | PROT_EXEC | PROT_BTI | PROT_MTE | 0x0100_0000u32 | 0x0200_0000u32;
     if (prot & !valid_prot) != 0u32 {
@@ -1336,18 +1339,9 @@ pub fn sys_pkey_mprotect(addr: u64, len: u64, prot: u32, pkey: i32) -> Result<i6
             return Err(EPERM);
         }
         if (prot & PROT_WRITE) != 0u32 {
-            let vkeys = vops::btree_keys(&g.vmas);
-            let mut vki: usize = 0;
-            while vki < vkeys.len()
-                invariant 0 <= vki <= vkeys@.len(),
-                decreases vkeys@.len() - vki,
-            {
-                if let Some(v) = g.vmas.get(&vkeys[vki]) {
-                    if v.end > addr && v.start < end && !v.may_write {
-                        return Err(EACCES);
-                    }
-                }
-                vki += 1;
+            let add_bytes = crate::syscall_mm::vmas_mprotect_check_write(&g.vmas, addr, end)?;
+            if add_bytes > 0 && !crate::usermm::check_overcommit(add_bytes / 1024, false) {
+                return Err(ENOMEM);
             }
         }
         if !g.protect(addr, end, eff_prot) {
@@ -1405,7 +1399,7 @@ pub fn hw_mte_level() -> u64 {
 }
 
 pub fn hw_mte_supported() -> bool {
-    hw_mte_level() >= 2u64
+    false
 }
 
 pub fn hw_bti_supported() -> bool {

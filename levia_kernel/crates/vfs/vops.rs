@@ -73,6 +73,72 @@ pub fn vec_from_slice(b: &[u8]) -> (v: Vec<u8>)
     }
 }
 
+/// Fallible empty `Vec<T>` allocation reserving `cap` slots (`None` on OOM).
+#[cfg_attr(not(verus_keep_ghost), inline)]
+pub fn try_vec_with_capacity<T>(cap: usize) -> (res: Option<Vec<T>>)
+    ensures
+        res.is_some() ==> res.unwrap()@.len() == 0usize,
+{
+    let mut v: Vec<T> = Vec::new();
+    if cap > 0 && v.try_reserve_exact(cap).is_err() {
+        return None;
+    }
+    Some(v)
+}
+
+/// Fallible zero-initialized `Vec<u8>` of length `n` (`None` on OOM).
+#[cfg_attr(not(verus_keep_ghost), inline)]
+pub fn try_vec_zeroed(n: usize) -> (res: Option<Vec<u8>>)
+    ensures
+        res.is_some() ==> ({
+            let v = res.unwrap();
+            v@.len() == n && forall|i: int| 0 <= i < n ==> v@[i] == 0u8
+        }),
+{
+    let mut v: Vec<u8> = Vec::new();
+    if n > 0 && v.try_reserve_exact(n).is_err() {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            v@.len() == i,
+            forall|k: int| 0 <= k < i ==> v@[k] == 0u8,
+        decreases n - i,
+    {
+        v.push(0u8);
+        i += 1;
+    }
+    Some(v)
+}
+
+/// Fallible clone of byte slice `b` into a fresh `Vec<u8>` (`None` on OOM).
+#[cfg_attr(not(verus_keep_ghost), inline)]
+pub fn try_vec_from_slice(b: &[u8]) -> (res: Option<Vec<u8>>)
+    ensures
+        res.is_some() ==> res.unwrap()@ =~= b@,
+{
+    let n = b.len();
+    let mut v: Vec<u8> = Vec::new();
+    if n > 0 && v.try_reserve_exact(n).is_err() {
+        return None;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            n == b@.len(),
+            0 <= i <= n,
+            v@.len() == i,
+            forall|k: int| 0 <= k < i ==> v@[k] == b@[k],
+        decreases n - i,
+    {
+        v.push(b[i]);
+        i += 1;
+    }
+    Some(v)
+}
+
 /// Copy `src` into `dst` of equal length.
 #[cfg_attr(not(verus_keep_ghost), inline)]
 pub fn slice_copy_from_slice<T: Copy>(dst: &mut [T], src: &[T])

@@ -7,7 +7,17 @@ use super::*;
 #[no_mangle]
 static boot_l0: [u8; 4096] = [0; 4096];
 #[no_mangle]
+static boot_l1: [u8; 4096] = [0; 4096];
+#[no_mangle]
 static _head: u8 = 0;
+#[no_mangle]
+static __text_start: u8 = 0;
+#[no_mangle]
+static __sysroot_text_start: u8 = 0;
+#[no_mangle]
+static __rodata_start: u8 = 0;
+#[no_mangle]
+static __data_start: u8 = 0;
 #[no_mangle]
 static _end: u8 = 0;
 #[no_mangle]
@@ -699,4 +709,15 @@ fn test_arm84_tcr_16k_and_psci_suspend_encoding() {
     assert_eq!(pwr & 0xffff, 0x0123);
     assert_ne!(pwr & psci::PSCI_STATE_TYPE_POWERDOWN, 0);
     assert_eq!((pwr >> 24) & 3, 2);
+}
+
+#[test]
+fn test_above_4g_ram_and_memory_geom_helpers() {
+    // Verify 8 GiB RAM page accounting (>4 GiB) works without 32-bit truncation
+    let pages_8g = memory::nr_pages_for_ram(8u64 << 30);
+    assert_eq!(pages_8g, 2_097_152);
+    assert_eq!(memory::pages_to_kb(pages_8g), 8 * 1024 * 1024);
+
+    let clamped = memory::clamp_reserved_region(0x4000_0000, 8u64 << 30, 0x2_0000_0000, 0x1000_0000);
+    assert_eq!(clamped, Some((0x2_0000_0000, 0x1000_0000)));
 }

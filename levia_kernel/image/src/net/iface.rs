@@ -2165,6 +2165,28 @@ impl NetNs {
                 g.remove(&drop_keys[di]);
                 di += 1;
             }
+            if !g.contains_key(&k) && g.len() >= 1024usize {
+                let rem_keys = vfs::vops::btree_keys(g);
+                let mut victim: Option<u32> = None;
+                let mut best_exp: u64 = u64::MAX;
+                let mut rki: usize = 0;
+                while rki < rem_keys.len()
+                    invariant rki <= rem_keys@.len(),
+                    decreases rem_keys@.len() - rki,
+                {
+                    let rk = rem_keys[rki];
+                    if let Some(&(_, re)) = g.get(&rk) {
+                        if victim.is_none() || re < best_exp {
+                            best_exp = re;
+                            victim = Some(rk);
+                        }
+                    }
+                    rki += 1;
+                }
+                if let Some(vk) = victim {
+                    g.remove(&vk);
+                }
+            }
             let cur = match g.get(&k) { Some(x) => x.0, None => u32::MAX };
             g.insert(k, (min_u32(cur, m), exp));
             self.pmtu4_nonempty.store(true);
@@ -2192,6 +2214,28 @@ impl NetNs {
             {
                 g.remove(&drop_keys[di]);
                 di += 1;
+            }
+            if !g.contains_key(&dst) && g.len() >= 1024usize {
+                let rem_keys = vfs::vops::btree_keys(g);
+                let mut victim: Option<u128> = None;
+                let mut best_exp: u64 = u64::MAX;
+                let mut rki: usize = 0;
+                while rki < rem_keys.len()
+                    invariant rki <= rem_keys@.len(),
+                    decreases rem_keys@.len() - rki,
+                {
+                    let rk = rem_keys[rki];
+                    if let Some(&(_, re)) = g.get(&rk) {
+                        if victim.is_none() || re < best_exp {
+                            best_exp = re;
+                            victim = Some(rk);
+                        }
+                    }
+                    rki += 1;
+                }
+                if let Some(vk) = victim {
+                    g.remove(&vk);
+                }
             }
             let cur = match g.get(&dst) { Some(x) => x.0, None => u32::MAX };
             g.insert(dst, (min_u32(cur, m), exp));

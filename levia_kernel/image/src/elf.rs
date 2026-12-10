@@ -33,7 +33,7 @@ pub const ELF_NOTE_PRSTATUS: u32 = 1;
 pub const ELF_NOTE_PRFPREG: u32 = 2;
 pub const ELF_NOTE_PRPSINFO: u32 = 3;
 pub const ELF_NOTE_AUXV: u32 = 6;
-pub const KASLR_EXEC_SLIDE_MASK: u64 = 0xfff;
+pub const KASLR_EXEC_SLIDE_MASK: u64 = 0x3_ffff;
 pub const KASLR_MMAP_SLIDE_MASK: u64 = 0x3ff;
 
 pub fn kaslr_exec_bias(e_type: u16, entropy: u64) -> (bias: u64)
@@ -756,18 +756,40 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         return Err(E2BIG);
     }
     let mmref = Mm::new().ok_or(ENOMEM)?;
-    let mut kaslr_rnd = [0u8; 8];
+    let mut kaslr_rnd = [0u8; 32];
     crate::random::fill(&mut kaslr_rnd);
-    let kaslr_ent = vfs::vops::u64_from_le(kaslr_rnd);
-    let no_rand = match current_process() {
-        Some(ref pr) => (pr.personality.load() & 0x0004_0000) != 0,
-        None => false,
+    let pie_ent = vfs::vops::u64_from_le([
+        kaslr_rnd[0], kaslr_rnd[1], kaslr_rnd[2], kaslr_rnd[3],
+        kaslr_rnd[4], kaslr_rnd[5], kaslr_rnd[6], kaslr_rnd[7],
+    ]);
+    let mmap_ent = vfs::vops::u64_from_le([
+        kaslr_rnd[8], kaslr_rnd[9], kaslr_rnd[10], kaslr_rnd[11],
+        kaslr_rnd[12], kaslr_rnd[13], kaslr_rnd[14], kaslr_rnd[15],
+    ]);
+    let brk_ent = vfs::vops::u64_from_le([
+        kaslr_rnd[16], kaslr_rnd[17], kaslr_rnd[18], kaslr_rnd[19],
+        kaslr_rnd[20], kaslr_rnd[21], kaslr_rnd[22], kaslr_rnd[23],
+    ]);
+    let stack_ent = vfs::vops::u64_from_le([
+        kaslr_rnd[24], kaslr_rnd[25], kaslr_rnd[26], kaslr_rnd[27],
+        kaslr_rnd[28], kaslr_rnd[29], kaslr_rnd[30], kaslr_rnd[31],
+    ]);
+    let pers = match current_process() {
+        Some(ref pr) => pr.personality.load(),
+        None => 0u32,
     };
+    let no_rand = (pers & 0x0004_0000) != 0;
+    let stack_top = usermm::aslr_stack_top(STACK_TOP, stack_ent, pers);
+    if stack_top < 0x4000_0000u64 {
+        return Err(ENOMEM);
+    }
     let (main, interp) = {
         let mut mm = mmref.lock();
-        let bias = if no_rand { 0 } else { kaslr_exec_bias(le16(&hdr, 16), kaslr_ent) };
-        let mmap_slide = if no_rand { 0 } else { kaslr_mmap_slide(kaslr_ent >> 16) };
+        let e_type = le16(&hdr, 16);
+        let bias = if no_rand { kaslr_exec_bias(e_type, 0) } else { kaslr_exec_bias(e_type, pie_ent) };
+        let mmap_slide = if no_rand { 0 } else { kaslr_mmap_slide(mmap_ent) };
         mm.mmap_hint = mm.mmap_hint.saturating_sub(mmap_slide);
+        mm.free_hint = mm.mmap_hint;
         let main = load(&mut mm, &o, hdr, bias, Some(head.as_slice()))?;
         mm.text.push(usermm::TextRef::new(&o.fs, o.ino));
         let interp = match &main.interp {
@@ -803,11 +825,26 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
             }
             None => None,
         };
-        mm.brk_start = page_up_sat(main.end);
+        let brk_base = page_up_sat(main.end);
+        let brk_slide = if no_rand { 0u64 } else { (brk_ent & 0x1fffu64) << 12u64 };
+        let brk_cand = brk_base.saturating_add(brk_slide);
+        let interp_ok = match &interp {
+            Some(iv) => brk_cand.saturating_add(4096) <= iv.base || brk_cand >= iv.end,
+            None => true,
+        };
+        mm.brk_start = if brk_cand < mm.mmap_hint
+            && brk_cand.saturating_add(4096) <= stack_top - 128 * 1024
+            && interp_ok
+            && mm.find(brk_cand).is_none()
+        {
+            brk_cand
+        } else {
+            brk_base
+        };
         mm.brk = mm.brk_start;
         let _stack_size = if raw_rlim < usermm::STACK_MAX { raw_rlim } else { usermm::STACK_MAX };
         mm.insert(Vma {
-            start: STACK_TOP - 128 * 1024, end: STACK_TOP, prot: PROT_READ | PROT_WRITE, shared: false,
+            start: stack_top - 128 * 1024, end: stack_top, prot: PROT_READ | PROT_WRITE, shared: false,
             file: None, grows_down: true, is_brk: false, file_end: 0, sysv: None, special: None, locked: false,
             may_write: true, wipe_on_fork: false, dontdump: false, sealed: false, hugetlb: false, anon_name: None, wr_guard: None,
         });
@@ -1020,7 +1057,9 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         str_total = str_total.checked_add(envp[esi].as_str().len().saturating_add(1)).ok_or(E2BIG)?;
         esi += 1;
     }
-    let str_sp = STACK_TOP.checked_sub(str_total as u64).ok_or(EFAULT)?;
+    let sp_sub_align = if no_rand { 0u64 } else { ((stack_ent >> 14u64) & 0xffu64) << 4u64 };
+    let sp_base = stack_top.saturating_sub(sp_sub_align);
+    let str_sp = sp_base.checked_sub(str_total as u64).ok_or(EFAULT)?;
     let aligned_str = str_sp & !15u64;
     proof {
         assert((str_sp & !15u64) <= str_sp && str_sp - (str_sp & !15u64) < 16u64) by (bit_vector);

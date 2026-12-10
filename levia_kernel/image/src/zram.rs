@@ -864,6 +864,7 @@ struct SwapArea {
     max_slots: u64,
     next_slot: u64,
     free_slots: Vec<u64>,
+    stopping: bool,
 }
 
 pub trait SwapoffHook: Send + Sync {
@@ -1003,6 +1004,7 @@ pub fn sys_swapon(path_ptr: u64, flags: u32) -> Result<i64, i32> {
         max_slots,
         next_slot: 1,
         free_slots: Vec::new(),
+        stopping: false,
     });
     vfs::vops::drop_val(swg);
     if let Some(zid) = zram_id {
@@ -1029,22 +1031,33 @@ pub fn sys_swapoff(path_ptr: u64) -> Result<i64, i32> {
         Err(_) => raw_path,
     };
     let (target_id, has_used) = {
-        let swg = SWAPS.lock_irqsave();
-        let sw = swg.borrow();
+        let mut swg = SWAPS.lock_irqsave();
+        let sw = swg.borrow_mut();
         let Some(pos) = swap_find_idx_by_path(sw, &canon) else { return Err(EINVAL) };
+        sw[pos].stopping = true;
         (sw[pos].id, sw[pos].used_kb > 0)
     };
     if has_used {
         let cb = *SWAPOFF_HOOK.lock_irqsave();
         if let Some(f) = cb {
-            f.migrate(target_id)?;
+            if let Err(e) = f.migrate(target_id) {
+                let mut swg = SWAPS.lock_irqsave();
+                let sw = swg.borrow_mut();
+                if let Some(pos) = swap_find_idx_by_id(sw, target_id) {
+                    sw[pos].stopping = false;
+                }
+                return Err(e);
+            }
         }
     }
     let removed = {
         let mut swg = SWAPS.lock_irqsave();
         let sw = swg.borrow_mut();
         let Some(pos) = swap_find_idx_by_path(sw, &canon) else { return Err(EINVAL) };
-        if sw[pos].used_kb > 0 { return Err(EBUSY); }
+        if sw[pos].used_kb > 0 {
+            sw[pos].stopping = false;
+            return Err(EBUSY);
+        }
         sw.remove(pos)
     };
     if let SwapBackend::Zram(zid) = removed.backend {
@@ -1172,7 +1185,7 @@ pub fn swap_alloc_out(page: &[u8; PAGE_SZ]) -> Option<u64> {
             decreases sw@.len() - i,
         {
             let a = &sw[i];
-            if a.used_kb < a.size_kb && (!a.free_slots.is_empty() || a.next_slot <= a.max_slots) {
+            if !a.stopping && a.used_kb < a.size_kb && (!a.free_slots.is_empty() || a.next_slot <= a.max_slots) {
                 if best_opt.is_none() || a.prio >= best_prio {
                     best_opt = Some(i);
                     best_prio = a.prio;

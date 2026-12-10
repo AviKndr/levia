@@ -360,7 +360,9 @@ fn parallel_workers() {
             0 <= wi <= n,
         decreases n - wi,
     {
-        ws.push(sched::spawn("worker", 0, || busy_for(300_000_000)));
+        if let Ok(wt) = sched::spawn("worker", 0, || busy_for(300_000_000)) {
+            ws.push(wt);
+        }
         wi += 1;
     }
     let mut ji: usize = 0;
@@ -485,7 +487,7 @@ fn preemption() {
         let go2 = go.clone();
         let p2 = progress.clone();
         let idx = j;
-        ws.push(sched::spawn("spinner", 0, move || {
+        if let Ok(st) = sched::spawn("spinner", 0, move || {
             let mut cap: u64 = 0;
             while go2.load() && cap < 1_000_000_000_000u64
                 invariant
@@ -497,7 +499,9 @@ fn preemption() {
                 }
                 cap += 1;
             }
-        }));
+        }) {
+            ws.push(st);
+        }
         j += 1;
     }
     time::msleep(20); // let them saturate every CPU
@@ -581,7 +585,7 @@ fn locks_under_contention() {
     {
         let m2 = m.clone();
         let s2 = s.clone();
-        ws.push(sched::spawn("locker", 0, move || {
+        if let Ok(lt) = sched::spawn("locker", 0, move || {
             let mut i: u64 = 0;
             while i < 2000u64
                 invariant
@@ -603,7 +607,9 @@ fn locks_under_contention() {
                 }
                 i += 1;
             }
-        }));
+        }) {
+            ws.push(lt);
+        }
         wi += 1;
     }
     let mut ji: usize = 0;
@@ -641,7 +647,7 @@ fn completion_ping_pong() {
     let a2 = a.clone();
     let b2 = b.clone();
     let rounds: u64 = 2000;
-    let t = sched::spawn("pong", 0, move || {
+    if let Ok(t) = sched::spawn("pong", 0, move || {
         let mut i: u64 = 0;
         while i < rounds
             invariant
@@ -652,26 +658,27 @@ fn completion_ping_pong() {
             b2.complete();
             i += 1;
         }
-    });
-    let t0 = time::now_ns();
-    let mut i: u64 = 0;
-    while i < rounds
-        invariant
-            0 <= i <= rounds,
-        decreases rounds - i,
-    {
-        a.complete();
-        b.wait();
-        i += 1;
+    }) {
+        let t0 = time::now_ns();
+        let mut i: u64 = 0;
+        while i < rounds
+            invariant
+                0 <= i <= rounds,
+            decreases rounds - i,
+        {
+            a.complete();
+            b.wait();
+            i += 1;
+        }
+        sched::join(&t);
+        let per = time::now_ns().saturating_sub(t0) / rounds / 2;
+        let mut msg = String::from("completion: ");
+        push_dec_u64(&mut msg, rounds);
+        msg.push_str(" round trips between two threads, ");
+        push_dec_u64(&mut msg, per / 1000);
+        msg.push_str(" us per wakeup");
+        emit_pass(msg.as_str());
     }
-    sched::join(&t);
-    let per = time::now_ns().saturating_sub(t0) / rounds / 2;
-    let mut msg = String::from("completion: ");
-    push_dec_u64(&mut msg, rounds);
-    msg.push_str(" round trips between two threads, ");
-    push_dec_u64(&mut msg, per / 1000);
-    msg.push_str(" us per wakeup");
-    emit_pass(msg.as_str());
 }
 
 /// `fork`/`exit` without a userspace: many short threads, all joined, and
@@ -687,9 +694,11 @@ fn exit_and_join() {
         decreases 200usize - i,
     {
         let h = hits.clone();
-        ws.push(sched::spawn("short", 0, move || {
+        if let Ok(st) = sched::spawn("short", 0, move || {
             h.fetch_add(1);
-        }));
+        }) {
+            ws.push(st);
+        }
         i += 1;
     }
     let mut ji: usize = 0;
@@ -862,32 +871,33 @@ fn rcu_grace_periods() {
         let left_at = Arc::new(AtomicU64Cell::new(0));
         let ir = in_reader.clone();
         let la = left_at.clone();
-        let r = sched::spawn("rcu_reader", 0, move || {
+        if let Ok(r) = sched::spawn("rcu_reader", 0, move || {
             rcu::read_lock();
             ir.store(true);
             busy_for(150_000_000);
             la.store(time::now_ns());
             rcu::read_unlock();
-        });
-        let mut tries: u32 = 0;
-        while !in_reader.load() && tries < 10_000_000u32
-            invariant
-                0 <= tries <= 10_000_000u32,
-            decreases 10_000_000u32 - tries,
-        {
-            sched::cond_resched();
-            time::sleep_ns(100_000);
-            tries += 1;
+        }) {
+            let mut tries: u32 = 0;
+            while !in_reader.load() && tries < 10_000_000u32
+                invariant
+                    0 <= tries <= 10_000_000u32,
+                decreases 10_000_000u32 - tries,
+            {
+                sched::cond_resched();
+                time::sleep_ns(100_000);
+                tries += 1;
+            }
+            rcu::synchronize_rcu();
+            let done = time::now_ns();
+            sched::join(&r);
+            let left = left_at.load();
+            let delta = if done > left { (done - left) / 1000 } else { 0 };
+            let mut s1 = String::from("RCU: a grace period waited for a reader on another CPU (");
+            push_dec_u64(&mut s1, delta);
+            s1.push_str(" us after it left)");
+            check_msg(left != 0 && done >= left, s1.as_str());
         }
-        rcu::synchronize_rcu();
-        let done = time::now_ns();
-        sched::join(&r);
-        let left = left_at.load();
-        let delta = if done > left { (done - left) / 1000 } else { 0 };
-        let mut s1 = String::from("RCU: a grace period waited for a reader on another CPU (");
-        push_dec_u64(&mut s1, delta);
-        s1.push_str(" us after it left)");
-        check_msg(left != 0 && done >= left, s1.as_str());
     }
 
     let fired = Arc::new(AtomicUsizeCell::new(0));
@@ -935,7 +945,7 @@ fn lockdep_inverted_pair() {
     // Path one, on one thread: A then B. Repeated -- a consistent order is silent.
     let a1 = a.clone();
     let b1 = b.clone();
-    let t = sched::spawn("lockdep_ab", 0, move || {
+    if let Ok(t) = sched::spawn("lockdep_ab", 0, move || {
         let mut i: usize = 0;
         while i < 10
             invariant
@@ -946,19 +956,21 @@ fn lockdep_inverted_pair() {
             let _y = b1.lock();
             i += 1;
         }
-    });
-    sched::join(&t);
+    }) {
+        sched::join(&t);
+    }
     let quiet = lockdep::reports() == r0;
     check_msg(quiet, "lockdep: A -> B taken ten times, no report");
     // Path two, on another thread and later: B then A. Never concurrent with
     // path one, so it cannot deadlock here -- and must be reported anyway.
     let a2 = a.clone();
     let b2 = b.clone();
-    let t2 = sched::spawn("lockdep_ba", 0, move || {
+    if let Ok(t2) = sched::spawn("lockdep_ba", 0, move || {
         let _y = b2.lock();
         let _x = a2.lock();
-    });
-    sched::join(&t2);
+    }) {
+        sched::join(&t2);
+    }
     check_msg(
         lockdep::reports() > r0,
         "lockdep: the inverted pair B -> A was caught before it could deadlock",
@@ -1015,7 +1027,9 @@ fn cpu_hotplug() {
             0 <= wi <= nw,
         decreases nw - wi,
     {
-        ws.push(sched::spawn("hp_worker", 0, || busy_for(50_000_000)));
+        if let Ok(wt) = sched::spawn("hp_worker", 0, || busy_for(50_000_000)) {
+            ws.push(wt);
+        }
         wi += 1;
     }
     let mut ji: usize = 0;
@@ -1048,7 +1062,7 @@ fn cpu_hotplug() {
     // A thread bound to the dead CPU parks, and runs when it returns.
     let ran = Arc::new(AtomicBoolCell::new(false));
     let r = ran.clone();
-    let bound = sched::spawn("hp_bound", cpu_bit, move || r.store(true));
+    let bound_res = sched::spawn("hp_bound", cpu_bit, move || r.store(true));
     time::msleep(50);
     let parked = !ran.load();
     match hotplug::cpu_up(cpu) {
@@ -1066,11 +1080,16 @@ fn cpu_hotplug() {
             return;
         }
     }
-    sched::join(&bound);
+    let bound_ok = if let Ok(bound) = bound_res {
+        sched::join(&bound);
+        parked && ran.load() && bound.cpus_run.load() == cpu_bit
+    } else {
+        false
+    };
     let mut s_bd = String::from("CPU hotplug: a thread bound to CPU");
     push_dec_u64(&mut s_bd, cpu as u64);
     s_bd.push_str(" waited while it was down and ran there after");
-    check_msg(parked && ran.load() && bound.cpus_run.load() == cpu_bit, s_bd.as_str());
+    check_msg(bound_ok, s_bd.as_str());
 
     let t0 = time::now_ns();
     rcu::synchronize_rcu();

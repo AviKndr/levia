@@ -1151,8 +1151,12 @@ pub(crate) fn do_open_path_file(
     let kind = if (fmt == vfs::S_IFCHR || fmt == vfs::S_IFBLK) && flags & O_PATH == 0 {
         if v.mount_flags(l) & vfs::MNT_NODEV != 0 { return Err(EACCES); }
         crate::cgroup::check_device_allowed(fmt == vfs::S_IFBLK, vfs::dev_major(a.rdev), vfs::dev_minor(a.rdev), flags)?;
-        let dev_key = if fmt == vfs::S_IFBLK { a.rdev | 0x8000_0000 } else { a.rdev };
-        let base_dev = match v.chrdev(dev_key) { Some(bd) => bd, None => return Err(ENXIO) };
+        let base_dev = if fmt == vfs::S_IFCHR && vfs::dev_major(a.rdev) == 136 {
+            match crate::tty::devpts_slave_node(vfs::dev_minor(a.rdev)) { Some(bd) => bd, None => return Err(ENXIO) }
+        } else {
+            let dev_key = if fmt == vfs::S_IFBLK { a.rdev | 0x8000_0000 } else { a.rdev };
+            match v.chrdev(dev_key) { Some(bd) => bd, None => return Err(ENXIO) }
+        };
         let dev = base_dev.open_dev(flags)?;
         Kind::Chr { dev, ns: v.clone(), loc: l }
     } else if fmt == vfs::S_IFIFO && flags & O_PATH == 0 {
@@ -1380,7 +1384,7 @@ pub(crate) fn open_fifo_file(fs_id: usize, ino: u64, flags: u32) -> Result<Share
         let ctr = if wait_reader { &p.r_counter } else { &p.w_counter };
         while ctr.load() == start_cnt {
             if signal::pending_for_current() { return Err(ERESTARTSYS); }
-            p.wq.wait_until(|| ctr.load() != start_cnt || signal::pending_for_current());
+            p.wq.wait_until_interruptible(|| ctr.load() != start_cnt || signal::pending_for_current());
         }
     }
     Ok(f)
@@ -2971,7 +2975,10 @@ pub(crate) fn sys_splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len
             if off_in != 0 { return Err(ESPIPE); }
             let at = splice_off(&fo, off_out)?;
             if fo.flags.load() & O_APPEND != 0 { return Err(EINVAL); }
-            let mut k = vfs::vops::vec_zeroed(len);
+            let mut k = match vfs::vops::try_vec_zeroed(len.min(MAX_IO)) {
+                Some(v) => v,
+                None => return Err(ENOMEM),
+            };
             let n = a.read(&mut k, nb || fi.nonblock())?.min(k.len());
             if n == 0 { return Ok(0); }
             let w = if matches!(fo.kind, Kind::Socket(_)) {
@@ -2998,8 +3005,11 @@ pub(crate) fn sys_splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len
             if is_fuse_in && b.room() == 0 && (nb || fo.nonblock()) {
                 return Err(EAGAIN);
             }
-            let buf_len = if is_fuse_in { len } else { len.min(b.room().max(1)) };
-            let mut k = vfs::vops::vec_zeroed(buf_len);
+            let buf_len = (if is_fuse_in { len } else { len.min(b.room().max(1)) }).min(1024 * 1024);
+            let mut k = match vfs::vops::try_vec_zeroed(buf_len) {
+                Some(v) => v,
+                None => return Err(ENOMEM),
+            };
             let n_raw = do_read_with_nb(&fi, &mut k, at, nb || fi.nonblock(), false)?;
             if n_raw <= 0 { return Ok(0); }
             #[verifier::truncate]
@@ -7620,10 +7630,17 @@ pub(crate) fn sys_open_by_handle_at(mount_fd: i32, handle_ptr: u64, flags: i32) 
     let kind = if (fmt == vfs::S_IFCHR || fmt == vfs::S_IFBLK) && flags & O_PATH == 0 {
         if v.mount_flags(l) & vfs::MNT_NODEV != 0 { return Err(EACCES); }
         crate::cgroup::check_device_allowed(fmt == vfs::S_IFBLK, vfs::dev_major(a.rdev), vfs::dev_minor(a.rdev), flags)?;
-        let dev_key = if fmt == vfs::S_IFBLK { a.rdev | 0x8000_0000 } else { a.rdev };
-        let base_dev = match v.chrdev(dev_key) {
-            Some(d) => d,
-            None => return Err(ENXIO),
+        let base_dev = if fmt == vfs::S_IFCHR && vfs::dev_major(a.rdev) == 136 {
+            match crate::tty::devpts_slave_node(vfs::dev_minor(a.rdev)) {
+                Some(d) => d,
+                None => return Err(ENXIO),
+            }
+        } else {
+            let dev_key = if fmt == vfs::S_IFBLK { a.rdev | 0x8000_0000 } else { a.rdev };
+            match v.chrdev(dev_key) {
+                Some(d) => d,
+                None => return Err(ENXIO),
+            }
         };
         let dev = base_dev.open_dev(flags)?;
         Kind::Chr { dev, ns: v.clone(), loc: l }

@@ -447,7 +447,7 @@ impl CharDevice for VirtioConsole {
             let cond = || -> bool {
                 !vfs::vops::vecdeque_is_empty(self.rx_buf.lock_irqsave().borrow()) || crate::signal::pending_for_current()
             };
-            self.wq.wait_until(cond);
+            self.wq.wait_until_interruptible(cond);
         }
     }
 

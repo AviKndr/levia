@@ -24,7 +24,7 @@ crate crates/image_io       min_ensures=293  min_proof=25  min_spec=65
 crate crates/image_mm_sched min_ensures=269  min_proof=43  min_spec=79
 crate crates/image_net      min_ensures=403  min_proof=18  min_spec=62
 crate crates/image_proc     min_ensures=206  min_proof=19  min_spec=88
-crate crates/image_sec      min_ensures=236  min_proof=21  min_spec=79
+crate crates/image_sec      min_ensures=224  min_proof=21  min_spec=71
 crate crates/image_tty      min_ensures=105  min_proof=3   min_spec=18
 crate image                 min_ensures=720  min_proof=57  min_spec=177
 

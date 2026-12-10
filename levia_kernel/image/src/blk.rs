@@ -144,6 +144,10 @@ impl<D: ext4::Disk + Send + Sync + ?Sized> ext4::Disk for PartDisk<D> {
         self.stats.record(BlkOp::Discard, clamped_len, res.is_ok());
         res
     }
+
+    fn size_bytes(&self) -> u64 {
+        self.sector_count.saturating_mul(SECTOR_SIZE)
+    }
 }
 
 fn try_gpt_at<D: ext4::Disk + ?Sized>(disk: &D, capacity_sectors: u64, hdr_lba: u64) -> Option<Vec<PartInfo>> {
@@ -156,8 +160,11 @@ fn try_gpt_at<D: ext4::Disk + ?Sized>(disk: &D, capacity_sectors: u64, hdr_lba: 
         return None;
     };
     let total_bytes = (hdr.num_partition_entries as usize).checked_mul(hdr.sizeof_partition_entry as usize)?;
+    if total_bytes > 1024usize * 1024usize {
+        return None;
+    }
     let entry_off = hdr.partition_entry_lba.checked_mul(SECTOR_SIZE)?;
-    let mut buf = vfs::vops::vec_zeroed(total_bytes);
+    let mut buf = vfs::vops::try_vec_zeroed(total_bytes)?;
     if disk.read_at(entry_off, buf.as_mut_slice()).is_err() {
         return None;
     }

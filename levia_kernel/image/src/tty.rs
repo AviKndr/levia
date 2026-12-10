@@ -180,6 +180,7 @@ exec static PTY_WQM_CLASS: LockClass = LockClass::new("pty_wqm");
 exec static PTY_WQS_CLASS: LockClass = LockClass::new("pty_wqs");
 exec static DEVPTS_SLAVES_CLASS: LockClass = LockClass::new("devpts_slaves");
 exec static PTMX_MAP_CLASS: LockClass = LockClass::new("ptmx_map");
+exec static PTY_SLOTS_CLASS: LockClass = LockClass::new("pty_slots");
 exec static DEVPTS_FS_CLASS: LockClass = LockClass::new("devpts_fs");
 
 pub fn signal_pgrp(pg: u32, signo: u32) {
@@ -530,7 +531,7 @@ impl CharDevice for VtDev {
                 if emp && !vt.hungup.load() && self.1 == vt.gen.load() && !crate::signal::pending_for_current() { return Ok(0); }
                 continue;
             }
-            vt.wq.wait_until(|| {
+            vt.wq.wait_until_interruptible(|| {
                 let qg = vt.input.lock_irqsave_inv();
                 let ne = !qg.borrow().is_empty();
                 qg.unlock();
@@ -679,7 +680,7 @@ impl CharDevice for VtDev {
                 if !is_valid_vt(target) { return Err(ENXIO); }
                 while active_vt() != target {
                     if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-                    VT_WAIT.wait_until(|| active_vt() == target || crate::signal::pending_for_current());
+                    VT_WAIT.wait_until_interruptible(|| active_vt() == target || crate::signal::pending_for_current());
                 }
                 Ok(0)
             }
@@ -1066,8 +1067,8 @@ impl CharDevice for PtyMaster {
         Some(PTY_DEV_ID_TAG | self.0.num as u64)
     }
     fn close(&self) {
-        PTMX_PTR_TO_PAIR.lock_irqsave().remove(&(self.0.num as usize));
         if self.0.master_open.fetch_sub(1) == 1 {
+            PTMX_PTR_TO_PAIR.lock_irqsave().remove(&(self.0.num as usize));
             self.0.hungup.store(true);
             DEVPTS_SLAVES.lock_irqsave().remove(&self.0.num);
             let pg = self.0.pgrp.load();
@@ -1077,6 +1078,7 @@ impl CharDevice for PtyMaster {
             }
             self.0.wq_s.wake_all();
             crate::anon::global_poll_hub().notify();
+            release_pty_slot_if_unused(&self.0);
         }
     }
     fn poll(&self) -> u16 {
@@ -1119,7 +1121,7 @@ impl CharDevice for PtyMaster {
             }
             if nb { return Err(EAGAIN); }
             if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-            self.0.wq_m.wait_until(|| {
+            self.0.wq_m.wait_until_interruptible(|| {
                 let qg = self.0.s2m.lock_irqsave_inv();
                 let ne = !qg.borrow().is_empty();
                 qg.unlock();
@@ -1250,6 +1252,7 @@ impl CharDevice for PtySlave {
             self.0.other_closed.store(true);
             self.0.wq_m.wake_all();
             crate::anon::global_poll_hub().notify();
+            release_pty_slot_if_unused(&self.0);
         }
     }
     fn poll(&self) -> u16 {
@@ -1282,7 +1285,7 @@ impl CharDevice for PtySlave {
             if self.0.master_open.load() == 0 { return Ok(0); }
             if nb { return Err(EAGAIN); }
             if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-            self.0.wq_s.wait_until(|| {
+            self.0.wq_s.wait_until_interruptible(|| {
                 let qg = self.0.m2s.lock_irqsave_inv();
                 let ne = !qg.borrow().is_empty();
                 qg.unlock();
@@ -1300,7 +1303,7 @@ impl CharDevice for PtySlave {
                 break;
             }
             if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-            self.0.wq_s.wait_until(|| !self.0.stopped.load() || self.0.hungup.load() || self.0.master_open.load() == 0 || crate::signal::pending_for_current());
+            self.0.wq_s.wait_until_interruptible(|| !self.0.stopped.load() || self.0.hungup.load() || self.0.master_open.load() == 0 || crate::signal::pending_for_current());
         }
         let onlcr = self.0.termios.lock_irqsave().oflag & (TTY_OPOST | TTY_ONLCR) == (TTY_OPOST | TTY_ONLCR);
         {
@@ -1317,9 +1320,65 @@ impl CharDevice for PtySlave {
     }
 }
 
+pub const NR_PTY_MAX: u32 = 4096;
+
 exec static DEVPTS_SLAVES: SpinLock<BTreeMap<u32, Arc<PtyPair>>> = SpinLock::new(&DEVPTS_SLAVES_CLASS, BTreeMap::new());
-exec static NEXT_PTN: AtomicU32Cell = AtomicU32Cell::new(0);
+exec static PTY_SLOTS: SpinLock<[u64; 64]> = SpinLock::new(&PTY_SLOTS_CLASS, [0u64; 64]);
 exec static PTMX_PTR_TO_PAIR: SpinLock<BTreeMap<usize, Arc<PtyPair>>> = SpinLock::new(&PTMX_MAP_CLASS, BTreeMap::new());
+
+fn alloc_pty_slot() -> Option<u32> {
+    let mut g = PTY_SLOTS.lock_irqsave();
+    let mut w: usize = 0;
+    while w < 64
+        invariant 0 <= w <= 64,
+        decreases 64usize - w,
+    {
+        if g[w] != u64::MAX {
+            let mut b: u32 = 0;
+            while b < 64
+                invariant
+                    0 <= b <= 64,
+                    0 <= w < 64,
+                decreases 64u32 - b,
+            {
+                let bit = 1u64 << (b as u64);
+                if (g[w] & bit) == 0 {
+                    g[w] |= bit;
+                    return Some((w as u32) * 64u32 + b);
+                }
+                b += 1;
+            }
+        }
+        w += 1;
+    }
+    None
+}
+
+fn free_pty_slot(num: u32) {
+    if num >= NR_PTY_MAX {
+        return;
+    }
+    let w = (num / 64u32) as usize;
+    let b = num % 64u32;
+    let mut g = PTY_SLOTS.lock_irqsave();
+    g[w] &= !(1u64 << (b as u64));
+}
+
+fn release_pty_slot_if_unused(pair: &PtyPair) {
+    if pair.master_open.load() == 0 && pair.slave_open.load() == 0 {
+        free_pty_slot(pair.num);
+    }
+}
+
+/// Direct major-136 lookup for `/dev/pts/<minor>` so `Ptmx::open` does not leak `Vfs::chrdevs` entries.
+pub fn devpts_slave_node(minor: u32) -> Option<vfs::CharDeviceNodeHandle> {
+    let pair = DEVPTS_SLAVES.lock_irqsave().get(&minor).cloned()?;
+    if pair.hungup.load() || pair.master_open.load() == 0 {
+        return None;
+    }
+    Some(vfs::CharDeviceNodeHandle::new(Arc::new(PtySlave(pair))))
+}
+
 exec static DEVPTS_DEF_GID: AtomicU32Cell = AtomicU32Cell::new(u32::MAX);
 exec static DEVPTS_DEF_MODE: AtomicU32Cell = AtomicU32Cell::new(0o620);
 exec static DEVPTS_PTMX_MODE: AtomicU32Cell = AtomicU32Cell::new(0o666);
@@ -1333,7 +1392,9 @@ impl CharDevice for Ptmx {
 
 impl CharDeviceNode for Ptmx {
     fn open(&self, _flags: u32) -> Result<Option<vfs::CharDeviceHandle>> {
-        let num = NEXT_PTN.fetch_add(1);
+        let Some(num) = alloc_pty_slot() else {
+            return Err(ENOSPC);
+        };
         let cred = crate::perm::current();
         let def_gid = DEVPTS_DEF_GID.load();
         let pty_gid = if def_gid != u32::MAX { def_gid } else { cred.fsgid };
@@ -1363,7 +1424,6 @@ impl CharDeviceNode for Ptmx {
             wq_s: WaitQueue::with_class(&PTY_WQS_CLASS),
         });
         DEVPTS_SLAVES.lock_irqsave().insert(num, pair.clone());
-        crate::storage::ns().register_chrdev(mkdev(136, num), vfs::CharDeviceNodeHandle::new(Arc::new(PtySlave(pair.clone()))));
         let m = vfs::CharDeviceHandle::new(Arc::new(PtyMaster(pair.clone())));
         PTMX_PTR_TO_PAIR.lock_irqsave().insert(num as usize, pair);
         Ok(Some(m))

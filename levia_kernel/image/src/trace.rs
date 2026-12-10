@@ -2095,12 +2095,12 @@ pub fn emit_trace_event(cat: &str, name: &str, fields: &str) {
     }
     if crate::sched::locks_held() == 0 {
         crate::anon::perf_record_event(crate::anon::PERF_TYPE_TRACEPOINT, ev_id, cpu, pid, fields.as_bytes());
-        let mut ctx = [0u8; 64];
+        let mut ctx = [0u8; 256];
         let fb = fields.as_bytes();
-        let n = if fb.len() < 64 { fb.len() } else { 64 };
+        let n = if fb.len() < 256 { fb.len() } else { 256 };
         let mut ci: usize = 0;
         while ci < n
-            invariant ci <= n <= 64 && n <= fb@.len(),
+            invariant ci <= n <= 256 && n <= fb@.len(),
             decreases n - ci,
         {
             ctx[ci] = fb[ci];
@@ -2228,7 +2228,7 @@ pub fn on_openat(dfd: i32, path: &str, flags: u32, mode: u32) {
             decreases fired@.len() - fi,
         {
             let (eid, addr) = fired[fi];
-            let mut ctx = [0u8; 32];
+            let mut ctx = [0u8; 272];
             let ab = u64_to_le(addr);
             let mut bi: usize = 0;
             while bi < 8
@@ -3184,6 +3184,8 @@ impl FileSystem for TraceFs {
                 return Ok(pack_tfs_ino(0, KIND_ROOT, 0, 0));
             } else if str_eq(name, "wakeup_sources") {
                 return Ok(pack_tfs_ino(0, KIND_DEBUG_WAKEUP, 0, 0));
+            } else if str_eq(name, "wx_check") {
+                return Ok(pack_tfs_ino(0, KIND_DEBUG_WX_CHECK, 0, 0));
             } else if str_eq(name, "clk") {
                 return Ok(pack_tfs_ino(0, KIND_DEBUG_CLK_DIR, 0, 0));
             } else {
@@ -3384,7 +3386,7 @@ impl FileSystem for TraceFs {
                 Some(v) => v,
                 None => return Err(ENOENT),
             }
-        } else if kind == KIND_EV_HEADER || kind == KIND_STAT_FILE || kind == KIND_DEBUG_WAKEUP || kind == KIND_DEBUG_CLK_SUMMARY {
+        } else if kind == KIND_EV_HEADER || kind == KIND_STAT_FILE || kind == KIND_DEBUG_WAKEUP || kind == KIND_DEBUG_CLK_SUMMARY || kind == KIND_DEBUG_WX_CHECK {
             true
         } else if kind == KIND_EV_FILE || kind == KIND_CPU_FILE {
             b == 1 || b == 2
@@ -3851,6 +3853,29 @@ impl FileSystem for TraceFs {
             vec_from_slice(s.as_str().as_bytes())
         } else if kind == KIND_DEBUG_WAKEUP {
             vec_from_slice(crate::kexec_pm::fmt_wakeup_sources().as_str().as_bytes())
+        } else if kind == KIND_DEBUG_WX_CHECK {
+            let wx = crate::highmap::audit_kernel_wx(crate::bpf::sample_live_jit_va());
+            let mut ws = String::new();
+            ws.push_str("rwx=");
+            push_dec_u64(&mut ws, wx.rwx_leaves as u64);
+            ws.push_str(" head_ro_pxn=");
+            push_dec_u64(&mut ws, if wx.head_ro_pxn { 1 } else { 0 });
+            ws.push_str(" text_rx=");
+            push_dec_u64(&mut ws, if wx.text_rx { 1 } else { 0 });
+            ws.push_str(" sysroot_rx=");
+            push_dec_u64(&mut ws, if wx.sysroot_rx { 1 } else { 0 });
+            ws.push_str(" rodata_ro_pxn=");
+            push_dec_u64(&mut ws, if wx.rodata_ro_pxn { 1 } else { 0 });
+            ws.push_str(" data_rw_pxn=");
+            push_dec_u64(&mut ws, if wx.data_rw_pxn { 1 } else { 0 });
+            ws.push_str(" ram_rw_pxn=");
+            push_dec_u64(&mut ws, if wx.ram_rw_pxn { 1 } else { 0 });
+            ws.push_str(" jit_rwx=");
+            push_dec_u64(&mut ws, if wx.jit_rwx { 1 } else { 0 });
+            ws.push_str(" bti=");
+            push_dec_u64(&mut ws, if wx.bti { 1 } else { 0 });
+            ws.push('\n');
+            vec_from_slice(ws.as_str().as_bytes())
         } else if kind == KIND_DEBUG_CLK_SUMMARY {
             vec_from_slice(crate::platform_devs::fmt_clk_summary().as_str().as_bytes())
         } else {
@@ -4748,6 +4773,7 @@ impl FileSystem for TraceFs {
             v.push(DirEntry { ino: INO_DEBUG_ROOT, name: String::from(".."), dtype: 4 });
             v.push(DirEntry { ino: pack_tfs_ino(0, KIND_ROOT, 0, 0), name: String::from("tracing"), dtype: 4 });
             v.push(DirEntry { ino: pack_tfs_ino(0, KIND_DEBUG_WAKEUP, 0, 0), name: String::from("wakeup_sources"), dtype: 8 });
+            v.push(DirEntry { ino: pack_tfs_ino(0, KIND_DEBUG_WX_CHECK, 0, 0), name: String::from("wx_check"), dtype: 8 });
             v.push(DirEntry { ino: pack_tfs_ino(0, KIND_DEBUG_CLK_DIR, 0, 0), name: String::from("clk"), dtype: 4 });
             return Ok(v);
         }

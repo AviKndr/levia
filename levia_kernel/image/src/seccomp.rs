@@ -288,7 +288,7 @@ impl AnonFile for SeccompNotifListener {
                     if crate::signal::pending_for_current() {
                         return Err(ERESTARTSYS);
                     }
-                    st.recv_wq.wait_until(|| {
+                    st.recv_wq.wait_until_interruptible(|| {
                         st.closed.load()
                             || crate::signal::pending_for_current()
                             || st.has_init_notif()
@@ -934,7 +934,7 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize) -> bool {
                     entry.state.store(NOTIF_CANCELLED);
                     break;
                 }
-                entry.done_wq.wait_until(|| {
+                entry.done_wq.wait_until_interruptible(|| {
                     let s = entry.state.load();
                     let k = (p.pending.load() & kill_mask) != 0;
                     s == NOTIF_REPLIED || s == NOTIF_CANCELLED || k || (!killable && crate::signal::pending_for_current())

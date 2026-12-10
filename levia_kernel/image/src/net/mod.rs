@@ -2686,6 +2686,9 @@ pub fn sys_setsockopt(fd: i32, level: u32, name: u32, val: u64, len: u32) -> R {
             if c.filter_locked.load() { return Err(EPERM); }
             let pfd = packet::decode_sockopt_i32(&v, false)?;
             let prog = crate::bpf::prog_from_fd(pfd)?;
+            if prog.prog_type != crate::bpf::BPF_PROG_TYPE_SOCKET_FILTER {
+                return Err(EINVAL);
+            }
             *c.bpf_filter.lock_irqsave() = Some(prog);
             *c.cbpf_filter.lock_irqsave() = None;
             c.has_filter.store(true);

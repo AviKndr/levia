@@ -4657,7 +4657,7 @@ fn sys_rt_sigsuspend(set: u64) -> R {
     t.sigmask.store(s & !((1 << 8) | (1 << 18)));
     let wq = sched::WaitQueue::new();
     while !signal::pending_for_current() {
-        wq.wait_until(|| signal::pending_for_current());
+        wq.wait_until_interruptible(|| signal::pending_for_current());
     }
     Err(EINTR_)
 }
@@ -9079,6 +9079,7 @@ fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> R {
         CMD_QUERY => Ok(MASK),
         CMD_GLOBAL | CMD_GLOBAL_EXPEDITED => {
             crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
+            crate::smp::membarrier_ipi(!0u64);
             Ok(0)
         }
         CMD_REGISTER_GLOBAL_EXPEDITED => {
@@ -9090,10 +9091,31 @@ fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> R {
             Ok(0)
         }
         CMD_PRIVATE_EXPEDITED => {
-            if mm.lock().membarrier_state & (CMD_PRIVATE_EXPEDITED as u32) == 0 {
+            let (ok, my_pa) = {
+                let g = mm.lock();
+                ((g.membarrier_state & (CMD_PRIVATE_EXPEDITED as u32)) != 0, g.pt.root_pa())
+            };
+            if !ok {
                 return Err(EPERM);
             }
             crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
+            if my_pa != 0 {
+                let me = crate::percpu::this_cpu();
+                let mut mask: u64 = 0;
+                let mut c: usize = 0;
+                while c < crate::percpu::MAX_CPUS
+                    invariant 0 <= c <= crate::percpu::MAX_CPUS,
+                    decreases crate::percpu::MAX_CPUS - c,
+                {
+                    if c != me && crate::usermm::cpu_active_pa(c) == my_pa {
+                        mask |= 1u64 << c;
+                    }
+                    c += 1;
+                }
+                if mask != 0 {
+                    crate::smp::membarrier_ipi(mask);
+                }
+            }
             Ok(0)
         }
         CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE => {
@@ -9101,10 +9123,31 @@ fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> R {
             Ok(0)
         }
         CMD_PRIVATE_EXPEDITED_SYNC_CORE => {
-            if mm.lock().membarrier_state & (CMD_PRIVATE_EXPEDITED_SYNC_CORE as u32) == 0 {
+            let (ok, my_pa) = {
+                let g = mm.lock();
+                ((g.membarrier_state & (CMD_PRIVATE_EXPEDITED_SYNC_CORE as u32)) != 0, g.pt.root_pa())
+            };
+            if !ok {
                 return Err(EPERM);
             }
             crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
+            if my_pa != 0 {
+                let me = crate::percpu::this_cpu();
+                let mut mask: u64 = 0;
+                let mut c: usize = 0;
+                while c < crate::percpu::MAX_CPUS
+                    invariant 0 <= c <= crate::percpu::MAX_CPUS,
+                    decreases crate::percpu::MAX_CPUS - c,
+                {
+                    if c != me && crate::usermm::cpu_active_pa(c) == my_pa {
+                        mask |= 1u64 << c;
+                    }
+                    c += 1;
+                }
+                if mask != 0 {
+                    crate::smp::membarrier_ipi(mask);
+                }
+            }
             Ok(0)
         }
         CMD_GET_REGISTRATIONS => Ok(mm.lock().membarrier_state as i64),

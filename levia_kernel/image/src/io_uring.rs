@@ -528,10 +528,12 @@ impl IoUringCore {
                     tail = tail.wrapping_add(chunk as u32);
                     ci += chunk;
                     pushed_any = true;
-                } else {
+                } else if g.overflow.len() < 65536usize {
                     let (ud, r, f) = cqes[ci];
                     g.total_pushed = g.total_pushed.saturating_add(1);
                     g.overflow.push_back((ud, r, f));
+                    ci += 1;
+                } else {
                     ci += 1;
                 }
             }
@@ -1617,7 +1619,7 @@ impl IoUringCore {
         }
     }
 
-    fn ensure_workers_and_evt(&self, need_workers: bool, need_evt: bool) {
+    fn ensure_workers_and_evt(&self, need_workers: bool, need_evt: bool) -> bool {
         let (spawn_w, spawn_e) = {
             let mut ast = self.async_st.lock_irqsave();
             let w = need_workers && !ast.workers_started;
@@ -1633,14 +1635,21 @@ impl IoUringCore {
             {
                 let weak = self.me.clone();
                 let wname = if wid == 0 { "io_uring-wrk0" } else { "io_uring-wrk1" };
-                crate::sched::spawn(wname, 0, move || io_uring_worker_loop(weak));
+                if crate::sched::spawn(wname, 0, move || io_uring_worker_loop(weak)).is_err() && wid == 0 {
+                    self.async_st.lock_irqsave().workers_started = false;
+                    return false;
+                }
                 wid += 1;
             }
         }
         if spawn_e {
             let weak = self.me.clone();
-            crate::sched::spawn("io_uring-evt", 0, move || io_uring_evt_loop(weak));
+            if crate::sched::spawn("io_uring-evt", 0, move || io_uring_evt_loop(weak)).is_err() {
+                self.async_st.lock_irqsave().evt_started = false;
+                return false;
+            }
         }
+        true
     }
 
     #[verifier::exec_allows_no_decreases_clause]
@@ -1649,13 +1658,12 @@ impl IoUringCore {
         let tail = self.ring_u32(4, None);
         let mut head = self.ring_u32(0, None);
         let avail = tail.wrapping_sub(head);
-        let cnt = max_cnt.min(avail);
+        let sq_ent = self.sq_entries;
+        let cq_ent = self.cq_entries;
+        let cnt = max_cnt.min(avail).min(sq_ent);
         if cnt == 0 {
             return (0, 0);
         }
-
-        let sq_ent = self.sq_entries;
-        let cq_ent = self.cq_entries;
         let nf = self.rings_frames.len();
         let sf = self.sqes_frames.len();
         if !is_pow2_u32(sq_ent) || sq_ent == 0 || sq_ent > SQ_MAX_ENTRIES
@@ -2027,7 +2035,9 @@ impl IoUringCore {
             return (cnt, cq_avail);
         }
 
-        let mut batch: Vec<DecodedSqe> = Vec::with_capacity(cnt as usize);
+        let Some(mut batch): Option<Vec<DecodedSqe>> = vfs::vops::try_vec_with_capacity(cnt as usize) else {
+            return (0, 0);
+        };
         let mut bi: u32 = 0;
         while bi < cnt
             invariant
@@ -2163,10 +2173,18 @@ impl IoUringCore {
                         self.push_cqe(Some((sqe.user_data, -ETIMEDOUT_VAL, 0)));
                         continue;
                     }
-                    self.ensure_workers_and_evt(false, true);
+                    if !self.ensure_workers_and_evt(false, true) {
+                        self.push_cqe(Some((sqe.user_data, -ENOMEM, 0)));
+                        continue;
+                    }
                     let cancel_flag = Shared::new(AtomicBoolCell::new(false));
                     {
                         let mut ast = self.async_st.lock_irqsave();
+                        if ast.timeouts.len() >= 4096usize {
+                            vfs::vops::drop_val(ast);
+                            self.push_cqe(Some((sqe.user_data, -ENOMEM, 0)));
+                            continue;
+                        }
                         ast.timeouts.push(TimeoutEntry {
                             user_data: sqe.user_data,
                             deadline_ns: AtomicU64Cell::new(deadline_ns),
@@ -2211,9 +2229,17 @@ impl IoUringCore {
                         self.push_cqe(Some((sqe.user_data, rev as i32, 0)));
                         continue;
                     }
-                    self.ensure_workers_and_evt(false, true);
+                    if !self.ensure_workers_and_evt(false, true) {
+                        self.push_cqe(Some((sqe.user_data, -ENOMEM, 0)));
+                        continue;
+                    }
                     {
                         let mut ast = self.async_st.lock_irqsave();
+                        if ast.polls.len() >= 4096usize {
+                            vfs::vops::drop_val(ast);
+                            self.push_cqe(Some((sqe.user_data, -ENOMEM, 0)));
+                            continue;
+                        }
                         ast.polls.push(PollEntry {
                             user_data: sqe.user_data,
                             file,
@@ -2331,8 +2357,29 @@ impl IoUringCore {
                     last_cq_avail = self.push_cqes_batch(&pending_cqes[..pending_n]);
                     pending_n = 0;
                 }
-                self.ensure_workers_and_evt(true, false);
-                let mut steps = Vec::with_capacity(chain_len);
+                let wrk_ok = self.ensure_workers_and_evt(true, false);
+                let steps_opt = if wrk_ok {
+                    vfs::vops::try_vec_with_capacity::<WorkStep>(chain_len)
+                } else {
+                    None
+                };
+                let mut steps = match steps_opt {
+                    Some(v) => v,
+                    None => {
+                        let mut si_err: usize = start;
+                        while si_err <= end
+                            invariant
+                                start <= si_err <= end + 1,
+                                end < batch@.len(),
+                            decreases (end as int) + 1 - (si_err as int),
+                        {
+                            self.push_cqe(Some((batch[si_err].user_data, -ENOMEM, 0)));
+                            if si_err == end { break; }
+                            si_err += 1;
+                        }
+                        continue;
+                    }
+                };
                 let mut si: usize = start;
                 while si <= end
                     invariant
@@ -2354,14 +2401,33 @@ impl IoUringCore {
                     if si == end { break; }
                     si += 1;
                 }
-                let () = {
+                let enqueued = {
                     let mut ast = self.async_st.lock_irqsave();
-                    ast.active_chains = ast.active_chains.saturating_add(1);
-                    self.active_chains_n.store_relaxed(ast.active_chains);
-                    ast.work_queue.push_back(WorkChain { ctx: ctx.clone_ctx(), drain, steps });
+                    if ast.work_queue.len() < 4096usize {
+                        ast.active_chains = ast.active_chains.saturating_add(1);
+                        self.active_chains_n.store_relaxed(ast.active_chains);
+                        ast.work_queue.push_back(WorkChain { ctx: ctx.clone_ctx(), drain, steps });
+                        true
+                    } else {
+                        false
+                    }
                 };
-                let _ = self.work_seq.fetch_add(1);
-                self.work_wq.wake_all();
+                if !enqueued {
+                    let mut si_err: usize = start;
+                    while si_err <= end
+                        invariant
+                            start <= si_err <= end + 1,
+                            end < batch@.len(),
+                        decreases (end as int) + 1 - (si_err as int),
+                    {
+                        self.push_cqe(Some((batch[si_err].user_data, -ENOMEM, 0)));
+                        if si_err == end { break; }
+                        si_err += 1;
+                    }
+                } else {
+                    let _ = self.work_seq.fetch_add(1);
+                    self.work_wq.wake_all();
+                }
             }
         }
         if pending_n > 0 {
@@ -2781,7 +2847,10 @@ pub fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> Result<i64, i32> {
 
     let (sq_array_off, rings_pages, sqes_pages) = compute_ring_layout(sq_entries, cq_entries);
 
-    let mut rings_frames = Vec::with_capacity(rings_pages);
+    let mut rings_frames = match vfs::vops::try_vec_with_capacity(rings_pages) {
+        Some(v) => v,
+        None => return Err(ENOMEM),
+    };
     let mut ri: usize = 0;
     while ri < rings_pages
         decreases rings_pages - ri,
@@ -2793,7 +2862,10 @@ pub fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> Result<i64, i32> {
         rings_frames.push(Shared::new(fr));
         ri += 1;
     }
-    let mut sqes_frames = Vec::with_capacity(sqes_pages);
+    let mut sqes_frames = match vfs::vops::try_vec_with_capacity(sqes_pages) {
+        Some(v) => v,
+        None => return Err(ENOMEM),
+    };
     let mut si: usize = 0;
     while si < sqes_pages
         decreases sqes_pages - si,
@@ -2847,7 +2919,10 @@ pub fn sys_io_uring_setup(entries: u32, params_ptr: u64) -> Result<i64, i32> {
     if sqpoll_enabled {
         let weak = ring.core.me.clone();
         let idle_ns = (sq_idle_ms as u64).saturating_mul(1_000_000);
-        crate::sched::spawn("io_uring-sqpoll", 0, move || io_uring_sqpoll_loop(weak, idle_ns));
+        if crate::sched::spawn("io_uring-sqpoll", 0, move || io_uring_sqpoll_loop(weak, idle_ns)).is_err() {
+            ring.core.closing.store(true);
+            return Err(ENOMEM);
+        }
     }
 
     put_u32_le(&mut params, 0, sq_entries);

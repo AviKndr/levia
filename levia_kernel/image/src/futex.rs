@@ -410,6 +410,9 @@ fn sleep_until_woken_or_stop(woken: &Shared<AtomicBoolCell>, deadline: Option<u6
         }
         if sched::locks_held() == 0 {
             crate::signal::maybe_stop_current();
+            if crate::cgroup::should_freeze_current() {
+                crate::cgroup::park_if_frozen();
+            }
         }
         if crate::signal::pending_for_current() {
             break;
@@ -434,6 +437,13 @@ fn sleep_until_woken_or_stop(woken: &Shared<AtomicBoolCell>, deadline: Option<u6
                 crate::sysreg::irq_restore(f);
                 continue;
             }
+            if sched::locks_held() == 0 && crate::cgroup::should_freeze_current() {
+                me.state.store(sched::RUNNING);
+                crate::sysreg::irq_restore(f);
+                vfs::vops::drop_val(me);
+                crate::cgroup::park_if_frozen();
+                continue;
+            }
             let (tcpu, tseq) = crate::time::start_timer_id(d - now, crate::time::Action::Wake(me));
             crate::sysreg::irq_restore(f);
             sched::schedule();
@@ -446,6 +456,13 @@ fn sleep_until_woken_or_stop(woken: &Shared<AtomicBoolCell>, deadline: Option<u6
             if woken.load() || crate::signal::pending_for_current() {
                 me.state.store(sched::RUNNING);
                 crate::sysreg::irq_restore(f);
+                continue;
+            }
+            if sched::locks_held() == 0 && crate::cgroup::should_freeze_current() {
+                me.state.store(sched::RUNNING);
+                crate::sysreg::irq_restore(f);
+                vfs::vops::drop_val(me);
+                crate::cgroup::park_if_frozen();
                 continue;
             }
             crate::sysreg::irq_restore(f);
@@ -1372,6 +1389,9 @@ pub fn lock_pi(uaddr: u64, timeout_ns: Option<u64>, private: bool, trylock: bool
             };
             let owner = sched::pi_word_owner_tid(cur_word);
             let existing_waiters = has_pi_waiter(w, k);
+            if !pis.contains_key(&k) && pis.len() >= 16384usize {
+                return Err(ENOMEM);
+            }
             match sched::pi_lock_word_acquire(cur_word, my_tid, existing_waiters) {
                 Ok(new_word) => {
                     match crate::uaccess::futex_cmpxchg_u32(uaddr, cur_word, new_word) {

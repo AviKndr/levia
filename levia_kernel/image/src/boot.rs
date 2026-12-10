@@ -291,9 +291,10 @@ primary_entry:
     // high) and at LINEAR + P (where the kernel runs). Compare head.S's
     // __pi_create_init_idmap and the early kernel map.
     //   L1[0]      device, the first gigabyte (UART, GIC, PCI windows)
-    //   L1[1..4]   normal, RAM from 1 GiB, a 4 GiB window
+    //   L1[1]      normal (early RX/RW), RAM 1..2 GiB
+    //   L1[2..256] normal (PXN|UXN), RAM 2..256 GiB for memory::init above 4 GiB
     //   L1[256]    device, the PCIe ECAM at 256 GiB
-    //   L1[load>>30], L1[dtb>>30]: dynamic normal blocks if loaded/DTB placed above 5 GiB
+    //   L1[load>>30], L1[dtb>>30]: dynamic normal blocks for high-PA kernel/DTB
     adrp    x1, boot_l0
     add     x1, x1, :lo12:boot_l0
     adrp    x2, boot_l1
@@ -310,16 +311,24 @@ primary_entry:
     // normal block: AttrIndx 0, SH inner, AF, UXN, valid
     movz    x4, #0x0701
     movk    x4, #0x0040, lsl #48
+    // L1[1] = 1..2 GiB | normal (UXN, executable for early boot)
     mov     x6, #1
-4:  lsl     x7, x6, #30
+    lsl     x7, x6, #30
     orr     x7, x7, x4
     str     x7, [x2, x6, lsl #3]
+    // L1[2..256] = 2..256 GiB | normal (PXN | UXN)
+    movz    x5, #0x0701
+    movk    x5, #0x0060, lsl #48
+    mov     x6, #2
+4:  lsl     x7, x6, #30
+    orr     x7, x7, x5
+    str     x7, [x2, x6, lsl #3]
     add     x6, x6, #1
-    cmp     x6, #5
+    cmp     x6, #256
     b.lt    4b
-    // Dynamic 1 GiB normal mapping for high-PA kernel load base (e.g. M1 0x8_0000_0000).
+    // Dynamic 1 GiB normal mapping for kernel load base >= 2 GiB (clear PXN for early boot).
     lsr     x6, x20, #30
-    cmp     x6, #5
+    cmp     x6, #2
     b.lo    .Lboot_l1_dtb
     cmp     x6, #256
     b.eq    .Lboot_l1_dtb
@@ -329,16 +338,14 @@ primary_entry:
     orr     x7, x7, x4
     str     x7, [x2, x6, lsl #3]
 .Lboot_l1_dtb:
-    // Dynamic 1 GiB normal mapping for high-PA DTB (e.g. M1/Snapdragon high RAM).
+    // Dynamic 1 GiB normal mapping for high-PA DTB > 256 GiB (PXN | UXN).
     lsr     x6, x19, #30
-    cmp     x6, #5
+    cmp     x6, #257
     b.lo    .Lboot_l1_done
-    cmp     x6, #256
-    b.eq    .Lboot_l1_done
     cmp     x6, #512
     b.hs    .Lboot_l1_done
     lsl     x7, x6, #30
-    orr     x7, x7, x4
+    orr     x7, x7, x5
     str     x7, [x2, x6, lsl #3]
 .Lboot_l1_done:
     // The tables were written with the caches off; make sure no stale line

@@ -1376,6 +1376,16 @@ impl PageTables {
         pt_write_entry_geom(base, np, va_base, l3_pfn, index(va, LEVELS - 1), encode_leaf_desc(pa, attrs, LEVELS - 1));
     }
 
+    /// Write an L3 4 KiB leaf mapping without locking `Zone` only if the existing L3 slot is zero.
+    pub fn write_l3_leaf_if_empty_geom(&self, base: usize, np: usize, va_base: usize, l3_pfn: usize, va: u64, pa: u64, attrs: Attrs) -> (mapped: bool) {
+        let idx = index(va, LEVELS - 1);
+        if pt_read_entry_geom(base, np, va_base, l3_pfn, idx) != 0 {
+            return false;
+        }
+        pt_write_entry_geom(base, np, va_base, l3_pfn, idx, encode_leaf_desc(pa, attrs, LEVELS - 1));
+        true
+    }
+
     /// Write an L3 4 KiB leaf CoW/shared mapping into both parent (only if changed) and child
     /// cached L3 table PFNs without locking `Zone`, returning `true` iff parent changed.
     pub fn cow_l3_leaf_geom(
@@ -1510,6 +1520,21 @@ impl PageTables {
             final(zone).spec_wf(),
     {
         pt_write_entry(zone, l3_pfn, index(va, LEVELS - 1), encode_leaf_desc(pa, attrs, LEVELS - 1));
+    }
+
+    /// Write an L3 4 KiB leaf mapping into a cached L3 table PFN only if the slot is empty (`0`).
+    pub fn write_l3_leaf_if_empty(&self, zone: &mut Zone, l3_pfn: usize, va: u64, pa: u64, attrs: Attrs) -> (mapped: bool)
+        requires
+            old(zone).spec_wf(),
+        ensures
+            final(zone).spec_wf(),
+    {
+        let idx = index(va, LEVELS - 1);
+        if pt_read_entry(&*zone, l3_pfn, idx) != 0 {
+            return false;
+        }
+        pt_write_entry(zone, l3_pfn, idx, encode_leaf_desc(pa, attrs, LEVELS - 1));
+        true
     }
 
     pub fn unmap_page(&mut self, zone: &mut Zone, va: u64) -> (ok: bool)
@@ -1865,6 +1890,42 @@ impl PageTables {
         Some(l3)
     }
 
+    /// Unmap a 2 MiB L2 block descriptor directly (`0`) without splitting into L3 tables.
+    pub fn unmap_huge_2m(&mut self, zone: &mut Zone, va_2m: u64) -> (ok: bool)
+        requires
+            old(zone).spec_wf(),
+        ensures
+            final(zone).spec_wf(),
+    {
+        let base_va = va_2m & !0x1f_ffffu64;
+        let e0 = pt_read_entry(&*zone, self.root, index(base_va, 0));
+        if (e0 & VALID) == 0 || (e0 & TABLE) == 0 {
+            return false;
+        }
+        let e1 = pt_read_entry(&*zone, decode_desc_pfn(e0), index(base_va, 1));
+        if (e1 & VALID) == 0 || (e1 & TABLE) == 0 {
+            return false;
+        }
+        let l2_table = decode_desc_pfn(e1);
+        let idx2 = index(base_va, 2);
+        let e2 = pt_read_entry(&*zone, l2_table, idx2);
+        if (e2 & VALID) == 0 || (e2 & TABLE) != 0 {
+            return false;
+        }
+        pt_write_entry(zone, l2_table, idx2, 0);
+        true
+    }
+
+    /// Free an empty L3 page-table PFN previously returned by `detach_empty_l3_at` after TLBI.
+    pub fn free_detached_pfn(&self, zone: &mut Zone, l3: Pfn)
+        requires
+            old(zone).spec_wf(),
+        ensures
+            final(zone).spec_wf(),
+    {
+        pt_free_page(zone, l3);
+    }
+
     /// Reclaim an L3 table covering `va_2m` if all 512 entries are zero.
     pub fn free_empty_l3_at(&mut self, zone: &mut Zone, va_2m: u64) -> (freed: bool)
         requires
@@ -1879,6 +1940,111 @@ impl PageTables {
             }
             None => false,
         }
+    }
+
+    /// Read the active leaf descriptor at L1 block, L2 block, or L3 page for `va`.
+    pub fn read_leaf_at(&self, zone: &Zone, va: u64) -> (res: Option<(usize, u64)>)
+        requires
+            zone.spec_wf(),
+    {
+        let mut table = self.root;
+        let mut level: usize = 0;
+        while level < LEVELS
+            invariant
+                zone.spec_wf(),
+                0 <= level <= LEVELS,
+            decreases LEVELS - level,
+        {
+            let e = pt_read_entry(zone, table, index(va, level));
+            if (e & VALID) == 0 {
+                return None;
+            }
+            let is_table = level < LEVELS - 1 && (e & TABLE) != 0;
+            if !is_table {
+                return Some((level, e));
+            }
+            table = decode_desc_pfn(e);
+            level += 1;
+        }
+        None
+    }
+
+    /// Walk all valid descriptors reachable from `self.root` and count any leaf
+    /// descriptor that violates W^X (`!Attrs::from_desc(e).is_wx_safe()`).
+    pub fn count_rwx_leaves(&self, zone: &Zone) -> (rwx: usize)
+        requires
+            zone.spec_wf(),
+    {
+        let mut rwx: usize = 0;
+        let mut i0: usize = 0;
+        while i0 < ENTRIES
+            invariant
+                zone.spec_wf(),
+                0 <= i0 <= ENTRIES,
+                ENTRIES == 512usize,
+            decreases ENTRIES - i0,
+        {
+            let e0 = pt_read_entry(zone, self.root, i0);
+            if (e0 & VALID) != 0 && (e0 & TABLE) != 0 {
+                let l1 = decode_desc_pfn(e0);
+                let mut i1: usize = 0;
+                while i1 < ENTRIES
+                    invariant
+                        zone.spec_wf(),
+                        0 <= i1 <= ENTRIES,
+                        ENTRIES == 512usize,
+                    decreases ENTRIES - i1,
+                {
+                    let e1 = pt_read_entry(zone, l1, i1);
+                    if (e1 & VALID) != 0 {
+                        if (e1 & TABLE) == 0 {
+                            if !Attrs::from_desc(e1).is_wx_safe() {
+                                rwx = rwx.saturating_add(1);
+                            }
+                        } else {
+                            let l2 = decode_desc_pfn(e1);
+                            let mut i2: usize = 0;
+                            while i2 < ENTRIES
+                                invariant
+                                    zone.spec_wf(),
+                                    0 <= i2 <= ENTRIES,
+                                    ENTRIES == 512usize,
+                                decreases ENTRIES - i2,
+                                {
+                                    let e2 = pt_read_entry(zone, l2, i2);
+                                    if (e2 & VALID) != 0 {
+                                        if (e2 & TABLE) == 0 {
+                                            if !Attrs::from_desc(e2).is_wx_safe() {
+                                                rwx = rwx.saturating_add(1);
+                                            }
+                                        } else {
+                                            let l3 = decode_desc_pfn(e2);
+                                            let mut i3: usize = 0;
+                                            while i3 < ENTRIES
+                                                invariant
+                                                    zone.spec_wf(),
+                                                    0 <= i3 <= ENTRIES,
+                                                    ENTRIES == 512usize,
+                                                decreases ENTRIES - i3,
+                                            {
+                                                let e3 = pt_read_entry(zone, l3, i3);
+                                                if (e3 & VALID) != 0 && !Attrs::from_desc(e3).is_wx_safe() {
+                                                    rwx = rwx.saturating_add(1);
+                                                }
+                                                i3 += 1;
+                                            }
+                                        }
+                                    }
+                                    i2 += 1;
+                                }
+                        }
+                    }
+                    i1 += 1;
+                }
+            }
+            i0 += 1;
+        }
+        rwx
     }
 }
 

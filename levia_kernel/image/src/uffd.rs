@@ -250,7 +250,7 @@ impl UserfaultFd {
             if crate::signal::pending_for_current() {
                 return Ok(());
             }
-            self.fault_wq.wait_until(|| {
+            self.fault_wq.wait_until_interruptible(|| {
                 self.wake_seq.load() != seq
                     || self.is_closed()
                     || crate::signal::pending_for_current()
@@ -301,7 +301,7 @@ impl UserfaultFd {
             if crate::signal::pending_for_current() {
                 return Ok(());
             }
-            self.fault_wq.wait_until(|| {
+            self.fault_wq.wait_until_interruptible(|| {
                 self.wake_seq.load() != seq
                     || self.is_closed()
                     || crate::signal::pending_for_current()
@@ -413,7 +413,7 @@ impl AnonFile for UffdAnon {
             if crate::signal::pending_for_current() {
                 return Err(crate::signal::ERESTARTSYS);
             }
-            self.0.ev_wq.wait_until(|| {
+            self.0.ev_wq.wait_until_interruptible(|| {
                 self.0.has_events() || crate::signal::pending_for_current()
             });
         }

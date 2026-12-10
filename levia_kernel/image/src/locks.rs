@@ -681,7 +681,7 @@ pub fn fcntl_setlk(f: &File, fl: &FlockArg, ofd: bool, wait: bool) -> Result<(),
             }
             return Err(EINTR);
         }
-        il.wq.wait_until(|| {
+        il.wq.wait_until_interruptible(|| {
             let sg = il.state.lock_irqsave_inv();
             let ok = sg.borrow().core.gen != seen_gen || crate::signal::pending_for_current();
             sg.unlock();
@@ -734,7 +734,7 @@ pub fn sys_flock(fd: i32, op: u32) -> Result<i64, i32> {
         if crate::signal::pending_for_current() {
             return Err(EINTR);
         }
-        il.wq.wait_until(|| {
+        il.wq.wait_until_interruptible(|| {
             let sg = il.state.lock_irqsave_inv();
             let ok = sg.borrow().core.flock_can_acquire(fid, want_excl) || crate::signal::pending_for_current();
             sg.unlock();

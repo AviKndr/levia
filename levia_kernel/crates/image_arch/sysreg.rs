@@ -236,8 +236,13 @@ pub enum CpuOp {
     ReadSysregS3_0C0C6_2,
     ReadSysregS3_0C0C6_3,
     KernelHeadVa,
+    KernelTextStartVa,
+    KernelSysrootTextStartVa,
+    KernelRodataStartVa,
+    KernelDataStartVa,
     KernelEndVa,
     BootL0Va,
+    BootL1Va,
 }
 
 /// Consolidated MMIO load/store boundary (one instruction, one register: ESR.ISV preserved).
@@ -831,6 +836,30 @@ pub fn cpu_op(op: CpuOp, arg: u64) -> u64 {
                 }
                 &_head as *const u8 as u64
             }
+            CpuOp::KernelTextStartVa => {
+                extern "C" {
+                    static __text_start: u8;
+                }
+                &__text_start as *const u8 as u64
+            }
+            CpuOp::KernelSysrootTextStartVa => {
+                extern "C" {
+                    static __sysroot_text_start: u8;
+                }
+                &__sysroot_text_start as *const u8 as u64
+            }
+            CpuOp::KernelRodataStartVa => {
+                extern "C" {
+                    static __rodata_start: u8;
+                }
+                &__rodata_start as *const u8 as u64
+            }
+            CpuOp::KernelDataStartVa => {
+                extern "C" {
+                    static __data_start: u8;
+                }
+                &__data_start as *const u8 as u64
+            }
             CpuOp::KernelEndVa => {
                 extern "C" {
                     static _end: u8;
@@ -842,6 +871,12 @@ pub fn cpu_op(op: CpuOp, arg: u64) -> u64 {
                     static boot_l0: u8;
                 }
                 &boot_l0 as *const u8 as u64
+            }
+            CpuOp::BootL1Va => {
+                extern "C" {
+                    static boot_l1: u8;
+                }
+                &boot_l1 as *const u8 as u64
             }
             CpuOp::ReadTpidrroEl0 => {
                 #[cfg(target_arch = "aarch64")]
@@ -1091,6 +1126,26 @@ pub fn kernel_head_va() -> u64 {
 }
 
 #[inline(always)]
+pub fn kernel_text_start_va() -> u64 {
+    cpu_op(CpuOp::KernelTextStartVa, 0)
+}
+
+#[inline(always)]
+pub fn kernel_sysroot_text_start_va() -> u64 {
+    cpu_op(CpuOp::KernelSysrootTextStartVa, 0)
+}
+
+#[inline(always)]
+pub fn kernel_rodata_start_va() -> u64 {
+    cpu_op(CpuOp::KernelRodataStartVa, 0)
+}
+
+#[inline(always)]
+pub fn kernel_data_start_va() -> u64 {
+    cpu_op(CpuOp::KernelDataStartVa, 0)
+}
+
+#[inline(always)]
 pub fn kernel_end_va() -> u64 {
     cpu_op(CpuOp::KernelEndVa, 0)
 }
@@ -1098,6 +1153,11 @@ pub fn kernel_end_va() -> u64 {
 #[inline(always)]
 pub fn boot_l0_va() -> u64 {
     cpu_op(CpuOp::BootL0Va, 0)
+}
+
+#[inline(always)]
+pub fn boot_l1_va() -> u64 {
+    cpu_op(CpuOp::BootL1Va, 0)
 }
 
 /// Device register access, as inline asm rather than `read_volatile` /

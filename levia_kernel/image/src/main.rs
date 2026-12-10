@@ -229,6 +229,50 @@ fn parse_ws_tokens(s: &str) -> Vec<String> {
     out
 }
 
+fn parse_cmdline_i32(b: &[u8]) -> Option<i32> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut neg = false;
+    let mut i: usize = 0;
+    if b[0] == b'-' {
+        neg = true;
+        i = 1;
+    } else if b[0] == b'+' {
+        i = 1;
+    }
+    if i >= b.len() {
+        return None;
+    }
+    let mut acc: i64 = 0;
+    while i < b.len()
+        invariant
+            0 <= i <= b@.len(),
+            0 <= acc <= 20_000_000_000i64,
+        decreases b@.len() - i,
+    {
+        let c = b[i];
+        if c < b'0' || c > b'9' {
+            return None;
+        }
+        let d = (c - b'0') as i64;
+        if acc > 1_000_000_000i64 {
+            acc = 10_000_000_000i64;
+        } else {
+            acc = acc * 10 + d;
+        }
+        i += 1;
+    }
+    let v = if neg { -acc } else { acc };
+    if v < (i32::MIN as i64) {
+        Some(i32::MIN)
+    } else if v > (i32::MAX as i64) {
+        Some(i32::MAX)
+    } else {
+        Some(v as i32)
+    }
+}
+
 fn find_arg_val(tokens: &[String], pfx: &str) -> Option<String> {
     let n = tokens.len();
     let mut i: usize = 0;
@@ -874,6 +918,9 @@ pub extern "C" fn rust_start(dtb: *const u8) -> ! {
         }
     }
 
+    // Ensure DT/EFI RAM > 4 GiB is mapped in boot_l1 before memory::init().
+    highmap::map_early_ram_range(m.ram_base, m.ram_size);
+
     // Device addresses from firmware are physical; the kernel reaches them
     // through the linear map.
     m.uart = memory::p2v(m.uart);
@@ -960,6 +1007,11 @@ pub extern "C" fn rust_start(dtb: *const u8) -> ! {
     let quick_boot = match bootargs {
         Some(a) => {
             let toks = parse_ws_tokens(a);
+            if let Some(pval) = find_arg_val(toks.as_slice(), "panic=") {
+                if let Some(pv) = parse_cmdline_i32(pval.as_str().as_bytes()) {
+                    memory::PANIC_TIMEOUT_SECS.store(pv);
+                }
+            }
             !has_kunit_arg(toks.as_slice())
                 && (find_arg_val(toks.as_slice(), "root=").is_some()
                     || find_arg_val(toks.as_slice(), "rdinit=").is_some()
@@ -1032,8 +1084,21 @@ pub extern "C" fn rust_start(dtb: *const u8) -> ! {
     if uaccess::is_pan_enabled() {
         klog("avos-rust: PAN on (ARMv8.4+ static PAN + LDTR/STTR)");
     }
-    mmu::init_arm84_features(); // before secondaries copy TCR_EL1/TTBR1_EL1 (ASID16, HAFDBS, IPS, CnP)
+    mmu::init_arm84_features(); // before secondaries copy TCR_EL1/TTBR1_EL1/SCTLR_EL1 (ASID16, HAFDBS, IPS, CnP, BT1)
     usermm::configure_asid_width();
+    {
+        let wx = highmap::audit_kernel_wx(0);
+        let mut kl = KLine::new();
+        kl.push_str("avos-rust: kernel W^X+PXN verified: rwx=");
+        kl.push_dec_u64(wx.rwx_leaves as u64);
+        kl.push_str(" text_rx=");
+        kl.push_dec_u64(if wx.text_rx && wx.sysroot_rx { 1 } else { 0 });
+        kl.push_str(" ro_pxn=");
+        kl.push_dec_u64(if wx.head_ro_pxn && wx.rodata_ro_pxn { 1 } else { 0 });
+        kl.push_str(" data_pxn=");
+        kl.push_dec_u64(if wx.data_rw_pxn && wx.ram_rw_pxn { 1 } else { 0 });
+        kl.print_line();
+    }
     {
         let mut kl = KLine::new();
         kl.push_str("avos-rust: ARMv8.4+ ISA: lse rcpc2 crc32 ttl pa=");
@@ -1159,6 +1224,7 @@ pub extern "C" fn rust_start(dtb: *const u8) -> ! {
         cpu += 1;
     }
     rcu::init();
+    pstore_quota::register_panic_sink();
     let boot_dtb_va: usize = if fdt.is_some() { dtb_va as usize } else { 0 };
     storage::set_boot_info(boot_dtb_va, initrd, bootargs);
 
@@ -1338,16 +1404,16 @@ fn init_thread_main(
             }
         }
         let mut kl = KLine::new();
-        kl.push_str("Kernel panic - not syncing: Requested init failed (error ");
+        kl.push_str("Requested init failed (error ");
         if last_err < 0 {
             kl.push_byte(b'-');
             kl.push_dec_u64((-(last_err as i64)) as u64);
         } else {
             kl.push_dec_u64(last_err as u64);
         }
-        kl.push_str(").");
+        kl.push_str(")");
         kl.print_line();
-        psci::system_off(m.psci_hvc)
+        memory::kernel_panic_halt("Requested init failed")
     }
     selftest::run(&storage);
     {
@@ -1361,12 +1427,35 @@ fn init_thread_main(
 }
 
 #[cfg(not(verus_keep_ghost))]
+struct StackPanicFmt {
+    buf: [u8; 384],
+    len: usize,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl core::fmt::Write for StackPanicFmt {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let sb = s.as_bytes();
+        let rem = 384usize.saturating_sub(self.len);
+        let take = sb.len().min(rem);
+        self.buf[self.len..self.len + take].copy_from_slice(&sb[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     sysreg::disable_irqs();
-    crate::procfs::flush_kmsg_console_panic();
-    crate::console::println!("avos-rust: PANIC on CPU{}: {}", percpu::this_cpu(), info);
-    psci::system_off(true)
+    let mut w = StackPanicFmt { buf: [0u8; 384], len: 0 };
+    if let Some(loc) = info.location() {
+        let _ = core::fmt::write(&mut w, format_args!("{}:{}: {}", loc.file(), loc.line(), info.message()));
+    } else {
+        let _ = core::fmt::write(&mut w, format_args!("{}", info.message()));
+    }
+    let msg = core::str::from_utf8(&w.buf[..w.len]).unwrap_or("kernel panic");
+    memory::kernel_panic_halt(msg)
 }
 
 } // verus!

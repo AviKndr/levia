@@ -21,8 +21,12 @@ SECTIONS
   .head.text : AT(PHYS_BASE) { KEEP(*(.head.text)) }
   . = ALIGN(4096);
   __text_start = .;
-  .text : { *(.text .text.*) }
+  .text : { *(EXCLUDE_FILE(*alloc-*.rcgu.o *core-*.rcgu.o *compiler_builtins-*.rcgu.o *libcore*.rlib *liballoc*.rlib *libcompiler_builtins*.rlib) .text .text.*) }
   . = ALIGN(4096);
+  __sysroot_text_start = .;
+  .text.sysroot : { *(.text .text.*) }
+  . = ALIGN(4096);
+  __rodata_start = .;
   .rodata : { *(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) }
   . = ALIGN(4096);
   __data_start = .;

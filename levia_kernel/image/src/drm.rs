@@ -3175,7 +3175,7 @@ pub fn mmap_ashmem_chr(
     off: u64,
     len: u64,
     prot: u32,
-) -> Option<Result<(&'static str, Arc<Vec<Shared<Frame>>>, usize), i32>> {
+) -> Option<Result<(&'static str, Arc<Vec<Shared<Frame>>>, usize, bool), i32>> {
     let id = dev.dev_id()?;
     if (id & (0xfu64 << 60)) != ASHMEM_DEV_ID_TAG {
         return None;
@@ -3207,7 +3207,7 @@ pub fn mmap_ashmem_chr(
         Ok(p) => p,
         Err(e) => return Some(Err(e)),
     };
-    Some(Ok(("[ashmem]", pages, (off / PAGE) as usize)))
+    Some(Ok(("[ashmem]", pages, (off / PAGE) as usize, (pm & 2u32) != 0u32)))
 }
 
 struct SyncFile {
@@ -4260,10 +4260,9 @@ pub fn mmap_chr(dev: &vfs::CharDeviceHandle, off: u64, len: u64) -> Option<Resul
             None => None,
         }
     }?;
-    let gem = {
-        let mut idx = f.card.mmap_index.lock();
+    let (best_k, gem_opt) = {
+        let idx = f.card.mmap_index.lock();
         let mut best_k: u64 = 0;
-        let mut best_g: Option<Shared<GemObj>> = None;
         let mut found_any = false;
         let idx_keys = vfs::vops::btree_keys(&*idx);
         let mut iki: usize = 0;
@@ -4273,22 +4272,37 @@ pub fn mmap_chr(dev: &vfs::CharDeviceHandle, off: u64, len: u64) -> Option<Resul
         {
             let k = idx_keys[iki];
             if k <= off && (!found_any || k >= best_k) {
-                if let Some(w) = idx.get(&k) {
-                    found_any = true;
-                    best_k = k;
-                    best_g = w.upgrade();
-                }
+                found_any = true;
+                best_k = k;
             }
             iki += 1;
         }
         if !found_any { return Some(Err(EINVAL)); }
-        let Some(g) = best_g else { return Some(Err(EINVAL)) };
-        if g.mmap_offset != best_k {
-            idx.remove(&best_k);
-            return Some(Err(EINVAL));
-        }
-        g
+        let upgraded = match idx.get(&best_k) {
+            Some(w) => w.upgrade(),
+            None => None,
+        };
+        (best_k, upgraded)
     };
+    let Some(gem) = gem_opt else { return Some(Err(EINVAL)); };
+    if gem.mmap_offset != best_k {
+        let mut idx = f.card.mmap_index.lock();
+        if let Some(w) = idx.get(&best_k) {
+            if w.upgrade().is_none() {
+                idx.remove(&best_k);
+            }
+        }
+        return Some(Err(EINVAL));
+    }
+    let allowed = {
+        let hg = f.handles.lock_inv();
+        let ok = hg.borrow().find_by_obj(gem.meta.obj_id).is_some();
+        hg.unlock();
+        ok
+    };
+    if !allowed {
+        return Some(Err(vfs::errno::EACCES));
+    }
     Some(match validate_gem_mmap_range(gem.mmap_offset, gem.size, gem.pages.len(), off, len) {
         Ok(pfn_off) => Ok(("[drm]", gem.pages.clone(), pfn_off)),
         Err(e) => Err(e),
@@ -4385,7 +4399,7 @@ impl DrmFile {
             }
             if nonblock { return Err(EAGAIN); }
             if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-            self.wq.wait_until(|| (self.events.lock_irqsave().len() != 0) || crate::signal::pending_for_current());
+            self.wq.wait_until_interruptible(|| (self.events.lock_irqsave().len() != 0) || crate::signal::pending_for_current());
         }
     }
 

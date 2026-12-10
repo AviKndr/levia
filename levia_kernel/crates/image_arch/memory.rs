@@ -9,7 +9,7 @@
 //! on top. From here on `alloc` -- Box, Vec -- works in the image.
 #[cfg(not(verus_keep_ghost))]
 use core::alloc::{GlobalAlloc, Layout};
-use sync::hooks::{AtomicBoolCell, AtomicU32Cell, AtomicU64Cell, AtomicUsizeCell, OnceSlot};
+use sync::hooks::{AtomicBoolCell, AtomicI32Cell, AtomicU32Cell, AtomicU64Cell, AtomicUsizeCell, OnceSlot};
 use sync::lockdep::LockClass;
 use sync::spin::{InvSpinGuard, LockInv, SpinLock};
 use mm::addr_to_ptr;
@@ -433,12 +433,116 @@ pub fn note_zone_free(n: usize) {
     ZONE_FREE_PAGES.store(n);
 }
 
-pub fn fatal_halt(msg: &str) -> ! {
+pub trait PanicSinkHook: Sync {
+    fn on_panic(&self, line: &[u8]);
+}
+
+pub exec static PANIC_TIMEOUT_SECS: AtomicI32Cell = AtomicI32Cell::new(0);
+exec static PANICKING: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static PANIC_SINK_HOOK: OnceSlot<Option<&'static dyn PanicSinkHook>> = OnceSlot::new(None);
+
+pub fn set_panic_sink_hook<H: PanicSinkHook + 'static>(h: &'static H) {
+    PANIC_SINK_HOOK.set(Some(h as &'static dyn PanicSinkHook));
+}
+
+fn push_panic_sink(bytes: &[u8]) {
+    if let Some(h) = PANIC_SINK_HOOK.get() {
+        h.on_panic(bytes);
+    }
+}
+
+#[verifier::exec_allows_no_decreases_clause]
+pub fn kernel_panic_halt(msg: &str) -> ! {
     crate::sysreg::disable_irqs();
-    crate::console::raw_str("avos-rust: PANIC: ");
-    crate::console::raw_str(msg);
-    crate::console::raw_str("\n");
-    crate::psci::system_off(true)
+    if PANICKING.swap(true) {
+        loop {
+            crate::sysreg::wfi();
+        }
+    }
+    let me = crate::percpu::this_cpu();
+    let mut ci: usize = 0;
+    while ci < crate::percpu::MAX_CPUS
+        invariant
+            0 <= ci <= crate::percpu::MAX_CPUS,
+        decreases crate::percpu::MAX_CPUS - ci,
+    {
+        if ci != me && crate::percpu::MPIDR[ci].load() != 0 {
+            crate::gic::send_ipi(ci, crate::gic::IPI_CPU_STOP);
+        }
+        ci += 1;
+    }
+    let sp = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSp, 0);
+    let elr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadElrEl1, 0);
+    let esr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadEsrEl1, 0);
+    let far = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadFarEl1, 0);
+    let mut line = crate::console::KLine::new();
+    line.push_str("Kernel panic - not syncing: CPU");
+    line.push_dec_u64(me as u64);
+    line.push_str(" ");
+    line.push_str(msg);
+    line.push_str(" elr=0x");
+    line.push_hex_u64(elr);
+    line.push_str(" esr=0x");
+    line.push_hex_u64(esr);
+    line.push_str(" far=0x");
+    line.push_hex_u64(far);
+    line.push_str(" sp=0x");
+    line.push_hex_u64(sp);
+    line.print_line();
+    let plen = if line.len <= 512usize { line.len } else { 512usize };
+    push_panic_sink(&line.buf[..plen]);
+
+    let mut bt = crate::console::KLine::new();
+    bt.push_str("avos-rust: panic bt=");
+    let mut fp = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadFp, 0);
+    let sp_end = sp.saturating_add(32768);
+    let mut depth: usize = 0;
+    while depth < 16 && fp >= sp && fp < sp_end && (fp & 7u64) == 0u64
+        invariant
+            0 <= depth <= 16,
+            bt.spec_wf(),
+        decreases 16usize - depth,
+    {
+        if fp > u64::MAX - 8u64 {
+            break;
+        }
+        let next_fp = crate::sysreg::mmio_read64(fp);
+        let lr = crate::sysreg::mmio_read64(fp + 8u64);
+        if depth > 0 {
+            bt.push_byte(b',');
+        }
+        bt.push_str("0x");
+        bt.push_hex_u64(lr);
+        if next_fp <= fp {
+            break;
+        }
+        fp = next_fp;
+        depth += 1;
+    }
+    bt.print_line();
+    let bt_len = if bt.len <= 512usize { bt.len } else { 512usize };
+    push_panic_sink(&bt.buf[..bt_len]);
+
+    let tmo = PANIC_TIMEOUT_SECS.load();
+    if tmo < 0 {
+        crate::psci::system_reset();
+    } else if tmo > 0 {
+        let secs = if (tmo as u64) > 86400u64 { 86400u64 } else { tmo as u64 };
+        let freq = crate::sysreg::read_cntfrq();
+        let wait_ticks = secs.saturating_mul(if freq > 0 { freq } else { 62_500_000u64 });
+        let t0 = crate::sysreg::read_cntvct();
+        while crate::sysreg::read_cntvct().wrapping_sub(t0) < wait_ticks {
+            crate::sysreg::spin_loop_hint();
+        }
+        crate::psci::system_reset();
+    }
+    loop {
+        crate::sysreg::wfi();
+    }
+}
+
+pub fn fatal_halt(msg: &str) -> ! {
+    kernel_panic_halt(msg)
 }
 
 pub fn panic_no_zone() -> ! {

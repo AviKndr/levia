@@ -201,7 +201,7 @@ impl FuseConn {
                     if crate::signal::pending_for_current() {
                         return Err(EINTR);
                     }
-                    self.rep_wq.wait_until(|| {
+                    self.rep_wq.wait_until_interruptible(|| {
                         let gg = self.st.lock_irqsave();
                         fuse_init_done_or_closed(gg.borrow()) || crate::signal::pending_for_current()
                     });
@@ -254,7 +254,7 @@ impl FuseConn {
                 self.st.lock_irqsave().waiters.remove(&unique);
                 return Err(EINTR);
             }
-            self.rep_wq.wait_until(|| {
+            self.rep_wq.wait_until_interruptible(|| {
                 let gg = self.st.lock_irqsave();
                 let g = gg.borrow();
                 g.closed || fuse_waiter_done(g, unique, true) || crate::signal::pending_for_current()
@@ -302,7 +302,7 @@ impl FuseConn {
             }
             if nonblock { return Err(EAGAIN); }
             if crate::signal::pending_for_current() { return Err(EINTR); }
-            self.req_wq.wait_until(|| {
+            self.req_wq.wait_until_interruptible(|| {
                 let g = self.st.lock_irqsave();
                 (g.pending.len() != 0) || g.closed || crate::signal::pending_for_current()
             });

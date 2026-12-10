@@ -1424,6 +1424,10 @@ impl ext4::Disk for BlkDisk {
             Ok(())
         }
     }
+
+    fn size_bytes(&self) -> u64 {
+        self.0.capacity.saturating_mul(SECTOR_SIZE)
+    }
 }
 
 } // verus!

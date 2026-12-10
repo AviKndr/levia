@@ -423,8 +423,8 @@ fn net_rx_loop() {
 }
 
 pub fn start() {
-    crate::sched::spawn("net_tick", 0, || net_tick_loop());
-    crate::sched::spawn("net_rx", 0, || net_rx_loop());
+    let _ = crate::sched::spawn("net_tick", 0, || net_tick_loop());
+    let _ = crate::sched::spawn("net_rx", 0, || net_rx_loop());
 }
 
 /// An IP packet of either version.
@@ -1460,7 +1460,31 @@ fn arp_rcv(i: &Shared<Iface>, p: &[u8]) {
     let pending = {
         let mut t = net.arp.lock_irqsave();
         if !t.contains_key(&spa) {
-            t.insert(spa, Neigh4 { mac: None, pending: Vec::new(), tries: 0, next: now.saturating_add(reach_ns), ifindex: i.index, state: NUD_REACHABLE });
+            if t.len() >= 1024usize {
+                let ks = vfs::vops::btree_keys(&*t);
+                let mut vic: Option<u32> = None;
+                let mut best_t: u64 = u64::MAX;
+                let mut vi: usize = 0;
+                while vi < ks.len()
+                    invariant vi <= ks@.len(),
+                    decreases ks@.len() - vi,
+                {
+                    let ka = ks[vi];
+                    if let Some(kn) = t.get(&ka) {
+                        if (kn.state & NUD_PERMANENT) == 0 && (vic.is_none() || kn.next < best_t) {
+                            best_t = kn.next;
+                            vic = Some(ka);
+                        }
+                    }
+                    vi += 1;
+                }
+                if let Some(vk) = vic {
+                    t.remove(&vk);
+                }
+            }
+            if t.len() < 1024usize {
+                t.insert(spa, Neigh4 { mac: None, pending: Vec::new(), tries: 0, next: now.saturating_add(reach_ns), ifindex: i.index, state: NUD_REACHABLE });
+            }
         }
         match t.get_mut(&spa) {
             Some(n) => {
@@ -1732,14 +1756,38 @@ fn deliver_ip4_mc(net: &NetNs, i: &Shared<Iface>, nexthop: u32, src: u32, pk: Ve
             let (hit, first) = {
                 let mut t = net.arp.lock_irqsave();
                 if !t.contains_key(&nexthop) {
-                    t.insert(nexthop, Neigh4 { mac: None, pending: Vec::new(), tries: 0, next: 0, ifindex: i.index, state: NUD_INCOMPLETE });
+                    if t.len() >= 1024usize {
+                        let ks = vfs::vops::btree_keys(&*t);
+                        let mut vic: Option<u32> = None;
+                        let mut best_t: u64 = u64::MAX;
+                        let mut vi: usize = 0;
+                        while vi < ks.len()
+                            invariant vi <= ks@.len(),
+                            decreases ks@.len() - vi,
+                        {
+                            let ka = ks[vi];
+                            if let Some(kn) = t.get(&ka) {
+                                if (kn.state & NUD_PERMANENT) == 0 && (vic.is_none() || kn.next < best_t) {
+                                    best_t = kn.next;
+                                    vic = Some(ka);
+                                }
+                            }
+                            vi += 1;
+                        }
+                        if let Some(vk) = vic {
+                            t.remove(&vk);
+                        }
+                    }
+                    if t.len() < 1024usize {
+                        t.insert(nexthop, Neigh4 { mac: None, pending: Vec::new(), tries: 0, next: 0, ifindex: i.index, state: NUD_INCOMPLETE });
+                    }
                 }
                 match t.get_mut(&nexthop) {
                     Some(n) => {
                         if let Some(m) = n.mac {
                             (Some(m), false)
                         } else {
-                            if n.pending.len() < 64 {
+                            if n.pending.len() < 16usize {
                                 n.pending.push(pk);
                             }
                             let is_first = n.tries == 0;

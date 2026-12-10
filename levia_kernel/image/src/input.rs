@@ -1366,7 +1366,7 @@ impl EvdevClient {
             }
             if nb { return Err(EAGAIN); }
             if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-            self.wq.wait_until(|| {
+            self.wq.wait_until_interruptible(|| {
                 let qg = self.queue.lock_irqsave_inv();
                 let non_empty = !qg.borrow().is_empty();
                 qg.unlock();

@@ -699,6 +699,19 @@ pub(crate) extern "C" fn secondary_start(cpu: usize) -> ! {
 exec static CALL_CLASS: LockClass ensures true {
     LockClass::new("call_function_data")
 }
+exec static MEMBARRIER_CLASS: LockClass ensures true {
+    LockClass::new("membarrier_ipi")
+}
+exec static MEMBARRIER_LOCK: SpinLock<()> = SpinLock::new(&MEMBARRIER_CLASS, ());
+exec static MEMBARRIER_SEQ: AtomicU64Cell = AtomicU64Cell::new(1);
+exec static MEMBARRIER_REQ: [AtomicU64Cell; MAX_CPUS] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+];
+exec static MEMBARRIER_ACK: [AtomicU64Cell; MAX_CPUS] = [
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+];
 const fn new_call_slot(c: &'static LockClass) -> SpinLock<Option<Box<dyn crate::sched::TaskClosure>>> {
     SpinLock::new(c, None)
 }
@@ -753,9 +766,71 @@ pub fn run_call_function() {
     if !is_valid_cpu(cpu) {
         return;
     }
+    let mb_seq = MEMBARRIER_REQ[cpu].load();
+    if mb_seq != MEMBARRIER_ACK[cpu].load() {
+        crate::sysreg::fence_seq_cst();
+        MEMBARRIER_ACK[cpu].store(mb_seq);
+    }
     let f = CALLS[cpu].lock_irqsave().take();
     if let Some(mut f) = f {
         f.call_mut();
+    }
+}
+
+pub fn membarrier_ipi(cpu_mask: u64) {
+    if cpu_mask == 0 {
+        return;
+    }
+    let _guard = MEMBARRIER_LOCK.lock();
+    let seq = MEMBARRIER_SEQ.fetch_add(1).wrapping_add(1);
+    let me = this_cpu();
+    let online = ONLINE.load();
+    let mut target_mask: u64 = 0;
+    let mut c: usize = 0;
+    while c < MAX_CPUS
+        invariant
+            0 <= c <= MAX_CPUS,
+        decreases MAX_CPUS - c,
+    {
+        if c != me && is_cpu_online_mask(online, c) && ((cpu_mask >> c) & 1u64) != 0 {
+            MEMBARRIER_REQ[c].store(seq);
+            target_mask |= 1u64 << c;
+        }
+        c += 1;
+    }
+    crate::sysreg::fence_seq_cst();
+    let mut c2: usize = 0;
+    while c2 < MAX_CPUS
+        invariant
+            0 <= c2 <= MAX_CPUS,
+        decreases MAX_CPUS - c2,
+    {
+        if ((target_mask >> c2) & 1u64) != 0 {
+            crate::gic::send_ipi(c2, crate::gic::IPI_CALL_FUNC);
+        }
+        c2 += 1;
+    }
+    let mut c3: usize = 0;
+    while c3 < MAX_CPUS
+        invariant
+            0 <= c3 <= MAX_CPUS,
+        decreases MAX_CPUS - c3,
+    {
+        if ((target_mask >> c3) & 1u64) != 0 {
+            let mut spins: u32 = 0;
+            while MEMBARRIER_ACK[c3].load() != seq
+                && is_cpu_online_mask(ONLINE.load(), c3)
+                && spins < 10_000_000u32
+                invariant
+                    0 <= c3 < MAX_CPUS,
+                    0 <= spins <= 10_000_000u32,
+                decreases 10_000_000u32 - spins,
+            {
+                crate::sysreg::spin_loop_hint();
+                spins += 1;
+            }
+        }
+        c3 += 1;
     }
 }
 

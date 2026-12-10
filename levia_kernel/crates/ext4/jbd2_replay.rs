@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! JBD2 journal scanning, checksum verification, and crash-recovery replay.
 
-use alloc::vec;
 use alloc::vec::Vec;
 use crate::jbd2::*;
 use crate::raw::*;
@@ -67,7 +66,7 @@ impl<D: Disk> Ext4<D> {
             Some(x) => x,
             None => return Err(Error::Corrupt("journal block offset overflow")),
         };
-        let mut v = vec![0u8; self.bs];
+        let mut v = try_vec_zeroed(self.bs)?;
         match self.disk.read_at(off, &mut v) {
             Ok(()) => Ok(v),
             Err(e) => Err(e),
@@ -109,7 +108,10 @@ impl<D: Disk> Ext4<D> {
             Ok(n) => n,
             Err(e) => return Err(e),
         };
-        let mut map = Vec::with_capacity(nblocks as usize);
+        if (nblocks as u64) > self.blocks_count || nblocks > 1_048_576u32 {
+            return Err(Error::Corrupt("journal size exceeds filesystem blocks"));
+        }
+        let mut map = try_vec_with_capacity::<u64>(nblocks as usize)?;
         let mut l: u32 = 0;
         while l < nblocks
             invariant
@@ -145,7 +147,7 @@ impl<D: Disk> Ext4<D> {
         if map.is_empty() {
             return Err(Error::Corrupt("journal block beyond the journal"));
         }
-        let mut jsb = vec![0u8; self.bs];
+        let mut jsb = try_vec_zeroed(self.bs)?;
         let d0 = map[0];
         let bs64 = self.bs as u64;
         if d0 > u64::MAX / bs64 {

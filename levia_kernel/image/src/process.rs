@@ -1094,7 +1094,7 @@ impl Pipe {
             }
             if nonblock { return Err(EAGAIN); }
             if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-            self.wq.wait_until(|| -> bool {
+            self.wq.wait_until_interruptible(|| -> bool {
                 self.buf_len.load_relaxed() != 0 || self.writers.load() == 0 || crate::signal::pending_for_current()
             });
         }
@@ -1151,7 +1151,7 @@ impl Pipe {
             }
             if nonblock { return Err(EAGAIN); }
             if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-            self.wq.wait_until(|| -> bool {
+            self.wq.wait_until_interruptible(|| -> bool {
                 self.buf_len.load_relaxed() != 0 || self.writers.load() == 0 || crate::signal::pending_for_current()
             });
         }
@@ -1171,7 +1171,7 @@ impl Pipe {
             }
             if nonblock { return Err(EAGAIN); }
             if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-            self.wq.wait_until(|| -> bool {
+            self.wq.wait_until_interruptible(|| -> bool {
                 self.buf_len.load_relaxed() != 0 || self.writers.load() == 0 || crate::signal::pending_for_current()
             });
         }
@@ -1231,7 +1231,7 @@ impl Pipe {
             }
             if nonblock { return if done > 0 { Ok(done) } else { Err(EAGAIN) }; }
             if crate::signal::pending_for_current() { return if done > 0 { Ok(done) } else { Err(crate::signal::ERESTARTSYS) }; }
-            self.wq.wait_until(|| -> bool {
+            self.wq.wait_until_interruptible(|| -> bool {
                 self.buf_len.load_relaxed() < self.capacity() || self.readers.load() == 0 || crate::signal::pending_for_current()
             });
         }
@@ -1327,7 +1327,7 @@ impl Pipe {
             }
             if nonblock { return if done > 0 { Ok(done) } else { Err(EAGAIN) }; }
             if crate::signal::pending_for_current() { return if done > 0 { Ok(done) } else { Err(crate::signal::ERESTARTSYS) }; }
-            self.wq.wait_until(|| -> bool {
+            self.wq.wait_until_interruptible(|| -> bool {
                 self.buf_len.load_relaxed() < self.capacity() || self.readers.load() == 0 || crate::signal::pending_for_current()
             });
         }
@@ -1496,7 +1496,7 @@ impl Pipe {
                 return Err(crate::signal::ERESTARTSYS);
             }
             let p = self;
-            let _ = self.wq.wait_until(|| p.readers.load() == 0 || p.buf_len.load_relaxed() < p.capacity() || crate::signal::pending_for_current());
+            let _ = self.wq.wait_until_interruptible(|| p.readers.load() == 0 || p.buf_len.load_relaxed() < p.capacity() || crate::signal::pending_for_current());
         }
         Ok(total_written)
     }
@@ -1533,7 +1533,7 @@ impl Pipe {
             }
             if nonblock { return Err(EAGAIN); }
             if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-            self.wq.wait_until(|| -> bool {
+            self.wq.wait_until_interruptible(|| -> bool {
                 self.buf_len.load_relaxed() < self.capacity() || self.readers.load() == 0 || crate::signal::pending_for_current()
             });
         }
@@ -3514,7 +3514,75 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
             }
         }
     }
-    let task = sched::spawn_user(t.clone(), cregs);
+    let task = match sched::spawn_user(t.clone(), cregs) {
+        Ok(tk) => tk,
+        Err(e) => {
+            TIDS.lock_irqsave().remove(&tid);
+            {
+                let mut ths_g = proc_.threads.lock_irqsave();
+                let ths = ths_g.borrow_mut();
+                let mut ti: usize = 0;
+                while ti < ths.len()
+                    invariant 0 <= ti <= ths@.len(),
+                    decreases ths@.len() - ti,
+                {
+                    if ths[ti].tid == tid {
+                        ths.remove(ti);
+                        break;
+                    }
+                    ti += 1;
+                }
+                proc_.thread_count.store(ths.len() as u32);
+            }
+            if t.has_files_override.swap(false) {
+                let ovr = vops::mem_replace(&mut *t.files_override.lock_irqsave(), None);
+                vfs::vops::drop_val(ovr);
+            }
+            if auto_trace {
+                if let Some(tracer) = find_process(tracer_pid) {
+                    let mut pts_g = tracer.ptraced.lock_irqsave();
+                    let pts = pts_g.borrow_mut();
+                    let mut pi: usize = 0;
+                    while pi < pts.len()
+                        invariant 0 <= pi <= pts@.len(),
+                        decreases pts@.len() - pi,
+                    {
+                        if pts[pi] == tid {
+                            pts.remove(pi);
+                            break;
+                        }
+                        pi += 1;
+                    }
+                }
+            }
+            proc_.ns.lock_irqsave().pid.clone().unregister_host_id(tid);
+            crate::cgroup::on_thread_exit(tid);
+            if new_proc {
+                let parent_pid = *proc_.parent.lock_irqsave();
+                if parent_pid != 0 {
+                    if let Some(pp) = find_process(parent_pid) {
+                        let mut ch_g = pp.children.lock_irqsave();
+                        let ch = ch_g.borrow_mut();
+                        let mut ci: usize = 0;
+                        while ci < ch.len()
+                            invariant 0 <= ci <= ch@.len(),
+                            decreases ch@.len() - ci,
+                        {
+                            if ch[ci].pid == tid {
+                                ch.remove(ci);
+                                break;
+                            }
+                            ci += 1;
+                        }
+                    }
+                }
+                PROCS.lock_irqsave().remove(&tid);
+                crate::numa_mm::on_process_exit(tid);
+                crate::cgroup::on_exit(tid);
+            }
+            return Err(e);
+        }
+    };
     t.task_id.store(task.id);
     if !new_proc && proc_.exiting.load() {
         crate::signal::send_thread(&t, crate::signal::SIGKILL);
@@ -4141,7 +4209,7 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
             if crate::signal::pending_for_current() {
                 return Err(crate::signal::ERESTARTSYS);
             }
-            me.child_wq.wait_until(|| -> bool {
+            me.child_wq.wait_until_interruptible(|| -> bool {
                 let ch_hit = {
                     let ch = me.children.lock_irqsave();
                     let chr = ch.borrow();
@@ -4334,7 +4402,7 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
         }
         if options & WNOHANG != 0 { return Ok((0, 0, 0, 0, 0, ChildRusage::zero())); }
         if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-        me.child_wq.wait_until(|| -> bool {
+        me.child_wq.wait_until_interruptible(|| -> bool {
             let ch_hit = {
                 let ch = me.children.lock_irqsave();
                 let chr = ch.borrow();

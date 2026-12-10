@@ -2097,7 +2097,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 let b = &raw mut crate::smp::SECONDARY_BOOT;
                 (*b).mair = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadMairEl1, 0);
                 (*b).tcr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadTcrEl1, 0);
-                (*b).ttbr0 = crate::mmu::kernel_root_pa();
+                (*b).ttbr0 = crate::mmu::boot_root_pa();
                 (*b).ttbr1 = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadTtbr1El1, 0);
                 (*b).sctlr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSctlrEl1, 0);
                 (*b).vbar = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadVbarEl1, 0);
@@ -2550,7 +2550,7 @@ impl Task {
         let _ = arch_sched_op(ArchSchedOp::TaskUserFrame { stack: self.stack.load(), out: &mut out });
         match out {
             Some(p) => p,
-            None => crate::psci::system_off(true),
+            None => crate::memory::fatal_halt("sched::user_frame without valid stack"),
         }
     }
 
@@ -2606,12 +2606,12 @@ exec static AUTOGROUPS: SpinLock<AutogroupTable, AgInv> = SpinLock::new_inv(&AG_
 
 /// A new user task that starts at the frame `regs` -- fork's child. Its
 /// first return from cpu_switch_to goes to `ret_from_fork_user`.
-pub fn spawn_user(t: Arc<crate::process::Thread>, regs: uapi::PtRegs) -> Arc<Task> {
+pub fn spawn_user(t: Arc<crate::process::Thread>, regs: uapi::PtRegs) -> Result<Arc<Task>, i32> {
     let stack = match crate::highmap::alloc_kstack_guarded(1 << STACK_ORDER) {
         Some(s) => s,
         None => match crate::memory::alloc_pages(STACK_ORDER) {
             Some(s) => s,
-            None => crate::psci::system_off(true),
+            None => return Err(vfs::errno::ENOMEM),
         },
     };
     stack_canary_init(stack);
@@ -2678,7 +2678,7 @@ pub fn spawn_user(t: Arc<crate::process::Thread>, regs: uapi::PtRegs) -> Arc<Tas
     let min_vr = CPUS.on(cpu).min_vruntime.load();
     task.vruntime.store(min_vr);
     wake_up(&task);
-    task
+    Ok(task)
 }
 
 exec static TASK_ID: AtomicU64Cell = AtomicU64Cell::new(1);
@@ -2812,7 +2812,7 @@ pub fn current() -> &'static Task {
     let _ = arch_sched_op(ArchSchedOp::CurrentRef { out: &mut out });
     match out {
         Some(t) => t,
-        None => crate::psci::system_off(true),
+        None => crate::memory::fatal_halt("sched::current without current task"),
     }
 }
 
@@ -3047,7 +3047,7 @@ pub fn current_arc() -> Arc<Task> {
     let _ = arch_sched_op(ArchSchedOp::CurrentArc { out: &mut out });
     match out {
         Some(t) => t,
-        None => crate::psci::system_off(true),
+        None => crate::memory::fatal_halt("sched::current_arc without current task"),
     }
 }
 
@@ -3732,7 +3732,7 @@ exec static IDLE_NAMES: [&str; MAX_CPUS] = ["swapper/0", "swapper/1", "swapper/2
 
 /// `kthread_create()` + `wake_up_process()`: a kernel thread running `f`,
 /// allowed on the CPUs in `allowed` (0 = any). Returns it, running.
-pub fn spawn<F: FnOnce() + Send + 'static>(name: &'static str, allowed: u64, f: F) -> Arc<Task>
+pub fn spawn<F: FnOnce() + Send + 'static>(name: &'static str, allowed: u64, f: F) -> Result<Arc<Task>, i32>
     requires
         f.requires(()),
 {
@@ -3740,7 +3740,7 @@ pub fn spawn<F: FnOnce() + Send + 'static>(name: &'static str, allowed: u64, f: 
         Some(s) => s,
         None => match crate::memory::alloc_pages(STACK_ORDER) {
             Some(s) => s,
-            None => crate::psci::system_off(true),
+            None => return Err(vfs::errno::ENOMEM),
         },
     };
     stack_canary_init(stack);
@@ -3755,7 +3755,7 @@ pub fn spawn<F: FnOnce() + Send + 'static>(name: &'static str, allowed: u64, f: 
     let cpu = select_cpu(&t, None);
     t.cpu.store(cpu);
     wake_up(&t);
-    t
+    Ok(t)
 }
 
 exec static WAKE_SEED: AlignedWakeSeed ensures true {
@@ -5574,7 +5574,7 @@ impl WaitQueue {
     /// `wait_event(wq, cond())`.
     #[cfg_attr(not(verus_keep_ghost), track_caller)]
     #[verifier::exec_allows_no_decreases_clause]
-    pub fn wait_until<F: Fn() -> bool>(&self, cond: F)
+    fn wait_until_inner<F: Fn() -> bool>(&self, cond: F, check_hung_task: bool)
         requires
             cond.requires(()),
     {
@@ -5610,19 +5610,35 @@ impl WaitQueue {
             schedule();
             let _ = self.waiter_count.fetch_sub(1);
             if self.queued_count.load_relaxed() == 0 && cond() {
-                let timeout_sec = crate::time::HUNG_TASK_TIMEOUT_SECS.load_relaxed();
-                if timeout_sec > 0 {
-                    let dj = crate::time::JIFFIES.load_relaxed().saturating_sub(start_jiffies);
-                    let tick_ns = 1_000_000_000u64 / (crate::time::HZ as u64);
-                    if dj >= timeout_sec.saturating_mul(crate::time::HZ as u64)
-                        && hung_task_expired(dj.saturating_mul(tick_ns), 0, timeout_sec)
-                    {
-                        crate::time::HUNG_TASK_COUNT.fetch_add(1);
+                if check_hung_task {
+                    let timeout_sec = crate::time::HUNG_TASK_TIMEOUT_SECS.load_relaxed();
+                    if timeout_sec > 0 {
+                        let dj = crate::time::JIFFIES.load_relaxed().saturating_sub(start_jiffies);
+                        let tick_ns = 1_000_000_000u64 / (crate::time::HZ as u64);
+                        if dj >= timeout_sec.saturating_mul(crate::time::HZ as u64)
+                            && hung_task_expired(dj.saturating_mul(tick_ns), 0, timeout_sec)
+                        {
+                            crate::time::HUNG_TASK_COUNT.fetch_add(1);
+                        }
                     }
                 }
                 return;
             }
         }
+    }
+
+    pub fn wait_until<F: Fn() -> bool>(&self, cond: F)
+        requires
+            cond.requires(()),
+    {
+        self.wait_until_inner(cond, true);
+    }
+
+    pub fn wait_until_no_hung_task<F: Fn() -> bool>(&self, cond: F)
+        requires
+            cond.requires(()),
+    {
+        self.wait_until_inner(cond, false);
     }
 
     /// wait_event_interruptible_timeout(): until `cond`, a signal for the
@@ -5641,8 +5657,12 @@ impl WaitQueue {
         {
             if interruptible && locks_held() == 0 {
                 crate::signal::maybe_stop_current();
+                if crate::cgroup::should_freeze_current() {
+                    crate::cgroup::park_if_frozen();
+                }
             }
             let me = current_arc();
+            let mut park_now = false;
             {
                 let mut w = self.waiters.lock_irqsave();
                 let _ = self.waiter_count.fetch_add(1);
@@ -5653,16 +5673,27 @@ impl WaitQueue {
                     Some(d) => crate::time::now_ns() >= d,
                     None => false,
                 };
-                let stop = expired || (interruptible && crate::signal::pending_for_current());
+                let frz = interruptible && locks_held() == 0 && crate::cgroup::should_freeze_current();
+                let stop = expired || (interruptible && (crate::signal::pending_for_current() || frz));
                 if ok || stop {
                     me.state.store(RUNNING);
                     remove_waiter_by_id(&mut *w, me.id);
                     self.queued_count.store(w.len() as u32);
                     let _ = self.waiter_count.fetch_sub(1);
-                    return ok;
+                    if !ok && frz && !expired && !crate::signal::pending_for_current() {
+                        park_now = true;
+                    } else {
+                        return ok;
+                    }
+                } else {
+                    w.push_back(me.clone());
+                    self.queued_count.store(w.len() as u32);
                 }
-                w.push_back(me.clone());
-                self.queued_count.store(w.len() as u32);
+            }
+            if park_now {
+                vfs::vops::drop_val(me);
+                crate::cgroup::park_if_frozen();
+                continue;
             }
             let timer_handle = if let Some(d) = deadline {
                 let rem = d.saturating_sub(crate::time::now_ns());
@@ -5684,7 +5715,14 @@ impl WaitQueue {
     }
 
     #[cfg_attr(not(verus_keep_ghost), track_caller)]
-    #[verifier::exec_allows_no_decreases_clause]
+    pub fn wait_until_interruptible<F: Fn() -> bool>(&self, cond: F)
+        requires
+            cond.requires(()),
+    {
+        let _ = self.wait_until_deadline_ref(&cond, None, true);
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), track_caller)]
     pub fn wait_until_deadline<F: Fn() -> bool>(&self, cond: F, deadline: Option<u64>, interruptible: bool) -> bool
         requires
             cond.requires(()),

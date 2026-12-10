@@ -3181,7 +3181,7 @@ fn process_read_buffer(
             res_wq
         };
         if let Some(ref wq) = th_wq {
-            let _ = wq.wait_until(|| crate::signal::pending_for_current() || proc_prepare_wait_or_has_work(proc, tid));
+            let _ = wq.wait_until_interruptible(|| crate::signal::pending_for_current() || proc_prepare_wait_or_has_work(proc, tid));
         }
         {
             let mut q = proc.work.lock_irqsave();

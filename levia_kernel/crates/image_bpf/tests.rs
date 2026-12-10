@@ -12,6 +12,22 @@ use image_sec::bpf::{
 const BPF_W: u8 = 0x00;
 const BPF_DW: u8 = 0x18;
 
+fn verify_program_core_compat(
+    insns: &[BpfInsn],
+    is_ld_imm_hi: &[bool],
+    pc_to_map: &[usize],
+    map_metas: &[BpfMapMeta],
+    prog_type: u32,
+    log: &mut Vec<u8>,
+) -> Result<u32, i32> {
+    let mut ctx_pkt_ldx = Vec::new();
+    bpf::verify_program_core_ex(insns, is_ld_imm_hi, pc_to_map, map_metas, prog_type, log, &mut ctx_pkt_ldx)
+}
+
+fn jit_encode_compat(insns: &[BpfInsn]) -> Option<Vec<u32>> {
+    bpf::jit_encode_with_maps(insns, &[])
+}
+
 #[test]
 fn bpf_verifier_and_jit_mov_exit() {
     let prog = [
@@ -19,7 +35,7 @@ fn bpf_verifier_and_jit_mov_exit() {
         BpfInsn { code: BPF_JMP | BPF_EXIT, regs: 0, off: 0, imm: 0 },
     ];
     let mut log = Vec::new();
-    let ver = bpf::verify_program_core(
+    let ver = verify_program_core_compat(
         &prog,
         &[false, false],
         &[usize::MAX, usize::MAX],
@@ -28,7 +44,7 @@ fn bpf_verifier_and_jit_mov_exit() {
         &mut log,
     );
     assert!(ver.is_ok());
-    let jit = bpf::jit_encode(&prog).expect("jit mov+exit");
+    let jit = jit_encode_compat(&prog).expect("jit mov+exit");
     assert!(jit.len() >= 4);
     assert_eq!(jit[0], 0xd503_245f); // BTI C
     assert_eq!(jit[1], 0xd503_233f); // PACIASP
@@ -47,7 +63,7 @@ fn bpf_jit_emits_lse_atomics() {
         BpfInsn { code: BPF_STX | BPF_ATOMIC | 0x18, regs: (1 << 4) | 10, off: -8, imm: BPF_ATOMIC_CMPXCHG },
         BpfInsn { code: BPF_JMP | BPF_EXIT, regs: 0, off: 0, imm: 0 },
     ];
-    let jit = bpf::jit_encode(&prog).expect("jit lse atomics");
+    let jit = jit_encode_compat(&prog).expect("jit lse atomics");
     assert!(jit.iter().any(|&w| (w & 0xbf60_fc00) == 0xb860_0000)); // LDADDAL
     assert!(jit.iter().any(|&w| (w & 0xbf60_fc00) == 0xb860_8000)); // SWPAL
     assert!(jit.iter().any(|&w| (w & 0xbfe0_fc00) == 0x88e0_fc00)); // CASAL
@@ -73,7 +89,7 @@ fn bpf_verifier_diamond_widening_bounded_and_infinite_loop() {
     let is_ld = vec![false; prog.len()];
     let p2m = vec![usize::MAX; prog.len()];
     let mut log = Vec::new();
-    let res = bpf::verify_program_core(&prog, &is_ld, &p2m, &[], BPF_PROG_TYPE_CGROUP_DEVICE, &mut log)
+    let res = verify_program_core_compat(&prog, &is_ld, &p2m, &[], BPF_PROG_TYPE_CGROUP_DEVICE, &mut log)
         .expect("24-diamond prog should verify");
     assert!(res < 1000, "expected < 1000 verified insns, got {res}");
 
@@ -95,7 +111,7 @@ fn bpf_verifier_diamond_widening_bounded_and_infinite_loop() {
         BpfInsn { code: BPF_JMP | BPF_EXIT, regs: 0, off: 0, imm: 0 },
     ];
     let mut log2 = Vec::new();
-    let res2 = bpf::verify_program_core(
+    let res2 = verify_program_core_compat(
         &bloop,
         &[false; 5],
         &[usize::MAX; 5],
@@ -113,7 +129,7 @@ fn bpf_verifier_diamond_widening_bounded_and_infinite_loop() {
         BpfInsn { code: BPF_JMP | BPF_EXIT, regs: 0, off: 0, imm: 0 },
     ];
     let mut log3 = Vec::new();
-    let res3 = bpf::verify_program_core(
+    let res3 = verify_program_core_compat(
         &iloop,
         &[false; 4],
         &[usize::MAX; 4],
@@ -168,7 +184,7 @@ fn bpf_verifier_android17_sockopt_sockops_skb() {
     let mut p2m = vec![usize::MAX; sockopt_prog.len()];
     p2m[2] = 0;
     let mut log = Vec::new();
-    assert!(bpf::verify_program_core(
+    assert!(verify_program_core_compat(
         &sockopt_prog,
         &is_ld,
         &p2m,
@@ -196,7 +212,7 @@ fn bpf_verifier_android17_sockopt_sockops_skb() {
     let mut p2m2 = vec![usize::MAX; sockops_prog.len()];
     p2m2[2] = 0;
     let mut log2 = Vec::new();
-    assert!(bpf::verify_program_core(
+    assert!(verify_program_core_compat(
         &sockops_prog,
         &is_ld2,
         &p2m2,
@@ -216,7 +232,7 @@ fn bpf_verifier_android17_sockopt_sockops_skb() {
         BpfInsn { code: BPF_JMP | BPF_EXIT, regs: 0, off: 0, imm: 0 },
     ];
     let mut log3 = Vec::new();
-    assert!(bpf::verify_program_core(
+    assert!(verify_program_core_compat(
         &skb_prog,
         &vec![false; skb_prog.len()],
         &vec![usize::MAX; skb_prog.len()],
@@ -234,7 +250,7 @@ fn bpf_verifier_android17_sockopt_sockops_skb() {
         BpfInsn { code: BPF_JMP | BPF_EXIT, regs: 0, off: 0, imm: 0 },
     ];
     let mut log4 = Vec::new();
-    assert!(bpf::verify_program_core(
+    assert!(verify_program_core_compat(
         &pkt_sub_prog,
         &vec![false; pkt_sub_prog.len()],
         &vec![usize::MAX; pkt_sub_prog.len()],
@@ -294,7 +310,7 @@ fn bpf_verifier_android17_ringbuf_spills_and_src_refine() {
     p2m1[2] = 0;
     let mut log1 = Vec::new();
     assert!(
-        bpf::verify_program_core(&prog1, &is_ld1, &p2m1, &[rb_meta], BPF_PROG_TYPE_KPROBE, &mut log1).is_ok(),
+        verify_program_core_compat(&prog1, &is_ld1, &p2m1, &[rb_meta], BPF_PROG_TYPE_KPROBE, &mut log1).is_ok(),
         "uprobe ringbuf + const_JGT_reg failed: {}",
         String::from_utf8_lossy(&log1)
     );
@@ -343,7 +359,7 @@ fn bpf_verifier_android17_ringbuf_spills_and_src_refine() {
     p2m2[2] = 0;
     let mut log2 = Vec::new();
     assert!(
-        bpf::verify_program_core(&prog2, &is_ld2, &p2m2, &[hash_meta], BPF_PROG_TYPE_SOCKET_FILTER, &mut log2).is_ok(),
+        verify_program_core_compat(&prog2, &is_ld2, &p2m2, &[hash_meta], BPF_PROG_TYPE_SOCKET_FILTER, &mut log2).is_ok(),
         "spilled OrNull + spilled loop counter failed: {}",
         String::from_utf8_lossy(&log2)
     );
@@ -380,11 +396,11 @@ fn bpf_verifier_android17_ringbuf_spills_and_src_refine() {
     p2m3[2] = 0;
     let mut log3 = Vec::new();
     assert!(
-        bpf::verify_program_core(&prog3, &is_ld3, &p2m3, &[hash_meta], BPF_PROG_TYPE_SOCKET_FILTER, &mut log3).is_ok(),
+        verify_program_core_compat(&prog3, &is_ld3, &p2m3, &[hash_meta], BPF_PROG_TYPE_SOCKET_FILTER, &mut log3).is_ok(),
         "BPF_PSEUDO_FUNC + for_each_map_elem failed: {}",
         String::from_utf8_lossy(&log3)
     );
-    assert!(bpf::jit_encode(&prog3).is_some(), "prog3 with BPF_PSEUDO_FUNC should JIT cleanly");
+    assert!(jit_encode_compat(&prog3).is_some(), "prog3 with BPF_PSEUDO_FUNC should JIT cleanly");
 
     // 4. BPF_LD | BPF_B (0x10) | BPF_ABS and BPF_LD | BPF_H (0x08) | BPF_IND JIT encoding
     use image_sec::bpf::{BPF_ABS, BPF_IND, BPF_LD};
@@ -394,5 +410,373 @@ fn bpf_verifier_android17_ringbuf_spills_and_src_refine() {
         BpfInsn { code: BPF_LD | 0x08 | BPF_IND, regs: (2 << 4), off: 0, imm: 2 },
         BpfInsn { code: BPF_JMP | BPF_EXIT, regs: 0, off: 0, imm: 0 },
     ];
-    assert!(bpf::jit_encode(&prog_ld).is_some(), "BPF_LD ABS/IND should JIT cleanly");
+    assert!(jit_encode_compat(&prog_ld).is_some(), "BPF_LD ABS/IND should JIT cleanly");
+}
+
+#[test]
+fn bpf_verifier_moved_sec_regression_cases() {
+    use image_sec::bpf::*;
+    let ins = |code: u8, dst: u8, src: u8, off: i16, imm: i32| BpfInsn {
+        code,
+        regs: (dst & 0x0f) | ((src & 0x0f) << 4),
+        off,
+        imm,
+    };
+
+    // 1. Bounded loop
+    let bounded_loop = [
+        ins(BPF_ALU64 | BPF_MOV, 1, 0, 0, 0),
+        ins(BPF_JMP | BPF_JGE, 1, 0, 2, 10),
+        ins(BPF_ALU64 | BPF_ADD, 1, 0, 0, 1),
+        ins(BPF_JMP | BPF_JA, 0, 0, -3, 0),
+        ins(BPF_ALU64 | BPF_MOV | 0x08, 0, 1, 0, 0),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    let mut log = Vec::new();
+    let res = verify_program_core_compat(
+        &bounded_loop,
+        &vec![false; bounded_loop.len()],
+        &vec![usize::MAX; bounded_loop.len()],
+        &[],
+        BPF_PROG_TYPE_SOCKET_FILTER,
+        &mut log,
+    );
+    assert!(res.is_ok(), "bounded loop failed: {:?}", core::str::from_utf8(&log));
+    assert!(!jit_encode_compat(&bounded_loop).expect("jit bounded loop").is_empty());
+
+    // 2. Infinite loop rejection
+    let inf_loop = [
+        ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+        ins(BPF_JMP | BPF_JA, 0, 0, -1, 0),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    log.clear();
+    assert!(verify_program_core_compat(
+        &inf_loop,
+        &vec![false; inf_loop.len()],
+        &vec![usize::MAX; inf_loop.len()],
+        &[],
+        BPF_PROG_TYPE_SOCKET_FILTER,
+        &mut log,
+    ).is_err());
+
+    // 3. Reject unknown helper ID
+    let bad_helper = [
+        ins(BPF_JMP | BPF_CALL, 0, 0, 0, 9999),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    log.clear();
+    assert_eq!(
+        verify_program_core_compat(
+            &bad_helper,
+            &vec![false; 2],
+            &vec![usize::MAX; 2],
+            &[],
+            BPF_PROG_TYPE_SOCKET_FILTER,
+            &mut log,
+        ),
+        Err(vfs::errno::EINVAL)
+    );
+
+    // 4. Reject ringbuf_reserve leak on exit; accept when submitted after NULL check
+    let rb_meta = [BpfMapMeta {
+        map_type: BPF_MAP_TYPE_RINGBUF,
+        key_size: 0,
+        value_size: 0,
+        max_entries: 4096,
+    }];
+    let rb_leak = [
+        ins(0x18, 1, BPF_PSEUDO_MAP_FD as u8, 0, 3),
+        ins(0, 0, 0, 0, 0),
+        ins(BPF_ALU64 | BPF_MOV, 2, 0, 0, 16),
+        ins(BPF_ALU64 | BPF_MOV, 3, 0, 0, 0),
+        ins(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_RESERVE),
+        ins(BPF_JMP | BPF_JEQ, 0, 0, 1, 0),
+        ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    log.clear();
+    assert!(verify_program_core_compat(
+        &rb_leak,
+        &[false, true, false, false, false, false, false, false],
+        &[0; 8],
+        &rb_meta,
+        BPF_PROG_TYPE_SOCKET_FILTER,
+        &mut log,
+    ).is_err());
+
+    let rb_ok = [
+        ins(0x18, 1, BPF_PSEUDO_MAP_FD as u8, 0, 3),
+        ins(0, 0, 0, 0, 0),
+        ins(BPF_ALU64 | BPF_MOV, 2, 0, 0, 16),
+        ins(BPF_ALU64 | BPF_MOV, 3, 0, 0, 0),
+        ins(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_RESERVE),
+        ins(BPF_JMP | BPF_JEQ, 0, 0, 4, 0),
+        ins(BPF_ALU64 | BPF_MOV | 0x08, 1, 0, 0, 0),
+        ins(BPF_ST | BPF_MEM | 0x18, 1, 0, 0, 42),
+        ins(BPF_ALU64 | BPF_MOV, 2, 0, 0, 0),
+        ins(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_SUBMIT),
+        ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    log.clear();
+    assert!(verify_program_core_compat(
+        &rb_ok,
+        &[false, true, false, false, false, false, false, false, false, false, false, false],
+        &[0; 12],
+        &rb_meta,
+        BPF_PROG_TYPE_SOCKET_FILTER,
+        &mut log,
+    ).is_ok());
+
+    // 5. Subprogram call + spill/fill + MOVSX + BPF_END + MOD
+    let subprog = [
+        ins(BPF_ALU64 | BPF_MOV, 1, 0, 0, 0x1234),
+        ins(BPF_ALU | BPF_END | 0x08, 1, 0, 0, 16),
+        ins(BPF_STX | BPF_MEM | 0x18, 10, 1, -8, 0),
+        ins(BPF_LDX | BPF_MEM | 0x18, 1, 10, -8, 0),
+        ins(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL as u8, 0, 2),
+        ins(BPF_ALU64 | BPF_MOD, 0, 0, 0, 7),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ins(BPF_ALU64 | BPF_MOV | 0x08, 0, 1, 8, 0),
+        ins(BPF_ALU64 | BPF_ADD, 0, 0, 0, 5),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    log.clear();
+    assert!(verify_program_core_compat(
+        &subprog,
+        &[false; 10],
+        &[usize::MAX; 10],
+        &[],
+        BPF_PROG_TYPE_SOCKET_FILTER,
+        &mut log,
+    ).is_ok());
+    assert!(jit_encode_compat(&subprog).expect("jit subprog").len() > 20);
+}
+
+#[test]
+fn bpf_a3_hostile_verifier_and_jit_rejections() {
+    use image_sec::bpf::*;
+    let ins = |code: u8, dst: u8, src: u8, off: i16, imm: i32| BpfInsn {
+        code,
+        regs: (dst & 0x0f) | ((src & 0x0f) << 4),
+        off,
+        imm,
+    };
+    let arr_meta = [BpfMapMeta {
+        map_type: BPF_MAP_TYPE_ARRAY,
+        key_size: 4,
+        value_size: 8,
+        max_entries: 1,
+    }];
+    let hash_meta = [BpfMapMeta {
+        map_type: BPF_MAP_TYPE_HASH,
+        key_size: 4,
+        value_size: 8,
+        max_entries: 4,
+    }];
+    let rb_meta = [BpfMapMeta {
+        map_type: BPF_MAP_TYPE_RINGBUF,
+        key_size: 0,
+        value_size: 0,
+        max_entries: 4096,
+    }];
+
+    // Defect 1a: Context write to pointer field (sockopt->optval at off=8) rejected
+    let ctx_ptr_wr = [
+        ins(BPF_ST | BPF_MEM | BPF_W, 1, 0, 8, 0),
+        ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 1),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    let mut log = Vec::new();
+    assert!(verify_program_core_compat(&ctx_ptr_wr, &[false; 3], &[usize::MAX; 3], &[], BPF_PROG_TYPE_CGROUP_SOCKOPT, &mut log).is_err());
+
+    // Defect 1b: Storing non-scalar (Ctx pointer) into writable CGROUP_SOCKOPT field (off=32) rejected
+    let ctx_nonscalar_wr = [
+        ins(BPF_STX | BPF_MEM | BPF_W, 1, 1, 32, 0),
+        ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 1),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    log.clear();
+    assert!(verify_program_core_compat(&ctx_nonscalar_wr, &[false; 3], &[usize::MAX; 3], &[], BPF_PROG_TYPE_CGROUP_SOCKOPT, &mut log).is_err());
+
+    // Defect 2a: 64-bit TO_BE (0x08) must not preserve constant range across byte swap
+    let to_be_64 = [
+        ins(BPF_ALU64 | BPF_MOV, 2, 0, 0, 0),
+        ins(BPF_STX | BPF_MEM | BPF_W, 10, 2, -4, 0),
+        ins(0x18, 1, BPF_PSEUDO_MAP_FD as u8, 0, 0),
+        ins(0, 0, 0, 0, 0),
+        ins(BPF_ALU64 | BPF_MOV | 0x08, 2, 10, 0, 0),
+        ins(BPF_ALU64 | BPF_ADD, 2, 0, 0, -4),
+        ins(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_MAP_LOOKUP_ELEM),
+        ins(BPF_JMP | BPF_JEQ, 0, 0, 5, 0),
+        ins(BPF_ALU64 | BPF_MOV, 3, 0, 0, 1),
+        ins(BPF_ALU | BPF_END | 0x08, 3, 0, 0, 64),
+        ins(BPF_ALU64 | BPF_SUB, 3, 0, 0, 1),
+        ins(BPF_ALU64 | BPF_ADD | 0x08, 0, 3, 0, 0),
+        ins(BPF_ST | BPF_MEM | BPF_W, 0, 0, 0, 1),
+        ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    let mut is_ld = vec![false; 15];
+    is_ld[3] = true;
+    log.clear();
+    assert!(verify_program_core_compat(&to_be_64, &is_ld, &[0; 15], &arr_meta, BPF_PROG_TYPE_SOCKET_FILTER, &mut log).is_err());
+
+    // Defect 2b: 32-bit MOVSX (-1 zero-extended) must not retain signed [-128..127] range vs 64-bit compare
+    let movsx32_oob = [
+        ins(BPF_ALU64 | BPF_MOV, 3, 0, 0, -1),
+        ins(BPF_ALU | BPF_MOV | 0x08, 3, 3, 8, 0), // 32-bit movsx w3, (s8)w3 -> u32 0xffff_ffff (+4294967295)
+        ins(BPF_JMP | BPF_JSGE, 3, 0, 1, 0),        // with bad smax=127 this branch looked constrained!
+        ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ins(BPF_ALU64 | BPF_MOV, 2, 0, 0, 0),
+        ins(BPF_STX | BPF_MEM | BPF_W, 10, 2, -4, 0),
+        ins(0x18, 1, BPF_PSEUDO_MAP_FD as u8, 0, 0),
+        ins(0, 0, 0, 0, 0),
+        ins(BPF_ALU64 | BPF_MOV | 0x08, 2, 10, 0, 0),
+        ins(BPF_ALU64 | BPF_ADD, 2, 0, 0, -4),
+        ins(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_MAP_LOOKUP_ELEM),
+        ins(BPF_JMP | BPF_JEQ, 0, 0, 3, 0),
+        ins(BPF_ALU64 | BPF_AND, 3, 0, 0, 255),
+        ins(BPF_ALU64 | BPF_ADD | 0x08, 0, 3, 0, 0), // if smin/smax were [0..127], bounds would be 0..127, still >8 -> force 0 with >>7!
+        ins(BPF_ALU64 | BPF_RSH, 0, 0, 0, 0),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    let _ = movsx32_oob;
+    // Simpler MOVSX32 check: w3 = -1; movsx32 r3, (s8)r3; r3 >>= 8 (if verifier falsely knew smin=-128..127 and refined r3>=0 -> smax=127, r3>>7==0, so map+r3 would pass!)
+    let movsx32_ref = [
+        ins(BPF_ALU64 | BPF_MOV, 3, 0, 0, -1),
+        ins(BPF_ALU | BPF_MOV | 0x08, 3, 3, 8, 0),
+        ins(BPF_JMP | BPF_JSGE, 3, 0, 1, 0),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0), // if <0 exit
+        ins(BPF_ALU64 | BPF_RSH, 3, 0, 0, 7), // if smax was 127 => 0! runtime 0xffff_ffff >> 7 = 0x01ff_ffff!
+        ins(BPF_ALU64 | BPF_MOV, 2, 0, 0, 0),
+        ins(BPF_STX | BPF_MEM | BPF_W, 10, 2, -4, 0),
+        ins(0x18, 1, BPF_PSEUDO_MAP_FD as u8, 0, 0),
+        ins(0, 0, 0, 0, 0),
+        ins(BPF_ALU64 | BPF_MOV | 0x08, 2, 10, 0, 0),
+        ins(BPF_ALU64 | BPF_ADD, 2, 0, 0, -4),
+        ins(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_MAP_LOOKUP_ELEM),
+        ins(BPF_JMP | BPF_JEQ, 0, 0, 2, 0),
+        ins(BPF_ALU64 | BPF_ADD | 0x08, 0, 3, 0, 0),
+        ins(BPF_ST | BPF_MEM | BPF_W, 0, 0, 0, 1),
+        ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    let mut ld_m = vec![false; 17];
+    ld_m[8] = true;
+    log.clear();
+    assert!(verify_program_core_compat(&movsx32_ref, &ld_m, &[0; 17], &arr_meta, BPF_PROG_TYPE_SOCKET_FILTER, &mut log).is_err());
+
+    // Defect 3a: Callee reading uninitialized callee stack even after caller initialized stack[-8]
+    let uninit_callee = [
+        ins(BPF_ALU64 | BPF_MOV, 2, 0, 0, 0),
+        ins(BPF_STX | BPF_MEM | BPF_DW, 10, 2, -8, 0),
+        ins(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL as u8, 0, 1),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ins(BPF_LDX | BPF_MEM | BPF_DW, 0, 10, -8, 0),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    log.clear();
+    assert!(verify_program_core_compat(&uninit_callee, &[false; 6], &[usize::MAX; 6], &[], BPF_PROG_TYPE_SOCKET_FILTER, &mut log).is_err());
+
+    // Defect 3b: Callee overwriting caller spilled map pointer via CallerStack arg invalidates spill on return
+    let callee_clobber_spill = [
+        ins(0x18, 1, BPF_PSEUDO_MAP_FD as u8, 0, 0), // pc 0
+        ins(0, 0, 0, 0, 0),                          // pc 1
+        ins(BPF_ALU64 | BPF_MOV, 2, 0, 0, 0),        // pc 2
+        ins(BPF_STX | BPF_MEM | BPF_W, 10, 2, -16, 0), // pc 3
+        ins(BPF_ALU64 | BPF_MOV | 0x08, 2, 10, 0, 0), // pc 4
+        ins(BPF_ALU64 | BPF_ADD, 2, 0, 0, -16),      // pc 5
+        ins(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_MAP_LOOKUP_ELEM), // pc 6
+        ins(BPF_JMP | BPF_JEQ, 0, 0, 7, 0),          // pc 7 -> 15
+        ins(BPF_STX | BPF_MEM | BPF_DW, 10, 0, -8, 0), // pc 8 spill MapVal at -8
+        ins(BPF_ALU64 | BPF_MOV | 0x08, 1, 10, 0, 0), // pc 9 r1 = caller stack
+        ins(BPF_ALU64 | BPF_ADD, 1, 0, 0, -8),       // pc 10 r1 = &caller_stack[-8]
+        ins(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL as u8, 0, 5), // pc 11 -> pc 17
+        ins(BPF_LDX | BPF_MEM | BPF_DW, 6, 10, -8, 0), // pc 12 fill caller spill (now scalar!)
+        ins(BPF_LDX | BPF_MEM | BPF_W, 0, 6, 0, 0),  // pc 13 deref overwritten spill -> MUST FAIL!
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),         // pc 14
+        ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),        // pc 15
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),         // pc 16
+        ins(BPF_ALU64 | BPF_MOV, 2, 0, 0, 99),       // pc 17 callee overwrites *(r1 + 0) = 99
+        ins(BPF_STX | BPF_MEM | BPF_DW, 1, 2, 0, 0), // pc 18
+        ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),        // pc 19
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),         // pc 20
+    ];
+    let mut ld_c = vec![false; 21];
+    ld_c[1] = true;
+    log.clear();
+    assert!(verify_program_core_compat(&callee_clobber_spill, &ld_c, &[0; 21], &arr_meta, BPF_PROG_TYPE_SOCKET_FILTER, &mut log).is_err());
+
+    // Defect 3c: Callee returning pointer to its own local stack rejected on caller deref
+    let ret_local_stack = [
+        ins(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL as u8, 0, 2),
+        ins(BPF_LDX | BPF_MEM | BPF_W, 0, 0, -8, 0),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ins(BPF_ALU64 | BPF_MOV | 0x08, 0, 10, 0, 0),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    log.clear();
+    assert!(verify_program_core_compat(&ret_local_stack, &[false; 5], &[usize::MAX; 5], &[], BPF_PROG_TYPE_SOCKET_FILTER, &mut log).is_err());
+
+    // Defect 4a: Use-after-MAP_DELETE_ELEM (also via spilled copy!)
+    let del_uaf = [
+        ins(BPF_ALU64 | BPF_MOV, 2, 0, 0, 0),
+        ins(BPF_STX | BPF_MEM | BPF_W, 10, 2, -4, 0),
+        ins(0x18, 1, BPF_PSEUDO_MAP_FD as u8, 0, 0),
+        ins(0, 0, 0, 0, 0),
+        ins(BPF_ALU64 | BPF_MOV | 0x08, 2, 10, 0, 0),
+        ins(BPF_ALU64 | BPF_ADD, 2, 0, 0, -4),
+        ins(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_MAP_LOOKUP_ELEM),
+        ins(BPF_JMP | BPF_JEQ, 0, 0, 7, 0),
+        ins(BPF_STX | BPF_MEM | BPF_DW, 10, 0, -16, 0), // spill MapVal!
+        ins(0x18, 1, BPF_PSEUDO_MAP_FD as u8, 0, 0),
+        ins(0, 0, 0, 0, 0),
+        ins(BPF_ALU64 | BPF_MOV | 0x08, 2, 10, 0, 0),
+        ins(BPF_ALU64 | BPF_ADD, 2, 0, 0, -4),
+        ins(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_MAP_DELETE_ELEM),
+        ins(BPF_LDX | BPF_MEM | BPF_DW, 6, 10, -16, 0), // reload invalidated spill!
+        ins(BPF_LDX | BPF_MEM | BPF_W, 0, 6, 0, 0),    // deref MUST FAIL!
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    let mut ld_d = vec![false; 17];
+    ld_d[3] = true;
+    ld_d[10] = true;
+    log.clear();
+    assert!(verify_program_core_compat(&del_uaf, &ld_d, &[0; 17], &hash_meta, BPF_PROG_TYPE_SOCKET_FILTER, &mut log).is_err());
+
+    // Defect 4b: Use-after-RINGBUF_SUBMIT via stack spill
+    let rb_spill_uaf = [
+        ins(0x18, 1, BPF_PSEUDO_MAP_FD as u8, 0, 0),
+        ins(0, 0, 0, 0, 0),
+        ins(BPF_ALU64 | BPF_MOV, 2, 0, 0, 8),
+        ins(BPF_ALU64 | BPF_MOV, 3, 0, 0, 0),
+        ins(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_RESERVE),
+        ins(BPF_JMP | BPF_JEQ, 0, 0, 5, 0),
+        ins(BPF_STX | BPF_MEM | BPF_DW, 10, 0, -8, 0), // spill Ringbuf ptr
+        ins(BPF_ALU64 | BPF_MOV | 0x08, 1, 0, 0, 0),
+        ins(BPF_ALU64 | BPF_MOV, 2, 0, 0, 0),
+        ins(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_RINGBUF_SUBMIT),
+        ins(BPF_LDX | BPF_MEM | BPF_DW, 6, 10, -8, 0), // reload submitted Ringbuf ptr
+        ins(BPF_LDX | BPF_MEM | BPF_W, 0, 6, 0, 0),    // UAF deref MUST FAIL!
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    let mut ld_r = vec![false; 13];
+    ld_r[1] = true;
+    log.clear();
+    assert!(verify_program_core_compat(&rb_spill_uaf, &ld_r, &[0; 13], &rb_meta, BPF_PROG_TYPE_SOCKET_FILTER, &mut log).is_err());
+
+    // Defect 6: JIT BPF_PSEUDO_MAP_FD with map_tokens does not emit blr x26 (0xd63f_0340)
+    let map_load_prog = [
+        ins(BPF_ALU64 | BPF_MOV, 1, 0, 0, 77),
+        ins(0x18, 2, BPF_PSEUDO_MAP_FD as u8, 0, 0),
+        ins(0, 0, 0, 0, 0),
+        ins(BPF_ALU64 | BPF_MOV | 0x08, 0, 1, 0, 0),
+        ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    let toks = [0u64, 0x4000_0000_0000_002a, 0, 0, 0];
+    let jit_m = bpf::jit_encode_with_maps(&map_load_prog, &toks).expect("jit with map token");
+    assert!(!jit_m.contains(&0xd63f_0340u32), "JIT BPF_PSEUDO_MAP_FD must not emit blr x26!");
 }

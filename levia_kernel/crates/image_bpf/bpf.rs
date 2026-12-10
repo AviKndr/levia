@@ -343,6 +343,7 @@ pub enum RegVal {
     Scalar(ScalarBounds),
     Ctx(i64),
     Stack(i64),
+    CallerStack { frame: u8, off: i64 },
     MapPtr(usize),
     MapValOrNull(usize, u32),
     MapVal { map_idx: usize, off_min: i64, off_max: i64 },
@@ -362,6 +363,7 @@ pub open spec fn spec_reg_wf(v: RegVal, nmaps: nat) -> bool {
         RegVal::Scalar(s) => spec_scalar_wf(s),
         RegVal::Ctx(off) => 0 <= off && off <= 4096,
         RegVal::Stack(off) => -MAX_BPF_STACK <= off && off <= 0,
+        RegVal::CallerStack { frame, off } => (frame as nat) < 8 && -MAX_BPF_STACK <= off && off <= 0,
         RegVal::MapPtr(m) => m < nmaps,
         RegVal::MapValOrNull(m, _) => m < nmaps,
         RegVal::MapVal { map_idx, off_min, off_max } => (
@@ -409,6 +411,7 @@ fn reg_eq(a: RegVal, b: RegVal) -> bool {
             && x.tnum.value == y.tnum.value && x.tnum.mask == y.tnum.mask,
         (RegVal::Ctx(o1), RegVal::Ctx(o2)) => o1 == o2,
         (RegVal::Stack(o1), RegVal::Stack(o2)) => o1 == o2,
+        (RegVal::CallerStack { frame: f1, off: o1 }, RegVal::CallerStack { frame: f2, off: o2 }) => f1 == f2 && o1 == o2,
         (RegVal::MapPtr(m1), RegVal::MapPtr(m2)) => m1 == m2,
         (RegVal::MapValOrNull(m1, t1), RegVal::MapValOrNull(m2, t2)) => m1 == m2 && t1 == t2,
         (
@@ -437,6 +440,7 @@ fn reg_subsumes(gen: RegVal, spec_r: RegVal) -> bool {
         (RegVal::Scalar(gb), RegVal::Scalar(sb)) => scalar_subsumes(gb, sb),
         (RegVal::Ctx(o1), RegVal::Ctx(o2)) => o1 == o2,
         (RegVal::Stack(o1), RegVal::Stack(o2)) => o1 == o2,
+        (RegVal::CallerStack { frame: f1, off: o1 }, RegVal::CallerStack { frame: f2, off: o2 }) => f1 == f2 && o1 == o2,
         (RegVal::MapPtr(m1), RegVal::MapPtr(m2)) => m1 == m2,
         (RegVal::MapValOrNull(m1, t1), RegVal::MapValOrNull(m2, t2)) => m1 == m2 && (t1 == t2 || t1 == 0),
         (
@@ -1085,7 +1089,7 @@ pub open spec fn spec_net_skb_prog(prog_type: u32) -> bool {
         || prog_type == BPF_PROG_TYPE_SK_SKB
 }
 
-fn is_net_skb_prog(prog_type: u32) -> (ok: bool)
+pub fn is_net_skb_prog(prog_type: u32) -> (ok: bool)
     ensures
         ok == spec_net_skb_prog(prog_type),
 {
@@ -1100,6 +1104,57 @@ fn is_net_skb_prog(prog_type: u32) -> (ok: bool)
     )
 }
 
+pub open spec fn spec_ctx_field_writable(prog_type: u32, off: int, sz: int) -> bool {
+    sz == 4 && (
+        if prog_type == BPF_PROG_TYPE_SCHED_CLS
+            || prog_type == BPF_PROG_TYPE_SCHED_ACT
+            || prog_type == BPF_PROG_TYPE_CGROUP_SKB
+            || prog_type == BPF_PROG_TYPE_LWT_IN
+        {
+            off == 8 || off == 12 || off == 32
+                || off == 48 || off == 52 || off == 56 || off == 60 || off == 64 || off == 84
+        } else if prog_type == BPF_PROG_TYPE_SOCK_OPS {
+            off == 0 || off == 4 || off == 8 || off == 12 || off == 16 || off == 176
+        } else if prog_type == BPF_PROG_TYPE_CGROUP_SOCK_ADDR {
+            off == 4 || off == 8 || off == 12 || off == 16 || off == 20
+                || off == 24 || off == 28 || off == 32 || off == 36 || off == 40 || off == 44
+        } else if prog_type == BPF_PROG_TYPE_CGROUP_SOCKOPT {
+            off == 24 || off == 28 || off == 32 || off == 36
+        } else {
+            false
+        }
+    )
+}
+
+fn ctx_field_writable(prog_type: u32, off: i64, sz: i64) -> (ok: bool)
+    ensures
+        ok == spec_ctx_field_writable(prog_type, off as int, sz as int),
+{
+    if sz != 4 {
+        return false;
+    }
+    match prog_type {
+        BPF_PROG_TYPE_SCHED_CLS
+        | BPF_PROG_TYPE_SCHED_ACT
+        | BPF_PROG_TYPE_CGROUP_SKB
+        | BPF_PROG_TYPE_LWT_IN => {
+            off == 8 || off == 12 || off == 32
+                || off == 48 || off == 52 || off == 56 || off == 60 || off == 64 || off == 84
+        }
+        BPF_PROG_TYPE_SOCK_OPS => {
+            off == 0 || off == 4 || off == 8 || off == 12 || off == 16 || off == 176
+        }
+        BPF_PROG_TYPE_CGROUP_SOCK_ADDR => {
+            off == 4 || off == 8 || off == 12 || off == 16 || off == 20
+                || off == 24 || off == 28 || off == 32 || off == 36 || off == 40 || off == 44
+        }
+        BPF_PROG_TYPE_CGROUP_SOCKOPT => {
+            off == 24 || off == 28 || off == 32 || off == 36
+        }
+        _ => false,
+    }
+}
+
 fn scalar_alu_bounds(is64: bool, op: u8, off: i16, a: ScalarBounds, b: ScalarBounds) -> (res: ScalarBounds)
     requires
         spec_scalar_wf(a),
@@ -1108,10 +1163,15 @@ fn scalar_alu_bounds(is64: bool, op: u8, off: i16, a: ScalarBounds, b: ScalarBou
         spec_scalar_wf(res),
 {
     if op == BPF_END {
+        let bw = b.smin;
         if off != 0 {
+            if bw == 16 {
+                return scalar_range_nonneg(0, 0xffff);
+            } else if bw == 32 {
+                return scalar_range_nonneg(0, 0xffff_ffff);
+            }
             return scalar_unknown();
         }
-        let bw = b.smin;
         if bw == 16 {
             return scalar_range_nonneg(0, 0xffff);
         } else if bw == 32 {
@@ -1122,6 +1182,9 @@ fn scalar_alu_bounds(is64: bool, op: u8, off: i16, a: ScalarBounds, b: ScalarBou
         return scalar_unknown();
     }
     if op == BPF_MOV && off != 0 {
+        if !is64 {
+            return scalar_range_nonneg(0, 0xffff_ffff);
+        }
         if off == 8 {
             return ScalarBounds {
                 tnum: Tnum { value: 0, mask: u64::MAX },
@@ -1147,6 +1210,7 @@ fn scalar_alu_bounds(is64: bool, op: u8, off: i16, a: ScalarBounds, b: ScalarBou
                 smax: i32::MAX as i64,
             };
         }
+        return scalar_unknown();
     }
     if op == BPF_MOV {
         if is64 {
@@ -1159,7 +1223,7 @@ fn scalar_alu_bounds(is64: bool, op: u8, off: i16, a: ScalarBounds, b: ScalarBou
         }
         return scalar_range_nonneg(0, 0xffff_ffff);
     }
-    if a.umin == a.umax && b.umin == b.umax {
+    if off == 0 && a.umin == a.umax && b.umin == b.umax {
         #[verifier::truncate]
         let sa = a.umin as i64;
         #[verifier::truncate]
@@ -1167,6 +1231,9 @@ fn scalar_alu_bounds(is64: bool, op: u8, off: i16, a: ScalarBounds, b: ScalarBou
         if let Some(v) = alu_scalar_op(is64, op, sa, sb) {
             return scalar_const(v);
         }
+    }
+    if off != 0 {
+        return if is64 { scalar_unknown() } else { scalar_range_nonneg(0, 0xffff_ffff) };
     }
     if is64 {
         match op {
@@ -1649,6 +1716,9 @@ fn validate_insn_table(
                             log_str(log, b"invalid MOVSX encoding\n");
                             return Err(EINVAL);
                         }
+                    } else if ins.off != 0 {
+                        log_str(log, b"unsupported non-zero ALU offset\n");
+                        return Err(EINVAL);
                     }
                     if matches!(op, BPF_DIV | BPF_MOD) && !ins.is_src_reg() && ins.imm == 0 {
                         log_str(log, b"div by zero\n");
@@ -1761,6 +1831,10 @@ pub open spec fn spec_mem_readable_safe(
             let base = off + (off_delta as int);
             (len as int) <= MAX_BPF_STACK && -MAX_BPF_STACK <= base && base + (len as int) <= 0
         }
+        RegVal::CallerStack { off, .. } => {
+            let base = off + (off_delta as int);
+            (len as int) <= MAX_BPF_STACK && -MAX_BPF_STACK <= base && base + (len as int) <= 0
+        }
         RegVal::MapVal { map_idx, off_min, off_max } => {
             let lo = off_min + (off_delta as int);
             let hi = off_max + (off_delta as int);
@@ -1786,6 +1860,7 @@ fn check_mem_readable(
     off_delta: i16,
     len: u32,
     stack_init: u64,
+    frames: &[CallFrame],
     ctx_sz: i64,
     map_metas: &[BpfMapMeta],
 ) -> (res: Result<(), i32>)
@@ -1804,6 +1879,17 @@ fn check_mem_readable(
             }
             let base = off + (off_delta as i64);
             if base < -MAX_BPF_STACK || base > 0 || !check_stack_range_init(stack_init, base, len) {
+                return Err(EACCES);
+            }
+            Ok(())
+        }
+        RegVal::CallerStack { frame, off } => {
+            let fidx = frame as usize;
+            if fidx >= frames.len() || len == 0 || (len as i64) > MAX_BPF_STACK {
+                return Err(EACCES);
+            }
+            let base = off + (off_delta as i64);
+            if base < -MAX_BPF_STACK || base > 0 || !check_stack_range_init(frames[fidx].stack_init, base, len) {
                 return Err(EACCES);
             }
             Ok(())
@@ -1999,9 +2085,11 @@ pub open spec fn spec_helper_call_typesafe(
 fn check_helper_call(
     helper_id: i32,
     prog_type: u32,
+    _n: usize,
     regs: &[RegVal; 11],
     stack_init: &mut u64,
     spills: &mut StackSpills,
+    frames: &mut Vec<CallFrame>,
     active_rb: &mut u32,
     map_metas: &[BpfMapMeta],
     log: &mut Vec<u8>,
@@ -2009,10 +2097,14 @@ fn check_helper_call(
     requires
         *old(active_rb) <= 8,
         old(spills).spec_wf(map_metas@.len()),
+        old(frames)@.len() <= 8,
+        forall|f: int| 0 <= f < old(frames)@.len() ==> (#[trigger] old(frames)@[f]).spec_wf(_n as nat, map_metas@.len()),
         spec_regs_wf(*regs, map_metas@.len()),
         forall|k: int| 0 <= k < map_metas@.len() ==> (#[trigger] map_metas@[k]).spec_valid(),
     ensures
         final(spills).spec_wf(map_metas@.len()),
+        final(frames)@.len() == old(frames)@.len(),
+        forall|f: int| 0 <= f < final(frames)@.len() ==> (#[trigger] final(frames)@[f]).spec_wf(_n as nat, map_metas@.len()),
         *final(active_rb) <= 8,
         res.is_ok() ==> (
             spec_reg_wf(res.unwrap(), map_metas@.len())
@@ -2029,7 +2121,7 @@ fn check_helper_call(
                 return Err(EACCES);
             };
             if midx >= map_metas.len() { return Err(EACCES); }
-            check_mem_readable(regs[2], 0, map_metas[midx].key_size, *stack_init, ctx_sz, map_metas)?;
+            check_mem_readable(regs[2], 0, map_metas[midx].key_size, *stack_init, frames.as_slice(), ctx_sz, map_metas)?;
             let mt = map_metas[midx].map_type;
             if mt == BPF_MAP_TYPE_SOCKMAP || mt == BPF_MAP_TYPE_SOCKHASH {
                 Ok(RegVal::SockOrNull(midx, 0))
@@ -2040,15 +2132,15 @@ fn check_helper_call(
         BPF_FUNC_MAP_UPDATE_ELEM => {
             let RegVal::MapPtr(midx) = regs[1] else { return Err(EACCES); };
             if midx >= map_metas.len() { return Err(EACCES); };
-            check_mem_readable(regs[2], 0, map_metas[midx].key_size, *stack_init, ctx_sz, map_metas)?;
-            check_mem_readable(regs[3], 0, map_metas[midx].value_size, *stack_init, ctx_sz, map_metas)?;
+            check_mem_readable(regs[2], 0, map_metas[midx].key_size, *stack_init, frames.as_slice(), ctx_sz, map_metas)?;
+            check_mem_readable(regs[3], 0, map_metas[midx].value_size, *stack_init, frames.as_slice(), ctx_sz, map_metas)?;
             if !matches!(regs[4], RegVal::Scalar(_)) { return Err(EACCES); }
             Ok(RegVal::Scalar(scalar_unknown()))
         }
         BPF_FUNC_MAP_DELETE_ELEM => {
             let RegVal::MapPtr(midx) = regs[1] else { return Err(EACCES); };
             if midx >= map_metas.len() { return Err(EACCES); }
-            check_mem_readable(regs[2], 0, map_metas[midx].key_size, *stack_init, ctx_sz, map_metas)?;
+            check_mem_readable(regs[2], 0, map_metas[midx].key_size, *stack_init, frames.as_slice(), ctx_sz, map_metas)?;
             Ok(RegVal::Scalar(scalar_unknown()))
         }
         BPF_FUNC_KTIME_GET_NS | BPF_FUNC_KTIME_GET_BOOT_NS | BPF_FUNC_KTIME_GET_COARSE_NS | BPF_FUNC_JIFFIES64 => {
@@ -2082,6 +2174,14 @@ fn check_helper_call(
                     check_stack_range(off, len_u32)?;
                     mark_stack_range_init(stack_init, spills, off, len_u32, nmaps);
                 }
+                RegVal::CallerStack { frame, off } => {
+                    let fidx = frame as usize;
+                    if fidx >= frames.len() { return Err(EACCES); }
+                    check_stack_range(off, len_u32)?;
+                    let mut fr = frames[fidx];
+                    mark_stack_range_init(&mut fr.stack_init, &mut fr.spills, off, len_u32, nmaps);
+                    vfs::vops::vec_set(frames, fidx, fr);
+                }
                 RegVal::MapVal { map_idx, off_min, off_max } => {
                     if map_idx >= map_metas.len() { return Err(EACCES); }
                     if off_max + (len_u32 as i64) > (map_metas[map_idx].value_size as i64) || off_min < 0 {
@@ -2103,11 +2203,23 @@ fn check_helper_call(
                 return Err(EACCES);
             }
             if helper_id == BPF_FUNC_TRACE_PRINTK {
-                check_mem_readable(regs[1], 0, szb.umax as u32, *stack_init, ctx_sz, map_metas)?;
+                check_mem_readable(regs[1], 0, szb.umax as u32, *stack_init, frames.as_slice(), ctx_sz, map_metas)?;
             } else {
-                let RegVal::Stack(off) = regs[1] else { return Err(EACCES); };
-                check_stack_range(off, szb.umax as u32)?;
-                mark_stack_range_init(stack_init, spills, off, szb.umax as u32, nmaps);
+                match regs[1] {
+                    RegVal::Stack(off) => {
+                        check_stack_range(off, szb.umax as u32)?;
+                        mark_stack_range_init(stack_init, spills, off, szb.umax as u32, nmaps);
+                    }
+                    RegVal::CallerStack { frame, off } => {
+                        let fidx = frame as usize;
+                        if fidx >= frames.len() { return Err(EACCES); }
+                        check_stack_range(off, szb.umax as u32)?;
+                        let mut fr = frames[fidx];
+                        mark_stack_range_init(&mut fr.stack_init, &mut fr.spills, off, szb.umax as u32, nmaps);
+                        vfs::vops::vec_set(frames, fidx, fr);
+                    }
+                    _ => return Err(EACCES),
+                }
             }
             Ok(RegVal::Scalar(scalar_unknown()))
         }
@@ -2116,9 +2228,21 @@ fn check_helper_call(
             if szb.umin == 0 || szb.umax > MAX_BPF_STACK as u64 {
                 return Err(EACCES);
             }
-            let RegVal::Stack(off) = regs[1] else { return Err(EACCES); };
-            check_stack_range(off, szb.umax as u32)?;
-            mark_stack_range_init(stack_init, spills, off, szb.umax as u32, nmaps);
+            match regs[1] {
+                RegVal::Stack(off) => {
+                    check_stack_range(off, szb.umax as u32)?;
+                    mark_stack_range_init(stack_init, spills, off, szb.umax as u32, nmaps);
+                }
+                RegVal::CallerStack { frame, off } => {
+                    let fidx = frame as usize;
+                    if fidx >= frames.len() { return Err(EACCES); }
+                    check_stack_range(off, szb.umax as u32)?;
+                    let mut fr = frames[fidx];
+                    mark_stack_range_init(&mut fr.stack_init, &mut fr.spills, off, szb.umax as u32, nmaps);
+                    vfs::vops::vec_set(frames, fidx, fr);
+                }
+                _ => return Err(EACCES),
+            }
             Ok(RegVal::Scalar(scalar_unknown()))
         }
         BPF_FUNC_TAIL_CALL => {
@@ -2140,7 +2264,7 @@ fn check_helper_call(
             let RegVal::Scalar(szb) = regs[5] else { return Err(EACCES); };
             if szb.umax > MAX_BPF_VALUE_SIZE as u64 { return Err(EACCES); }
             if szb.umax > 0 {
-                check_mem_readable(regs[4], 0, szb.umax as u32, *stack_init, ctx_sz, map_metas)?;
+                check_mem_readable(regs[4], 0, szb.umax as u32, *stack_init, frames.as_slice(), ctx_sz, map_metas)?;
             }
             Ok(RegVal::Scalar(scalar_unknown()))
         }
@@ -2162,9 +2286,21 @@ fn check_helper_call(
         BPF_FUNC_GET_STACK => {
             let RegVal::Scalar(szb) = regs[3] else { return Err(EACCES); };
             if szb.umin == 0 || szb.umax > MAX_BPF_STACK as u64 { return Err(EACCES); }
-            let RegVal::Stack(off) = regs[2] else { return Err(EACCES); };
-            check_stack_range(off, szb.umax as u32)?;
-            mark_stack_range_init(stack_init, spills, off, szb.umax as u32, nmaps);
+            match regs[2] {
+                RegVal::Stack(off) => {
+                    check_stack_range(off, szb.umax as u32)?;
+                    mark_stack_range_init(stack_init, spills, off, szb.umax as u32, nmaps);
+                }
+                RegVal::CallerStack { frame, off } => {
+                    let fidx = frame as usize;
+                    if fidx >= frames.len() { return Err(EACCES); }
+                    check_stack_range(off, szb.umax as u32)?;
+                    let mut fr = frames[fidx];
+                    mark_stack_range_init(&mut fr.stack_init, &mut fr.spills, off, szb.umax as u32, nmaps);
+                    vfs::vops::vec_set(frames, fidx, fr);
+                }
+                _ => return Err(EACCES),
+            }
             Ok(RegVal::Scalar(scalar_unknown()))
         }
         BPF_FUNC_RINGBUF_OUTPUT => {
@@ -2172,7 +2308,7 @@ fn check_helper_call(
             if midx >= map_metas.len() || map_metas[midx].map_type != BPF_MAP_TYPE_RINGBUF { return Err(EACCES); }
             let RegVal::Scalar(szb) = regs[3] else { return Err(EACCES); };
             if szb.umax == 0 || szb.umax > MAX_BPF_VALUE_SIZE as u64 { return Err(EACCES); }
-            check_mem_readable(regs[2], 0, szb.umax as u32, *stack_init, ctx_sz, map_metas)?;
+            check_mem_readable(regs[2], 0, szb.umax as u32, *stack_init, frames.as_slice(), ctx_sz, map_metas)?;
             Ok(RegVal::Scalar(scalar_unknown()))
         }
         BPF_FUNC_RINGBUF_RESERVE => {
@@ -2207,16 +2343,28 @@ fn check_helper_call(
             if !is_net_skb_prog(prog_type) || !matches!(regs[1], RegVal::Ctx(_)) { return Err(EINVAL); }
             let RegVal::Scalar(szb) = regs[4] else { return Err(EACCES); };
             if szb.umin == 0 || szb.umax > MAX_BPF_STACK as u64 { return Err(EACCES); }
-            let RegVal::Stack(off) = regs[3] else { return Err(EACCES); };
-            check_stack_range(off, szb.umax as u32)?;
-            mark_stack_range_init(stack_init, spills, off, szb.umax as u32, nmaps);
+            match regs[3] {
+                RegVal::Stack(off) => {
+                    check_stack_range(off, szb.umax as u32)?;
+                    mark_stack_range_init(stack_init, spills, off, szb.umax as u32, nmaps);
+                }
+                RegVal::CallerStack { frame, off } => {
+                    let fidx = frame as usize;
+                    if fidx >= frames.len() { return Err(EACCES); }
+                    check_stack_range(off, szb.umax as u32)?;
+                    let mut fr = frames[fidx];
+                    mark_stack_range_init(&mut fr.stack_init, &mut fr.spills, off, szb.umax as u32, nmaps);
+                    vfs::vops::vec_set(frames, fidx, fr);
+                }
+                _ => return Err(EACCES),
+            }
             Ok(RegVal::Scalar(scalar_unknown()))
         }
         BPF_FUNC_SKB_STORE_BYTES => {
             if !is_net_skb_prog(prog_type) || !matches!(regs[1], RegVal::Ctx(_)) { return Err(EINVAL); }
             let RegVal::Scalar(szb) = regs[4] else { return Err(EACCES); };
             if szb.umax == 0 || szb.umax > MAX_BPF_VALUE_SIZE as u64 { return Err(EACCES); }
-            check_mem_readable(regs[3], 0, szb.umax as u32, *stack_init, ctx_sz, map_metas)?;
+            check_mem_readable(regs[3], 0, szb.umax as u32, *stack_init, frames.as_slice(), ctx_sz, map_metas)?;
             Ok(RegVal::Scalar(scalar_unknown()))
         }
         BPF_FUNC_L3_CSUM_REPLACE | BPF_FUNC_L4_CSUM_REPLACE | BPF_FUNC_CLONE_REDIRECT
@@ -2241,7 +2389,7 @@ fn check_helper_call(
                 }
             } else {
                 if map_metas[midx].map_type != BPF_MAP_TYPE_SOCKHASH { return Err(EACCES); }
-                check_mem_readable(regs[3], 0, map_metas[midx].key_size, *stack_init, ctx_sz, map_metas)?;
+                check_mem_readable(regs[3], 0, map_metas[midx].key_size, *stack_init, frames.as_slice(), ctx_sz, map_metas)?;
             }
             if !matches!(regs[4], RegVal::Scalar(_)) { return Err(EACCES); }
             Ok(RegVal::Scalar(scalar_unknown()))
@@ -2256,7 +2404,7 @@ fn check_helper_call(
                 }
             } else {
                 if map_metas[midx].map_type != BPF_MAP_TYPE_SOCKHASH { return Err(EACCES); }
-                check_mem_readable(regs[3], 0, map_metas[midx].key_size, *stack_init, ctx_sz, map_metas)?;
+                check_mem_readable(regs[3], 0, map_metas[midx].key_size, *stack_init, frames.as_slice(), ctx_sz, map_metas)?;
             }
             if !matches!(regs[4], RegVal::Scalar(_)) { return Err(EACCES); }
             Ok(RegVal::Scalar(scalar_unknown()))
@@ -2269,7 +2417,7 @@ fn check_helper_call(
             if prog_type != BPF_PROG_TYPE_SOCK_OPS || !matches!(regs[1], RegVal::Ctx(_)) { return Err(EINVAL); }
             let RegVal::MapPtr(midx) = regs[2] else { return Err(EACCES); };
             if midx >= map_metas.len() { return Err(EACCES); }
-            check_mem_readable(regs[3], 0, map_metas[midx].key_size, *stack_init, ctx_sz, map_metas)?;
+            check_mem_readable(regs[3], 0, map_metas[midx].key_size, *stack_init, frames.as_slice(), ctx_sz, map_metas)?;
             Ok(RegVal::Scalar(scalar_unknown()))
         }
         BPF_FUNC_SETSOCKOPT | BPF_FUNC_GETSOCKOPT => {
@@ -2282,9 +2430,21 @@ fn check_helper_call(
             if !matches!(regs[1], RegVal::Ctx(_)) { return Err(EACCES); }
             let RegVal::Scalar(szb) = regs[3] else { return Err(EACCES); };
             if szb.umin == 0 || szb.umax > MAX_BPF_STACK as u64 { return Err(EACCES); }
-            let RegVal::Stack(off) = regs[2] else { return Err(EACCES); };
-            check_stack_range(off, szb.umax as u32)?;
-            mark_stack_range_init(stack_init, spills, off, szb.umax as u32, nmaps);
+            match regs[2] {
+                RegVal::Stack(off) => {
+                    check_stack_range(off, szb.umax as u32)?;
+                    mark_stack_range_init(stack_init, spills, off, szb.umax as u32, nmaps);
+                }
+                RegVal::CallerStack { frame, off } => {
+                    let fidx = frame as usize;
+                    if fidx >= frames.len() { return Err(EACCES); }
+                    check_stack_range(off, szb.umax as u32)?;
+                    let mut fr = frames[fidx];
+                    mark_stack_range_init(&mut fr.stack_init, &mut fr.spills, off, szb.umax as u32, nmaps);
+                    vfs::vops::vec_set(frames, fidx, fr);
+                }
+                _ => return Err(EACCES),
+            }
             Ok(RegVal::Scalar(scalar_unknown()))
         }
         BPF_FUNC_SK_STORAGE_GET => {
@@ -2299,11 +2459,24 @@ fn check_helper_call(
             Ok(RegVal::SockObjOrNull(0))
         }
         BPF_FUNC_LOAD_HDR_OPT => {
-            if let (RegVal::Stack(off), RegVal::Scalar(szb)) = (regs[2], regs[3]) {
-                if szb.umax > 0 && szb.umax <= MAX_BPF_STACK as u64 {
-                    check_stack_range(off, szb.umax as u32)?;
-                    mark_stack_range_init(stack_init, spills, off, szb.umax as u32, nmaps);
+            match (regs[2], regs[3]) {
+                (RegVal::Stack(off), RegVal::Scalar(szb)) => {
+                    if szb.umax > 0 && szb.umax <= MAX_BPF_STACK as u64 {
+                        check_stack_range(off, szb.umax as u32)?;
+                        mark_stack_range_init(stack_init, spills, off, szb.umax as u32, nmaps);
+                    }
                 }
+                (RegVal::CallerStack { frame, off }, RegVal::Scalar(szb)) => {
+                    let fidx = frame as usize;
+                    if fidx >= frames.len() { return Err(EACCES); }
+                    if szb.umax > 0 && szb.umax <= MAX_BPF_STACK as u64 {
+                        check_stack_range(off, szb.umax as u32)?;
+                        let mut fr = frames[fidx];
+                        mark_stack_range_init(&mut fr.stack_init, &mut fr.spills, off, szb.umax as u32, nmaps);
+                        vfs::vops::vec_set(frames, fidx, fr);
+                    }
+                }
+                _ => {}
             }
             Ok(RegVal::Scalar(scalar_unknown()))
         }
@@ -2311,7 +2484,7 @@ fn check_helper_call(
             let RegVal::MapPtr(midx) = regs[1] else { return Err(EACCES); };
             if midx >= map_metas.len() { return Err(EACCES); }
             let RegVal::FuncPtr(_) = regs[2] else { return Err(EACCES); };
-            if !matches!(regs[3], RegVal::Stack(_) | RegVal::MapVal { .. } | RegVal::Scalar(_)) {
+            if !matches!(regs[3], RegVal::Stack(_) | RegVal::CallerStack { .. } | RegVal::MapVal { .. } | RegVal::Scalar(_)) {
                 return Err(EACCES);
             }
             if !matches!(regs[4], RegVal::Scalar(_)) { return Err(EACCES); }
@@ -2367,7 +2540,8 @@ fn step_alu_insn(
             return Err(EACCES);
         };
         let bw = scalar_const(ins.imm as i64);
-        st.regs[dst] = RegVal::Scalar(scalar_alu_bounds(is64, BPF_END, 0, sb, bw));
+        let end_off: i16 = if ins.is_src_reg() { 1 } else { 0 };
+        st.regs[dst] = RegVal::Scalar(scalar_alu_bounds(is64, BPF_END, end_off, sb, bw));
     } else if op == BPF_MOV {
         let src_v = if ins.is_src_reg() {
             if matches!(st.regs[src], RegVal::NotInit) {
@@ -2414,7 +2588,7 @@ fn step_alu_insn(
         };
         match (st.regs[dst], rhs) {
             (RegVal::Scalar(a), RegVal::Scalar(b)) => {
-                st.regs[dst] = RegVal::Scalar(scalar_alu_bounds(is64, op, 0, a, b));
+                st.regs[dst] = RegVal::Scalar(scalar_alu_bounds(is64, op, ins.off, a, b));
             }
             (RegVal::Stack(off), RegVal::Scalar(b)) => {
                 if !is64 || !matches!(op, BPF_ADD | BPF_SUB) || b.smin != b.smax {
@@ -2427,6 +2601,18 @@ fn step_alu_insn(
                     return Err(EACCES);
                 }
                 st.regs[dst] = RegVal::Stack(no);
+            }
+            (RegVal::CallerStack { frame, off }, RegVal::Scalar(b)) => {
+                if !is64 || !matches!(op, BPF_ADD | BPF_SUB) || b.smin != b.smax {
+                    return Err(EACCES);
+                }
+                let Some(no) = (if op == BPF_ADD { off.checked_add(b.smin) } else { off.checked_sub(b.smin) }) else {
+                    return Err(EACCES);
+                };
+                if no < -MAX_BPF_STACK || no > 0 {
+                    return Err(EACCES);
+                }
+                st.regs[dst] = RegVal::CallerStack { frame, off: no };
             }
             (RegVal::Ctx(coff), RegVal::Scalar(b)) => {
                 if !is64 || !matches!(op, BPF_ADD | BPF_SUB) || b.smin != b.smax {
@@ -2492,7 +2678,8 @@ fn step_alu_insn(
             (RegVal::PacketEnd, RegVal::Packet { .. })
             | (RegVal::Packet { .. }, RegVal::Packet { .. })
             | (RegVal::PacketEnd, RegVal::PacketEnd)
-            | (RegVal::Stack(_), RegVal::Stack(_)) => {
+            | (RegVal::Stack(_), RegVal::Stack(_))
+            | (RegVal::CallerStack { .. }, RegVal::CallerStack { .. }) => {
                 if !is64 || op != BPF_SUB {
                     log_str(log, b"disallowed ALU pointer arithmetic\n");
                     return Err(EACCES);
@@ -2531,6 +2718,10 @@ pub open spec fn spec_mem_access_safe(
                 let lo = off + (ins.off as int);
                 -MAX_BPF_STACK <= lo && lo + (sz as int) <= 0 && (lo % (sz as int)) == 0
             }
+            RegVal::CallerStack { off, .. } => {
+                let lo = off + (ins.off as int);
+                -MAX_BPF_STACK <= lo && lo + (sz as int) <= 0 && (lo % (sz as int)) == 0
+            }
             RegVal::MapVal { map_idx, off_min, off_max } => {
                 let lo = off_min + (ins.off as int);
                 let hi = off_max + (ins.off as int);
@@ -2547,16 +2738,16 @@ pub open spec fn spec_mem_access_safe(
                 let lo = off + (ins.off as int);
                 -MAX_BPF_STACK <= lo && lo + (sz as int) <= 0
             }
+            RegVal::CallerStack { off, .. } => {
+                let lo = off + (ins.off as int);
+                -MAX_BPF_STACK <= lo && lo + (sz as int) <= 0
+            }
             RegVal::Ctx(coff) => {
                 let lo = coff + (ins.off as int);
                 0 <= lo && lo + (sz as int) <= ctx_sz && ctx_sz <= 4096
                     && (cls != BPF_LDX ==> (
-                        prog_type == BPF_PROG_TYPE_SCHED_CLS
-                        || prog_type == BPF_PROG_TYPE_SCHED_ACT
-                        || prog_type == BPF_PROG_TYPE_CGROUP_SKB
-                        || prog_type == BPF_PROG_TYPE_SOCK_OPS
-                        || prog_type == BPF_PROG_TYPE_CGROUP_SOCK_ADDR
-                        || prog_type == BPF_PROG_TYPE_CGROUP_SOCKOPT
+                        spec_ctx_field_writable(prog_type, lo, sz as int)
+                        && (cls != BPF_STX || matches!(src_reg, RegVal::Scalar(_)))
                     ))
             }
             RegVal::MapVal { map_idx, off_min, off_max } => {
@@ -2641,6 +2832,18 @@ fn step_mem_insn(
                 let slot = ((lo + MAX_BPF_STACK) / 8) as u8;
                 spills_clear(&mut st.spills, slot, nmaps);
             }
+            RegVal::CallerStack { frame, off } => {
+                let fidx = frame as usize;
+                if fidx >= st.frames.len() { return Err(EACCES); }
+                let lo = check_stack_access(off, ins.off, sz)?;
+                if !check_stack_align(lo, sz) || !check_stack_range_init(st.frames[fidx].stack_init, lo, sz as u32) {
+                    return Err(EACCES);
+                }
+                let slot = ((lo + MAX_BPF_STACK) / 8) as u8;
+                let mut fr = st.frames[fidx];
+                spills_clear(&mut fr.spills, slot, nmaps);
+                vfs::vops::vec_set(&mut st.frames, fidx, fr);
+            }
             RegVal::MapVal { map_idx, off_min, off_max } => {
                 if map_idx >= map_metas.len() { return Err(EACCES); }
                 let vsz = map_metas[map_idx].value_size as i64;
@@ -2696,6 +2899,24 @@ fn step_mem_insn(
                     }
                 }
             }
+            RegVal::CallerStack { frame, off } => {
+                let fidx = frame as usize;
+                if fidx >= st.frames.len() {
+                    return Err(EACCES);
+                }
+                let lo = check_stack_access(off, ins.off, sz)?;
+                if ins.class() == BPF_LDX {
+                    if !check_stack_range_init(st.frames[fidx].stack_init, lo, sz as u32) {
+                        log_str(log, b"invalid read from uninitialized caller stack\n");
+                        return Err(EACCES);
+                    }
+                    st.regs[dst] = RegVal::Scalar(scalar_unknown());
+                } else {
+                    let mut fr = st.frames[fidx];
+                    mark_stack_range_init(&mut fr.stack_init, &mut fr.spills, lo, sz as u32, nmaps);
+                    vfs::vops::vec_set(&mut st.frames, fidx, fr);
+                }
+            }
             RegVal::Ctx(coff) => {
                 let lo = coff + (ins.off as i64);
                 if lo < 0 || lo + sz > ctx_sz {
@@ -2705,7 +2926,9 @@ fn step_mem_insn(
                     return Err(EACCES);
                 }
                 if ins.class() != BPF_LDX {
-                    if !matches!(prog_type, BPF_PROG_TYPE_SCHED_CLS | BPF_PROG_TYPE_SCHED_ACT | BPF_PROG_TYPE_CGROUP_SKB | BPF_PROG_TYPE_SOCK_OPS | BPF_PROG_TYPE_CGROUP_SOCK_ADDR | BPF_PROG_TYPE_CGROUP_SOCKOPT) {
+                    if !ctx_field_writable(prog_type, lo, sz)
+                        || (ins.class() == BPF_STX && !matches!(st.regs[src], RegVal::Scalar(_)))
+                    {
                         return Err(EACCES);
                     }
                 } else if prog_type == BPF_PROG_TYPE_XDP || prog_type == BPF_PROG_TYPE_SK_MSG {
@@ -3103,6 +3326,7 @@ fn push_call_frame(st: &mut PathState, ret_pc: usize, new_pc: usize, _n: usize, 
         new_pc < _n,
     ensures
         final(st).spec_wf(_n as nat, _nmaps as nat),
+        final(st).frames@.len() == old(st).frames@.len() + 1,
 {
     let fr = CallFrame {
         ret_pc,
@@ -3113,12 +3337,27 @@ fn push_call_frame(st: &mut PathState, ret_pc: usize, new_pc: usize, _n: usize, 
         stack_init: st.stack_init,
         spills: st.spills,
     };
+    let caller_frame = st.frames.len() as u8;
     st.frames.push(fr);
+    let mut arg: usize = 1;
+    while arg <= 5
+        invariant
+            1 <= arg <= 6,
+            caller_frame < 8u8,
+            spec_regs_wf(st.regs, _nmaps as nat),
+        decreases 6 - arg,
+    {
+        if let RegVal::Stack(off) = st.regs[arg] {
+            st.regs[arg] = RegVal::CallerStack { frame: caller_frame, off };
+        }
+        arg += 1;
+    }
     st.regs[6] = RegVal::NotInit;
     st.regs[7] = RegVal::NotInit;
     st.regs[8] = RegVal::NotInit;
     st.regs[9] = RegVal::NotInit;
     st.regs[10] = RegVal::Stack(0);
+    st.stack_init = 0u64;
     st.spills.n = 0;
     st.pc = new_pc;
 }
@@ -3134,6 +3373,7 @@ fn pop_call_frame(st: &mut PathState, _n: usize, _nmaps: usize) -> (popped: bool
     if st.frames.len() > 0 {
         let fr = st.frames.pop().unwrap();
         let ret_v = st.regs[0];
+        let live_depth = st.frames.len() as u8;
         st.regs[6] = fr.r6;
         st.regs[7] = fr.r7;
         st.regs[8] = fr.r8;
@@ -3151,7 +3391,12 @@ fn pop_call_frame(st: &mut PathState, _n: usize, _nmaps: usize) -> (popped: bool
             st.regs[r] = RegVal::NotInit;
             r += 1;
         }
-        st.regs[0] = ret_v;
+        let scrub_ret = match ret_v {
+            RegVal::Stack(_) => true,
+            RegVal::CallerStack { frame, .. } => frame >= live_depth,
+            _ => false,
+        };
+        st.regs[0] = if scrub_ret { RegVal::NotInit } else { ret_v };
         st.pc = fr.ret_pc;
         true
     } else {
@@ -3217,7 +3462,7 @@ fn step_jmp_insn(
             return Err(EINVAL);
         }
         if src == BPF_PSEUDO_CALL {
-            if st.frames.len() >= 8 {
+            if st.frames.len() >= 7 {
                 log_str(log, b"bpf subprog call stack depth > 8\n");
                 return Err(EACCES);
             }
@@ -3240,14 +3485,16 @@ fn step_jmp_insn(
             let _ret_r = check_helper_call(
                 ins.imm,
                 prog_type,
+                n,
                 &st.regs,
                 &mut st.stack_init,
                 &mut st.spills,
+                &mut st.frames,
                 &mut st.active_rb,
                 map_metas,
                 log,
             )?;
-            if st.frames.len() >= 8 {
+            if st.frames.len() >= 7 {
                 log_str(log, b"bpf callback call stack depth > 8\n");
                 return Err(EACCES);
             }
@@ -3262,7 +3509,11 @@ fn step_jmp_insn(
                     st.regs[1] = RegVal::MapPtr(midx);
                     st.regs[2] = RegVal::Scalar(scalar_unknown());
                     st.regs[3] = RegVal::MapVal { map_idx: midx, off_min: 0, off_max: 0 };
-                    st.regs[4] = cb_ctx;
+                    let cf = (st.frames.len() - 1) as u8;
+                    st.regs[4] = match cb_ctx {
+                        RegVal::Stack(off) => RegVal::CallerStack { frame: cf, off },
+                        other => other,
+                    };
                     st.regs[5] = RegVal::NotInit;
                     if let Some(csn) = call_snap {
                         st.ancestors.push((pc, csn));
@@ -3284,12 +3535,19 @@ fn step_jmp_insn(
             st.pc = pc + 1;
             Ok(true)
         } else {
+            let del_midx: Option<usize> = if ins.imm == BPF_FUNC_MAP_DELETE_ELEM {
+                if let RegVal::MapPtr(midx) = st.regs[1] { Some(midx) } else { None }
+            } else {
+                None
+            };
             let ret_r = check_helper_call(
                 ins.imm,
                 prog_type,
+                n,
                 &st.regs,
                 &mut st.stack_init,
                 &mut st.spills,
+                &mut st.frames,
                 &mut st.active_rb,
                 map_metas,
                 log,
@@ -3360,6 +3618,142 @@ fn step_jmp_insn(
                         st.regs[rk] = RegVal::NotInit;
                     }
                     rk += 1;
+                }
+                let mut si: usize = 0;
+                let slen = st.spills.n;
+                while si < slen && si < 32
+                    invariant
+                        0 <= si <= 32,
+                        slen == st.spills.n,
+                        st.spec_wf(n as nat, nmaps as nat),
+                    decreases 32 - si,
+                {
+                    if matches!(st.spills.val[si], RegVal::Ringbuf { .. }) {
+                        st.spills.val[si] = RegVal::NotInit;
+                    }
+                    si += 1;
+                }
+                let mut fi: usize = 0;
+                let flen = st.frames.len();
+                while fi < flen
+                    invariant
+                        0 <= fi <= flen,
+                        flen == st.frames@.len(),
+                        st.spec_wf(n as nat, nmaps as nat),
+                    decreases flen - fi,
+                {
+                    let mut fr = st.frames[fi];
+                    if matches!(fr.r6, RegVal::Ringbuf { .. }) { fr.r6 = RegVal::NotInit; }
+                    if matches!(fr.r7, RegVal::Ringbuf { .. }) { fr.r7 = RegVal::NotInit; }
+                    if matches!(fr.r8, RegVal::Ringbuf { .. }) { fr.r8 = RegVal::NotInit; }
+                    if matches!(fr.r9, RegVal::Ringbuf { .. }) { fr.r9 = RegVal::NotInit; }
+                    let mut fsi: usize = 0;
+                    let fslen = fr.spills.n;
+                    while fsi < fslen && fsi < 32
+                        invariant
+                            0 <= fsi <= 32,
+                            fslen == fr.spills.n,
+                            fr.spec_wf(n as nat, nmaps as nat),
+                        decreases 32 - fsi,
+                    {
+                        if matches!(fr.spills.val[fsi], RegVal::Ringbuf { .. }) {
+                            fr.spills.val[fsi] = RegVal::NotInit;
+                        }
+                        fsi += 1;
+                    }
+                    vfs::vops::vec_set(&mut st.frames, fi, fr);
+                    fi += 1;
+                }
+            }
+            if let Some(target_midx) = del_midx {
+                let mut rk: usize = 0;
+                while rk < 10
+                    invariant
+                        0 <= rk <= 10,
+                        st.spec_wf(n as nat, nmaps as nat),
+                    decreases 10 - rk,
+                {
+                    let bad = match st.regs[rk] {
+                        RegVal::MapVal { map_idx, .. } | RegVal::MapValOrNull(map_idx, _) => map_idx == target_midx,
+                        _ => false,
+                    };
+                    if bad {
+                        st.regs[rk] = RegVal::NotInit;
+                    }
+                    rk += 1;
+                }
+                let mut si: usize = 0;
+                let slen = st.spills.n;
+                while si < slen && si < 32
+                    invariant
+                        0 <= si <= 32,
+                        slen == st.spills.n,
+                        st.spec_wf(n as nat, nmaps as nat),
+                    decreases 32 - si,
+                {
+                    let bad = match st.spills.val[si] {
+                        RegVal::MapVal { map_idx, .. } | RegVal::MapValOrNull(map_idx, _) => map_idx == target_midx,
+                        _ => false,
+                    };
+                    if bad {
+                        st.spills.val[si] = RegVal::NotInit;
+                    }
+                    si += 1;
+                }
+                let mut fi: usize = 0;
+                let flen = st.frames.len();
+                while fi < flen
+                    invariant
+                        0 <= fi <= flen,
+                        flen == st.frames@.len(),
+                        st.spec_wf(n as nat, nmaps as nat),
+                    decreases flen - fi,
+                {
+                    let mut fr = st.frames[fi];
+                    if match fr.r6 {
+                        RegVal::MapVal { map_idx, .. } | RegVal::MapValOrNull(map_idx, _) => map_idx == target_midx,
+                        _ => false,
+                    } {
+                        fr.r6 = RegVal::NotInit;
+                    }
+                    if match fr.r7 {
+                        RegVal::MapVal { map_idx, .. } | RegVal::MapValOrNull(map_idx, _) => map_idx == target_midx,
+                        _ => false,
+                    } {
+                        fr.r7 = RegVal::NotInit;
+                    }
+                    if match fr.r8 {
+                        RegVal::MapVal { map_idx, .. } | RegVal::MapValOrNull(map_idx, _) => map_idx == target_midx,
+                        _ => false,
+                    } {
+                        fr.r8 = RegVal::NotInit;
+                    }
+                    if match fr.r9 {
+                        RegVal::MapVal { map_idx, .. } | RegVal::MapValOrNull(map_idx, _) => map_idx == target_midx,
+                        _ => false,
+                    } {
+                        fr.r9 = RegVal::NotInit;
+                    }
+                    let mut fsi: usize = 0;
+                    let fslen = fr.spills.n;
+                    while fsi < fslen && fsi < 32
+                        invariant
+                            0 <= fsi <= 32,
+                            fslen == fr.spills.n,
+                            fr.spec_wf(n as nat, nmaps as nat),
+                        decreases 32 - fsi,
+                    {
+                        let bad = match fr.spills.val[fsi] {
+                            RegVal::MapVal { map_idx, .. } | RegVal::MapValOrNull(map_idx, _) => map_idx == target_midx,
+                            _ => false,
+                        };
+                        if bad {
+                            fr.spills.val[fsi] = RegVal::NotInit;
+                        }
+                        fsi += 1;
+                    }
+                    vfs::vops::vec_set(&mut st.frames, fi, fr);
+                    fi += 1;
                 }
             }
             let mut r: usize = 1;
@@ -3663,13 +4057,14 @@ pub open spec fn spec_ebpf_program_sound(
         && insns[exit_pc].spec_op() == BPF_EXIT
 }
 
-pub fn verify_program_core(
+pub fn verify_program_core_ex(
     insns: &[BpfInsn],
     is_ld_imm_hi: &[bool],
     pc_to_map: &[usize],
     map_metas: &[BpfMapMeta],
     prog_type: u32,
     log: &mut Vec<u8>,
+    ctx_pkt_ldx: &mut Vec<u8>,
 ) -> (res: Result<u32, i32>)
     requires
         is_ld_imm_hi@.len() == insns@.len(),
@@ -3697,6 +4092,18 @@ pub fn verify_program_core(
     }
     validate_insn_table(insns, is_ld_imm_hi, pc_to_map, map_metas, prog_type, log)?;
 
+    ctx_pkt_ldx.clear();
+    let mut ci_init: usize = 0;
+    while ci_init < n
+        invariant
+            0 <= ci_init <= n,
+            ctx_pkt_ldx@.len() == ci_init,
+        decreases n - ci_init,
+    {
+        ctx_pkt_ldx.push(0u8);
+        ci_init += 1;
+    }
+
     let nmaps = map_metas.len();
     let (is_join, is_loop_hdr) = compute_cfg_flags(insns, is_ld_imm_hi);
     let mut pc_visits = make_vec_u32(n, 0);
@@ -3721,6 +4128,7 @@ pub fn verify_program_core(
             completed_head@.len() == n,
             pc_to_map@.len() == n,
             is_ld_imm_hi@.len() == n,
+            ctx_pkt_ldx@.len() == n,
             steps <= 65536usize,
             (verified_insns as int) <= (steps as int),
             0 < ctx_sz && ctx_sz <= 4096,
@@ -3764,6 +4172,7 @@ pub fn verify_program_core(
                 completed_head@.len() == n,
                 pc_to_map@.len() == n,
                 is_ld_imm_hi@.len() == n,
+                ctx_pkt_ldx@.len() == n,
                 start_steps < 65536usize,
                 steps >= start_steps,
                 steps <= 65536usize,
@@ -3934,6 +4343,39 @@ pub fn verify_program_core(
                             if pc + 1 >= n || (ins.class() == BPF_LDX && dst == 10) {
                                 return Err(EINVAL);
                             }
+                            let obs_ldx: u8 = if ins.class() == BPF_LDX {
+                                let k = match st.regs[src] {
+                                    RegVal::Ctx(coff) => {
+                                        let lo = coff + (ins.off as i64);
+                                        if coff == 0 && is_net_skb_prog(prog_type) && ins.off == 76 && (ins.size() == 0x00 || ins.size() == 0x18) {
+                                            1u8
+                                        } else if coff == 0 && is_net_skb_prog(prog_type) && ins.off == 80 && (ins.size() == 0x00 || ins.size() == 0x18) {
+                                            2u8
+                                        } else if coff == 0 && prog_type == BPF_PROG_TYPE_XDP && ins.off == 0 && (ins.size() == 0x00 || ins.size() == 0x18) {
+                                            3u8
+                                        } else if coff == 0 && prog_type == BPF_PROG_TYPE_XDP && ins.off == 8 && (ins.size() == 0x00 || ins.size() == 0x18) {
+                                            4u8
+                                        } else if (is_net_skb_prog(prog_type) && (lo == 76 || lo == 80))
+                                            || (prog_type == BPF_PROG_TYPE_XDP && (lo == 0 || lo == 8))
+                                        {
+                                            0xffu8
+                                        } else {
+                                            5u8
+                                        }
+                                    }
+                                    _ => 5u8,
+                                };
+                                let prev = ctx_pkt_ldx[pc];
+                                if prev == 0u8 {
+                                    vfs::vops::vec_set(ctx_pkt_ldx, pc, k);
+                                } else if prev != k {
+                                    vfs::vops::vec_set(ctx_pkt_ldx, pc, 0xffu8);
+                                }
+                                k
+                            } else {
+                                0u8
+                            };
+                            let _ = obs_ldx;
                             if let Err(e) = step_mem_insn(ins, pc, n, dst, src, prog_type, ctx_sz, map_metas, &mut st, log) {
                                 log_str(log, b"pc=");
                                 log_u64(log, pc as u64);
@@ -4054,7 +4496,9 @@ pub proof fn theorem_mem_access_no_arbitrary_rw(
             &&& !matches!(ptr_reg, RegVal::NotInit | RegVal::Scalar(_) | RegVal::MapPtr(_) | RegVal::MapValOrNull(_, _) | RegVal::PacketEnd | RegVal::RingbufOrNull { .. } | RegVal::SockOrNull(_, _) | RegVal::SockObjOrNull(_) | RegVal::FuncPtr(_))
             &&& match ptr_reg {
                 RegVal::Stack(off) => -MAX_BPF_STACK <= off + (ins.off as int) && off + (ins.off as int) + (sz as int) <= 0,
-                RegVal::Ctx(coff) => 0 <= coff + (ins.off as int) && coff + (ins.off as int) + (sz as int) <= ctx_sz && ctx_sz <= 4096,
+                RegVal::CallerStack { off, .. } => -MAX_BPF_STACK <= off + (ins.off as int) && off + (ins.off as int) + (sz as int) <= 0,
+                RegVal::Ctx(coff) => 0 <= coff + (ins.off as int) && coff + (ins.off as int) + (sz as int) <= ctx_sz && ctx_sz <= 4096
+                    && (ins.spec_class() != BPF_LDX ==> spec_ctx_field_writable(prog_type, coff + (ins.off as int), sz as int)),
                 RegVal::MapVal { map_idx, off_min, off_max } =>
                     map_idx < map_metas.len()
                     && 0 <= off_min + (ins.off as int)
@@ -4082,6 +4526,21 @@ pub proof fn theorem_helper_call_typesafe(
         spec_helper_call_typesafe(helper_id, prog_type, regs, active_rb, map_metas),
     ensures
         spec_helper_id_valid(helper_id, prog_type),
+        (helper_id == BPF_FUNC_MAP_LOOKUP_ELEM || helper_id == BPF_FUNC_MAP_DELETE_ELEM) ==> (
+            match regs[1] {
+                RegVal::MapPtr(midx) => midx < map_metas.len()
+                    && spec_mem_readable_safe(regs[2], 0, map_metas[midx as int].key_size, spec_bpf_ctx_max_bytes(prog_type), map_metas),
+                _ => false,
+            }
+        ),
+        (helper_id == BPF_FUNC_RINGBUF_SUBMIT || helper_id == BPF_FUNC_RINGBUF_DISCARD) ==> (
+            active_rb > 0 && match regs[1] {
+                RegVal::Ringbuf { size: _, off } => off == 0,
+                _ => false,
+            }
+        ),
+        (helper_id == BPF_FUNC_XDP_ADJUST_HEAD || helper_id == BPF_FUNC_XDP_ADJUST_META || helper_id == BPF_FUNC_XDP_ADJUST_TAIL)
+            ==> prog_type == BPF_PROG_TYPE_XDP,
 {
 }
 
@@ -4515,7 +4974,7 @@ fn emit_bpf_atomic(code: &mut Vec<u32>, ins: BpfInsn) -> (ok: bool)
     true
 }
 
-pub fn jit_encode(insns: &[BpfInsn]) -> (res: Option<Vec<u32>>)
+pub fn jit_encode_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Option<Vec<u32>>)
     ensures
         res.is_some() ==> spec_aarch64_jit_code_valid(res.unwrap()@),
 {
@@ -4661,10 +5120,15 @@ pub fn jit_encode(insns: &[BpfInsn]) -> (res: Option<Vec<u32>>)
                 let hi = hi_w as u64;
                 emit_mov64_imm(&mut code, rd, lo | (hi << 32));
             } else if ins.src() == BPF_PSEUDO_MAP_FD {
-                emit_mov64_imm(&mut code, 0, 0x8000_0000u64 | (i as u64));
-                emit_mov_rr(&mut code, 1, 6, 27);
-                a64_push_raw(&mut code, 0xd63f_0340u32); // blr x26
-                emit_mov_rr(&mut code, 1, rd, 0);
+                let tok = if !map_tokens.is_empty() {
+                    if i >= map_tokens.len() || map_tokens[i] == 0 {
+                        return None;
+                    }
+                    map_tokens[i]
+                } else {
+                    0x4000_0000_0000_0000u64 | (i as u64)
+                };
+                emit_mov64_imm(&mut code, rd, tok);
             } else if ins.src() == BPF_PSEUDO_FUNC {
                 let Some(tgt) = branch_target_i32(i, ins.imm, n) else { return None; };
                 emit_mov64_imm(&mut code, rd, 0x5000_0000_0000_0000u64 | (tgt as u64));

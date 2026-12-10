@@ -251,6 +251,7 @@ pub const SCTLR_EL1_DZE: u64 = 1u64 << 14;
 pub const SCTLR_EL1_UCT: u64 = 1u64 << 15;
 pub const SCTLR_EL1_SPAN: u64 = 1u64 << 23;
 pub const SCTLR_EL1_UCI: u64 = 1u64 << 26;
+pub const SCTLR_EL1_BT1: u64 = 1u64 << 36;
 /// RES1 bits set before enabling MMU in `boot.rs`: EOS(11), TSCXT(20),
 /// EIS(22), SPAN(23), nTLSMD(28), LSMAOE(29).
 pub const SCTLR_EL1_RES1: u64 = 0x30d0_0800;
@@ -405,8 +406,12 @@ pub proof fn lemma_kernel_mmu_sysreg_invariants()
     ) by (bit_vector);
 }
 
-/// Physical address of the kernel's root table.
-pub fn kernel_root_pa() -> (pa: u64)
+use sync::hooks::{AtomicBoolCell, AtomicU64Cell, AtomicU8Cell};
+
+exec static ACTIVE_KERNEL_ROOT_PA: AtomicU64Cell = AtomicU64Cell::new(0);
+
+/// Physical address of the static identity boot root (`boot_l0`), kept intact for secondary CPU entry and kexec.
+pub fn boot_root_pa() -> (pa: u64)
     ensures
         (pa % 4096u64) == 0u64,
         (pa % (mm::PAGE_SIZE as u64)) == 0u64,
@@ -417,6 +422,32 @@ pub fn kernel_root_pa() -> (pa: u64)
         assert((mm::PAGE_SIZE as u64) == 4096u64) by (bit_vector);
         assert((pa % 4096u64) == 0u64) by (bit_vector)
             requires pa == (raw & !0xfffu64);
+    }
+    pa
+}
+
+pub fn set_kernel_root_pa(pa: u64) {
+    ACTIVE_KERNEL_ROOT_PA.store(pa & !0xfffu64);
+}
+
+/// Physical address of the active kernel TTBR1 root table.
+pub fn kernel_root_pa() -> (pa: u64)
+    ensures
+        (pa % 4096u64) == 0u64,
+        (pa % (mm::PAGE_SIZE as u64)) == 0u64,
+{
+    let active = ACTIVE_KERNEL_ROOT_PA.load();
+    let pa = if active != 0 {
+        active & !0xfffu64
+    } else {
+        boot_root_pa()
+    };
+    proof {
+        assert((mm::PAGE_SIZE as u64) == 4096u64) by (bit_vector);
+        assert((pa % 4096u64) == 0u64) by (bit_vector)
+            requires
+                (active != 0u64 ==> pa == (active & !0xfffu64)),
+                (active == 0u64 ==> (pa % 4096u64) == 0u64);
     }
     pa
 }
@@ -720,8 +751,6 @@ pub const fn is_same_asid_gen(token: u64, cur_gen: u64) -> (ok: bool) {
 
 // ---- Runtime ARMv8.4+ MMU / CPU feature detection & activation ------------
 
-use sync::hooks::{AtomicBoolCell, AtomicU8Cell};
-
 exec static HW_ASID16: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static HW_TLBIRANGE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static HW_CNP: AtomicBoolCell = AtomicBoolCell::new(false);
@@ -841,8 +870,14 @@ pub const fn encode_tcr_el1_16k(ips: u64, asid16: bool, hafdbs: u8) -> (tcr: u64
     tcr
 }
 
+pub fn probe_early_bti() -> bool {
+    let pfr1 = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadIdAa64Pfr1El1, 0);
+    (pfr1 & 0xfu64) >= 1u64
+}
+
 /// Probe ARMv8.4-A+ CPU/MMU ID registers and activate 16-bit ASIDs, `FEAT_HAFDBS`, dynamic `IPS`,
-/// and `FEAT_TTCNP` (`TTBR1_EL1.CnP = 1`). Must run on CPU 0 before bringing up secondaries.
+/// and `FEAT_TTCNP` (`TTBR1_EL1.CnP = 1`), plus `SCTLR_EL1.BT1` on `FEAT_BTI` hardware.
+/// Must run on CPU 0 before bringing up secondaries.
 pub fn init_arm84_features() {
     let mmfr0 = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadIdAa64Mmfr0El1, 0);
     let mmfr1 = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadIdAa64Mmfr1El1, 0);
@@ -899,6 +934,13 @@ pub fn init_arm84_features() {
         let cur_ttbr1 = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadTtbr1El1, 0);
         if (cur_ttbr1 & TTBR_CNP) == 0 {
             let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteTtbr1El1, cur_ttbr1 | TTBR_CNP);
+        }
+    }
+    if bti {
+        let cur_sctlr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSctlrEl1, 0);
+        if (cur_sctlr & SCTLR_EL1_BT1) == 0 {
+            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteSctlrEl1, cur_sctlr | SCTLR_EL1_BT1);
+            crate::sysreg::isb();
         }
     }
 }

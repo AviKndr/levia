@@ -4694,8 +4694,8 @@ pub fn perf_record_event(ty: u32, id_or_cfg: u64, cpu: usize, pid: u32, data: &[
                 pe.hub.notify();
             }
             if bpf_pid.is_some() || pe.ty == PERF_TYPE_TRACEPOINT {
-                let mut ctx = [0u8; 64];
-                let n = data.len().min(64);
+                let mut ctx = [0u8; 256];
+                let n = data.len().min(256);
                 vfs::vops::slice_copy_from_slice(&mut ctx[..n], &data[..n]);
                 crate::trace::dispatch_trace_bpf_hooks(crate::bpf::BPF_PERF_EVENT, pe.id, &mut ctx);
             }

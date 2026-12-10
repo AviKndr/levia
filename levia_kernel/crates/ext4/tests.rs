@@ -2263,3 +2263,18 @@ fn rename_deferred_orphan_file_dir_and_hardlink() {
     fs.unmount().unwrap();
     e2fsck(&fs, "rename-deferred-orphan");
 }
+
+#[test]
+fn crafted_oversized_geometry_and_journal_rejected_cleanly() {
+    // 1. Huge s_blocks_count exceeding image backing size
+    let mut bad_sb = fixture();
+    let total_blocks_off = 1024 + 4;
+    bad_sb[total_blocks_off..total_blocks_off + 4].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+    assert!(Ext4::mount(MemDisk::new(bad_sb)).is_err());
+
+    // 2. Implausibly huge s_blocks_per_group / s_inodes_per_group
+    let mut bad_bpg = fixture();
+    let bpg_off = 1024 + 32;
+    bad_bpg[bpg_off..bpg_off + 4].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
+    assert!(Ext4::mount(MemDisk::new(bad_bpg)).is_err());
+}

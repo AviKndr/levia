@@ -41,6 +41,77 @@ pub struct HighMap {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub struct KernelWxAudit {
+    pub rwx_leaves: usize,
+    pub head_ro_pxn: bool,
+    pub text_rx: bool,
+    pub sysroot_rx: bool,
+    pub rodata_ro_pxn: bool,
+    pub data_rw_pxn: bool,
+    pub ram_rw_pxn: bool,
+    pub jit_rwx: bool,
+    pub bti: bool,
+}
+
+pub const ECAM_BASE_PA: u64 = 0x40_0000_0000;
+pub const ECAM_END_PA: u64 = 0x40_4000_0000;
+
+/// Pre-Zone early linear mapping of DT/EFI RAM `[base, base + size)` into `boot_l1`
+/// so >4 GiB RAM is accessible inside `memory::init()` before `highmap::init()`.
+/// Skips `L1[0]` (MMIO), `L1[256]` (ECAM), slots `>= 512`, and already-mapped slots.
+pub fn map_early_ram_range(base: u64, size: u64) {
+    if size == 0 {
+        return;
+    }
+    let l1_va = crate::sysreg::boot_l1_va();
+    let end = base.saturating_add(size);
+    if end <= base {
+        return;
+    }
+    let start_gb = base >> 30u64;
+    let mut last_gb = end.saturating_sub(1) >> 30u64;
+    if last_gb >= 512u64 {
+        last_gb = 511u64;
+    }
+    if start_gb > last_gb {
+        return;
+    }
+    let mut gb = start_gb;
+    while gb <= last_gb
+        invariant
+            gb <= 512u64,
+            last_gb < 512u64,
+        decreases 512u64 - gb,
+    {
+        if gb != 0u64 && gb != 256u64 {
+            let slot_va = l1_va.saturating_add(gb.saturating_mul(8u64));
+            let cur = crate::sysreg::mmio_read64(slot_va);
+            if (cur & 1u64) == 0u64 {
+                let desc = (gb << 30u64) | BOOT_NORMAL_BLOCK_BITS | mm::pgtable::PXN;
+                crate::sysreg::mmio_write64(slot_va, desc);
+            }
+        }
+        gb += 1u64;
+    }
+    barrier_dsb_ishst_isb();
+}
+
+/// Ensure the 1 GiB `boot_l1` slot containing `tramp_pa` is executable via `TTBR0`
+/// right before jumping to the `kexec` physical trampoline.
+pub fn kexec_allow_boot_exec(tramp_pa: u64) {
+    let gb = tramp_pa >> 30u64;
+    if gb == 0u64 || gb == 256u64 || gb >= 512u64 {
+        return;
+    }
+    let l1_va = crate::sysreg::boot_l1_va();
+    let slot_va = l1_va.saturating_add(gb.saturating_mul(8u64));
+    let desc = (gb << 30u64) | BOOT_NORMAL_BLOCK_BITS;
+    crate::sysreg::mmio_write64(slot_va, desc);
+    barrier_dsb_ishst_isb();
+    tlbi_vmalle1is();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct IoremapPlan {
     pub pa_aligned: u64,
     pub off: u64,
@@ -654,14 +725,245 @@ pub fn ioremap(pa: u64, size: u64) -> Option<u64> {
     Some(plan.va + plan.off)
 }
 
-pub fn init(zone: &mut Zone, _ram_base: u64, _ram_size: u64) -> (res: Result<HighMap, &'static str>)
+fn map_non_ecam_range(
+    pt: &mut PageTables,
+    zone: &mut Zone,
+    start: u64,
+    end: u64,
+    attrs: mm::pgtable::Attrs,
+) -> (ok: bool)
+    requires
+        old(zone).spec_wf(),
+    ensures
+        final(zone).spec_wf(),
+        final(pt).root == old(pt).root,
+        final(pt).tables >= old(pt).tables,
+{
+    if start >= end {
+        return true;
+    }
+    if end <= ECAM_BASE_PA || start >= ECAM_END_PA {
+        let va = match linear_p2v(start) {
+            Some(v) => v,
+            None => return false,
+        };
+        return pt.map(zone, va, start, end - start, attrs);
+    }
+    if start < ECAM_BASE_PA {
+        let va1 = match linear_p2v(start) {
+            Some(v) => v,
+            None => return false,
+        };
+        if !pt.map(zone, va1, start, ECAM_BASE_PA - start, attrs) {
+            return false;
+        }
+    }
+    if end > ECAM_END_PA {
+        let va2 = match linear_p2v(ECAM_END_PA) {
+            Some(v) => v,
+            None => return false,
+        };
+        if !pt.map(zone, va2, ECAM_END_PA, end - ECAM_END_PA, attrs) {
+            return false;
+        }
+    }
+    true
+}
+
+fn map_ram_with_kernel_wx(
+    pt: &mut PageTables,
+    zone: &mut Zone,
+    ram_base: u64,
+    ram_size: u64,
+    bti: bool,
+) -> (ok: bool)
+    requires
+        old(zone).spec_wf(),
+    ensures
+        final(zone).spec_wf(),
+        final(pt).root == old(pt).root,
+        final(pt).tables >= old(pt).tables,
+{
+    let head_pa = match linear_v2p(crate::sysreg::kernel_head_va()) {
+        Some(p) => p & !0xfffu64,
+        None => return false,
+    };
+    let text_pa = match linear_v2p(crate::sysreg::kernel_text_start_va()) {
+        Some(p) => p,
+        None => return false,
+    };
+    let sysroot_pa = match linear_v2p(crate::sysreg::kernel_sysroot_text_start_va()) {
+        Some(p) => p,
+        None => return false,
+    };
+    let rodata_pa = match linear_v2p(crate::sysreg::kernel_rodata_start_va()) {
+        Some(p) => p,
+        None => return false,
+    };
+    let data_pa = match linear_v2p(crate::sysreg::kernel_data_start_va()) {
+        Some(p) => p,
+        None => return false,
+    };
+    let end_pa = match linear_v2p(crate::sysreg::kernel_end_va()) {
+        Some(p) => (p.saturating_add(4095u64)) & !0xfffu64,
+        None => return false,
+    };
+    let k_2m_start = head_pa & !0x1f_ffffu64;
+    let end_plus = end_pa.saturating_add(0x1f_ffffu64);
+    let k_2m_end = end_plus & !0x1f_ffffu64;
+    if k_2m_end <= k_2m_start || k_2m_end > mm::pgtable::MAX_PA {
+        return false;
+    }
+    proof {
+        assert((k_2m_start % 4096u64) == 0u64 && (k_2m_end % 4096u64) == 0u64) by (bit_vector)
+            requires
+                k_2m_start == (head_pa & !0x1f_ffffu64),
+                k_2m_end == (end_plus & !0x1f_ffffu64);
+    }
+
+    let max_linear_pa = LINEAR_END - LINEAR_BASE;
+    let mut ram_start = ram_base & !0xfffu64;
+    let mut ram_end = ram_base.saturating_add(ram_size).saturating_add(4095u64) & !0xfffu64;
+    if ram_start < BOOT_LOW_GIB_END {
+        ram_start = BOOT_LOW_GIB_END;
+    }
+    if ram_end > max_linear_pa {
+        ram_end = max_linear_pa;
+    }
+    if ram_start < k_2m_start && ram_start < ram_end {
+        let pre_end = if ram_end < k_2m_start { ram_end } else { k_2m_start };
+        if !map_non_ecam_range(pt, zone, ram_start, pre_end, kernel_data_attrs()) {
+            return false;
+        }
+    }
+
+    let text_attrs = if bti { kernel_text_attrs().gp() } else { kernel_text_attrs() };
+    let sysroot_attrs = kernel_text_attrs();
+    let rodata_attrs = kernel_rodata_attrs();
+    let data_attrs = kernel_data_attrs();
+    let mut pa = k_2m_start;
+    while pa < k_2m_end
+        invariant
+            zone.spec_wf(),
+            pt.root == old(pt).root,
+            pt.tables >= old(pt).tables,
+            (pa % 4096u64) == 0u64,
+            (k_2m_end % 4096u64) == 0u64,
+            pa <= k_2m_end,
+            k_2m_end <= mm::pgtable::MAX_PA,
+        decreases k_2m_end - pa,
+    {
+        let va = match linear_p2v(pa) {
+            Some(v) => v,
+            None => return false,
+        };
+        let attrs = if pa < text_pa {
+            rodata_attrs
+        } else if pa < sysroot_pa {
+            text_attrs
+        } else if pa < rodata_pa {
+            sysroot_attrs
+        } else if pa < data_pa {
+            rodata_attrs
+        } else {
+            data_attrs
+        };
+        if !pt.map(zone, va, pa, 4096u64, attrs) {
+            return false;
+        }
+        pa += 4096u64;
+    }
+
+    let post_start = if ram_start > k_2m_end { ram_start } else { k_2m_end };
+    if post_start < ram_end {
+        if !map_non_ecam_range(pt, zone, post_start, ram_end, kernel_data_attrs()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_leaf_wx(desc_opt: Option<(usize, u64)>, expect_ro: bool, expect_pxn: bool) -> bool {
+    match desc_opt {
+        Some((_lvl, desc)) => {
+            let ro = (desc & mm::pgtable::AP_RO) != 0u64;
+            let pxn = (desc & mm::pgtable::PXN) != 0u64;
+            let uxn = (desc & mm::pgtable::UXN) != 0u64;
+            let wx = ro || (pxn && uxn);
+            wx && ro == expect_ro && pxn == expect_pxn && uxn
+        }
+        None => false,
+    }
+}
+
+/// Audit live `TTBR1` page tables for W^X + PXN compliance across all mapped leaves,
+/// plus specific checks on kernel `.head`, `.text`, `.text.sysroot`, `.rodata`, `.data`,
+/// linear RAM, and optional `sample_jit_va`.
+pub fn audit_kernel_wx(sample_jit_va: u64) -> KernelWxAudit {
+    let head_va = crate::sysreg::kernel_head_va();
+    let text_va = crate::sysreg::kernel_text_start_va();
+    let sysroot_va = crate::sysreg::kernel_sysroot_text_start_va();
+    let rodata_va = crate::sysreg::kernel_rodata_start_va();
+    let data_va = crate::sysreg::kernel_data_start_va();
+    let ram_va = crate::sysreg::kernel_end_va().saturating_add(4096u64) & !0xfffu64;
+    let pt = kernel_tables();
+    let bti = crate::mmu::has_bti()
+        && ((crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSctlrEl1, 0) & crate::mmu::SCTLR_EL1_BT1) != 0u64);
+    crate::memory::with_zone!(|z| {
+        let rwx_leaves = pt.count_rwx_leaves(z);
+        let head_ro_pxn = check_leaf_wx(pt.read_leaf_at(z, head_va), true, true);
+        let text_rx = check_leaf_wx(pt.read_leaf_at(z, text_va), true, false);
+        let sysroot_rx = if sysroot_va < rodata_va {
+            check_leaf_wx(pt.read_leaf_at(z, sysroot_va), true, false)
+        } else {
+            true
+        };
+        let rodata_ro_pxn = check_leaf_wx(pt.read_leaf_at(z, rodata_va), true, true);
+        let data_rw_pxn = check_leaf_wx(pt.read_leaf_at(z, data_va), false, true);
+        let ram_rw_pxn = check_leaf_wx(pt.read_leaf_at(z, ram_va), false, true);
+        let jit_rwx = if sample_jit_va != 0u64 {
+            !check_leaf_wx(pt.read_leaf_at(z, sample_jit_va), true, false)
+        } else {
+            false
+        };
+        KernelWxAudit {
+            rwx_leaves,
+            head_ro_pxn,
+            text_rx,
+            sysroot_rx,
+            rodata_ro_pxn,
+            data_rw_pxn,
+            ram_rw_pxn,
+            jit_rwx,
+            bti,
+        }
+    })
+}
+
+pub fn init(zone: &mut Zone, ram_base: u64, ram_size: u64) -> (res: Result<HighMap, &'static str>)
     requires
         old(zone).spec_wf(),
     ensures
         final(zone).spec_wf(),
 {
     proof { mm::pgtable::lemma_pgtable_constants(); }
-    let mut pt = kernel_tables();
+    let bti = crate::mmu::probe_early_bti();
+    let mut pt = match PageTables::new(zone) {
+        Some(p) => p,
+        None => return Err("alloc W^X kernel root failed"),
+    };
+    if !pt.map(zone, LINEAR_BASE, 0u64, BOOT_LOW_GIB_END, kernel_device_attrs()) {
+        return Err("map low mmio failed");
+    }
+    if !pt.map(zone, LINEAR_BASE + ECAM_BASE_PA, ECAM_BASE_PA, 0x4000_0000u64, kernel_device_attrs()) {
+        return Err("map ecam failed");
+    }
+    if !map_ram_with_kernel_wx(&mut pt, zone, ram_base, ram_size, bti) {
+        return Err("map kernel W^X failed");
+    }
+    barrier_dsb_ishst_isb();
+    let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteTtbr1El1, pt.root_pa());
+    crate::mmu::set_kernel_root_pa(pt.root_pa());
 
     let probe = match zone.alloc_pages(0) {
         Some(p) => p,
