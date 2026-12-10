@@ -2,11 +2,12 @@
 //! and non-destructive aarch64 checkpoint/resume (with both native ptrace/VMA snapshot & CRIU support).
 
 use avos_daemons::{
-    add_pid_to_cgroup, bind_unix_socket, close, epoll_create1, epoll_ctl, epoll_wait, json_escape,
-    pid_alive, pidfd_open, process_madvise, process_vm_read, process_vm_write, ptrace_attach,
-    ptrace_detach, ptrace_get_regs, ptrace_get_tls, ptrace_set_regs, ptrace_set_tls,
-    read_proc_status_kv, read_trimmed, syscall, unix_request, waitpid, EpollEvent, IoVec,
-    UserPtRegs, EPOLLPRI, EPOLL_CTL_ADD, MADV_COLD, MADV_PAGEOUT, PTRACE_TRACEME, SYS_PTRACE,
+    add_pid_to_cgroup, bind_unix_socket, close, drop_privileges_triple, epoll_create1, epoll_ctl,
+    epoll_wait, json_escape, parse_proc_status_creds, pid_alive, pidfd_open, process_madvise,
+    process_vm_read, process_vm_write, ptrace_attach, ptrace_detach, ptrace_get_regs,
+    ptrace_get_tls, ptrace_set_regs, ptrace_set_tls, read_proc_status_kv, read_trimmed, syscall,
+    unix_request, validate_snapshot_id, verify_peer_root, waitpid, EpollEvent, IoVec, UserPtRegs,
+    EPOLLPRI, EPOLL_CTL_ADD, MADV_COLD, MADV_PAGEOUT, PTRACE_TRACEME, SYS_PTRACE,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -52,6 +53,9 @@ struct SnapshotMeta {
     snap_path: String,
     rss_kb_reclaimed: u64,
     criu_dir: Option<String>,
+    uid: (u32, u32, u32),
+    gid: (u32, u32, u32),
+    groups: Vec<u32>,
 }
 
 struct MemdState {
@@ -65,6 +69,7 @@ struct MemdState {
 impl MemdState {
     fn new() -> Self {
         let _ = fs::create_dir_all(SNAP_DIR);
+        let _ = fs::set_permissions(SNAP_DIR, std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let zram_ready = ensure_zram_swap();
         let psi_supported = Path::new("/proc/pressure/memory").exists();
         let last_psi_line = fs::read_to_string("/proc/pressure/memory").unwrap_or_default();
@@ -264,9 +269,13 @@ fn collect_open_fds(pid: i32) -> Vec<SavedFd> {
 }
 
 fn native_checkpoint(id: &str, pid: i32) -> Result<SnapshotMeta, String> {
+    validate_snapshot_id(id)?;
     if !pid_alive(pid) {
         return Err(format!("pid {pid} not alive"));
     }
+    let status_txt = fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_err(|e| format!("read /proc/{pid}/status: {e}"))?;
+    let (uid, gid, groups) = parse_proc_status_creds(&status_txt)?;
     let exe = fs::read_link(format!("/proc/{pid}/exe"))
         .map(|p| p.to_string_lossy().to_string())
         .map_err(|e| format!("readlink exe: {e}"))?;
@@ -327,7 +336,13 @@ fn native_checkpoint(id: &str, pid: i32) -> Result<SnapshotMeta, String> {
         }
 
         let snap_path = format!("{SNAP_DIR}/{id}.snap");
-        let mut f = File::create(&snap_path).map_err(|e| format!("create {snap_path}: {e}"))?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&snap_path)
+            .map_err(|e| format!("create {snap_path}: {e}"))?;
         f.write_all(SNAP_MAGIC).map_err(|e| e.to_string())?;
         let regs_bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(
@@ -371,6 +386,9 @@ fn native_checkpoint(id: &str, pid: i32) -> Result<SnapshotMeta, String> {
             snap_path,
             rss_kb_reclaimed: rss_before,
             criu_dir: None,
+            uid,
+            gid,
+            groups,
         })
     })();
 
@@ -483,7 +501,12 @@ fn native_restore(meta: &SnapshotMeta) -> Result<(i32, u64), String> {
     cmd.current_dir(&meta.cwd);
     unsafe {
         let fds_clone = saved_fds.clone();
+        let drop_uid = meta.uid;
+        let drop_gid = meta.gid;
+        let drop_groups = meta.groups.clone();
         cmd.pre_exec(move || {
+            // Drop privileges before opening any restored FDs or execing the target.
+            drop_privileges_triple(drop_uid, drop_gid, &drop_groups)?;
             for sfd in &fds_clone {
                 let mut opts = OpenOptions::new();
                 let acc = sfd.flags & 0o3;
@@ -731,6 +754,9 @@ fn handle_cmd(state: &Arc<Mutex<MemdState>>, line: &str) -> String {
         }
         "checkpoint" if parts.len() >= 3 => {
             let id = parts[1];
+            if let Err(e) = validate_snapshot_id(id) {
+                return format!(r#"{{"ok":false,"err":"{}"}}"#, json_escape(&e));
+            }
             let pid: i32 = parts[2].parse().unwrap_or(-1);
             match native_checkpoint(id, pid) {
                 Ok(meta) => {
@@ -745,6 +771,9 @@ fn handle_cmd(state: &Arc<Mutex<MemdState>>, line: &str) -> String {
         }
         "restore" if parts.len() >= 2 => {
             let id = parts[1];
+            if let Err(e) = validate_snapshot_id(id) {
+                return format!(r#"{{"ok":false,"err":"{}"}}"#, json_escape(&e));
+            }
             let meta = match state.lock().unwrap().snapshots.get(id) {
                 Some(m) => SnapshotMeta {
                     id: m.id.clone(),
@@ -754,6 +783,9 @@ fn handle_cmd(state: &Arc<Mutex<MemdState>>, line: &str) -> String {
                     snap_path: m.snap_path.clone(),
                     rss_kb_reclaimed: m.rss_kb_reclaimed,
                     criu_dir: m.criu_dir.clone(),
+                    uid: m.uid,
+                    gid: m.gid,
+                    groups: m.groups.clone(),
                 },
                 None => return format!(r#"{{"ok":false,"err":"no snapshot {}"}}"#, json_escape(id)),
             };
@@ -767,6 +799,9 @@ fn handle_cmd(state: &Arc<Mutex<MemdState>>, line: &str) -> String {
         }
         "restore_if_needed" if parts.len() >= 2 => {
             let id = parts[1];
+            if let Err(e) = validate_snapshot_id(id) {
+                return format!(r#"{{"ok":false,"err":"{}"}}"#, json_escape(&e));
+            }
             let has = state.lock().unwrap().snapshots.contains_key(id);
             if !has {
                 return r#"{"ok":true,"restored":false}"#.to_string();
@@ -775,15 +810,22 @@ fn handle_cmd(state: &Arc<Mutex<MemdState>>, line: &str) -> String {
         }
         "checkpoint_criu" if parts.len() >= 3 => {
             let id = parts[1];
+            if let Err(e) = validate_snapshot_id(id) {
+                return format!(r#"{{"ok":false,"err":"{}"}}"#, json_escape(&e));
+            }
             let pid: i32 = parts[2].parse().unwrap_or(-1);
             let dir = format!("{SNAP_DIR}/criu-{id}");
             let _ = fs::remove_dir_all(&dir);
             let _ = fs::create_dir_all(&dir);
+            let _ = fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700));
             let out = Command::new("criu")
                 .args(["dump", "-t", &pid.to_string(), "-D", &dir, "--shell-job", "-o", "dump.log"])
                 .output();
             match out {
                 Ok(o) if o.status.success() => {
+                    let status_txt = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+                    let (uid, gid, groups) = parse_proc_status_creds(&status_txt)
+                        .unwrap_or(((65534, 65534, 65534), (65534, 65534, 65534), Vec::new()));
                     let meta = SnapshotMeta {
                         id: id.to_string(),
                         exe: String::new(),
@@ -792,6 +834,9 @@ fn handle_cmd(state: &Arc<Mutex<MemdState>>, line: &str) -> String {
                         snap_path: dir.clone(),
                         rss_kb_reclaimed: 0,
                         criu_dir: Some(dir.clone()),
+                        uid,
+                        gid,
+                        groups,
                     };
                     state.lock().unwrap().snapshots.insert(id.to_string(), meta);
                     format!(r#"{{"ok":true,"id":"{}","criu_dir":"{}"}}"#, json_escape(id), json_escape(&dir))
@@ -806,6 +851,9 @@ fn handle_cmd(state: &Arc<Mutex<MemdState>>, line: &str) -> String {
         }
         "restore_criu" if parts.len() >= 2 => {
             let id = parts[1];
+            if let Err(e) = validate_snapshot_id(id) {
+                return format!(r#"{{"ok":false,"err":"{}"}}"#, json_escape(&e));
+            }
             let dir = format!("{SNAP_DIR}/criu-{id}");
             let t0 = Instant::now();
             let out = Command::new("criu")
@@ -829,6 +877,11 @@ fn handle_cmd(state: &Arc<Mutex<MemdState>>, line: &str) -> String {
 }
 
 fn handle_client(state: Arc<Mutex<MemdState>>, mut stream: UnixStream) {
+    if verify_peer_root(&stream).is_err() {
+        let _ = stream.write_all(b"{\"ok\":false,\"err\":\"permission denied\"}\n");
+        let _ = stream.flush();
+        return;
+    }
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
     while let Ok(n) = reader.read_line(&mut line) {
@@ -867,7 +920,6 @@ fn main() {
     thread::spawn(move || run_psi_watcher(pw_st));
 
     let listener = bind_unix_socket(SOCK_PATH).expect("bind /run/avos/memd.sock");
-    let _ = fs::set_permissions(SOCK_PATH, std::os::unix::fs::PermissionsExt::from_mode(0o666));
     eprintln!("[avos-memd] listening on {SOCK_PATH}");
     for conn in listener.incoming().flatten() {
         let st = Arc::clone(&state);

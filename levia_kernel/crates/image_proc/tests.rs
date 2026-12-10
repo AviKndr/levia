@@ -169,3 +169,21 @@ fn futex_wake_op_codec_and_eval() {
     assert_eq!(validate_wake_op_args(0x1000, 0x1006, 1, 1), Err(EINVAL));
     assert_eq!(validate_wake_op_args(0x1000, 0x1004, u32::MAX, 1), Err(EINVAL));
 }
+
+#[test]
+fn ptrace_validate_user_pstate_rejects_daif_and_el1() {
+    use ptrace::*;
+
+    assert_eq!(validate_user_pstate(0), Ok(()));
+    assert_eq!(validate_user_pstate(0xf000_0000), Ok(())); // NZCV only
+    assert_eq!(validate_user_pstate(1), Err(EINVAL)); // EL0 mode bit
+    assert_eq!(validate_user_pstate(0x04), Err(EINVAL)); // EL1t
+    assert_eq!(validate_user_pstate(0x40), Err(EINVAL)); // F bit
+    assert_eq!(validate_user_pstate(0x80), Err(EINVAL)); // I bit
+    assert_eq!(validate_user_pstate(0x100), Err(EINVAL)); // A bit
+    assert_eq!(validate_user_pstate(0x200), Err(EINVAL)); // D bit
+    assert_eq!(validate_user_pstate(0x3c0), Err(EINVAL)); // DAIF
+    assert_eq!(validate_user_pstate(1u64 << 22), Err(EINVAL)); // PAN
+    assert_eq!(validate_user_pstate(1u64 << 23), Err(EINVAL)); // UAO
+    assert_eq!(validate_user_pstate(1u64 << 32), Err(EINVAL)); // upper reserved
+}

@@ -621,6 +621,7 @@ struct MountAux {
     source: String,
     ro: bool,
     flags: u32,
+    locked_flags: u32,
     unique_id: u64,
     idmap: Option<IdMap>,
     cached_target: String,
@@ -751,6 +752,7 @@ fn clone_aux(a: &MountAux) -> MountAux {
         source: a.source.clone(),
         ro: a.ro,
         flags: a.flags,
+        locked_flags: a.locked_flags,
         unique_id: a.unique_id,
         idmap: clone_opt_idmap(&a.idmap),
         cached_target: a.cached_target.clone(),
@@ -903,6 +905,7 @@ impl Vfs {
                 source: String::from("rootfs"),
                 ro,
                 flags,
+                locked_flags: 0,
                 unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                 idmap: None,
                 cached_target: String::new(),
@@ -923,7 +926,7 @@ impl Vfs {
         }
     }
 
-    pub fn clone_ns(&self) -> Vfs {
+    pub fn clone_ns_with_lock(&self, lock_flags: bool) -> Vfs {
         let new_ns_id = NS_ID_SEQ.fetch_add(1);
         let gen = Arc::new(AtomicU64Cell::new(1));
         let added = {
@@ -940,6 +943,12 @@ impl Vfs {
                 decreases cnt - i,
             {
                 mounts.aux[i].unique_id = UNIQUE_MNT_ID_SEQ.fetch_add(1);
+                if lock_flags {
+                    let fl = mounts.aux[i].flags;
+                    mounts.aux[i].locked_flags = mounts.aux[i].locked_flags
+                        | (fl & (MNT_RDONLY | MNT_NOSUID | MNT_NODEV | MNT_NOEXEC))
+                        | MNT_LOCK_ATIME;
+                }
                 if mounts.metas[i].fs_active {
                     added.push(mounts.aux[i].fs.clone());
                 }
@@ -2086,6 +2095,10 @@ impl Vfs {
     }
 
     pub fn mount_with_flags(&self, at: Loc, fs: FsHandle, source: &str, flags: u32) -> Result<()> {
+        self.mount_with_flags_locked(at, fs, source, flags, 0)
+    }
+
+    pub fn mount_with_flags_locked(&self, at: Loc, fs: FsHandle, source: &str, flags: u32, locked: u32) -> Result<()> {
         if (flags & MNT_SYNCHRONOUS) != 0 { SYNC_MOUNTS_ANY.store(true); }
         let at_fs = match self.try_fs(at) {
             Some(f) => f,
@@ -2128,6 +2141,7 @@ impl Vfs {
                         source: String::from(source),
                         ro,
                         flags,
+                        locked_flags: locked,
                         unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                         idmap: None,
                         cached_target: String::new(),
@@ -2183,7 +2197,7 @@ impl Vfs {
         let anchor_ancestors = self.collect_anchor_ancestors(at, &at_fs, &on_parent);
         let added = {
             let mut tbl = self.table.write();
-            let (fs, source, mut flags, sg, mg, unbindable, src_idmap, fid) = {
+            let (fs, source, mut flags, locked_flags, sg, mg, unbindable, src_idmap, fid) = {
                 let m = tbl.ns(self.ns_id);
                 if src.mnt >= m.metas.len() || src.mnt >= m.aux.len()
                     || (!m.metas[src.mnt].live && !m.metas[src.mnt].fs_active)
@@ -2195,7 +2209,7 @@ impl Vfs {
                 }
                 let meta = m.metas[src.mnt];
                 let aux = &m.aux[src.mnt];
-                (aux.fs.clone(), aux.source.clone(), aux.flags, meta.shared_group, meta.master_group, meta.unbindable, clone_opt_idmap(&aux.idmap), meta.fs_id)
+                (aux.fs.clone(), aux.source.clone(), aux.flags, aux.locked_flags, meta.shared_group, meta.master_group, meta.unbindable, clone_opt_idmap(&aux.idmap), meta.fs_id)
             };
             if unbindable { return Err(EINVAL); }
             if ro { flags = flags | MNT_RDONLY; }
@@ -2220,6 +2234,7 @@ impl Vfs {
                         source,
                         ro,
                         flags,
+                        locked_flags,
                         unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                         idmap: src_idmap,
                         cached_target: String::new(),
@@ -2538,6 +2553,7 @@ impl Vfs {
                         source: src_aux.source.clone(),
                         ro: src_aux.ro,
                         flags: src_aux.flags,
+                        locked_flags: src_aux.locked_flags,
                         unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                         idmap: clone_opt_idmap(&src_aux.idmap),
                         cached_target: String::new(),
@@ -2800,6 +2816,7 @@ impl Vfs {
         let src_root = sm.root;
         let src_source = m.aux[src.mnt].source.clone();
         let mut src_flags = m.aux[src.mnt].flags;
+        let src_locked = m.aux[src.mnt].locked_flags;
         let src_ro = m.aux[src.mnt].ro;
         let src_sg = sm.shared_group;
         let src_mg = sm.master_group;
@@ -2867,6 +2884,7 @@ impl Vfs {
                 source: src_source,
                 ro: ro || src_ro,
                 flags: src_flags,
+                locked_flags: src_locked,
                 unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                 idmap: src_idmap,
                 cached_target: String::new(),
@@ -2942,6 +2960,7 @@ impl Vfs {
                     source: m.aux[old_id].source.clone(),
                     ro: m.aux[old_id].ro,
                     flags: m.aux[old_id].flags,
+                    locked_flags: m.aux[old_id].locked_flags,
                     unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                     idmap: clone_opt_idmap(&m.aux[old_id].idmap),
                     cached_target: String::new(),
@@ -3074,6 +3093,10 @@ impl Vfs {
     }
 
     pub fn mount_detached_flags(&self, fs: FsHandle, root: Ino, source: &str, flags: u32) -> Loc {
+        self.mount_detached_flags_locked(fs, root, source, flags, 0)
+    }
+
+    pub fn mount_detached_flags_locked(&self, fs: FsHandle, root: Ino, source: &str, flags: u32, locked: u32) -> Loc {
         if (flags & MNT_SYNCHRONOUS) != 0 { SYNC_MOUNTS_ANY.store(true); }
         let fid = fs_id_of(&fs);
         let mnt = {
@@ -3099,6 +3122,7 @@ impl Vfs {
                     source: String::from(source),
                     ro,
                     flags,
+                    locked_flags: locked,
                     unique_id: UNIQUE_MNT_ID_SEQ.fetch_add(1),
                     idmap: None,
                     cached_target: String::new(),
@@ -3113,16 +3137,16 @@ impl Vfs {
     }
 
     pub fn clone_detached(&self, src: Loc) -> Loc {
-        let (fs, source, flags) = {
+        let (fs, source, flags, locked) = {
             let tbl = self.table.read();
             let m = tbl.ns(self.ns_id);
             if src.mnt < m.aux.len() {
-                (m.aux[src.mnt].fs.clone(), m.aux[src.mnt].source.clone(), m.aux[src.mnt].flags)
+                (m.aux[src.mnt].fs.clone(), m.aux[src.mnt].source.clone(), m.aux[src.mnt].flags, m.aux[src.mnt].locked_flags)
             } else {
-                (tbl.dead_fs.clone(), String::new(), 0)
+                (tbl.dead_fs.clone(), String::new(), 0, 0)
             }
         };
-        self.mount_detached_flags(fs, src.ino, &source, flags)
+        self.mount_detached_flags_locked(fs, src.ino, &source, flags, locked)
     }
 
     pub fn clone_detached_recursive(&self, src: Loc) -> Loc {
@@ -3512,6 +3536,10 @@ impl Vfs {
             if l.mnt >= m.metas.len() || l.mnt >= m.aux.len() { return Err(EINVAL); }
             if m.metas[l.mnt].root != l.ino { return Err(EINVAL); }
             let x = &mut m.aux[l.mnt];
+            let locked = x.locked_flags & (MNT_RDONLY | MNT_NOSUID | MNT_NODEV | MNT_NOEXEC);
+            if (locked & !flags) != 0 {
+                return Err(EPERM);
+            }
             let was_ro = x.ro;
             let now_ro = (flags & MNT_RDONLY) != 0;
             x.flags = flags;
@@ -3537,6 +3565,46 @@ impl Vfs {
             v.push(l.mnt);
             v
         };
+        let mut ci: usize = 0;
+        while ci < targets.len()
+            invariant 0 <= ci <= targets@.len(),
+            decreases targets@.len() - ci,
+        {
+            let i = targets[ci];
+            ci += 1;
+            if i >= m.aux.len() { continue; }
+            let x = &m.aux[i];
+            let mut bi: usize = 0;
+            while bi < 6
+                invariant 0 <= bi <= 6,
+                decreases 6 - bi,
+            {
+                let abit = abits[bi];
+                let mbit = mbits[bi];
+                if (x.locked_flags & mbit) != 0 && (attr_clr & abit) != 0 && (attr_set & abit) == 0 {
+                    return Err(EPERM);
+                }
+                bi += 1;
+            }
+            if (x.locked_flags & MNT_LOCK_ATIME) != 0 && ((attr_clr & 0x70) != 0 || (attr_set & 0x70) != 0) {
+                let old_atime = x.flags & (MNT_RELATIME | MNT_NOATIME);
+                let mut new_atime = old_atime;
+                if (attr_clr & 0x70) != 0 {
+                    new_atime = MNT_RELATIME;
+                }
+                let atime_set = attr_set & 0x70;
+                if atime_set == 0x10 {
+                    new_atime = MNT_NOATIME;
+                } else if atime_set == 0x20 {
+                    new_atime = 0;
+                } else if (attr_clr & 0x70) != 0 && atime_set == 0 {
+                    new_atime = MNT_RELATIME;
+                }
+                if new_atime != old_atime {
+                    return Err(EPERM);
+                }
+            }
+        }
         let mut ti: usize = 0;
         while ti < targets.len()
             invariant 0 <= ti <= targets@.len(),

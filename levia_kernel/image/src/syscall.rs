@@ -3611,7 +3611,10 @@ fn sys_clone3(regs: &mut PtRegs, args: u64, size: usize) -> R {
         };
         if !vfs::vops::str_eq(v.fs(l).name(), "cgroup2") { return Err(EBADF); }
         match crate::cgroup::cgroup_of_ino(l.ino) {
-            Some(c) => Some(c),
+            Some(c) => {
+                crate::cgroup::check_cgroup_clone_perm(c)?;
+                Some(c)
+            }
             None => return Err(EBADF),
         }
     } else {
@@ -4061,7 +4064,8 @@ fn sys_prlimit64(pid: u32, res: u32, new: u64, old: u64) -> R {
             None => return Err(ESRCH),
         }
     };
-    if p.pid != me.pid && !crate::perm::has(crate::perm::CAP_SYS_RESOURCE) {
+    let uns = p.ns.lock_irqsave().user.clone();
+    if p.pid != me.pid && !crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SYS_RESOURCE) {
         let mc = me.cred();
         let tc = p.cred();
         let same = (mc.uid == tc.uid || mc.euid == tc.uid)
@@ -6042,7 +6046,8 @@ fn check_sched_perm(tp: &process::Process, pol: u32, prio: i32) -> Result<(), i3
     }
     let c = crate::perm::current();
     let tc = tp.cred();
-    if !crate::perm::has(crate::perm::CAP_SYS_NICE) && c.euid != tc.euid && c.euid != tc.uid {
+    let uns = tp.ns.lock_irqsave().user.clone();
+    if !crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SYS_NICE) && c.euid != tc.euid && c.euid != tc.uid {
         return Err(EPERM);
     }
     Ok(())
@@ -6185,7 +6190,8 @@ fn sys_sched_setaffinity(pid: i32, sz: usize, mask_ptr: u64) -> R {
     let (th, tp) = sched_target(pid)?;
     let c = crate::perm::current();
     let tc = tp.cred();
-    if !crate::perm::has(crate::perm::CAP_SYS_NICE) && c.euid != tc.euid && c.euid != tc.uid {
+    let uns = tp.ns.lock_irqsave().user.clone();
+    if !crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SYS_NICE) && c.euid != tc.euid && c.euid != tc.uid {
         return Err(EPERM);
     }
     if sz == 0 || sz > 4096 { return Err(EINVAL); }
@@ -7444,6 +7450,8 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             let fl = a3 as u32;
             if fl & !(AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH) != 0 { return Err(EINVAL); }
             if crate::sched::current_can_walk_same_fs()
+                && crate::sched::current_cred_userns_fast() == 0u32
+                && !vfs::HAS_ANY_IDMAP.load_relaxed()
             {
                 let mut pbuf = [0u8; 256];
                 if let Some(p_str) = crate::uaccess::read_cstr_buf(a1, &mut pbuf, PATH_MAX)? {
@@ -7529,13 +7537,15 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
                 None => file(a0 as i32)?,
             };
             if let Kind::Inode { ns: f_ns, fs, loc } = &f.kind {
-                if let Ok(vfs::FsOpReply::Attr(ae)) = fs.fs_ctl(loc.ino, vfs::FsOp::GetAttrExt) {
-                    let st_dev = if crate::procfs::is_ns_inode(fs.name(), loc.ino) {
-                        crate::procfs::NSFS_DEV
-                    } else {
-                        f_ns.mount_dev(*loc)
-                    };
-                    return write_fast_stat_uapi(a1, st_dev, &ae.attr, ae.atime_ns, ae.mtime_ns, ae.ctime_ns);
+                if crate::sched::current_cred_userns_fast() == 0u32 && !vfs::HAS_ANY_IDMAP.load_relaxed() {
+                    if let Ok(vfs::FsOpReply::Attr(ae)) = fs.fs_ctl(loc.ino, vfs::FsOp::GetAttrExt) {
+                        let st_dev = if crate::procfs::is_ns_inode(fs.name(), loc.ino) {
+                            crate::procfs::NSFS_DEV
+                        } else {
+                            f_ns.mount_dev(*loc)
+                        };
+                        return write_fast_stat_uapi(a1, st_dev, &ae.attr, ae.atime_ns, ae.mtime_ns, ae.ctime_ns);
+                    }
                 }
             }
             let (l, a) = stat_of_file(&f)?;

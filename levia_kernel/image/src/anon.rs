@@ -4934,6 +4934,9 @@ struct DnotifyWatch {
     pid: u32,
     fd: i32,
     mask: u32,
+    uid: u32,
+    euid: u32,
+    userns: u32,
 }
 
 exec static DNOTIFY_CLASS: LockClass = LockClass::new("dnotify");
@@ -5005,11 +5008,15 @@ pub fn dnotify_set(f: &Shared<File>, fd: i32, arg: u64) -> R {
         ki += 1;
     }
     if (mask & !DN_MULTISHOT) != 0 {
+        let sc = crate::perm::current();
         let w = DnotifyWatch {
             file: Shared::downgrade(f),
             pid,
             fd,
             mask,
+            uid: sc.uid,
+            euid: sc.euid,
+            userns: sc.userns,
         };
         if let Some(list) = g.get_mut(&key) {
             list.push(w);
@@ -5027,7 +5034,7 @@ pub fn dnotify_notify(dir_key: (usize, u64), event: u32) {
     if !has_dnotify_watches() {
         return;
     }
-    let mut targets: Vec<(Shared<File>, u32, i32)> = Vec::new();
+    let mut targets: Vec<(Shared<File>, u32, i32, u32, u32, u32)> = Vec::new();
     {
         let mut g = DNOTIFY.lock_irqsave();
         let empty = if let Some(list) = g.get_mut(&dir_key) {
@@ -5037,7 +5044,7 @@ pub fn dnotify_notify(dir_key: (usize, u64), event: u32) {
             {
                 if let Some(f) = list[wi].file.upgrade() {
                     if list[wi].mask & event != 0 {
-                        targets.push((f, list[wi].pid, list[wi].fd));
+                        targets.push((f, list[wi].pid, list[wi].fd, list[wi].uid, list[wi].euid, list[wi].userns));
                         if (list[wi].mask & DN_MULTISHOT) == 0 {
                             let _ = list.remove(wi);
                         } else {
@@ -5063,14 +5070,21 @@ pub fn dnotify_notify(dir_key: (usize, u64), event: u32) {
     while ti < targets.len()
         decreases targets.len() - ti,
     {
-        let (ref f, pid, fd) = targets[ti];
+        let (ref f, pid, fd, w_uid, w_euid, w_userns) = targets[ti];
         let sig = f.f_sig.load();
         let sig = if sig == 0 { crate::signal::SIGIO } else { sig };
         let opid = f.owner_pid.load();
         let target_pid = if opid > 0 { opid as u32 } else { pid };
         if let Some(p) = process::find_process(target_pid) {
-            let si = crate::signal::sigpoll_info(sig, 6 /* POLL_MSG */, 0x0401, fd);
-            crate::signal::send_process_info(&p, sig, si);
+            let ok = if opid > 0 && f.owner_cred_set.load() {
+                crate::locks::file_signal_owner_may_kill(&**f, &p)
+            } else {
+                crate::locks::owner_may_signal(w_uid, w_euid, w_userns, &p)
+            };
+            if ok {
+                let si = crate::signal::sigpoll_info(sig, 6 /* POLL_MSG */, 0x0401, fd);
+                crate::signal::send_process_info(&p, sig, si);
+            }
         }
         ti += 1;
     }

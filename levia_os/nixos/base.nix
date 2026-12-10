@@ -33,15 +33,13 @@
   };
 
   users.mutableUsers = true;
-  users.users.root.initialPassword = "avos";
   users.users.avos = {
     isNormalUser = true;
     home = "/home/avos";
     extraGroups = [ "wheel" "video" "render" "input" "audio" ];
-    initialPassword = "avos";
   };
 
-  security.sudo.wheelNeedsPassword = false;
+  security.sudo.wheelNeedsPassword = true;
   security.polkit.enable = true;
 
   environment.systemPackages = with pkgs; [

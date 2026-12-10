@@ -87,6 +87,9 @@ pub const USER_TLS_SIZE: usize = 8;
 pub const PTRACE_MAX_SIG: u64 = 64;
 pub const PTRACE_SIGMASK_BYTES: u64 = 8;
 pub const PSTATE_MODE_MASK: u64 = 0x1f;
+pub const PSTATE_DAIF_MASK: u64 = 0x3c0;
+pub const PSTATE_PRIV_MASK: u64 =
+    PSTATE_MODE_MASK | PSTATE_DAIF_MASK | (1u64 << 22) | (1u64 << 23) | 0xffff_ffff_0000_0000u64;
 pub const UNBLOCKABLE_SIG_MASK: u64 = (1u64 << 8) | (1u64 << 18);
 
 #[repr(C)]
@@ -347,10 +350,10 @@ pub fn decode_user_fpsimd(buf: &[u8; 528], fp: &mut [u128; 33]) {
 
 pub const fn validate_user_pstate(pstate: u64) -> (res: Result<(), i32>)
     ensures
-        res.is_ok() <==> (pstate & PSTATE_MODE_MASK) == 0u64,
+        res.is_ok() <==> (pstate & PSTATE_PRIV_MASK) == 0u64,
         res.is_err() ==> res.unwrap_err() == EINVAL,
 {
-    if (pstate & PSTATE_MODE_MASK) != 0 {
+    if (pstate & PSTATE_PRIV_MASK) != 0 {
         Err(EINVAL)
     } else {
         Ok(())

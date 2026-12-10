@@ -600,7 +600,8 @@ pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
             None => false,
         }
     };
-    let has_cap_sys_admin = crate::perm::has(crate::perm::CAP_SYS_ADMIN);
+    let uns = p.ns.lock_irqsave().user.clone();
+    let has_cap_sys_admin = crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SYS_ADMIN);
     let mut sc = Seccomp::new();
     sc.mode = p.seccomp_mode.load();
     sc.apply_filter(flags, insns, no_new_privs, has_cap_sys_admin)?;

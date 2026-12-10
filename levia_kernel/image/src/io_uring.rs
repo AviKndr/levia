@@ -6,7 +6,7 @@
 extern crate alloc;
 
 use crate::anon::{epoll_watch_hub, global_poll_hub, install_anon, AnonFile, AnonHandle, PollHub, POLLIN, POLLOUT};
-use crate::process::{self, File, Kind, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_PATH, O_RDONLY, O_TRUNC, O_ACCMODE};
+use crate::process::{self, File, Kind, O_APPEND, O_CLOEXEC, O_DIRECT};
 use crate::sched::WaitQueue;
 use crate::uaccess::{copy_from_user, copy_to_user};
 use crate::usermm::{self, Frame, MmRef, PAGE};
@@ -34,6 +34,8 @@ pub(crate) struct ProcCtx {
     pub proc_: Arc<process::Process>,
     pub mm: MmRef,
     pub files: Shared<process::FilesTable>,
+    pub cred: crate::perm::Cred,
+    pub userns: Arc<crate::nsproxy::UserNs>,
 }
 
 impl ProcCtx {
@@ -44,7 +46,12 @@ impl ProcCtx {
         };
         let mm = p.mm.lock_irqsave().clone();
         let files = p.files.lock_irqsave().clone();
-        Ok(Self { proc_: p, mm, files })
+        let cred = crate::perm::current();
+        let userns = match crate::sched::current_override_userns() {
+            Some(u) => u,
+            None => p.ns.lock_irqsave().user.clone(),
+        };
+        Ok(Self { proc_: p, mm, files, cred, userns })
     }
 
     pub(crate) fn clone_ctx(&self) -> Self {
@@ -52,6 +59,8 @@ impl ProcCtx {
             proc_: self.proc_.clone(),
             mm: self.mm.clone(),
             files: self.files.clone(),
+            cred: self.cred,
+            userns: self.userns.clone(),
         }
     }
 }
@@ -776,46 +785,7 @@ impl IoUringCore {
         } else {
             Self::io_base_for(ctx, dfd, &p)?
         };
-        let create = if flags & O_CREAT != 0 { Some(mode & 0o7777 & !umask) } else { None };
-        let (l, _, _, created) = v.open_with_info_parent_resolve(
-            b, &p, create, flags & O_EXCL != 0, flags & O_NOFOLLOW == 0, resolve,
-        )?;
-        let a = v.stat(l)?;
-        if flags & O_NOFOLLOW != 0 && vfs::is_lnk(a.mode) && flags & O_PATH == 0 { return Err(ELOOP); }
-        if flags & O_DIRECTORY != 0 && !vfs::is_dir(a.mode) { return Err(ENOTDIR); }
-        if vfs::is_dir(a.mode) && (flags & O_ACCMODE != O_RDONLY || (!created && flags & O_CREAT != 0) || flags & O_TRUNC != 0) {
-            return Err(EISDIR);
-        }
-        let cred = ctx.proc_.cred();
-        if !created && flags & O_PATH == 0 && !vfs::is_lnk(a.mode) {
-            let mut mask = match flags & O_ACCMODE {
-                O_RDONLY => vfs::MAY_READ,
-                1 => vfs::MAY_WRITE,
-                _ => vfs::MAY_READ | vfs::MAY_WRITE,
-            };
-            if flags & O_TRUNC != 0 { mask |= vfs::MAY_WRITE; }
-            crate::perm::permission(&cred, &a, mask, cred.fsuid, cred.in_group(a.gid))?;
-        }
-        if !created && flags & O_TRUNC != 0 && (a.mode & vfs::S_IFMT == vfs::S_IFREG) {
-            let _ = v.fs(l).setattr(l.ino, &vfs::SetAttr { size: Some(0), ..Default::default() });
-            crate::usermm::page_cache_truncate(&v.fs(l), l.ino, 0);
-        } else if created && (a.mode & vfs::S_IFMT == vfs::S_IFREG) {
-            crate::usermm::page_cache_truncate(&v.fs(l), l.ino, 0);
-        }
-        let fmt = a.mode & vfs::S_IFMT;
-        let kind = if (fmt == vfs::S_IFCHR || fmt == vfs::S_IFBLK) && flags & O_PATH == 0 {
-            let dev_key = if fmt == vfs::S_IFBLK { a.rdev | 0x8000_0000 } else { a.rdev };
-            let base_dev = match v.chrdev(dev_key) {
-                Some(bd) => bd,
-                None => return Err(ENXIO),
-            };
-            let dev = base_dev.open_dev(flags)?;
-            Kind::Chr { dev, ns: v.clone(), loc: l }
-        } else {
-            Kind::Inode { ns: v.clone(), loc: l, fs: v.fs(l) }
-        };
-        let keep = flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_DIRECT | O_PATH | O_DIRECTORY | O_NOFOLLOW);
-        let file = File::new_full(kind, keep, Some(p), false, None);
+        let file = crate::syscall_fs::do_open_path_file(&v, b, &p, flags, mode, resolve, umask)?;
         let nfd = Self::io_alloc_fd(ctx, file, flags & O_CLOEXEC != 0)?;
         Ok(nfd as i64)
     }
@@ -970,36 +940,7 @@ impl IoUringCore {
             }
             IORING_OP_FALLOCATE => {
                 let f = Self::io_get_file(ctx, fd)?;
-                if !f.writable() { return Err(EBADF); }
-                let mode = sqe.len;
-                let off_i = sqe.off as i64;
-                let len_i = sqe.addr as i64;
-                if off_i < 0 || len_i <= 0 { return Err(EINVAL); }
-                let end_i64 = match off_i.checked_add(len_i) {
-                    Some(v) => v,
-                    None => return Err(EFBIG),
-                };
-                let (fs, loc) = match &f.kind {
-                    Kind::Inode { fs, loc, .. } => (fs, loc),
-                    _ => return Err(ENODEV),
-                };
-                let a = fs.getattr(loc.ino)?;
-                if vfs::is_dir(a.mode) { return Err(EISDIR); }
-                if a.mode & vfs::S_IFMT != vfs::S_IFREG { return Err(ENODEV); }
-                fs.fs_ctl(loc.ino, vfs::FsOp::Fallocate { mode, off: off_i as u64, len: len_i as u64 })?;
-                if mode & 0x08 != 0 {
-                    crate::usermm::punch_file_cache_and_unmap(fs, loc.ino, off_i as u64, u64::MAX);
-                    if let Ok(na) = fs.getattr(loc.ino) {
-                        crate::usermm::page_cache_truncate(fs, loc.ino, na.size);
-                    }
-                } else if mode & 0x20 != 0 {
-                    crate::usermm::punch_file_cache_and_unmap(fs, loc.ino, off_i as u64, u64::MAX);
-                } else if mode & (0x02 | 0x10) != 0 {
-                    crate::usermm::punch_file_cache_and_unmap(fs, loc.ino, off_i as u64, end_i64 as u64);
-                } else if (mode & 0x01) == 0 {
-                    crate::usermm::page_cache_clear_cached_size(fs, loc.ino);
-                }
-                Ok(0)
+                crate::syscall_fs::do_fallocate_file(&f, sqe.len, sqe.off as i64, sqe.addr as i64)
             }
             IORING_OP_FADVISE => {
                 let f = Self::io_get_file(ctx, fd)?;
@@ -1100,17 +1041,7 @@ impl IoUringCore {
                     (l, v.stat(l)?)
                 };
                 let dst = if sqe.off != 0 { sqe.off } else { sqe.addr3 };
-                let is_mount_root = match v.mount_root(l.mnt) {
-                    Some(mr) => mr == l.ino,
-                    None => false,
-                };
-                let fsn = v.fs(l).name();
-                let is_mem_fs = vfs::vops::str_eq(fsn, "tmpfs")
-                    || vfs::vops::str_eq(fsn, "ramfs")
-                    || vfs::vops::str_eq(fsn, "memfd");
-                let sdev = v.mount_dev(l) as u32;
-                let mnt_id = if sqe.len & 0x4000 != 0 { v.mount_unique_id(l.mnt) } else { (l.mnt as u64).saturating_add(1) };
-                let raw = crate::syscall::statx_encode_raw(&a, sqe.len, is_mount_root, is_mem_fs, 0, sdev, mnt_id);
+                let raw = crate::syscall_fs::statx_buf(&v, l, &a, sqe.len);
                 mm_xfer(&ctx.mm, dst, None, Some(&raw))?;
                 Ok(0)
             }
@@ -1120,13 +1051,7 @@ impl IoUringCore {
                 if p.is_empty() { return Err(ENOENT); }
                 let v = Self::io_proc_vfs(ctx);
                 let b = Self::io_base_for(ctx, fd, &p)?;
-                let cred = ctx.proc_.cred();
-                if let Ok((par, _)) = v.resolve_parent(b, &p) {
-                    let da = v.stat(par)?;
-                    crate::perm::permission(&cred, &da, vfs::MAY_WRITE | vfs::MAY_EXEC, cred.fsuid, cred.in_group(da.gid))?;
-                }
-                if sqe.op_flags & 0x200 != 0 { v.rmdir(b, &p)?; } else { v.unlink(b, &p)?; }
-                Ok(0)
+                crate::syscall_fs::do_unlinkat_path(&v, b, &p, sqe.op_flags)
             }
             IORING_OP_MKDIRAT => {
                 let p = Self::io_mm_cstr(ctx, sqe.addr)?;
@@ -1134,8 +1059,7 @@ impl IoUringCore {
                 let v = Self::io_proc_vfs(ctx);
                 let b = Self::io_base_for(ctx, fd, &p)?;
                 let umask = ctx.proc_.fs.lock_irqsave().umask;
-                v.mkdir(b, &p, vfs::S_IFDIR | (sqe.len & 0o7777 & !umask))?;
-                Ok(0)
+                crate::syscall_fs::do_mkdirat_path(&v, b, &p, sqe.len, umask)
             }
             IORING_OP_SYMLINKAT => {
                 let t = Self::io_mm_cstr(ctx, sqe.addr)?;
@@ -1143,32 +1067,24 @@ impl IoUringCore {
                 if p.is_empty() { return Err(ENOENT); }
                 let v = Self::io_proc_vfs(ctx);
                 let b = Self::io_base_for(ctx, fd, &p)?;
-                v.symlink(b, &t, &p)?;
-                Ok(0)
+                crate::syscall_fs::do_symlinkat_path(&v, b, &t, &p)
             }
             IORING_OP_LINKAT => {
                 if sqe.op_flags & !0x1400 != 0 { return Err(EINVAL); }
                 let op = Self::io_mm_cstr(ctx, sqe.addr)?;
                 let np = Self::io_mm_cstr(ctx, sqe.off)?;
                 if np.is_empty() { return Err(ENOENT); }
+                if op.is_empty() && ((sqe.op_flags & 0x1000 == 0) || fd < 0) { return Err(ENOENT); }
                 let v = Self::io_proc_vfs(ctx);
                 let new_dfd = sqe.len as i32;
                 let nb = Self::io_base_for(ctx, new_dfd, &np)?;
-                let follow = (sqe.op_flags & 0x400) != 0;
                 if op.is_empty() {
-                    if (sqe.op_flags & 0x1000 == 0) || fd < 0 { return Err(ENOENT); }
                     let f = Self::io_get_file(ctx, fd)?;
-                    let (_, ol) = match f.loc() {
-                        Some(pair) => pair,
-                        None => return Err(ENOENT),
-                    };
-                    v.link_loc(ol, nb, &np)?;
+                    crate::syscall_fs::do_linkat_path(&v, Some(&f), nb, &op, nb, &np, sqe.op_flags)
                 } else {
                     let ob = Self::io_base_for(ctx, fd, &op)?;
-                    let ol = v.resolve(ob, &op, follow)?;
-                    v.link_loc(ol, nb, &np)?;
+                    crate::syscall_fs::do_linkat_path(&v, None, ob, &op, nb, &np, sqe.op_flags)
                 }
-                Ok(0)
             }
             _ => {
                 if (sqe.op_flags & !3) != 0 || (sqe.op_flags & 3 == 3) { return Err(EINVAL); }
@@ -1179,17 +1095,7 @@ impl IoUringCore {
                 let new_dfd = sqe.len as i32;
                 let ob = Self::io_base_for(ctx, fd, &op)?;
                 let nb = Self::io_base_for(ctx, new_dfd, &np)?;
-                let n_abs = if vfs::vops::str_starts_with(&np, "/") || nb == ob {
-                    np
-                } else {
-                    let mut s = v.path_of(nb)?;
-                    s.push('/');
-                    s.push_str(&np);
-                    s
-                };
-                if sqe.op_flags & 1 != 0 && v.resolve(ob, &n_abs, false).is_ok() { return Err(EEXIST); }
-                if sqe.op_flags & 2 != 0 { v.rename_exchange(ob, &op, &n_abs)?; } else { v.rename(ob, &op, &n_abs)?; }
-                Ok(0)
+                crate::syscall_fs::do_renameat2_path(&v, ob, &op, nb, &np, sqe.op_flags)
             }
         }
     }
@@ -1232,11 +1138,8 @@ impl IoUringCore {
             IORING_OP_CONNECT => {
                 let f = Self::io_get_file(ctx, fd)?;
                 let s = crate::net::socket_of(&f)?;
-                let a = Self::io_read_sockaddr(ctx, sqe.addr, sqe.off as u32)?;
-                match s.connect(&a, f.nonblock() || rwf_nowait) {
-                    Ok(_) => Ok(0),
-                    Err(e) => Err(e),
-                }
+                let mut a = Self::io_read_sockaddr(ctx, sqe.addr, sqe.off as u32)?;
+                crate::net::connect_sock_checked(s, &mut a, f.nonblock() || rwf_nowait)
             }
             IORING_OP_SEND => {
                 let f = Self::io_get_file(ctx, fd)?;
@@ -1244,17 +1147,15 @@ impl IoUringCore {
                 let mut k = vfs::vops::vec_zeroed((sqe.len as usize).min(MAX_IO_URING_BUF));
                 mm_xfer(&ctx.mm, sqe.addr, Some(&mut k), None)?;
                 let nb = f.nonblock() || (sqe.op_flags & crate::net::MSG_DONTWAIT != 0) || rwf_nowait;
-                match s.send(&k, None, sqe.op_flags, nb, Vec::new()) {
-                    Ok(n) => Ok(n as i64),
-                    Err(e) => Err(e),
-                }
+                let mut no_to: Option<Vec<u8>> = None;
+                crate::net::send_sock_checked(s, &k, &mut no_to, sqe.op_flags, nb, Vec::new())
             }
             IORING_OP_RECV => {
                 let f = Self::io_get_file(ctx, fd)?;
                 let s = crate::net::socket_of(&f)?;
                 let mut k = vfs::vops::vec_zeroed((sqe.len as usize).min(MAX_IO_URING_BUF));
                 let nb = f.nonblock() || (sqe.op_flags & crate::net::MSG_DONTWAIT != 0) || rwf_nowait;
-                let (n_raw, full, _, _) = s.recv(&mut k, sqe.op_flags, nb)?;
+                let (n_raw, full, _) = crate::net::recv_sock_checked(s, &mut k, sqe.op_flags, nb)?;
                 let n = n_raw.min(k.len());
                 mm_xfer(&ctx.mm, sqe.addr, None, Some(&k[..n]))?;
                 Ok(if sqe.op_flags & crate::net::MSG_TRUNC != 0 { full } else { n } as i64)
@@ -1268,7 +1169,7 @@ impl IoUringCore {
                 let m_namelen = if m_name == 0 { 0 } else { read_u32_le(&mh, 8) };
                 let m_iov = read_u64_le(&mh, 16);
                 let m_iovlen = read_u64_le(&mh, 24) as u32;
-                let to = if m_name != 0 { Some(Self::io_read_sockaddr(ctx, m_name, m_namelen)?) } else { None };
+                let mut to = if m_name != 0 { Some(Self::io_read_sockaddr(ctx, m_name, m_namelen)?) } else { None };
                 let iovs = Self::io_read_iov(ctx, m_iov, m_iovlen)?;
                 let mut data = Vec::new();
                 let n_iov = iovs.len();
@@ -1289,14 +1190,7 @@ impl IoUringCore {
                     ii += 1;
                 }
                 let nb = f.nonblock() || (sqe.op_flags & crate::net::MSG_DONTWAIT != 0) || rwf_nowait;
-                let to_slice = match &to {
-                    Some(v) => Some(v.as_slice()),
-                    None => None,
-                };
-                match s.send(&data, to_slice, sqe.op_flags, nb, Vec::new()) {
-                    Ok(n) => Ok(n as i64),
-                    Err(e) => Err(e),
-                }
+                crate::net::send_sock_checked(s, &data, &mut to, sqe.op_flags, nb, Vec::new())
             }
             _ => {
                 let f = Self::io_get_file(ctx, fd)?;
@@ -1323,7 +1217,7 @@ impl IoUringCore {
                 let total = sum_tot.min(1usize << 22);
                 let mut k = vfs::vops::vec_zeroed(total);
                 let nb = f.nonblock() || (sqe.op_flags & crate::net::MSG_DONTWAIT != 0) || rwf_nowait;
-                let (n_raw, full, from, _) = s.recv(&mut k, sqe.op_flags, nb)?;
+                let (n_raw, full, from) = crate::net::recv_sock_checked(s, &mut k, sqe.op_flags, nb)?;
                 let n = n_raw.min(k.len());
                 let mut done = 0usize;
                 let mut ii: usize = 0;
@@ -2407,13 +2301,12 @@ impl IoUringCore {
                             pending_n += 1;
                         } else {
                             let r = if crate::process::current_thread().is_none() {
-                                let ktid = crate::sched::current().id;
-                                {
-                                    let _prev = crate::process::KTHREAD_PROC.lock_irqsave().insert(ktid, ctx.proc_.clone());
-                                }
-                                let res = self.exec_sqe_mm(ctx, sqe, None, None);
-                                let _prev = { crate::process::KTHREAD_PROC.lock_irqsave().remove(&ktid) };
-                                res
+                                let _cg = crate::sched::override_creds(
+                                    ctx.proc_.clone(),
+                                    ctx.cred,
+                                    ctx.userns.clone(),
+                                );
+                                self.exec_sqe_mm(ctx, sqe, None, None)
                             } else {
                                 self.exec_sqe_mm(ctx, sqe, None, None)
                             };
@@ -2563,12 +2456,14 @@ fn io_uring_worker_loop(weak: WeakShared<IoUringCore>) {
                 let mut ast = ring.async_st.lock_irqsave();
                 ast.in_flight_cancels.push((ud, step.canceled.clone()));
             }
-            let ktid = crate::sched::current().id;
-            {
-                let _prev = crate::process::KTHREAD_PROC.lock_irqsave().insert(ktid, chain.ctx.proc_.clone());
-            }
-            let r = ring.exec_sqe_mm(&chain.ctx, &step.sqe, step.fixed_fd, Some(&step.canceled));
-            let _prev = { crate::process::KTHREAD_PROC.lock_irqsave().remove(&ktid) };
+            let r = {
+                let _cg = crate::sched::override_creds(
+                    chain.ctx.proc_.clone(),
+                    chain.ctx.cred,
+                    chain.ctx.userns.clone(),
+                );
+                ring.exec_sqe_mm(&chain.ctx, &step.sqe, step.fixed_fd, Some(&step.canceled))
+            };
             {
                 let mut ast = ring.async_st.lock_irqsave();
                 let canc = &mut ast.in_flight_cancels;
@@ -2798,7 +2693,14 @@ fn io_uring_sqpoll_loop(weak: WeakShared<IoUringCore>, idle_ns: u64) {
         };
         if r.closing.load() { break; }
         r.push_cqe(None);
-        let (drained, _) = r.drain_sq(Some(&r.owner_ctx), u32::MAX, true);
+        let (drained, _) = {
+            let _cg = crate::sched::override_creds(
+                r.owner_ctx.proc_.clone(),
+                r.owner_ctx.cred,
+                r.owner_ctx.userns.clone(),
+            );
+            r.drain_sq(Some(&r.owner_ctx), u32::MAX, true)
+        };
         if drained > 0 {
             last_active = crate::time::now_ns();
             let cur_sqf = r.ring_u32(36, None);

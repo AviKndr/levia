@@ -216,6 +216,7 @@ fn sync_buf_meta_counts(proc: &BinderProc, q: &BinderWorkQueue) {
 
 struct BinderCtxState {
     context_mgr: Option<Shared<BinderNode>>,
+    context_mgr_uid: Option<u32>,
     procs: BTreeMap<u32, WeakShared<BinderProc>>,
 }
 
@@ -241,6 +242,7 @@ impl BinderContext {
         Shared::new(BinderContext {
             state: SpinLock::new(&BINDER_CTX_CLASS, BinderCtxState {
                 context_mgr: None,
+                context_mgr_uid: None,
                 procs: BTreeMap::new(),
             }),
         })
@@ -259,6 +261,33 @@ fn current_pid_uid() -> (u32, u32) {
         Some(p) => (p.pid, p.cred().euid),
         None => (0, 0),
     }
+}
+
+fn may_become_context_mgr(caller_uid: u32) -> bool {
+    if crate::perm::has(crate::perm::CAP_SYS_ADMIN) || caller_uid == 0 {
+        return true;
+    }
+    if caller_uid == 1000 {
+        let ctx = crate::selinux::current_proc_ctx();
+        if vfs::vops::str_starts_with(&ctx, "u:r:servicemanager:")
+            || vfs::vops::str_starts_with(&ctx, "u:r:hwservicemanager:")
+            || vfs::vops::str_starts_with(&ctx, "u:r:vndservicemanager:")
+        {
+            return true;
+        }
+        if let Some(p) = current_process() {
+            let exe = p.exe.lock_irqsave().clone();
+            if vfs::vops::str_eq(&exe, "/system/bin/servicemanager")
+                || vfs::vops::str_eq(&exe, "/system/bin/hwservicemanager")
+                || vfs::vops::str_eq(&exe, "/system_ext/bin/hwservicemanager")
+                || vfs::vops::str_eq(&exe, "/vendor/bin/vndservicemanager")
+                || vfs::vops::str_eq(&exe, "/system/bin/vndservicemanager")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn current_task_arc() -> Option<Arc<Task>> {
@@ -3216,6 +3245,19 @@ impl CharDevice for BinderFile {
             return Ok(0);
         }
         if cmd == BINDER_SET_CONTEXT_MGR || cmd == BINDER_SET_CONTEXT_MGR_EXT {
+            let caller_uid = current_pid_uid().1;
+            if !may_become_context_mgr(caller_uid) {
+                return Err(EPERM);
+            }
+            if crate::selinux::is_enforcing() {
+                let ctx = crate::selinux::current_proc_ctx();
+                crate::selinux::check_access_ctx(
+                    ctx.as_str(),
+                    ctx.as_str(),
+                    crate::selinux::SECCLASS_BINDER,
+                    crate::selinux::BINDER_PERM_SET_CONTEXT_MGR,
+                )?;
+            }
             let (flags, ptr, cookie) = if cmd == BINDER_SET_CONTEXT_MGR_EXT {
                 let mut fbo = [0u8; 24];
                 copy_user_bytes(arg, &mut fbo)?;
@@ -3224,6 +3266,11 @@ impl CharDevice for BinderFile {
                 (FLAT_BINDER_FLAG_ACCEPTS_FDS, 0, 0)
             };
             let mut cs = self.proc.ctx.state.lock_irqsave();
+            if let Some(pinned_uid) = cs.context_mgr_uid {
+                if pinned_uid != caller_uid {
+                    return Err(EPERM);
+                }
+            }
             if let Some(ref existing) = cs.context_mgr {
                 if let Some(ow) = existing.owner.upgrade() {
                     if !ow.dead.load() {
@@ -3231,6 +3278,7 @@ impl CharDevice for BinderFile {
                     }
                 }
             }
+            cs.context_mgr_uid = Some(caller_uid);
             let node = Shared::new(BinderNode {
                 id: NEXT_BINDER_ID.fetch_add(1),
                 owner: Shared::downgrade(&self.proc),

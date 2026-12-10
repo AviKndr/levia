@@ -2688,7 +2688,7 @@ fn tfs_apply_attr(mut a: Attr) -> (res: Attr) {
 fn tfs_attr(ino: Ino, is_dir: bool, ro: bool) -> (res: Attr) {
     Attr {
         ino,
-        mode: if is_dir { S_IFDIR | 0o755 } else { S_IFREG | if ro { 0o444 } else { 0o644 } },
+        mode: if is_dir { S_IFDIR | 0o700 } else { S_IFREG | if ro { 0o400 } else { 0o600 } },
         nlink: if is_dir { 2 } else { 1 },
         uid: 0,
         gid: 0,

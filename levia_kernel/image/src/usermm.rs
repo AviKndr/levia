@@ -8420,8 +8420,15 @@ impl Mm {
             }
             return Ok(());
         }
-        let (is_shared, shared_file) = match self.find(page) {
+        let (is_shared, shared_file, wr_allowed) = match self.find(page) {
             Some(v) => {
+                let wr_ok = if v.special.is_some() {
+                    v.may_write && (v.prot & PROT_WRITE) != 0
+                } else if v.shared {
+                    v.may_write && (v.prot & PROT_WRITE) != 0
+                } else {
+                    true
+                };
                 let sf = if v.shared && !v.hugetlb && v.special.is_none() {
                     match &v.file {
                         Some((f_ref, off)) => Some((f_ref.fs.sb_id(), f_ref.ino, off.saturating_add(page.saturating_sub(v.start)))),
@@ -8430,10 +8437,49 @@ impl Mm {
                 } else {
                     None
                 };
-                (v.shared || v.special.is_some(), sf)
+                (v.shared || v.special.is_some(), sf, wr_ok)
             }
-            None => (false, None),
+            None => (false, None, false),
         };
+        if !wr_allowed {
+            return Err(vfs::errno::EIO);
+        }
+        if !is_shared && !self.ro_runs.is_empty() && !self.pages.contains_key(&page) {
+            let mut ro_pfn: Option<usize> = None;
+            let mut ri: usize = 0;
+            while ri < self.ro_runs.len()
+                invariant
+                    0 <= ri <= self.ro_runs@.len(),
+                decreases self.ro_runs@.len() - ri,
+            {
+                let rr = &self.ro_runs[ri];
+                if rr.start <= page && page < rr.end {
+                    let diff = page - rr.start;
+                    let idx_u64 = diff >> 12u64;
+                    if idx_u64 < 16u64 {
+                        let idx = idx_u64 as usize;
+                        if idx < rr.len {
+                            ro_pfn = Some(rr.pfns[idx]);
+                        }
+                    }
+                    break;
+                }
+                ri += 1;
+            }
+            if let Some(pfn) = ro_pfn {
+                let mut ro_in: Option<RoRun> = None;
+                let mut ro_ex: Vec<RoRun> = Vec::new();
+                self.unmap_ro_runs_in_range(page, page.saturating_add(PAGE), &mut ro_in, &mut ro_ex);
+                let nf = Frame::new_zeroed().ok_or(vfs::errno::ENOMEM)?;
+                nf.copy_from_pfn(pfn);
+                vfs::vops::drop_val(ro_in);
+                vfs::vops::drop_val(ro_ex);
+                if !self.map_frame_ex(page, Shared::new(nf), eff, (eff & PROT_EXEC) != 0) {
+                    return Err(vfs::errno::ENOMEM);
+                }
+                return Ok(());
+            }
+        }
         if let Some((fp, ino, foff)) = shared_file {
             let mut pc_g = PAGE_CACHE.lock_irqsave();
             let pc = &mut *pc_g;
@@ -8854,12 +8900,16 @@ impl Mm {
             {
                 let rem_l = limit - got;
                 match f.fs.read(f.ino, foff.saturating_add(got as u64), &mut buf[got..limit]) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => break,
                     Ok(n) => {
                         let step = if n < rem_l { n } else { rem_l };
                         got += step;
                     }
+                    Err(e) => return Err(e),
                 }
+            }
+            if got > 0 && crate::syscall_fs::verify_fsverity_read(&f.fs, f.ino, foff, got).is_err() {
+                return Err(vfs::errno::EIO);
             }
             fr_raw.write_bytes(0, &buf[..got]);
             let arc = Shared::new(fr_raw);
@@ -11795,7 +11845,7 @@ impl Mm {
     }
 
     #[cfg_attr(not(verus_keep_ghost), inline(never))]
-    fn read_file_page_into_frame(f: &FileRef, foff: u64, fr_raw: &Frame) {
+    fn read_file_page_into_frame(f: &FileRef, foff: u64, fr_raw: &Frame) -> Result<(), u32> {
         let mut buf = [0u8; PAGE as usize];
         let mut got = 0usize;
         while got < PAGE as usize
@@ -11806,20 +11856,25 @@ impl Mm {
         {
             let rem_l = PAGE as usize - got;
             match f.fs.read(f.ino, foff.saturating_add(got as u64), &mut buf[got..]) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => {
                     let step = if n < rem_l { n } else { rem_l };
                     if step == 0 { break; }
                     got += step;
                 }
+                Err(_) => return Err(crate::signal::SIGBUS),
             }
         }
         if got > 0 {
+            if crate::syscall_fs::verify_fsverity_read(&f.fs, f.ino, foff, got).is_err() {
+                return Err(crate::signal::SIGBUS);
+            }
             fr_raw.write_bytes(0, &buf[..got]);
         }
         if got < PAGE as usize {
             fr_raw.zero_tail(got);
         }
+        Ok(())
     }
 
     #[cfg_attr(not(verus_keep_ghost), inline(never))]
@@ -12036,6 +12091,7 @@ impl Mm {
                         if !partial_tail
                             && (v.file_end > foff || is_shm_f || v.shared)
                             && is_memfs_rorun_fs(f.fs.name())
+                            && !crate::syscall_fs::FSVERITY_ACTIVE.load_relaxed()
                             && !wr_map_inode_maybe_active(fp, f.ino)
                             && !pc_inode_maybe_cached(fp, f.ino)
                         {
@@ -12066,7 +12122,7 @@ impl Mm {
                             }
                             let mut p_overlap = false;
                             let mut want_pages: usize = 16usize;
-                            if !r_overlap {
+                            if !r_overlap && !crate::syscall_fs::FSVERITY_ACTIVE.load_relaxed() {
                                 #[cfg(not(verus_keep_ghost))]
                                 {
                                     if !self.pages.is_empty() {
@@ -12580,7 +12636,7 @@ impl Mm {
                     }
                     ri += 1;
                 }
-                if !r_overlap {
+                if !r_overlap && !crate::syscall_fs::FSVERITY_ACTIVE.load_relaxed() {
                     #[cfg(not(verus_keep_ghost))]
                     let mut want_pages: usize = {
                         let probe_lo = page.saturating_add(PAGE);
@@ -12858,7 +12914,7 @@ impl Mm {
                         }
                     }
                     // Fast batched mapping for warm read/exec hits (shared or private).
-                    if !need_private_copy && !mark_dirty {
+                    if !need_private_copy && !mark_dirty && !crate::syscall_fs::FSVERITY_ACTIVE.load_relaxed() {
                         let batch_end = page.saturating_add((warm_cnt as u64).saturating_mul(PAGE));
                         if aux_empty_warm && !self.has_thp_in_range(page, batch_end) {
                             let batch_prot = if v.shared && (eff_prot & PROT_WRITE) == 0 {
@@ -12940,7 +12996,7 @@ impl Mm {
                     // in one Fs lock + one PAGE_CACHE lock and map all pages in a single pt_map_adj_batch
                     // (zero redundant getattr, zero redundant PAGE_CACHE/FILE_CACHE_RESIDENT locks).
                     let mut batch_res: Option<Shared<Frame>> = None;
-                    if !need_private_copy && !mark_dirty {
+                    if !need_private_copy && !mark_dirty && !crate::syscall_fs::FSVERITY_ACTIVE.load_relaxed() {
                         let mut want_pages: usize = 1;
                         let aux_empty = self.zero_pages.is_empty()
                             && self.thp_subpages.is_empty()
@@ -13500,14 +13556,20 @@ impl Mm {
                                     {
                                         let rem_l = ra_s.len() - got_ra;
                                         match f.fs.read(f.ino, foff.saturating_add(got_ra as u64), &mut ra_s[got_ra..]) {
-                                            Ok(0) | Err(_) => break,
+                                            Ok(0) => break,
                                             Ok(n) => {
                                                 let step = if n < rem_l { n } else { rem_l };
                                                 if step == 0 { break; }
                                                 got_ra += step;
                                             }
+                                            Err(_) => return Err(crate::signal::SIGBUS),
                                         }
                                     }
+                                }
+                                if got_ra > 0
+                                    && crate::syscall_fs::verify_fsverity_read(&f.fs, f.ino, foff, got_ra).is_err()
+                                {
+                                    return Err(crate::signal::SIGBUS);
                                 }
                                 let n_pg_raw = if got_ra == 0 {
                                     1usize
@@ -13659,7 +13721,7 @@ impl Mm {
                         if !is_memfs_rorun_fs(f.fs.name()) {
                             let _ = VM_EVENTS.pgmajfault.fetch_add(1);
                         }
-                        Self::read_file_page_into_frame(f, foff, &fr_raw);
+                        Self::read_file_page_into_frame(f, foff, &fr_raw)?;
                         let arc = Shared::new(fr_raw);
                         let mut evicted_frames: Vec<Shared<Frame>> = Vec::new();
                         let mut evicted_keys: Vec<(usize, Ino, u64)> = Vec::new();
@@ -14491,7 +14553,7 @@ impl Mm {
             ri += 1;
         }
         let want_pages = (len >> 12u64) as usize;
-        if want_pages < 1usize || want_pages > 16usize {
+        if want_pages < 1usize || want_pages > 16usize || crate::syscall_fs::FSVERITY_ACTIVE.load_relaxed() {
             return;
         }
         let mut pages_arc: [Option<Arc<Vec<u8>>>; 16] = [
@@ -14638,10 +14700,22 @@ impl Mm {
         {
             let va = addr.saturating_add(off as u64);
             let (page, pg_off, take) = page_chunk(va, dlen - off);
-            let (is_exec, v_prot) = match self.find(va) {
-                Some(v) => ((v.prot & PROT_EXEC) != 0, v.prot),
+            let (is_exec, v_prot, wr_allowed) = match self.find(va) {
+                Some(v) => {
+                    let wr_ok = if v.special.is_some() {
+                        v.may_write && (v.prot & PROT_WRITE) != 0
+                    } else if v.shared {
+                        v.may_write && (v.prot & PROT_WRITE) != 0
+                    } else {
+                        true
+                    };
+                    ((v.prot & PROT_EXEC) != 0, v.prot, wr_ok)
+                }
                 None => return Err(vfs::errno::EIO),
             };
+            if !wr_allowed {
+                return Err(vfs::errno::EIO);
+            }
             if !self.ro_runs.is_empty() {
                 let mut ro_in: Option<RoRun> = None;
                 let mut ro_ex: Vec<RoRun> = Vec::new();
@@ -15145,14 +15219,18 @@ fn populate_file_cache_chunk(
         {
             let rem_l = ra_s.len() - got_ra;
             match f.fs.read(f.ino, foff.saturating_add(got_ra as u64), &mut ra_s[got_ra..]) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => {
                     let step = if n < rem_l { n } else { rem_l };
                     if step == 0 { break; }
                     got_ra += step;
                 }
+                Err(_) => return if count_majflt { Err(crate::signal::SIGBUS) } else { Ok(false) },
             }
         }
+    }
+    if got_ra > 0 && crate::syscall_fs::verify_fsverity_read(&f.fs, f.ino, foff, got_ra).is_err() {
+        return if count_majflt { Err(crate::signal::SIGBUS) } else { Ok(false) };
     }
     if !count_majflt && got_ra == 0 {
         return Ok(false);

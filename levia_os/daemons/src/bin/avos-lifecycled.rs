@@ -4,7 +4,7 @@
 use avos_daemons::{
     add_pid_to_cgroup, adpf_close_session, adpf_create_session, adpf_report_actual,
     bind_unix_socket, ensure_cgroup_dir, json_escape, now_unix_ms, pid_alive,
-    read_cgroup_events_frozen, unix_request, write_proc_timerslack_ns, write_str,
+    read_cgroup_events_frozen, unix_request, verify_peer_root, write_proc_timerslack_ns, write_str,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -722,6 +722,11 @@ fn handle_cmd(state: &Arc<Mutex<LifecycleState>>, line: &str) -> String {
 }
 
 fn handle_client(state: Arc<Mutex<LifecycleState>>, mut stream: UnixStream) {
+    if verify_peer_root(&stream).is_err() {
+        let _ = stream.write_all(b"{\"ok\":false,\"err\":\"permission denied\"}\n");
+        let _ = stream.flush();
+        return;
+    }
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
     while let Ok(n) = reader.read_line(&mut line) {
@@ -761,7 +766,6 @@ fn main() {
     thread::spawn(move || poll_system_leases(&bg_state));
 
     let listener = bind_unix_socket(SOCK_PATH).expect("bind /run/avos/lifecycled.sock");
-    let _ = fs::set_permissions(SOCK_PATH, std::os::unix::fs::PermissionsExt::from_mode(0o666));
     eprintln!("[avos-lifecycled] listening on {SOCK_PATH}");
     for conn in listener.incoming().flatten() {
         let st = Arc::clone(&state);

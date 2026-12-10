@@ -5,9 +5,9 @@ use avos_daemons::{
     add_pid_to_cgroup, bind_unix_socket, bpf_load_cgroup_skb_gate, bpf_map_create_array,
     bpf_map_lookup_u32, bpf_map_update_u32, bpf_prog_attach_cgroup, close, drain_u64_fd,
     epoll_create1, epoll_ctl, epoll_wait, json_escape, now_unix_ms, read_trimmed, timerfd_create,
-    timerfd_settime_rel, unix_request, write_proc_timerslack_ns, write_str, EpollEvent,
-    BPF_CGROUP_INET_EGRESS, BPF_CGROUP_INET_INGRESS, CLOCK_BOOTTIME_ALARM, EPOLLIN, EPOLLWAKEUP,
-    EPOLL_CTL_ADD, TFD_CLOEXEC, TFD_NONBLOCK,
+    timerfd_settime_rel, unix_request, verify_peer_root, write_proc_timerslack_ns, write_str,
+    EpollEvent, BPF_CGROUP_INET_EGRESS, BPF_CGROUP_INET_INGRESS, CLOCK_BOOTTIME_ALARM, EPOLLIN,
+    EPOLLWAKEUP, EPOLL_CTL_ADD, TFD_CLOEXEC, TFD_NONBLOCK,
 };
 use std::collections::BTreeSet;
 use std::env;
@@ -359,11 +359,15 @@ fn run_push_listener(state: Arc<Mutex<DozeState>>) {
             return;
         }
     };
-    let _ = fs::set_permissions(PUSH_SOCK_PATH, std::os::unix::fs::PermissionsExt::from_mode(0o666));
     for conn in listener.incoming().flatten() {
         let st = Arc::clone(&state);
         thread::spawn(move || {
             let mut stream = conn;
+            if verify_peer_root(&stream).is_err() {
+                let _ = stream.write_all(b"{\"ok\":false,\"err\":\"permission denied\"}\n");
+                let _ = stream.flush();
+                return;
+            }
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             if reader.read_line(&mut line).is_ok() {
@@ -539,6 +543,11 @@ fn handle_cmd(state: &Arc<Mutex<DozeState>>, line: &str) -> String {
 }
 
 fn handle_client(state: Arc<Mutex<DozeState>>, mut stream: UnixStream) {
+    if verify_peer_root(&stream).is_err() {
+        let _ = stream.write_all(b"{\"ok\":false,\"err\":\"permission denied\"}\n");
+        let _ = stream.flush();
+        return;
+    }
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
     while let Ok(n) = reader.read_line(&mut line) {
@@ -577,7 +586,6 @@ fn main() {
     thread::spawn(move || run_push_listener(push_st));
 
     let listener = bind_unix_socket(SOCK_PATH).expect("bind /run/avos/dozed.sock");
-    let _ = fs::set_permissions(SOCK_PATH, std::os::unix::fs::PermissionsExt::from_mode(0o666));
     eprintln!("[avos-dozed] listening on {SOCK_PATH}");
     for conn in listener.incoming().flatten() {
         let st = Arc::clone(&state);

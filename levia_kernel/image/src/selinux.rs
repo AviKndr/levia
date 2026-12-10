@@ -368,20 +368,77 @@ pub fn proc_attr_write(pid: u32, attr_name: &str, data: &[u8]) -> Result<usize, 
         let parts = validate_sec_context(&data[..trim])?;
         parts.canonical
     };
+    let priv_ok = crate::perm::has(crate::perm::CAP_MAC_ADMIN)
+        || crate::perm::has(crate::perm::CAP_SYS_ADMIN)
+        || me.cred().euid == 0;
+    let is_init_child_pre_exec = !me.did_exec.load()
+        && *me.parent.lock_irqsave() == 1
+        && {
+            let exe = me.exe.lock_irqsave().clone();
+            vfs::vops::str_eq(&exe, "/system/bin/init") || vfs::vops::str_eq(&exe, "/init")
+        };
+    let (is_app_process, parent_is_root) = if !priv_ok && !me.did_exec.load() {
+        let exe = me.exe.lock_irqsave().clone();
+        let app_proc = vfs::vops::str_eq(&exe, "/system/bin/app_process64")
+            || vfs::vops::str_eq(&exe, "/system/bin/app_process32")
+            || vfs::vops::str_eq(&exe, "/system/bin/app_process")
+            || vfs::vops::str_eq(&exe, "/system/bin/zygote_next");
+        let par_root = if app_proc {
+            let par_pid = *me.parent.lock_irqsave();
+            match crate::process::find_process(par_pid) {
+                Some(pp) => pp.cred().euid == 0,
+                None => false,
+            }
+        } else {
+            false
+        };
+        (app_proc, par_root)
+    } else {
+        (false, false)
+    };
     let mut se = p.selinux.lock_irqsave();
     if vfs::vops::str_eq(attr_name, "current") {
+        let zygote_ok = !is_enforcing()
+            && is_app_process
+            && (vfs::vops::str_starts_with(&se.current, "u:r:zygote:")
+                || vfs::vops::str_starts_with(&se.current, "u:r:webview_zygote:")
+                || vfs::vops::str_starts_with(&se.current, "u:r:app_zygote:")
+                || vfs::vops::str_starts_with(&se.current, "u:r:native_app_zygote:")
+                || vfs::vops::str_starts_with(&se.current, "u:r:zygote_next:")
+                || (parent_is_root && vfs::vops::str_eq(&se.current, "u:r:kernel:s0")))
+            && !vfs::vops::str_starts_with(&val, "u:r:init:")
+            && !vfs::vops::str_starts_with(&val, "u:r:kernel:")
+            && !vfs::vops::str_starts_with(&val, "u:r:su:")
+            && !vfs::vops::str_starts_with(&val, "u:r:servicemanager:")
+            && !vfs::vops::str_starts_with(&val, "u:r:hwservicemanager:")
+            && !vfs::vops::str_starts_with(&val, "u:r:vndservicemanager:");
+        if !priv_ok && !zygote_ok && !vfs::vops::str_eq(&val, &se.current) {
+            return Err(EACCES);
+        }
         se.prev = se.current.clone();
         se.current = val;
     } else if vfs::vops::str_eq(attr_name, "exec") {
+        if !clear && !priv_ok && !is_init_child_pre_exec && !vfs::vops::str_eq(&val, &se.current) {
+            return Err(EACCES);
+        }
         se.exec = val;
     } else if vfs::vops::str_eq(attr_name, "fscreate") {
+        if !clear && !priv_ok && !vfs::vops::str_eq(&val, &se.current) {
+            return Err(EACCES);
+        }
         if !val.is_empty() {
             FSCREATE_ACTIVE.store(true);
         }
         se.fscreate = val;
     } else if vfs::vops::str_eq(attr_name, "sockcreate") {
+        if !clear && !priv_ok && !vfs::vops::str_eq(&val, &se.current) {
+            return Err(EACCES);
+        }
         se.sockcreate = val;
     } else if vfs::vops::str_eq(attr_name, "keycreate") {
+        if !clear && !priv_ok && !vfs::vops::str_eq(&val, &se.current) {
+            return Err(EACCES);
+        }
         se.keycreate = val;
     } else {
         return Err(EACCES);

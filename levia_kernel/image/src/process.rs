@@ -68,6 +68,10 @@ pub struct File {
     pub created: bool,
     pub owner_type: AtomicU32Cell,
     pub owner_pid: AtomicI32Cell,
+    pub owner_uid: AtomicU32Cell,
+    pub owner_euid: AtomicU32Cell,
+    pub owner_userns: AtomicU32Cell,
+    pub owner_cred_set: AtomicBoolCell,
     pub f_sig: AtomicU32Cell,
     pub ll_trunc_denied: AtomicBoolCell,
     pub ll_ioctl_dev_denied: AtomicBoolCell,
@@ -198,6 +202,10 @@ impl File {
             created: false,
             owner_type: AtomicU32Cell::new(1),
             owner_pid: AtomicI32Cell::new(0),
+            owner_uid: AtomicU32Cell::new(u32::MAX),
+            owner_euid: AtomicU32Cell::new(u32::MAX),
+            owner_userns: AtomicU32Cell::new(0),
+            owner_cred_set: AtomicBoolCell::new(false),
             f_sig: AtomicU32Cell::new(0),
             ll_trunc_denied: AtomicBoolCell::new(false),
             ll_ioctl_dev_denied: AtomicBoolCell::new(false),
@@ -318,6 +326,10 @@ impl File {
             created,
             owner_type: AtomicU32Cell::new(1), // F_OWNER_PID
             owner_pid: AtomicI32Cell::new(0),
+            owner_uid: AtomicU32Cell::new(u32::MAX),
+            owner_euid: AtomicU32Cell::new(u32::MAX),
+            owner_userns: AtomicU32Cell::new(0),
+            owner_cred_set: AtomicBoolCell::new(false),
             f_sig: AtomicU32Cell::new(0),
             ll_trunc_denied: AtomicBoolCell::new(false),
             ll_ioctl_dev_denied: AtomicBoolCell::new(false),
@@ -2761,7 +2773,7 @@ impl Process {
         self.cred_gid.store_relaxed(c.gid);
         self.cred_egid.store_relaxed(c.egid);
         self.cred_fsgid.store_relaxed(c.fsgid);
-        self.cred_userns.store_relaxed(c.userns);
+        self.cred_userns.store(c.userns);
         self.cred_cap_eff.store_relaxed(c.cap_eff);
     }
 
@@ -3726,6 +3738,7 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
     };
     TIDS.lock_irqsave().remove(&t.tid);
     let old_tracer = t.ptracer_pid.swap(0);
+    t.ptrace_opts.store(0);
     if old_tracer != 0 {
         if let Some(tracer) = find_process(old_tracer) {
             vec_remove_u32(&mut *tracer.ptraced.lock_irqsave(), t.tid);
@@ -3896,6 +3909,7 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
                 if tr.ptrace_opts.load() & 0x10_0000 != 0 {
                     crate::signal::send_process(&tr.process, crate::signal::SIGKILL);
                 }
+                tr.ptrace_opts.store(0);
                 tr.ptrace_syscall.store(false);
                 tr.ptrace_interrupt.store(false);
                 tr.ptrace_stopped.store(false);

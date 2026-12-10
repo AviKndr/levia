@@ -136,6 +136,10 @@ pub fn clear_thread_meta(tid: u32) {
 }
 
 pub(crate) fn ptrace_may_access(me: &Arc<Process>, target: &Arc<Process>) -> Result<(), i32> {
+    ptrace_may_access_mode(me, target, PTRACE_MODE_ATTACH)
+}
+
+pub(crate) fn ptrace_may_access_mode(me: &Arc<Process>, target: &Arc<Process>, mode: u32) -> Result<(), i32> {
     if me.pid == target.pid {
         return Ok(());
     }
@@ -146,7 +150,7 @@ pub(crate) fn ptrace_may_access(me: &Arc<Process>, target: &Arc<Process>) -> Res
         Some(&v) if v != 0 => SUID_DUMP_DISABLE,
         _ => SUID_DUMP_USER,
     };
-    crate::perm::ptrace_may_access_cred(&mc, &tc, PTRACE_MODE_ATTACH, dumpable_mode)?;
+    crate::perm::ptrace_may_access_cred(&mc, &tc, mode, dumpable_mode)?;
     crate::landlock::landlock_may_ptrace(target)
 }
 
@@ -348,6 +352,11 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
         } else {
             0
         };
+        if (seize_opts & PTRACE_O_SUSPEND_SECCOMP) != 0
+            && (!crate::perm::has(crate::perm::CAP_SYS_ADMIN) || me.seccomp_mode.load_relaxed() != 0)
+        {
+            return Err(EPERM);
+        }
         validate_attach_preconditions(
             request == PTRACE_SEIZE,
             addr,
@@ -355,8 +364,15 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
             target.zombie.load(),
             target_th.ptracer_pid.load(),
         )?;
+        if target.exec_tid.load() != 0 {
+            return Err(EPERM);
+        }
         ptrace_may_access(&me, &target)?;
         if target_th.ptracer_pid.compare_exchange(0, me.pid).is_err() {
+            return Err(EPERM);
+        }
+        if target.exec_tid.load() != 0 || ptrace_may_access(&me, &target).is_err() {
+            target_th.ptracer_pid.store(0);
             return Err(EPERM);
         }
         {
@@ -505,6 +521,7 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
                 let _ = map.remove(&th_id);
             }
             target_th.ptracer_pid.store(0);
+            target_th.ptrace_opts.store(0);
             target_th.ptrace_syscall.store(false);
             target_th.ptrace_interrupt.store(false);
             target_th.ptrace_resume_sig.store(rsig);
@@ -516,6 +533,11 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
         }
         PTRACE_SETOPTIONS => {
             let opts = ptrace_validate_options(data)?;
+            if (opts & PTRACE_O_SUSPEND_SECCOMP) != 0
+                && (!crate::perm::has(crate::perm::CAP_SYS_ADMIN) || me.seccomp_mode.load_relaxed() != 0)
+            {
+                return Err(EPERM);
+            }
             target_th.ptrace_opts.store(opts);
             Ok(0)
         }

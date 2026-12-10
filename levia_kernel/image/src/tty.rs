@@ -23,6 +23,44 @@ pub use image_tty::tty::*;
 
 verus! {
 
+pub(crate) fn validate_tiocspgrp(tty_sid: u32, pg: i32) -> Result<u32> {
+    if pg <= 0 {
+        return Err(EINVAL);
+    }
+    let pg_u = pg as u32;
+    let Some(cur) = crate::process::current_process() else {
+        return Err(ENOTTY);
+    };
+    let cur_sid = cur.sid.load();
+    if cur_sid == 0 || tty_sid == 0 || cur_sid != tty_sid {
+        return Err(ENOTTY);
+    }
+    let hpg = match crate::nsproxy::host_pid_for_current(pg_u) {
+        Some(v) => v,
+        None => return Err(ESRCH),
+    };
+    let procs = crate::process::all_processes();
+    let mut ok = false;
+    let mut pi: usize = 0;
+    while pi < procs.len()
+        invariant 0 <= pi <= procs@.len(),
+        decreases procs@.len() - pi,
+    {
+        let pr = &procs[pi];
+        if pr.pgid.load() == hpg {
+            if pr.sid.load() != tty_sid {
+                return Err(EPERM);
+            }
+            ok = true;
+        }
+        pi += 1;
+    }
+    if !ok {
+        return Err(EPERM);
+    }
+    Ok(hpg)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct KbEntry {
@@ -574,7 +612,8 @@ impl CharDevice for VtDev {
             }
             0x5410 => { // TIOCSPGRP
                 let pg: i32 = tty_read_val_efault(arg)?;
-                vt.pgrp.store(if pg > 0 { pg as u32 } else { 0 });
+                let verified = validate_tiocspgrp(vt.sid.load(), pg)?;
+                vt.pgrp.store(verified);
                 Ok(0)
             }
             0x5429 => { // TIOCGSID
@@ -996,7 +1035,8 @@ fn pty_common_ioctl(p: &PtyPair, is_master: bool, cmd: u32, arg: u64) -> Result<
         0x540f => { tty_write_val_zero(arg, &(p.pgrp.load() as i32)) }
         0x5410 => {
             let pg: i32 = tty_read_val_efault(arg)?;
-            p.pgrp.store(if pg > 0 { pg as u32 } else { 0 });
+            let verified = validate_tiocspgrp(p.sid.load(), pg)?;
+            p.pgrp.store(verified);
             Ok(0)
         }
         0x5429 => { tty_write_val_zero(arg, &(p.sid.load() as i32)) }

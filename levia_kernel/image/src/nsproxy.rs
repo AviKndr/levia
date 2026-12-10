@@ -763,7 +763,10 @@ pub fn ns_capable(target: &Arc<UserNs>, cap: u32) -> bool {
         return false;
     }
     let c = perm::current();
-    let mine = current().user;
+    let mine = match crate::sched::current_override_userns() {
+        Some(u) => u,
+        None => current().user,
+    };
     let mut ns = target.clone();
     loop
         invariant
@@ -861,16 +864,17 @@ pub fn copy(flags: u64, old: &NsProxy, cred: &Cred, chrooted: bool, is_unshare: 
     }
     if (flags & CLONE_NEWNS) != 0 {
         let _ = NON_INIT_MNT_NS.fetch_add(1);
-        let base_vfs = match &old.mnt {
-            Some(m) => m.vfs.clone(),
-            None => crate::storage::init_ns(),
+        let (base_vfs, old_owner_id) = match &old.mnt {
+            Some(m) => (m.vfs.clone(), m.owner.id),
+            None => (crate::storage::init_ns(), 0u32),
         };
+        let lock_flags = n.user.id != old_owner_id;
         let id = NS_SEQ.fetch_add(1);
         n.mnt = Some(Arc::new(MntNs {
             id,
             inum: inum("mnt", id),
             owner: n.user.clone(),
-            vfs: Arc::new(base_vfs.clone_ns()),
+            vfs: Arc::new(base_vfs.clone_ns_with_lock(lock_flags)),
         }));
     }
     if (flags & CLONE_NEWUTS) != 0 {

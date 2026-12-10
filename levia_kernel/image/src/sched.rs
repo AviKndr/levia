@@ -732,6 +732,7 @@ pub(crate) enum ArchSchedOp<'a> {
     CurMutexEnter { class: u32, instance: usize },
     CurMutexExit { class: u32, instance: usize },
     ThreadAsPtr { th: &'a Arc<crate::process::Thread> },
+    ProcessAsPtr { p: &'a Arc<crate::process::Process> },
     CurThreadArc { out: &'a mut Option<Arc<crate::process::Thread>> },
     CurProcessArc { out: &'a mut Option<Arc<crate::process::Process>> },
     CurMmId,
@@ -1495,6 +1496,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 }
             }
             ArchSchedOp::ThreadAsPtr { th } => Arc::as_ptr(th) as usize as u64,
+            ArchSchedOp::ProcessAsPtr { p } => Arc::as_ptr(p) as usize as u64,
             ArchSchedOp::CurThreadArc { out } => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
@@ -1515,6 +1517,14 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                         *out = Some((*tp).process.clone());
                         return 1;
                     }
+                    if (*p).override_cred_active.load() {
+                        let op = (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process;
+                        if !op.is_null() {
+                            Arc::increment_strong_count(op);
+                            *out = Some(Arc::from_raw(op));
+                            return 1;
+                        }
+                    }
                 }
                 0
             }
@@ -1522,9 +1532,15 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.mm_id.load_relaxed();
+                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
+                        (&*(*tp).process) as *const crate::process::Process
+                    } else if (*p).override_cred_active.load() {
+                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
+                    } else {
+                        core::ptr::null()
+                    };
+                    if !pr_ptr.is_null() {
+                        return (*pr_ptr).mm_id.load_relaxed();
                     }
                 }
                 0
@@ -1600,7 +1616,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     if !tp.is_null() {
                         let pr = &(*tp).process;
                         if pr.seccomp_mode.load_relaxed() == 2
-                            && pr.seccomp_bitmap_ready.load_relaxed()
+                            && pr.seccomp_bitmap_ready.load()
                             && ((*tp).ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) == 0
                             && nr < 512usize
                         {
@@ -1620,9 +1636,15 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        *out = Some(pr.fs.lock_irqsave().cwd);
+                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
+                        (&*(*tp).process) as *const crate::process::Process
+                    } else if (*p).override_cred_active.load() {
+                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
+                    } else {
+                        core::ptr::null()
+                    };
+                    if !pr_ptr.is_null() {
+                        *out = Some((*pr_ptr).fs.lock_irqsave().cwd);
                         return 1;
                     }
                 }
@@ -1632,9 +1654,15 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.rlimit_as.load_relaxed();
+                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
+                        (&*(*tp).process) as *const crate::process::Process
+                    } else if (*p).override_cred_active.load() {
+                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
+                    } else {
+                        core::ptr::null()
+                    };
+                    if !pr_ptr.is_null() {
+                        return (*pr_ptr).rlimit_as.load_relaxed();
                     }
                 }
                 u64::MAX
@@ -1643,9 +1671,15 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.rlimit_fsize.load_relaxed();
+                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
+                        (&*(*tp).process) as *const crate::process::Process
+                    } else if (*p).override_cred_active.load() {
+                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
+                    } else {
+                        core::ptr::null()
+                    };
+                    if !pr_ptr.is_null() {
+                        return (*pr_ptr).rlimit_fsize.load_relaxed();
                     }
                 }
                 u64::MAX
@@ -1732,9 +1766,15 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.rlimit_nofile.load_relaxed();
+                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
+                        (&*(*tp).process) as *const crate::process::Process
+                    } else if (*p).override_cred_active.load() {
+                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
+                    } else {
+                        core::ptr::null()
+                    };
+                    if !pr_ptr.is_null() {
+                        return (*pr_ptr).rlimit_nofile.load_relaxed();
                     }
                 }
                 crate::process::NOFILE as u64
@@ -1743,9 +1783,15 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.pid as u64;
+                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
+                        (&*(*tp).process) as *const crate::process::Process
+                    } else if (*p).override_cred_active.load() {
+                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
+                    } else {
+                        core::ptr::null()
+                    };
+                    if !pr_ptr.is_null() {
+                        return (*pr_ptr).pid as u64;
                     }
                 }
                 0
@@ -1754,9 +1800,15 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.umask.load_relaxed() as u64;
+                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
+                        (&*(*tp).process) as *const crate::process::Process
+                    } else if (*p).override_cred_active.load() {
+                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
+                    } else {
+                        core::ptr::null()
+                    };
+                    if !pr_ptr.is_null() {
+                        return (*pr_ptr).umask.load_relaxed() as u64;
                     }
                 }
                 0o022
@@ -1764,6 +1816,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
             ArchSchedOp::CurCredUid => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
+                    if (*p).override_cred_active.load() {
+                        return (*p).override_cred_uid.load_relaxed() as u64;
+                    }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
                         let pr = &(*tp).process;
@@ -1775,6 +1830,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
             ArchSchedOp::CurCredEuid => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
+                    if (*p).override_cred_active.load() {
+                        return (*p).override_cred_euid.load_relaxed() as u64;
+                    }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
                         let pr = &(*tp).process;
@@ -1786,6 +1844,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
             ArchSchedOp::CurCredFsuid => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
+                    if (*p).override_cred_active.load() {
+                        return (*p).override_cred_fsuid.load_relaxed() as u64;
+                    }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
                         let pr = &(*tp).process;
@@ -1797,6 +1858,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
             ArchSchedOp::CurCredEgid => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
+                    if (*p).override_cred_active.load() {
+                        return (*p).override_cred_egid.load_relaxed() as u64;
+                    }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
                         let pr = &(*tp).process;
@@ -1808,6 +1872,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
             ArchSchedOp::CurCredFsgid => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
+                    if (*p).override_cred_active.load() {
+                        return (*p).override_cred_fsgid.load_relaxed() as u64;
+                    }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
                         let pr = &(*tp).process;
@@ -1819,6 +1886,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
             ArchSchedOp::CurCredUserns => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
+                    if (*p).override_cred_active.load() {
+                        return (*p).override_cred_userns.load_relaxed() as u64;
+                    }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
                         let pr = &(*tp).process;
@@ -1830,6 +1900,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
             ArchSchedOp::CurCredCapEff => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
+                    if (*p).override_cred_active.load() {
+                        return (*p).override_cred_cap_eff.load_relaxed();
+                    }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
                         let pr = &(*tp).process;
@@ -1842,9 +1915,15 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return if pr.ns_is_init_mnt.load_relaxed() { 1 } else { 0 };
+                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
+                        (&*(*tp).process) as *const crate::process::Process
+                    } else if (*p).override_cred_active.load() {
+                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
+                    } else {
+                        core::ptr::null()
+                    };
+                    if !pr_ptr.is_null() {
+                        return if (*pr_ptr).ns_is_init_mnt.load_relaxed() { 1 } else { 0 };
                     }
                 }
                 if crate::nsproxy::NON_INIT_MNT_NS.load_relaxed() == 0 { 1 } else { 0 }
@@ -1853,8 +1932,15 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
+                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
+                        (&*(*tp).process) as *const crate::process::Process
+                    } else if (*p).override_cred_active.load() {
+                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
+                    } else {
+                        core::ptr::null()
+                    };
+                    if !pr_ptr.is_null() {
+                        let pr = &*pr_ptr;
                         return if !pr.has_chroot.load_relaxed() && pr.ns_is_init_mnt.load_relaxed() { 1 } else { 0 };
                     }
                 }
@@ -1864,9 +1950,15 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.cg_v2_raw.load_relaxed();
+                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
+                        (&*(*tp).process) as *const crate::process::Process
+                    } else if (*p).override_cred_active.load() {
+                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
+                    } else {
+                        core::ptr::null()
+                    };
+                    if !pr_ptr.is_null() {
+                        return (*pr_ptr).cg_v2_raw.load_relaxed();
                     }
                 }
                 0
@@ -2240,6 +2332,137 @@ pub struct Task {
     pub(crate) pid_fast: AtomicU32Cell,
     /// The user half, for a task that is a thread of a process (M6).
     pub(crate) thread: SpinLock<Option<Arc<crate::process::Thread>>>,
+    /// Temporary credential/process override for kernel workers acting on behalf of a submitter.
+    pub(crate) override_cred_active: AtomicBoolCell,
+    pub(crate) override_proc_ptr: AtomicU64Cell,
+    pub(crate) override_cred_uid: AtomicU32Cell,
+    pub(crate) override_cred_euid: AtomicU32Cell,
+    pub(crate) override_cred_fsuid: AtomicU32Cell,
+    pub(crate) override_cred_gid: AtomicU32Cell,
+    pub(crate) override_cred_egid: AtomicU32Cell,
+    pub(crate) override_cred_fsgid: AtomicU32Cell,
+    pub(crate) override_cred_userns: AtomicU32Cell,
+    pub(crate) override_cred_cap_eff: AtomicU64Cell,
+    pub(crate) override_state: SpinLock<CredOverrideState>,
+}
+
+pub(crate) struct CredOverrideState {
+    pub proc_: Option<Arc<crate::process::Process>>,
+    pub cred: Option<crate::perm::Cred>,
+    pub userns: Option<Arc<crate::nsproxy::UserNs>>,
+}
+
+pub struct CredOverrideGuard {
+    prev_active: bool,
+    prev_proc_ptr: u64,
+    prev_state: CredOverrideState,
+}
+
+impl CredOverrideGuard {
+    fn drop_inner(&mut self) {
+        let cur = current();
+        let prev = vfs::vops::mem_replace(
+            &mut self.prev_state,
+            CredOverrideState { proc_: None, cred: None, userns: None },
+        );
+        let old = {
+            let mut g = cur.override_state.lock_irqsave();
+            cur.override_cred_active.store(false);
+            if self.prev_active {
+                if let Some(c) = prev.cred {
+                    cur.override_cred_uid.store_relaxed(c.uid);
+                    cur.override_cred_euid.store_relaxed(c.euid);
+                    cur.override_cred_fsuid.store_relaxed(c.fsuid);
+                    cur.override_cred_gid.store_relaxed(c.gid);
+                    cur.override_cred_egid.store_relaxed(c.egid);
+                    cur.override_cred_fsgid.store_relaxed(c.fsgid);
+                    cur.override_cred_userns.store_relaxed(c.userns);
+                    cur.override_cred_cap_eff.store_relaxed(c.cap_eff);
+                }
+                cur.override_proc_ptr.store(self.prev_proc_ptr);
+                let old = vfs::vops::mem_replace(&mut *g, prev);
+                cur.override_cred_active.store(true);
+                old
+            } else {
+                cur.override_proc_ptr.store(0);
+                vfs::vops::mem_replace(&mut *g, CredOverrideState { proc_: None, cred: None, userns: None })
+            }
+        };
+        vfs::vops::drop_val(old);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Drop for CredOverrideGuard {
+    fn drop(&mut self) {
+        self.drop_inner();
+    }
+}
+
+pub fn override_creds(
+    proc_: Arc<crate::process::Process>,
+    cred: crate::perm::Cred,
+    userns: Arc<crate::nsproxy::UserNs>,
+) -> CredOverrideGuard {
+    let cur = current();
+    let p_ptr = arch_sched_op(ArchSchedOp::ProcessAsPtr { p: &proc_ });
+    let next = CredOverrideState {
+        proc_: Some(proc_),
+        cred: Some(cred),
+        userns: Some(userns),
+    };
+    let (prev_active, prev_proc_ptr, prev_state) = {
+        let mut g = cur.override_state.lock_irqsave();
+        let pa = cur.override_cred_active.load();
+        let pp = cur.override_proc_ptr.load_relaxed();
+        cur.override_cred_active.store(false);
+        cur.override_cred_uid.store_relaxed(cred.uid);
+        cur.override_cred_euid.store_relaxed(cred.euid);
+        cur.override_cred_fsuid.store_relaxed(cred.fsuid);
+        cur.override_cred_gid.store_relaxed(cred.gid);
+        cur.override_cred_egid.store_relaxed(cred.egid);
+        cur.override_cred_fsgid.store_relaxed(cred.fsgid);
+        cur.override_cred_userns.store_relaxed(cred.userns);
+        cur.override_cred_cap_eff.store_relaxed(cred.cap_eff);
+        cur.override_proc_ptr.store(p_ptr);
+        let prev = vfs::vops::mem_replace(&mut *g, next);
+        cur.override_cred_active.store(true);
+        (pa, pp, prev)
+    };
+    CredOverrideGuard { prev_active, prev_proc_ptr, prev_state }
+}
+
+pub fn current_override_cred() -> Option<crate::perm::Cred> {
+    if !STARTED.load_relaxed() {
+        return None;
+    }
+    let cur = current();
+    if !cur.override_cred_active.load() {
+        return None;
+    }
+    cur.override_state.lock_irqsave().cred
+}
+
+pub fn current_override_userns() -> Option<Arc<crate::nsproxy::UserNs>> {
+    if !STARTED.load_relaxed() {
+        return None;
+    }
+    let cur = current();
+    if !cur.override_cred_active.load() {
+        return None;
+    }
+    cur.override_state.lock_irqsave().userns.clone()
+}
+
+pub fn current_override_proc() -> Option<Arc<crate::process::Process>> {
+    if !STARTED.load_relaxed() {
+        return None;
+    }
+    let cur = current();
+    if !cur.override_cred_active.load() {
+        return None;
+    }
+    cur.override_state.lock_irqsave().proc_.clone()
 }
 
 impl Task {
@@ -3142,6 +3365,7 @@ impl Task {
 
 exec static TASK_ENTRY_CLASS: LockClass = LockClass::new("task_entry");
 exec static TASK_THREAD_CLASS: LockClass = LockClass::new("task_thread");
+exec static TASK_OVERRIDE_CLASS: LockClass = LockClass::new("task_override");
 
 fn sched_caller_pc(stack_base: u64) -> u64 {
     let fp = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadFp, 0);
@@ -3432,6 +3656,17 @@ fn new_task(name: &'static str, idle: bool, stack: u64) -> Task {
         thread_ptr: AtomicU64Cell::new(0),
         pid_fast: AtomicU32Cell::new(0),
         thread: SpinLock::new(&TASK_THREAD_CLASS, None),
+        override_cred_active: AtomicBoolCell::new(false),
+        override_proc_ptr: AtomicU64Cell::new(0),
+        override_cred_uid: AtomicU32Cell::new(0),
+        override_cred_euid: AtomicU32Cell::new(0),
+        override_cred_fsuid: AtomicU32Cell::new(0),
+        override_cred_gid: AtomicU32Cell::new(0),
+        override_cred_egid: AtomicU32Cell::new(0),
+        override_cred_fsgid: AtomicU32Cell::new(0),
+        override_cred_userns: AtomicU32Cell::new(0),
+        override_cred_cap_eff: AtomicU64Cell::new(0),
+        override_state: SpinLock::new(&TASK_OVERRIDE_CLASS, CredOverrideState { proc_: None, cred: None, userns: None }),
     }
 }
 

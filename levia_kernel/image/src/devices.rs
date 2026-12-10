@@ -444,8 +444,9 @@ impl CharDevice for Console {
                 write_val_zero(arg, &pg)
             }
             TIOCSPGRP => {
-                let pg: u32 = read_val_efault(arg)?;
-                self.pgrp.store(pg);
+                let pg: i32 = read_val_efault(arg)?;
+                let verified = crate::tty::validate_tiocspgrp(self.sid.load(), pg)?;
+                self.pgrp.store(verified);
                 Ok(0)
             }
             FIONREAD => {
@@ -1703,6 +1704,39 @@ fn mkdir_or_lookup_res(fs: &vfs::FsHandle, parent: u64, name: &str, mode: u32) -
     }
 }
 
+fn devnode_mode(name: &str, kind: u32) -> u32 {
+    if kind != S_IFCHR {
+        return 0o660;
+    }
+    if vfs::vops::str_eq(name, "null")
+        || vfs::vops::str_eq(name, "zero")
+        || vfs::vops::str_eq(name, "full")
+        || vfs::vops::str_eq(name, "random")
+        || vfs::vops::str_eq(name, "urandom")
+        || vfs::vops::str_eq(name, "tty")
+        || vfs::vops::str_eq(name, "ptmx")
+        || vfs::vops::str_eq(name, "ashmem")
+        || vfs::vops::str_eq(name, "binder")
+        || vfs::vops::str_eq(name, "hwbinder")
+        || vfs::vops::str_eq(name, "vndbinder")
+        || vfs::vops::str_eq(name, "fuse")
+    {
+        return 0o666;
+    }
+    if vfs::vops::str_eq(name, "pmsg0") {
+        return 0o222;
+    }
+    if vfs::vops::str_eq(name, "console")
+        || vfs::vops::str_eq(name, "kmsg")
+        || vfs::vops::str_eq(name, "device-mapper")
+        || vfs::vops::str_eq(name, "loop-control")
+        || vfs::vops::str_eq(name, "snapshot")
+    {
+        return 0o600;
+    }
+    0o660
+}
+
 pub fn populate(fs: &vfs::FsHandle) {
     let root = fs.root();
     let mut ni: usize = 0;
@@ -1711,7 +1745,7 @@ pub fn populate(fs: &vfs::FsHandle) {
         decreases NODES@.len() - ni,
     {
         let (name, kind, maj, min) = NODES[ni];
-        let _ = fs.create(root, name, kind | if kind == S_IFCHR { 0o666 } else { 0o660 }, mkdev(maj, min));
+        let _ = fs.create(root, name, kind | devnode_mode(name, kind), mkdev(maj, min));
         ni += 1;
     }
     // and what the probe found, as devtmpfs creates a node per registered device
@@ -1774,12 +1808,12 @@ pub fn populate(fs: &vfs::FsHandle) {
     }
     if crate::virtio_snd::present() {
         if let Ok(snd_ino) = mkdir_or_lookup_res(fs, root, "snd", 0o755) {
-            let _ = fs.create(snd_ino, "controlC0", S_IFCHR | 0o666, mkdev(116, 0));
-            let _ = fs.create(snd_ino, "pcmC0D0p", S_IFCHR | 0o666, mkdev(116, 16));
+            let _ = fs.create(snd_ino, "controlC0", S_IFCHR | 0o660, mkdev(116, 0));
+            let _ = fs.create(snd_ino, "pcmC0D0p", S_IFCHR | 0o660, mkdev(116, 16));
             if crate::virtio_snd::has_capture() {
-                let _ = fs.create(snd_ino, "pcmC0D0c", S_IFCHR | 0o666, mkdev(116, 24));
+                let _ = fs.create(snd_ino, "pcmC0D0c", S_IFCHR | 0o660, mkdev(116, 24));
             }
-            let _ = fs.create(snd_ino, "timer", S_IFCHR | 0o666, mkdev(116, 33));
+            let _ = fs.create(snd_ino, "timer", S_IFCHR | 0o660, mkdev(116, 33));
         }
     }
     let _ = fs.mkdir(root, "shm", 0o1777);

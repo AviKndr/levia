@@ -4016,6 +4016,18 @@ impl Socket for Netlink {
         }
         if self.proto == 6 {
             let pid = *self.pid.lock_irqsave();
+            if !crate::perm::has(crate::perm::CAP_NET_ADMIN) {
+                let mut o = 0usize;
+                loop
+                    invariant 0 <= o <= data@.len(),
+                {
+                    let Some((_ty, _flags, seq, start, end, next_o)) = parse_nlmsg_hdr(data, o) else { break; };
+                    self.push(nl_err_msg(EPERM, &data[start..end], seq, pid));
+                    o = next_o;
+                }
+                self.common.wake();
+                return Ok(data.len());
+            }
             let mut o = 0usize;
             loop
                 invariant 0 <= o <= data@.len(),

@@ -136,6 +136,11 @@ pub const MNT_NOATIME: u32     = 0x0400;
 pub const MNT_NODIRATIME: u32  = 0x0800;
 pub const MNT_RELATIME: u32    = 0x1000;
 pub const MNT_NOSYMFOLLOW: u32 = 0x2000;
+pub const MNT_LOCK_READONLY: u32 = MNT_RDONLY;
+pub const MNT_LOCK_NOSUID: u32   = MNT_NOSUID;
+pub const MNT_LOCK_NODEV: u32    = MNT_NODEV;
+pub const MNT_LOCK_NOEXEC: u32   = MNT_NOEXEC;
+pub const MNT_LOCK_ATIME: u32    = 0x0010_0000;
 pub const MNT_UNIQUE_ID_OFFSET: u64 = 1u64 << 31;
 pub const MAX_SYMLINKS: usize = 40;
 

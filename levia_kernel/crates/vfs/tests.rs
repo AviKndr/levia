@@ -290,8 +290,8 @@ fn file_bind_mount_target_parent_id_ro_and_ns_gen() {
     v.modify_mount_flags(proc_dir, 0, 0x01, true).unwrap();
     assert!(v.mounts().iter().filter(|m| m.fstype == "proc").all(|m| !m.ro));
 
-    // Per-namespace generation counter is independent across clone_ns.
-    let v2 = v.clone_ns();
+    // Per-namespace generation counter is independent across clone_ns_with_lock.
+    let v2 = v.clone_ns_with_lock(false);
     assert_eq!(v.gen(), 1);
     assert_eq!(v2.gen(), 1);
     v2.bump_gen();
@@ -495,7 +495,7 @@ fn pivot_root_and_overmount_update_vfs_root() {
     v.umount_detach(mp).unwrap();
 
     assert_eq!(v.root(), new_root);
-    let cloned = v.clone_ns();
+    let cloned = v.clone_ns_with_lock(false);
     assert_eq!(cloned.root(), new_root);
 
     let sub = v.resolve(new_root, "/sub", true).unwrap();
@@ -629,7 +629,7 @@ fn mount_propagation_shared_slave_private_unbindable_move_and_ns() {
     v1.bind(d1_top, d2, false).unwrap();
 
     // Clone into ns2: dir1 & dir2 in both namespaces share the same peer group.
-    let v2 = v1.clone_ns();
+    let v2 = v1.clone_ns_with_lock(false);
     let r2 = v2.root();
 
     let fs2 = Arc::new(RamFs::new("tmpfs"));
@@ -1185,7 +1185,7 @@ fn fs_bind_clone_ns05() {
     v1.bind_recursive_at(v1.resolve_mountpoint(s1, "disk1", true).unwrap(), v1.resolve_mountpoint(s1, "parent/child1", true).unwrap(), None, false).unwrap();
     v1.bind_recursive_at(v1.resolve_mountpoint(s1, "parent", true).unwrap(), v1.resolve_mountpoint(s1, "parent/child2", true).unwrap(), None, false).unwrap();
 
-    let v2 = v1.clone_ns();
+    let v2 = v1.clone_ns_with_lock(false);
     let s2 = v2.resolve_mountpoint(v2.root(), "/sandbox", true).unwrap();
 
     v1.bind(v1.resolve_mountpoint(s1, "disk2", true).unwrap(), v1.resolve_mountpoint(s1, "parent/child1/a", true).unwrap(), false).unwrap();
@@ -1235,7 +1235,7 @@ fn fs_bind_clone_ns07() {
     ).unwrap();
     fs_bind_check_eq(&v1, s1, &["parent2", "parent2/a", "parent2/a/a"]);
 
-    let v2 = v1.clone_ns();
+    let v2 = v1.clone_ns_with_lock(false);
     let s2 = v2.resolve_mountpoint(v2.root(), "/sandbox", true).unwrap();
 
     fs_bind_check_eq(&v1, s1, &["parent2", "parent2/a", "parent2/a/a"]);
@@ -1962,7 +1962,7 @@ fn vfs_fshandle_chardevice_handle_and_vfs_id() {
     }
 
     let (v, _r) = ns();
-    let v2 = v.clone_ns();
+    let v2 = v.clone_ns_with_lock(false);
     assert_ne!(v.id(), 0);
     assert_ne!(v.id(), v2.id());
 
@@ -2075,4 +2075,34 @@ fn ext4fs_rename_over_open_inode_preserves_until_release() {
     f.release(loc.ino);
     assert!(f.statfs().bfree > before + 40);
     assert_eq!(f.getattr(loc.ino).unwrap().size, 0);
+}
+
+#[test]
+fn clone_ns_with_lock_blocks_clearing_locked_mount_flags() {
+    let (v, r) = ns();
+    v.mkdir(r, "/sub", 0o755).unwrap();
+    let sub = v.resolve_mountpoint(r, "/sub", true).unwrap();
+    v.mount_with_flags_locked(
+        sub,
+        FsHandle::new(Arc::new(RamFs::new("tmpfs"))),
+        "tmpfs",
+        MNT_RDONLY | MNT_NOSUID | MNT_NODEV | MNT_NOEXEC,
+        0,
+    ).unwrap();
+
+    // Unprivileged userns clone locks inherited mount flags.
+    let v_locked = v.clone_ns_with_lock(true);
+    let r2 = v_locked.root();
+    let sub2 = v_locked.resolve_mountpoint(r2, "/sub", true).unwrap();
+
+    // Attempting to clear MNT_RDONLY/MNT_NOSUID/MNT_NODEV/MNT_NOEXEC via remount_flags or modify_mount_flags must fail EPERM.
+    assert_eq!(v_locked.remount_flags(sub2, 0), Err(EPERM));
+    assert_eq!(v_locked.remount_flags(sub2, MNT_RDONLY | MNT_NOSUID | MNT_NOEXEC), Err(EPERM));
+    assert_eq!(v_locked.modify_mount_flags(sub2, 0, 0x04u64, false), Err(EPERM));
+    assert_eq!(v_locked.modify_mount_flags(sub2, 0, 0x02u64, true), Err(EPERM));
+
+    // Adding an extra restriction (or keeping all locked flags intact) remains allowed.
+    let kept = MNT_RDONLY | MNT_NOSUID | MNT_NODEV | MNT_NOEXEC;
+    assert_eq!(v_locked.remount_flags(sub2, kept | MNT_NOATIME), Ok(()));
+    assert_eq!(v_locked.modify_mount_flags(sub2, 0x80u64, 0, false), Ok(()));
 }

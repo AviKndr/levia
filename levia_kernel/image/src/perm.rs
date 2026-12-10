@@ -26,6 +26,9 @@ pub use image_sec::perm::*;
 verus! {
 
 pub fn current() -> Cred {
+    if let Some(oc) = crate::sched::current_override_cred() {
+        return oc;
+    }
     match current_process() {
         Some(p) => p.cred(),
         None => Cred::root(),
@@ -47,9 +50,12 @@ pub fn current_egid() -> u32 {
     crate::sched::current_cred_egid_fast()
 }
 
-/// capable(): the caller's effective set has `cap` and Landlock ABI v12 allows it.
+/// capable(): the caller's effective set has `cap` (in init userns) and Landlock ABI v12 allows it.
 pub fn has(cap: u32) -> bool {
     if cap >= 64u32 {
+        return false;
+    }
+    if crate::sched::current_cred_userns_fast() != 0u32 {
         return false;
     }
     let cap_eff = crate::sched::current_cred_cap_eff_fast();
@@ -70,7 +76,10 @@ fn cred_wrt_inode(p: &crate::process::Process, c: &Cred, a: &Attr) -> (eff: Cred
 {
     let mut eff = *c;
     if eff.userns != 0 {
-        let uns = p.ns.lock_irqsave().user.clone();
+        let uns = match crate::sched::current_override_userns() {
+            Some(u) => u,
+            None => p.ns.lock_irqsave().user.clone(),
+        };
         if uns.from_host(a.uid, false) != crate::nsproxy::OVERFLOW_ID
             && uns.from_host(a.gid, true) != crate::nsproxy::OVERFLOW_ID
         {
@@ -97,10 +106,17 @@ fn cred_wrt_inode(p: &crate::process::Process, c: &Cred, a: &Attr) -> (eff: Cred
     eff
 }
 
-pub fn cred_for_inode(a: &Attr) -> Cred {
+fn eff_cred_proc() -> Option<alloc::sync::Arc<crate::process::Process>> {
     match current_process() {
+        Some(p) => Some(p),
+        None => crate::sched::current_override_proc(),
+    }
+}
+
+pub fn cred_for_inode(a: &Attr) -> Cred {
+    match eff_cred_proc() {
         Some(p) => {
-            let c = p.cred();
+            let c = current();
             cred_wrt_inode(&*p, &c, a)
         }
         None => Cred::root(),
@@ -113,16 +129,19 @@ pub fn capable_wrt_inode(a: &Attr, cap: u32) -> bool {
     if cap >= 64 || crate::landlock::landlock_may_capability(cap).is_err() {
         return false;
     }
-    match current_process() {
+    match eff_cred_proc() {
         Some(p) => {
-            let c = p.cred();
+            let c = current();
             if (c.cap_eff & (1u64 << (cap as u64))) == 0 {
                 return false;
             }
             if c.userns == 0 {
                 return true;
             }
-            let uns = p.ns.lock_irqsave().user.clone();
+            let uns = match crate::sched::current_override_userns() {
+                Some(u) => u,
+                None => p.ns.lock_irqsave().user.clone(),
+            };
             uns.from_host(a.uid, false) != crate::nsproxy::OVERFLOW_ID
                 && uns.from_host(a.gid, true) != crate::nsproxy::OVERFLOW_ID
         }
@@ -191,7 +210,10 @@ pub fn check_for_proc(p: &crate::process::Process, a: &Attr, mask: u32) -> (res:
     if mask <= 7 && ((((a.mode >> 6) & (a.mode >> 3) & a.mode) & mask) == mask) {
         return Ok(());
     }
-    let c = p.cred();
+    let c = match crate::sched::current_override_cred() {
+        Some(oc) => oc,
+        None => p.cred(),
+    };
     let in_g = c.in_group(a.gid);
     let r = inode_permission(&c, a, mask, c.fsuid, in_g, false, 0, false);
     if r.is_err()
@@ -636,6 +658,8 @@ pub fn apply_filecaps_on_exec(
         if (secbits & SECBIT_KEEP_CAPS_LOCKED) == 0 {
             (&mut *pr).insert(28, out.new_secbits as u64);
         }
+        // PR_GET_DUMPABLE is stored inverted (0 => SUID_DUMP_USER, 1 => SUID_DUMP_DISABLE).
+        (&mut *pr).insert(3, if out.secure_exec { 1u64 } else { 0u64 });
     }
     if out.audit_fcaps {
         audit_log(AUDIT_BPRM_FCAPS, 221, 0, p.cred().cap_eff, p.cred().cap_prm);

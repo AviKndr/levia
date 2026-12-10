@@ -37,15 +37,4 @@
     matchConfig.Name = "eth* en*";
     networkConfig.DHCP = "yes";
   };
-
-  # Keep serial autologin strictly on ttyAMA0 so tty1 stays clear for greetd/Niri.
-  systemd.services."serial-getty@ttyAMA0" = {
-    overrideStrategy = "asDropin";
-    serviceConfig = {
-      ExecStart = [
-        ""
-        "@${pkgs.util-linux}/sbin/agetty agetty --login-program ${pkgs.shadow}/bin/login --autologin root --noclear --keep-baud %I 115200,38400,9600 vt220"
-      ];
-    };
-  };
 }

@@ -546,6 +546,9 @@ fn read_at(o: &Opened, off: u64, len: usize) -> Result<Vec<u8>, i32> {
         let step = if n < len - done { n } else { len - done };
         done += step;
     }
+    if done > 0 {
+        crate::syscall_fs::verify_fsverity_read(&o.fs, o.ino, off, done)?;
+    }
     if done < len {
         out.truncate(done);
     }
@@ -811,10 +814,6 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         (main, interp)
     };
 
-    let secure_exec = match crate::perm::apply_filecaps_on_exec(Some((&o.fs, o.ino)), &o.attr, o.nosuid) {
-        Ok(b) => b,
-        Err(_) => false,
-    };
     let me_has_ovr = match current_thread() {
         Some(t) => t.has_files_override.load_relaxed(),
         None => false,
@@ -823,7 +822,7 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
     if !me_has_ovr && files_shared {
         process::unshare_files(&p)?;
     }
-    if let Some(me) = current_thread() {
+    let secure_exec = if let Some(me) = current_thread() {
         match p.exec_tid.compare_exchange(0, me.tid) {
             Ok(_) => {
                 loop {
@@ -877,7 +876,13 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
                         }
                     }
                 }
+                // All sibling threads have exited; apply elevated credentials and clear exec_tid atomically.
+                let sec = match crate::perm::apply_filecaps_on_exec(Some((&o.fs, o.ino)), &o.attr, o.nosuid) {
+                    Ok(b) => b,
+                    Err(_) => false,
+                };
                 p.exec_tid.store(0);
+                sec
             }
             Err(_) => {
                 while p.exec_tid.load() != 0
@@ -890,7 +895,12 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
                 return Err(EINTR);
             }
         }
-    }
+    } else {
+        match crate::perm::apply_filecaps_on_exec(Some((&o.fs, o.ino)), &o.attr, o.nosuid) {
+            Ok(b) => b,
+            Err(_) => false,
+        }
+    };
     let new_root = usermm::root_of(&mmref);
     crate::sched::preempt_disable();
     let old = vfs::vops::mem_replace(&mut *p.mm.lock_irqsave(), mmref.clone());

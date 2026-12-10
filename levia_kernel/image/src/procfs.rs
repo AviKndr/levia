@@ -1966,9 +1966,16 @@ impl ProcFs {
                 s.push('\n');
                 vfs::vops::vec_from_slice(s.as_str().as_bytes())
             }
-            E::Environ => Vec::new(), // not kept after exec (bug M6-10)
-            E::NumaMaps => vfs::vops::vec_from_slice(crate::numa_mm::format_numa_maps(p.pid).as_str().as_bytes()),
+            E::Environ => {
+                proc_ptrace_read_ok(&p)?;
+                Vec::new() // not kept after exec (bug M6-10)
+            }
+            E::NumaMaps => {
+                proc_ptrace_read_ok(&p)?;
+                vfs::vops::vec_from_slice(crate::numa_mm::format_numa_maps(p.pid).as_str().as_bytes())
+            }
             E::Syscall => {
+                proc_ptrace_read_ok(&p)?;
                 let target_tid = if idx != 0 { idx } else { p.pid };
                 let th_opt = process::TIDS.lock_irqsave().get(&target_tid).cloned();
                 let mut s = String::new();
@@ -2030,6 +2037,7 @@ impl ProcFs {
                 vfs::vops::vec_from_slice(txt)
             }
             E::Io => {
+                proc_ptrace_read_ok(&p)?;
                 let mut rc = p.rchar.load_relaxed();
                 let mut wc = p.wchar.load_relaxed();
                 let mut sc = p.syscr.load_relaxed();
@@ -2149,6 +2157,7 @@ impl ProcFs {
                 vfs::vops::vec_from_slice(s.as_str().as_bytes())
             }
             E::FdInfo => {
+                proc_ptrace_read_ok(&p)?;
                 let (f, cloexec) = {
                     let files = p.files.lock_irqsave().clone();
                     match files.get_entry(idx as usize) {
@@ -2248,10 +2257,11 @@ impl ProcFs {
     fn link(&self, pid: u32, e: E, idx: u32) -> Result<String, i32> {
         let p = self.proc_of(pid)?;
         match e {
-            E::Exe => Ok(p.exe.lock_irqsave().clone()),
-            E::Cwd => { let l = p.fs.lock_irqsave().cwd; self.vfs_of(&p).path_of(l) }
-            E::Root => { let l = p.fs.lock_irqsave().root; self.vfs_of(&p).path_of(l) }
+            E::Exe => { proc_ptrace_read_ok(&p)?; Ok(p.exe.lock_irqsave().clone()) }
+            E::Cwd => { proc_ptrace_read_ok(&p)?; let l = p.fs.lock_irqsave().cwd; self.vfs_of(&p).path_of(l) }
+            E::Root => { proc_ptrace_read_ok(&p)?; let l = p.fs.lock_irqsave().root; self.vfs_of(&p).path_of(l) }
             E::Fd => {
+                proc_ptrace_read_ok(&p)?;
                 let files = p.files.lock_irqsave().clone();
                 let f = files.get_fd(idx as i32)?;
                 match &f.kind {
@@ -2282,6 +2292,7 @@ impl ProcFs {
                 }
             }
             E::Ns => {
+                proc_ptrace_read_ok(&p)?;
                 if (idx as usize) >= NS.len() { return Err(ENOENT); }
                 let k = NS[idx as usize];
                 let disp = if vfs::vops::str_eq(k, "time_for_children") { "time" } else { k };
@@ -2312,6 +2323,62 @@ impl ProcFs {
             _ => false,
         }
     }
+}
+
+fn proc_ptrace_read_ok(p: &Arc<Process>) -> Result<(), i32> {
+    let Some(me) = process::current_process() else {
+        return Err(ESRCH);
+    };
+    if me.pid == p.pid {
+        return Ok(());
+    }
+    crate::ptrace::ptrace_may_access_mode(
+        &me,
+        p,
+        crate::perm::PTRACE_MODE_READ | crate::perm::PTRACE_MODE_FSCREDS,
+    )
+}
+
+pub(crate) fn check_open_perm(fs_name: &str, ino: Ino) -> Result<(), i32> {
+    if !vfs::vops::str_eq(fs_name, "proc") {
+        return Ok(());
+    }
+    let Some((pid, e, _)) = dec(ino) else {
+        return Ok(());
+    };
+    let restricted = matches!(
+        e,
+        E::Maps
+            | E::Smaps
+            | E::Pagemap
+            | E::Environ
+            | E::Syscall
+            | E::FdInfo
+            | E::NumaMaps
+            | E::Io
+            | E::Mem
+            | E::FdDir
+            | E::FdInfoDir
+            | E::MapFiles
+            | E::NsDir
+            | E::Ns
+    );
+    if !restricted {
+        return Ok(());
+    }
+    let p_opt = if let Some(p) = process::find_process(pid) {
+        Some(p)
+    } else {
+        let tids = process::TIDS.lock_irqsave();
+        match tids.get(&pid) {
+            Some(t) => Some(t.process.clone()),
+            None => None,
+        }
+    };
+    let Some(p) = p_opt else {
+        return Err(ENOENT);
+    };
+    proc_ptrace_read_ok(&p)
 }
 
 impl FileSystem for ProcFs {
@@ -2574,14 +2641,18 @@ impl FileSystem for ProcFs {
                 }
             }
             (E::FdDir, n) => {
+                let p = self.proc_of(pid)?;
+                proc_ptrace_read_ok(&p)?;
                 let Some(fd) = parse_proc_u32_canonical(n.as_bytes()) else { return Err(ENOENT); };
-                let files = self.proc_of(pid)?.files.lock_irqsave().clone();
+                let files = p.files.lock_irqsave().clone();
                 if files.get_fd(fd as i32).is_err() { return Err(ENOENT); }
                 Ok(enc(pid, E::Fd, fd))
             }
             (E::FdInfoDir, n) => {
+                let p = self.proc_of(pid)?;
+                proc_ptrace_read_ok(&p)?;
                 let Some(fd) = parse_proc_u32_canonical(n.as_bytes()) else { return Err(ENOENT); };
-                let files = self.proc_of(pid)?.files.lock_irqsave().clone();
+                let files = p.files.lock_irqsave().clone();
                 if files.get_fd(fd as i32).is_err() { return Err(ENOENT); }
                 Ok(enc(pid, E::FdInfo, fd))
             }
@@ -2737,6 +2808,7 @@ impl FileSystem for ProcFs {
         }
         if e == E::Pagemap {
             let p = self.proc_of(pid)?;
+            proc_ptrace_read_ok(&p)?;
             let mm = p.mm.lock_irqsave().clone();
             let g = mm.lock();
             let cap_sys_admin = crate::perm::has(crate::perm::CAP_SYS_ADMIN);
@@ -2773,6 +2845,7 @@ impl FileSystem for ProcFs {
         if e == E::Maps || e == E::Smaps {
             let is_smaps = e == E::Smaps;
             let p = self.proc_of(pid)?;
+            proc_ptrace_read_ok(&p)?;
             let mm = p.mm.lock_irqsave().clone();
             let cur_hint = if off > 0 { *self.maps_cursor.lock_irqsave() } else { (0, 0, 0, 0, is_smaps) };
             let g = mm.lock();
@@ -3300,6 +3373,7 @@ impl FileSystem for ProcFs {
                 }
             }
             E::FdDir | E::FdInfoDir => {
+                proc_ptrace_read_ok(&p)?;
                 let t = p.files.lock_irqsave().clone();
                 let fds = t.open_fd_indices();
                 let entry_e = if e == E::FdDir { E::Fd } else { E::FdInfo };
@@ -3368,7 +3442,9 @@ impl FileSystem for ProcFs {
                     ai += 1;
                 }
             }
-            E::MapFiles => {}
+            E::MapFiles => {
+                proc_ptrace_read_ok(&p)?;
+            }
             _ => return Err(ENOTDIR),
         }
         Ok(v)

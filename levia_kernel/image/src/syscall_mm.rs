@@ -355,6 +355,7 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
                     if prot & PROT_WRITE != 0 {
                         return Err(EACCES);
                     }
+                    may_write = false;
                     let Some(frames) = crate::selinux::status_mmap_frames() else {
                         return Err(ENODEV);
                     };

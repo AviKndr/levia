@@ -646,7 +646,8 @@ pub fn sys_landlock_restrict_self(ruleset_fd: i32, flags: u32) -> Result<i64, i3
             None => false,
         }
     };
-    let has_cap = crate::perm::has(crate::perm::CAP_SYS_ADMIN);
+    let uns = p.ns.lock_irqsave().user.clone();
+    let has_cap = crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SYS_ADMIN);
     if validate_restrict_self(ruleset_fd, flags, no_new_privs, has_cap)? {
         return Ok(0);
     }

@@ -67,6 +67,10 @@
       nixosConfigurations = {
         avos-base = mkAvosSystem { };
 
+        avos-base-dev = mkAvosSystem {
+          extraModules = [ ./nixos/dev-vm.nix ];
+        };
+
         avos-niri = mkAvosSystem {
           extraModules = [
             niri.nixosModules.niri
@@ -85,6 +89,24 @@
             dms-greeter.nixosModules.dank-greeter
             ./nixos/desktop.nix
             ./nixos/avos-power.nix
+          ];
+          homeModules = [
+            ./home/niri.nix
+            dms.homeModules.dank-material-shell
+            dms.homeModules.niri
+            ./home/desktop.nix
+          ];
+        };
+
+        avos-desktop-dev = mkAvosSystem {
+          extraModules = [
+            niri.nixosModules.niri
+            ./nixos/niri.nix
+            dms.nixosModules.dank-material-shell
+            dms-greeter.nixosModules.dank-greeter
+            ./nixos/desktop.nix
+            ./nixos/avos-power.nix
+            ./nixos/dev-vm.nix
           ];
           homeModules = [
             ./home/niri.nix

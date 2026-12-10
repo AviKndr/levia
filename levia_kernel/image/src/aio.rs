@@ -523,6 +523,11 @@ fn aio_worker_loop(inner: Arc<AioInner>) {
             );
         }
         let AioWorkItem { ptr, cb, file: f, resfd, vecs, proc_ctx } = item;
+        let _cg = crate::sched::override_creds(
+            proc_ctx.proc_.clone(),
+            proc_ctx.cred,
+            proc_ctx.userns.clone(),
+        );
         let off = if matches!(f.kind, Kind::Inode { .. }) {
             Some(cb.aio_offset as u64)
         } else {

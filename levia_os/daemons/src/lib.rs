@@ -687,14 +687,155 @@ pub fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn verify_peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct Ucred {
+            pid: i32,
+            uid: u32,
+            gid: u32,
+        }
+        extern "C" {
+            fn getsockopt(
+                sockfd: i32,
+                level: i32,
+                optname: i32,
+                optval: *mut std::ffi::c_void,
+                optlen: *mut u32,
+            ) -> i32;
+        }
+        let mut cred = Ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+        let mut len = std::mem::size_of::<Ucred>() as u32;
+        let rc = unsafe {
+            getsockopt(
+                stream.as_raw_fd(),
+                1,  // SOL_SOCKET on Linux
+                17, // SO_PEERCRED on Linux
+                &mut cred as *mut Ucred as *mut std::ffi::c_void,
+                &mut len as *mut u32,
+            )
+        };
+        if rc != 0 || (len as usize) < std::mem::size_of::<Ucred>() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "SO_PEERCRED failed"));
+        }
+        Ok(cred.uid)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        extern "C" {
+            fn getpeereid(sockfd: i32, euid: *mut u32, egid: *mut u32) -> i32;
+        }
+        let mut euid = u32::MAX;
+        let mut egid = u32::MAX;
+        let rc = unsafe { getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+        if rc != 0 {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "getpeereid failed"));
+        }
+        Ok(euid)
+    }
+}
+
+pub fn verify_peer_root(stream: &UnixStream) -> io::Result<u32> {
+    let uid = verify_peer_uid(stream)?;
+    if uid != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("peer uid {uid} is not root"),
+        ));
+    }
+    Ok(uid)
+}
+
+pub fn validate_snapshot_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 64 {
+        return Err("snapshot id must be 1..=64 characters".to_string());
+    }
+    if !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err("snapshot id contains invalid characters".to_string());
+    }
+    Ok(())
+}
+
+pub fn parse_proc_status_creds(status_txt: &str) -> Result<((u32, u32, u32), (u32, u32, u32), Vec<u32>), String> {
+    let mut uids: Option<(u32, u32, u32)> = None;
+    let mut gids: Option<(u32, u32, u32)> = None;
+    let mut groups: Vec<u32> = Vec::new();
+    for line in status_txt.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let vals: Vec<u32> = rest
+                .split_whitespace()
+                .filter_map(|t| t.parse::<u32>().ok())
+                .collect();
+            if vals.len() >= 3 {
+                uids = Some((vals[0], vals[1], vals[2]));
+            }
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            let vals: Vec<u32> = rest
+                .split_whitespace()
+                .filter_map(|t| t.parse::<u32>().ok())
+                .collect();
+            if vals.len() >= 3 {
+                gids = Some((vals[0], vals[1], vals[2]));
+            }
+        } else if let Some(rest) = line.strip_prefix("Groups:") {
+            for t in rest.split_whitespace() {
+                let g = t.parse::<u32>().map_err(|_| "invalid supplemental gid".to_string())?;
+                groups.push(g);
+            }
+        }
+    }
+    let u = uids.ok_or_else(|| "missing Uid in /proc/<pid>/status".to_string())?;
+    let g = gids.ok_or_else(|| "missing Gid in /proc/<pid>/status".to_string())?;
+    Ok((u, g, groups))
+}
+
+pub fn drop_privileges_triple(
+    uid: (u32, u32, u32),
+    gid: (u32, u32, u32),
+    groups: &[u32],
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn setgroups(size: usize, list: *const u32) -> i32;
+            fn setresgid(rgid: u32, egid: u32, sgid: u32) -> i32;
+            fn setresuid(ruid: u32, euid: u32, suid: u32) -> i32;
+        }
+        unsafe {
+            let gp = if groups.is_empty() { std::ptr::null() } else { groups.as_ptr() };
+            if setgroups(groups.len(), gp) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if setresgid(gid.0, gid.1, gid.2) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if setresuid(uid.0, uid.1, uid.2) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (uid, gid, groups);
+        Ok(())
+    }
+}
+
 // ---- Minimal JSON-free KV / Unix socket server helpers ----
 pub fn bind_unix_socket(sock_path: &str) -> io::Result<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
     let p = Path::new(sock_path);
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent)?;
+        if parent.file_name().and_then(|s| s.to_str()) == Some("avos") {
+            let _ = fs::set_permissions(parent, PermissionsExt::from_mode(0o700));
+        }
     }
     let _ = fs::remove_file(p);
     let listener = UnixListener::bind(p)?;
+    fs::set_permissions(p, PermissionsExt::from_mode(0o600))?;
     Ok(listener)
 }
 
@@ -732,4 +873,57 @@ pub fn read_file_bytes(path: &str) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     f.read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn snapshot_id_validation() {
+        assert!(validate_snapshot_id("app_1-beta").is_ok());
+        assert!(validate_snapshot_id("A").is_ok());
+        assert!(validate_snapshot_id(&"x".repeat(64)).is_ok());
+        assert!(validate_snapshot_id("").is_err());
+        assert!(validate_snapshot_id(&"x".repeat(65)).is_err());
+        assert!(validate_snapshot_id("../etc/passwd").is_err());
+        assert!(validate_snapshot_id("a/b").is_err());
+        assert!(validate_snapshot_id(".").is_err());
+        assert!(validate_snapshot_id("..").is_err());
+        assert!(validate_snapshot_id("bad\0id").is_err());
+        assert!(validate_snapshot_id("bad id").is_err());
+    }
+
+    #[test]
+    fn proc_status_cred_parsing() {
+        let sample = "Name:\tapp\nUid:\t1000\t1000\t1000\t1000\nGid:\t2000\t2000\t2000\t2000\nGroups:\t10 20 30 \n";
+        let (u, g, grps) = parse_proc_status_creds(sample).unwrap();
+        assert_eq!(u, (1000, 1000, 1000));
+        assert_eq!(g, (2000, 2000, 2000));
+        assert_eq!(grps, vec![10, 20, 30]);
+        assert!(parse_proc_status_creds("Name:\tmissing\n").is_err());
+    }
+
+    #[test]
+    fn unix_socket_mode_and_peercred() {
+        let dir = format!("/tmp/avos-test-{}/avos", std::process::id());
+        let sock = format!("{dir}/test.sock");
+        let listener = bind_unix_socket(&sock).expect("bind test socket");
+        let dmode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let smode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dmode, 0o700);
+        assert_eq!(smode, 0o600);
+
+        let _client = UnixStream::connect(&sock).unwrap();
+        let (srv, _) = listener.accept().unwrap();
+        let uid = verify_peer_uid(&srv).unwrap();
+        if uid != 0 {
+            assert!(verify_peer_root(&srv).is_err());
+        } else {
+            assert!(verify_peer_root(&srv).is_ok());
+        }
+        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_dir_all(format!("/tmp/avos-test-{}", std::process::id()));
+    }
 }

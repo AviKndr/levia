@@ -879,12 +879,35 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
                         let comm = p.comm.lock_irqsave().clone();
                         let path = expand_core_pattern(&pat, vpid, &comm);
                         let _ = cfilter;
-                        let (cwd, root) = { let f = p.fs.lock_irqsave(); (f.cwd, f.root) };
+                        let (cwd, root, umask) = { let f = p.fs.lock_irqsave(); (f.cwd, f.root, f.umask) };
                         let base = if vfs::vops::str_starts_with(&path, "/") { root } else { cwd };
-                        let ns = crate::storage::ns();
-                        if let Ok(l) = ns.open(base, &path, Some(0o600), false, true) {
+                        let ns = crate::syscall_fs::proc_vfs(p);
+                        let cred = p.cred();
+                        let par_ok = match ns.resolve_parent(base, &path) {
+                            Ok((par, _)) => match ns.stat(par) {
+                                Ok(pa) => crate::perm::check_loc(&ns.fs(par), par.ino, &pa, vfs::MAY_WRITE | vfs::MAY_EXEC).is_ok(),
+                                Err(_) => false,
+                            },
+                            Err(_) => false,
+                        };
+                        if !par_ok {
+                            false
+                        } else if let Ok((l, _, created)) = ns.open_with_info(base, &path, Some(0o600 & !umask), false, false) {
                             let fs = ns.fs(l);
-                            if fs.setattr(l.ino, &vfs::SetAttr { size: Some(0), ..core::default::Default::default() }).is_ok() {
+                            let safe = match fs.getattr(l.ino) {
+                                Ok(a) if created => {
+                                    let _ = fs.setattr(l.ino, &vfs::SetAttr { uid: Some(cred.fsuid), gid: Some(cred.fsgid), ..core::default::Default::default() });
+                                    vfs::is_reg(a.mode)
+                                }
+                                Ok(a) => {
+                                    vfs::is_reg(a.mode)
+                                        && a.nlink == 1
+                                        && a.uid == cred.fsuid
+                                        && crate::perm::check_loc(&fs, l.ino, &a, vfs::MAY_WRITE).is_ok()
+                                }
+                                Err(_) => false,
+                            };
+                            if safe && fs.setattr(l.ino, &vfs::SetAttr { size: Some(0), ..core::default::Default::default() }).is_ok() {
                                 crate::elf::write_core_dump(p, sig, Some(regs), max_bytes, &fs, l.ino)
                             } else {
                                 false

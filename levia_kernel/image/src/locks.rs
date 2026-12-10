@@ -845,6 +845,24 @@ pub fn release_file_locks(f: &File) {
 
 // ---- F_SETOWN / O_ASYNC notifications & File Leases ------------------------------------
 
+pub(crate) fn owner_may_signal(ouid: u32, oeuid: u32, ouns: u32, target: &process::Process) -> bool {
+    let tc = target.cred();
+    if ouns == 0 && (ouid == 0 || oeuid == 0) {
+        return true;
+    }
+    if ouns != tc.userns {
+        return false;
+    }
+    ouid == tc.uid || ouid == tc.suid || oeuid == tc.uid || oeuid == tc.suid
+}
+
+pub(crate) fn file_signal_owner_may_kill(f: &File, target: &process::Process) -> bool {
+    if !f.owner_cred_set.load() {
+        return false;
+    }
+    owner_may_signal(f.owner_uid.load(), f.owner_euid.load(), f.owner_userns.load(), target)
+}
+
 pub fn send_file_signal(f: &File, default_sig: u32) {
     let Some((sig, id, otype)) = resolve_file_signal_params(
         f.f_sig.load(),
@@ -857,7 +875,9 @@ pub fn send_file_signal(f: &File, default_sig: u32) {
     match otype {
         0 => {
             if let Some(t) = process::TIDS.lock_irqsave().get(&id).cloned() {
-                crate::signal::send_thread(&t, sig);
+                if file_signal_owner_may_kill(f, &t.process) {
+                    crate::signal::send_thread(&t, sig);
+                }
             }
         }
         2 => {
@@ -884,13 +904,17 @@ pub fn send_file_signal(f: &File, default_sig: u32) {
                     0 <= pi <= procs@.len(),
                 decreases procs@.len() - pi,
             {
-                crate::signal::send_process(&procs[pi], sig);
+                if file_signal_owner_may_kill(f, &procs[pi]) {
+                    crate::signal::send_process(&procs[pi], sig);
+                }
                 pi += 1;
             }
         }
         _ => {
             if let Some(p) = process::find_process(id) {
-                crate::signal::send_process(&p, sig);
+                if file_signal_owner_may_kill(f, &p) {
+                    crate::signal::send_process(&p, sig);
+                }
             }
         }
     }
@@ -958,6 +982,11 @@ pub fn fcntl_setlease(f: &Shared<File>, arg: i64) -> Result<i64, i32> {
         #[verifier::truncate]
         let opid = pid as i32;
         f.owner_pid.store(opid);
+        let sc = crate::perm::current();
+        f.owner_uid.store(sc.uid);
+        f.owner_euid.store(sc.euid);
+        f.owner_userns.store(sc.userns);
+        f.owner_cred_set.store(true);
     }
     let il = get_inode_locks(key);
     let (total_opens, write_opens) = count_open_handles_for_lease(key, f.file_id, f.writable());

@@ -1403,6 +1403,10 @@ pub fn sys_accept(fd: i32, addr: u64, lenp: u64, flags: u32) -> R {
 pub fn sys_connect(fd: i32, addr: u64, len: u32) -> R {
     let (f, s) = sock_fd(fd)?;
     let mut a = read_addr(addr, len)?;
+    connect_sock_checked(s, &mut a, f.nonblock())
+}
+
+pub(crate) fn connect_sock_checked(s: SocketHandle, a: &mut Vec<u8>, nb: bool) -> R {
     let sty = s.sock_type();
     if a.len() >= 4 {
         let fam = vfs::vops::u16_from_le([a[0], a[1]]);
@@ -1420,7 +1424,7 @@ pub fn sys_connect(fd: i32, addr: u64, len: u32) -> R {
             }
         }
     }
-    s.connect(&a, f.nonblock())?;
+    s.connect(a, nb)?;
     Ok(0)
 }
 
@@ -1493,7 +1497,7 @@ fn put_net_io_buf(v: Vec<u8>) {
     }
 }
 
-fn cgroup_skb_allow(family: u16, attach_type: u32, payload_len: usize) -> Result<bool, i32> {
+pub(crate) fn cgroup_skb_allow(family: u16, attach_type: u32, payload_len: usize) -> Result<bool, i32> {
     if attach_type < 64 && (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & (1u64 << (attach_type as u64))) == 0 {
         return Ok(true);
     }
@@ -1771,6 +1775,77 @@ pub fn file_send(f: &File, buf: &[u8], flags: u32) -> R {
         Ok(n) => Ok(n as i64),
         Err(e) => Err(sigpipe(e, flags)),
     }
+}
+
+pub(crate) fn send_sock_checked(
+    s: SocketHandle,
+    data: &[u8],
+    to: &mut Option<Vec<u8>>,
+    flags: u32,
+    nb: bool,
+    rights: Vec<Shared<File>>,
+) -> R {
+    if !cgroup_skb_allow(s.family(), 1, data.len())? {
+        return Err(EPERM);
+    }
+    let sty = s.sock_type();
+    if let Some(ref mut a) = *to {
+        if sty == SOCK_DGRAM && a.len() >= 4 {
+            let afam = vfs::vops::u16_from_le([a[0], a[1]]);
+            if let Some(at) = sock_addr_attach_type_send(afam) {
+                if !cgroup_sock_addr_hook(at, afam, SOCK_DGRAM, a.as_mut_slice())? {
+                    return Err(EPERM);
+                }
+            }
+        }
+        if crate::landlock::is_active() && !s.is_tcp() && a.len() >= 4 {
+            let fam = vfs::vops::u16_from_le([a[0], a[1]]);
+            if fam == AF_INET || fam == AF_INET6 {
+                let port = vfs::vops::u16_from_be([a[2], a[3]]);
+                crate::landlock::landlock_may_udp(port, false)?;
+            }
+        }
+    }
+    let to_slice = match to {
+        Some(v) => Some(v.as_slice()),
+        None => None,
+    };
+    match s.send(data, to_slice, flags, nb, rights) {
+        Ok(n) => Ok(n as i64),
+        Err(e) => Err(sigpipe(e, flags)),
+    }
+}
+
+pub(crate) fn recv_sock_checked(
+    s: SocketHandle,
+    buf: &mut [u8],
+    flags: u32,
+    nb: bool,
+) -> Result<(usize, usize, Option<Vec<u8>>), i32> {
+    let fam = s.family();
+    let (n_raw, full, from, _) = s.recv(buf, flags, nb)?;
+    let n = min_usize(n_raw, buf.len());
+    if n > 0 && !cgroup_skb_allow(fam, 0, n)? {
+        return Err(EAGAIN);
+    }
+    let checked_from = if s.sock_type() == SOCK_DGRAM {
+        if let Some(mut a) = from {
+            if a.len() >= 4 {
+                let afam = vfs::vops::u16_from_le([a[0], a[1]]);
+                if let Some(at) = sock_addr_attach_type_recv(afam) {
+                    if !cgroup_sock_addr_hook(at, afam, SOCK_DGRAM, a.as_mut_slice())? {
+                        return Err(EPERM);
+                    }
+                }
+            }
+            Some(a)
+        } else {
+            None
+        }
+    } else {
+        from
+    };
+    Ok((n, full, checked_from))
 }
 
 // ---- msghdr ---------------------------------------------------------------------------

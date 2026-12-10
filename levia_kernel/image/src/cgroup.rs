@@ -4483,6 +4483,75 @@ fn read_control(st: &State, fs: &CgroupFs, cg: u64, kind: u8) -> Result<Vec<u8>>
     Ok(vfs::vops::vec_from_slice(s.as_str().as_bytes()))
 }
 
+fn check_cg_write_attr(h: &Hierarchy, cg: u64, kind: u8, def_mode: u32) -> Result<()> {
+    let n = h.nodes.get(&cg).ok_or(ENOENT)?;
+    let (uid, gid, mode) = match n.file_attr.get(&kind) {
+        Some(&t) => t,
+        None => (n.uid, n.gid, def_mode),
+    };
+    let attr = Attr {
+        ino: cg,
+        mode: S_IFREG | mode,
+        nlink: 1,
+        uid,
+        gid,
+        rdev: 0,
+        size: 0,
+        blocks: 0,
+        blksize: 4096,
+        atime: 0,
+        mtime: 0,
+        ctime: 0,
+    };
+    crate::perm::check(&attr, vfs::MAY_WRITE)
+}
+
+fn lowest_common_cg(h: &Hierarchy, a: u64, b: u64) -> u64 {
+    let mut ancs_a = Vec::new();
+    h.collect_ancestors(a, &mut ancs_a);
+    let mut cur = b;
+    let mut step: usize = 0;
+    while step < CG_MAX_DEPTH
+        decreases CG_MAX_DEPTH - step,
+    {
+        if vec_contains_u64(&ancs_a, cur) {
+            return cur;
+        }
+        if cur == 0 {
+            break;
+        }
+        let Some(n) = h.nodes.get(&cur) else { break };
+        cur = n.parent;
+        step += 1;
+    }
+    0
+}
+
+pub(crate) fn check_cgroup_clone_perm(dst_cg: u64) -> Result<()> {
+    if crate::perm::has(crate::perm::CAP_SYS_ADMIN) {
+        return Ok(());
+    }
+    let cur_pid = match crate::process::current_process() {
+        Some(p) => p.pid,
+        None => return Err(ESRCH),
+    };
+    let def_mode = match control_default_mode(1u8) {
+        Some(m) => m,
+        None => 0o644,
+    };
+    let mut cg_g = CG_STATE.lock_irqsave();
+    ensure_state(&mut *cg_g);
+    let Some(ref st) = *cg_g else { return Err(ENOENT) };
+    let src_cg = match st.v2.pid_to_cg.get(&cur_pid) {
+        Some(&c) => c,
+        None => 0,
+    };
+    let lca = lowest_common_cg(&st.v2, src_cg, dst_cg);
+    check_cg_write_attr(&st.v2, dst_cg, 1u8, def_mode)?;
+    check_cg_write_attr(&st.v2, lca, 1u8, def_mode)?;
+    Ok(())
+}
+
 impl FileSystem for CgroupFs {
     fn name(&self) -> &'static str {
         if self.is_v1 { "cgroup" } else { "cgroup2" }
@@ -4705,6 +4774,17 @@ impl FileSystem for CgroupFs {
                 resolved_pid_tid = Some((move_pid, move_tid, Vec::new()));
             }
         }
+        let mut migrate_creds: Option<(crate::perm::Cred, crate::perm::Cred, bool)> = None;
+        if let Some((ref move_pid, _, _)) = resolved_pid_tid {
+            let has_sys_admin = crate::perm::has(crate::perm::CAP_SYS_ADMIN);
+            if !has_sys_admin {
+                let has_sys_nice = crate::perm::has(crate::perm::CAP_SYS_NICE);
+                let caller = crate::perm::current();
+                let tp = crate::process::find_process(*move_pid).ok_or(ESRCH)?;
+                let tc = tp.cred();
+                migrate_creds = Some((caller, tc, has_sys_nice));
+            }
+        }
         let hid = self.hier_id;
         {
             let mut cg_g = CG_STATE.lock_irqsave();
@@ -4720,6 +4800,36 @@ impl FileSystem for CgroupFs {
             };
             if !contains {
                 return Err(ENOENT);
+            }
+            if let Some((caller, tc, has_sys_nice)) = migrate_creds {
+                let (pid, _, _) = resolved_pid_tid.as_ref().ok_or(EINVAL)?;
+                if caller.userns != tc.userns
+                    || (!has_sys_nice
+                        && caller.euid != tc.uid
+                        && caller.euid != tc.suid
+                        && caller.fsuid != tc.uid)
+                {
+                    return Err(EACCES);
+                }
+                let def_mode = match control_default_mode(kind) {
+                    Some(m) => m,
+                    None => 0o644,
+                };
+                let h_ro = if hid == 0 {
+                    &st.v2
+                } else {
+                    st.v1_hiers.get(&hid).ok_or(ENOENT)?
+                };
+                check_cg_write_attr(h_ro, cg, kind, def_mode)?;
+                if !has_sys_nice {
+                    let src_cg = match h_ro.pid_to_cg.get(pid) {
+                        Some(&c) => c,
+                        None => 0,
+                    };
+                    let lca = lowest_common_cg(h_ro, src_cg, cg);
+                    check_cg_write_attr(h_ro, src_cg, kind, def_mode)?;
+                    check_cg_write_attr(h_ro, lca, kind, def_mode)?;
+                }
             }
             match kind {
                 1 | 2 | 21 => {
