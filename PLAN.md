@@ -29,8 +29,8 @@ Commit messages `30f6398`, `cda2eb5`, `1b51fde` and `7ee4239` give the per-batch
 | A7.2 verify-phase rc | ✅ Done | Every n1 check needs rc 0 and the expected output; NixOS n1 14/14; 10/10 boots on b80 |
 | A7.3 console scanner | ✅ Done | `tools/console_health.py` is called by every QEMU harness: the M1–M4/remediation verifiers, Track B/C, verify-phase, debug-smoke, m12a/b, m5, diff-suites, LTP, the Android VM runner and the bench scripts. No b81 run tripped it |
 | A7.4 lockdep, debug-smoke | ✅ Done | Lockdep is on in every boot: `sync::lockdep::ENABLED` starts true and turns off only after a class overflow, which it reports. The selftest `lockdep_inverted_pair` checks that it reports. No lockdep/WARN/BUG lines in the b81 Track B/C, n1 or debug-smoke logs; debug-smoke clean |
-| A7.5 suites | ⚠️ Mostly done | m12b gates KUnit 24/24 and a live kexec reboot. Its boot 1 must print `M12B_PASS: fs_net_tail`, which includes quotactl on/set/get/getnext and EDQUOT enforcement. Android 17: 79/79 on both targets, 3 runs, including the binary-policy enforcing denial. Track B 6/8 (open items below). LTP: pending |
-| A7.6 CI | ⚠️ Written, never run on GitHub | `.github/workflows/ci.yml`, `tools/ci-local.sh`; each step was run on its own here (Verus, bhost 19/19, check-* gates, QEMU suites) |
+| A7.5 suites | ⚠️ Mostly done | m12b gates KUnit 24/24 and a live kexec reboot. Its boot 1 must print `M12B_PASS: fs_net_tail`, which includes quotactl on/set/get/getnext and EDQUOT enforcement. Android 17: 79/79 on both targets, 3 runs, including the binary-policy enforcing denial. Track B 6/8 (open items below). LTP on b81 vs stock 7.3 (`docs/results/2026-12-10/ltp-b81.md`): socket list 0 regressions; syscalls 1,052 vs 1,061 pass, 15 regressions |
+| A7.6 CI | ⚠️ Passes locally, never run on GitHub | `.github/workflows/ci.yml` and `tools/ci-local.sh`. `tools/ci-local.sh --skip-build --fast-verus` on b81 printed `CI_LOCAL_ALL_PASS`: static gates, `tools/test_bench_console.py`, bhost, the daemons' `cargo test`, Verus, strict no-C, debug-smoke, m12b and M1–M4. Its `--full` suites (Track B/C, n1, diff-suites, LTP, Android) were run one by one with the results above |
 | A8.1 reporting, MMIO | ✅ Done | Verus `--no-cache` CLEAN: 18 crates, 0 assume/admit. Ratchets: `cfg(not(verus_keep_ghost))` 588/588, no `ensures` 7152/7153, no `decreases` 216/218. Unsafe: 2,871 lines in 43 blocks; 2,421 asm lines. Virtio/MSI-X offsets bounded by the BAR (`bar_range_ok`, `notify_in_bounds`) |
 | A8.1 `arch_sched_op` split | ❌ Open | Still one 1,384-line `unsafe` block at `image/src/sched.rs:807` |
 | A8.2 proofs | ⚠️ Partly done | `perm::has` decides through the named contract `cred_grants_cap`. `cow_*_step` results are used and proved. The syscall Named Exit Theorem contracts (`require_user_range`, `require_cap`, `syscall.rs:3163`) are called by exec code (52 and 16 references). `validate_user_pstate` has a real `ensures`. Open items below |
@@ -46,7 +46,18 @@ ABI and suites:
   - Others: ptrace `PTRACE_GET_SYSCALL_INFO` and `PEEKSIGINFO`, `clone3` `set_tid` with `CLONE_NEWPID`, `CLONE_NEWTIME`, `pidfd` `PIDFD_SELF_*`, `F_GETFL` dropping `O_TMPFILE`, posix timers, adjtimex validation.
 - **Track B `b0_memd_access`:** the NixOS test image predates the memd peer-credential fix; its `avos-memd` has no `SO_PEERCRED` check. Rebuild it with `levia_os/build-image.sh` (needs the colima nix builder).
 - **Track B `b3_snapshot_resume`:** CRIU stops in kerndat because `/proc/<pid>/map_files` is not implemented.
-- **LTP baseline:** pending.
+- **15 LTP syscalls tests pass on stock and not on Levia:**
+  - `get_mempolicy01`, `mbind01`, `migrate_pages01`: NUMA masks and errnos.
+  - `landlock07`: keyctl EOPNOTSUPP.
+  - `memfd_create01`, `memfd_create04`: reopen through `/proc/self/fd`; hugetlb ENODEV.
+  - `msgstress01`: no `/proc/sys/kernel/threads-max`.
+  - `name_to_handle_at01`: ESTALE.
+  - `readlink03`, `readlinkat02`: a NULL or zero-size buffer is accepted.
+  - `sendmsg02`.
+  - `setgroups03`, `setgroups04`: EINVAL before EFAULT.
+  - `sigaltstack02`: invalid flags are accepted.
+  - `delete_module02`: `__NR_delete_module` is missing.
+  - Details are in `docs/results/2026-12-10/ltp-b81.md`.
 - **9 benchmark losses:**
   - `stat()` on tmpfs: 3.0× slower than stock.
   - `smp4_futex_uncontended` and `smp4_pipe_pingpong`: 1.6–2.2× slower than both Linux kernels.
