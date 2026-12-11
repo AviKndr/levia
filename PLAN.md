@@ -28,14 +28,14 @@ Commit messages `30f6398`, `cda2eb5`, `1b51fde` and `7ee4239` give the per-batch
 | A7.1 diff-suites | ⚠️ Gate done; regressions remain | `--strict` is the default. 333 stock-pass/Levia-fail cases (540 at the audit, 416 at batch 1, 336 at b79), 0 new, 0 panics, 0 untriaged |
 | A7.2 verify-phase rc | ✅ Done | Every n1 check needs rc 0 and the expected output; NixOS n1 14/14; 10/10 boots on b80 |
 | A7.3 console scanner | ✅ Done | `tools/console_health.py` is called by every QEMU harness: the M1–M4/remediation verifiers, Track B/C, verify-phase, debug-smoke, m12a/b, m5, diff-suites, LTP, the Android VM runner and the bench scripts. No b81 run tripped it |
-| A7.4 lockdep, debug-smoke | ✅ Done | Track C 6/6; no lockdep/WARN/BUG lines in Track B/C; debug-smoke clean |
-| A7.5 suites | ⚠️ Mostly done | KUnit 24/24, kexec reboot and quotactl run in m12b; Android 17 79/79 on both targets, 3 runs. Track B 6/8 (open items below). LTP: pending |
+| A7.4 lockdep, debug-smoke | ✅ Done | Lockdep is on in every boot: `sync::lockdep::ENABLED` starts true and turns off only after a class overflow, which it reports. The selftest `lockdep_inverted_pair` checks that it reports. No lockdep/WARN/BUG lines in the b81 Track B/C, n1 or debug-smoke logs; debug-smoke clean |
+| A7.5 suites | ⚠️ Mostly done | m12b gates KUnit 24/24 and a live kexec reboot. Its boot 1 must print `M12B_PASS: fs_net_tail`, which includes quotactl on/set/get/getnext and EDQUOT enforcement. Android 17: 79/79 on both targets, 3 runs, including the binary-policy enforcing denial. Track B 6/8 (open items below). LTP: pending |
 | A7.6 CI | ⚠️ Written, never run on GitHub | `.github/workflows/ci.yml`, `tools/ci-local.sh`; each step was run on its own here (Verus, bhost 19/19, check-* gates, QEMU suites) |
 | A8.1 reporting, MMIO | ✅ Done | Verus `--no-cache` CLEAN: 18 crates, 0 assume/admit. Ratchets: `cfg(not(verus_keep_ghost))` 588/588, no `ensures` 7152/7153, no `decreases` 216/218. Unsafe: 2,871 lines in 43 blocks; 2,421 asm lines. Virtio/MSI-X offsets bounded by the BAR (`bar_range_ok`, `notify_in_bounds`) |
 | A8.1 `arch_sched_op` split | ❌ Open | Still one 1,384-line `unsafe` block at `image/src/sched.rs:807` |
-| A8.2 proofs | ⚠️ Partly done | `perm::has` decides through the named contract `cred_grants_cap`; `cow_*_step` results are used and proved; `validate_user_pstate` has a real `ensures`. Open items below |
+| A8.2 proofs | ⚠️ Partly done | `perm::has` decides through the named contract `cred_grants_cap`. `cow_*_step` results are used and proved. The syscall Named Exit Theorem contracts (`require_user_range`, `require_cap`, `syscall.rs:3163`) are called by exec code (52 and 16 references). `validate_user_pstate` has a real `ensures`. Open items below |
 | A8.3 image host tests | ⚠️ Partly done | Logic moved out of `image/` into 9 `image_*` crates with host tests, plus `host_sim` (bhost 19/19); `//levia_kernel/image` itself has no host tests |
-| A9.1 benchmarks | Pending | Protocol done: interleaved, 5 runs per tier, 2% margin + Mann-Whitney, ties never wins, futex return codes checked. Fast paths removed: ext4 trunc+rewrite and the io_uring NOP/READ paths. Results: pending |
+| A9.1 benchmarks | Pending | Protocol done: interleaved, 5 runs per tier, 2% margin + Mann-Whitney, ties never count as wins. Futex and binder return codes are checked; the binder ref-ack command numbers were wrong on every kernel until `a036f86`. Fast paths removed: ext4 trunc+rewrite and the io_uring NOP/READ paths. One judgement call kept (see open items). Results: pending |
 | A9.2 docs, provenance | ⚠️ Docs done; provenance needs the owner | README tree numbers generated and checked by `tools/check-doc-claims.py`. `NOTICE`; `docs/PROVENANCE.md` lists two owner decisions |
 
 ### Open items
@@ -48,11 +48,18 @@ ABI and suites:
 - **Track B `b3_snapshot_resume`:** CRIU stops in kerndat because `/proc/<pid>/map_files` is not implemented.
 - **LTP baseline:** pending.
 - **CI** has never run on GitHub; the branch is not pushed.
+- **A9.1.4 judgement call:** at syscall entry, a 1-byte `read`/`write` on an uncontended pipe skips the generic dispatch (`syscall.rs`, the `nr == 63 || nr == 64` block). Its comment names `pipe_pingpong`.
+  - It is the only kernel code still named after a benchmark.
+  - It calls the same `current_pipe_{read,write}_1byte` helpers `sys_read`/`sys_write` use, and it does the rchar/wchar/syscr/syscw and cgroup I/O accounting.
+  - It is off under ptrace, seccomp and the syscall histogram.
+  - It skips only `current_syscall_enter`/`_exit`, so `/proc/<pid>/syscall` never shows it.
+  - It was kept because 1-byte pipe I/O is a common real pattern (self-pipe wakeups, make's jobserver). The owner may still want it removed.
+- **chroot:** `/proc/self/mounts` and `mountinfo` are not shown relative to the caller's root.
 
 Proofs and unsafe (A8):
 - The eBPF checker-to-interpreter soundness proof is not done. `theorem_helper_call_typesafe` still restates its precondition.
 - The `DrmGem` model is used only by proof functions; no exec code is tied to it.
-- No contract yet on `ns_capable`, `do_setxattr`, the rename ancestor check, mprotect `may_write`, io_uring `override_creds`, or `drm_mmap` ownership.
+- These have no named contract in `contracts.policy` and no `ensures` that states the check: `ns_capable`, `do_setxattr`, `override_creds` (read and confirmed), mprotect's `may_write` (`sys_mprotect` ensures only alignment and the return value), the rename ancestor check, and `drm_mmap` ownership.
 - `arch_sched_op` has not been split into smaller unsafe primitives. The `cfg(not(verus_keep_ghost))` count is held at 588, not reduced.
 
 Behaviour that differs from Linux:
