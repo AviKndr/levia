@@ -7,8 +7,10 @@ on:
     branches: [main]
 
 jobs:
+  # The host tests assume an AArch64 host: image_arch's host build compiles its
+  # AArch64 asm unguarded, as it does on the Apple Silicon dev machine.
   static-and-host-tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -22,11 +24,15 @@ jobs:
           df -h /
 
       # The runner user cannot write /usr/local/bin; install into a directory it owns.
-      - name: Install Bazelisk
+      # LLVM 20's prebuilt ld.lld needs libxml2.so.2.
+      - name: Install Bazelisk and libxml2
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxml2
+          ldconfig -p | grep -q 'libxml2\.so\.2 '
           mkdir -p "$HOME/.local/bin"
           curl -fsSL -o "$HOME/.local/bin/bazel" \
-            https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
+            https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-arm64
           chmod +x "$HOME/.local/bin/bazel"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
@@ -45,40 +51,67 @@ jobs:
           python3 tools/test_bench_victory.py
           python3 tools/test_check_verus_static.py
 
-      - name: Run kernel host unit tests (bhost)
-        run: ./tools/bhost //levia_kernel/crates/...
+      - name: Run kernel host unit tests (bhost, the 19-test host_tests suite)
+        run: ./tools/bhost
 
       - name: Run levia_os daemon tests
         run: (cd levia_os/daemons && cargo test)
 
+  # Verus compiles each crate for the machine it runs on, and image_arch's
+  # AArch64 asm only compiles for AArch64, so Verus runs on ARM64 as on the
+  # Apple Silicon dev machine.
   verus-verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Free runner disk for the Bazel toolchains
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # LLVM 20's prebuilt ld.lld needs libxml2.so.2.
+      - name: Install Bazelisk and libxml2
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxml2
+          ldconfig -p | grep -q 'libxml2\.so\.2 '
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/bazel" \
+            https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-arm64
+          chmod +x "$HOME/.local/bin/bazel"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # The image crate embeds the built vDSO (include_bytes! of AVOS_VDSO_SO),
+      # so Verus needs bazel-bin/levia_kernel/vdso/vdso.so.
+      - name: Build the vDSO the image crate embeds
+        run: ./tools/bimg --nostamp //levia_kernel/vdso:vdso_so
 
       - name: Install Verus 0.2026.11.22.1ce6a59
         run: |
           VERUS_TAG="0.2026.11.22.1ce6a59"
           mkdir -p "$HOME/.local/verus"
           curl -fsSL -o /tmp/verus.zip \
-            "https://github.com/verus-lang/verus/releases/download/release/${VERUS_TAG}/verus-${VERUS_TAG}-x86-linux.zip"
+            "https://github.com/verus-lang/verus/releases/download/release/${VERUS_TAG}/verus-${VERUS_TAG}-arm64-linux.zip"
           unzip -q /tmp/verus.zip -d "$HOME/.local/verus"
-          echo "VERUS_BIN=$HOME/.local/verus/verus-x86-linux/verus" >> "$GITHUB_ENV"
+          echo "VERUS_BIN=$HOME/.local/verus/verus-arm64-linux/verus" >> "$GITHUB_ENV"
 
       # Verus runs on one pinned rustc, named in the release's version.json.
       - name: Install the Rust toolchain Verus requires
         run: |
           TOOLCHAIN="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["verus"]["toolchain"].split()[0])' \
-            "$HOME/.local/verus/verus-x86-linux/version.json")"
+            "$HOME/.local/verus/verus-arm64-linux/version.json")"
           echo "Verus toolchain: $TOOLCHAIN"
           rustup toolchain install "$TOOLCHAIN" --profile minimal
 
       - name: Verify all 18 crates with Verus (--no-cache)
         run: python3 tools/check-verus.py --no-cache --contract-report
 
+  # Pinned: LLVM 20's prebuilt ld.lld needs libxml2.so.2, which later Ubuntu
+  # releases replaced with libxml2.so.16.
   kernel-build-and-qemu-smoke:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -92,10 +125,11 @@ jobs:
       - name: Install Bazelisk, QEMU aarch64, LLVM tools, and cross-compiler
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-arm gcc-aarch64-linux-gnu cpio gzip llvm
+          sudo apt-get install -y -qq qemu-system-arm gcc-aarch64-linux-gnu cpio gzip llvm libxml2
           for tool in llvm-ar llvm-readelf qemu-system-aarch64 aarch64-linux-gnu-gcc; do
             command -v "$tool"
           done
+          ldconfig -p | grep -q 'libxml2\.so\.2 '
           mkdir -p "$HOME/.local/bin"
           curl -fsSL -o "$HOME/.local/bin/bazel" \
             https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
