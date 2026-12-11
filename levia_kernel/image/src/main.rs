@@ -1048,10 +1048,13 @@ pub extern "C" fn rust_start(dtb: *const u8) -> ! {
             kl.print_line();
         }
         Err(e) => {
+            // Without the fine-grained high-half map the kernel would keep
+            // running on the 1 GiB RWX boot block: fail closed (A2.1.1).
             let mut kl = KLine::new();
             kl.push_str("avos-rust: high half FAILED: ");
             kl.push_str(e);
             kl.print_line();
+            memory::fatal_halt("kernel W^X: high-half map failed; refusing to run on the RWX boot map");
         }
     }
     let (free_kb, slab_kb) = memory::meminfo();
@@ -1088,8 +1091,15 @@ pub extern "C" fn rust_start(dtb: *const u8) -> ! {
     usermm::configure_asid_width();
     {
         let wx = highmap::audit_kernel_wx(0);
+        let wx_ok = wx.rwx_leaves == 0
+            && wx.text_rx
+            && wx.sysroot_rx
+            && wx.head_ro_pxn
+            && wx.rodata_ro_pxn
+            && wx.data_rw_pxn
+            && wx.ram_rw_pxn;
         let mut kl = KLine::new();
-        kl.push_str("avos-rust: kernel W^X+PXN verified: rwx=");
+        kl.push_str(if wx_ok { "avos-rust: kernel W^X+PXN verified: rwx=" } else { "avos-rust: kernel W^X+PXN audit FAILED: rwx=" });
         kl.push_dec_u64(wx.rwx_leaves as u64);
         kl.push_str(" text_rx=");
         kl.push_dec_u64(if wx.text_rx && wx.sysroot_rx { 1 } else { 0 });
@@ -1098,6 +1108,9 @@ pub extern "C" fn rust_start(dtb: *const u8) -> ! {
         kl.push_str(" data_pxn=");
         kl.push_dec_u64(if wx.data_rw_pxn && wx.ram_rw_pxn { 1 } else { 0 });
         kl.print_line();
+        if !wx_ok {
+            memory::fatal_halt("kernel W^X audit failed: writable+executable or mis-permissioned kernel mapping");
+        }
     }
     {
         let mut kl = KLine::new();

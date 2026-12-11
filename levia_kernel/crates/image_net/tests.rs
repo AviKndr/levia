@@ -1508,3 +1508,89 @@ fn a62_xtables_android_netd_extensions() {
     assert_eq!(eval_xt_table(false, 1, 0x0e, &hook_entry, &underflow, &mut entries, &mut meta2, &NoBpfHook), XtVerdict::Accept);
     assert_eq!(meta2.ct_mark, 0);
 }
+
+/// One-rule IPv4 filter table on INPUT: `<match> -j <verdict>` then an
+/// underflow rule with `underflow` verdict, then the ERROR terminator.
+fn xt_one_rule_table(mname: &[u8], mrev: u8, mdata: &[u8], verdict: u32, underflow: u32) -> (Vec<u8>, [u32; 5], [u32; 5]) {
+    use crate::xtables::*;
+    let msz = (32 + mdata.len() + 7) / 8 * 8;
+    let e0 = 112 + msz + 40;
+    let mut entries = vec![0u8; e0 + 152 + 176];
+    entries[88..90].copy_from_slice(&((112 + msz) as u16).to_le_bytes());
+    entries[90..92].copy_from_slice(&(e0 as u16).to_le_bytes());
+    entries[112..114].copy_from_slice(&(msz as u16).to_le_bytes());
+    entries[114..114 + mname.len()].copy_from_slice(mname);
+    entries[112 + 31] = mrev;
+    entries[112 + 32..112 + 32 + mdata.len()].copy_from_slice(mdata);
+    let tp = 112 + msz;
+    entries[tp..tp + 2].copy_from_slice(&(XT_STD_TARGET_LEN as u16).to_le_bytes());
+    entries[tp + 32..tp + 36].copy_from_slice(&verdict.to_le_bytes());
+    let u = e0;
+    entries[u + 88..u + 90].copy_from_slice(&112u16.to_le_bytes());
+    entries[u + 90..u + 92].copy_from_slice(&152u16.to_le_bytes());
+    entries[u + 112..u + 114].copy_from_slice(&(XT_STD_TARGET_LEN as u16).to_le_bytes());
+    entries[u + 112 + 32..u + 112 + 36].copy_from_slice(&underflow.to_le_bytes());
+    let er = e0 + 152;
+    entries[er + 88..er + 90].copy_from_slice(&112u16.to_le_bytes());
+    entries[er + 90..er + 92].copy_from_slice(&176u16.to_le_bytes());
+    entries[er + 112..er + 114].copy_from_slice(&(XT_ERR_TARGET_LEN as u16).to_le_bytes());
+    entries[er + 112 + 2..er + 112 + 7].copy_from_slice(b"ERROR");
+    let ue = e0 as u32;
+    (entries, [ue, 0, ue, ue, ue], [ue, ue, ue, ue, ue])
+}
+
+/// `-m limit --limit 1/s --limit-burst 2 -j ACCEPT` with a DROP policy must
+/// admit two packets, then drop until a second has passed.
+#[test]
+fn a62_xtables_limit_is_a_token_bucket() {
+    use crate::xtables::*;
+    let mut rate = [0u8; 40];
+    rate[0..4].copy_from_slice(&10_000u32.to_le_bytes()); // 1/s in 1/10000 s
+    rate[4..8].copy_from_slice(&2u32.to_le_bytes());
+    let (mut e, he, uf) = xt_one_rule_table(b"limit", 0, &rate, XT_VERDICT_ACCEPT as u32, XT_VERDICT_DROP as u32);
+    validate_xt_table(false, 0x0e, &he, &uf, 3, &e).expect("limit rule validates");
+    let mut verdicts = Vec::new();
+    for t in [1_000_000_000u64, 1_000_000_001, 1_000_000_002, 2_000_000_100] {
+        let mut m = XtPktMeta::empty_v4();
+        m.proto = 17;
+        m.now_ns = t;
+        verdicts.push(eval_xt_table(false, 1, 0x0e, &he, &uf, &mut e, &mut m, &NoBpfHook));
+    }
+    assert_eq!(verdicts, vec![XtVerdict::Accept, XtVerdict::Accept, XtVerdict::Drop, XtVerdict::Accept]);
+}
+
+/// NF_QUEUE with no queue reader and NF_STOLEN must not deliver the packet.
+#[test]
+fn a62_xtables_queue_and_stolen_do_not_accept() {
+    use crate::xtables::*;
+    for v in [XT_VERDICT_QUEUE as u32, XT_VERDICT_STOLEN as u32] {
+        let (mut e, he, uf) = xt_one_rule_table(b"comment", 0, &[0u8; 256], v, XT_VERDICT_ACCEPT as u32);
+        validate_xt_table(false, 0x0e, &he, &uf, 3, &e).expect("validates");
+        let mut m = XtPktMeta::empty_v4();
+        assert_eq!(eval_xt_table(false, 1, 0x0e, &he, &uf, &mut e, &mut m, &NoBpfHook), XtVerdict::Drop, "verdict {v:#x}");
+    }
+}
+
+/// Matches whose criteria the evaluator cannot honour are refused when the
+/// table is loaded instead of matching on constants or ignoring criteria.
+#[test]
+fn a62_xtables_refuses_partly_implemented_matches() {
+    use crate::xtables::*;
+    let eopnotsupp = vfs::errno::EOPNOTSUPP;
+    // conntrack --ctorigsrc (XT_CONNTRACK_ORIGSRC = 0x4)
+    let mut ct = [0u8; 160];
+    ct[146..148].copy_from_slice(&(0x0001u16 | 0x0004).to_le_bytes());
+    let (e, he, uf) = xt_one_rule_table(b"conntrack", 3, &ct, XT_VERDICT_ACCEPT as u32, XT_VERDICT_DROP as u32);
+    assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(eopnotsupp));
+    // conntrack --ctstate only is fine
+    ct[146..148].copy_from_slice(&0x0001u16.to_le_bytes());
+    let (e, he, uf) = xt_one_rule_table(b"conntrack", 3, &ct, XT_VERDICT_ACCEPT as u32, XT_VERDICT_DROP as u32);
+    assert!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e).is_ok());
+    for name in [&b"rpfilter"[..], &b"policy"[..]] {
+        let (e, he, uf) = xt_one_rule_table(name, 0, &[0u8; 312], XT_VERDICT_DROP as u32, XT_VERDICT_ACCEPT as u32);
+        assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(eopnotsupp), "{}", String::from_utf8_lossy(name));
+    }
+    assert!(!xt_match_supported_rev(false, "owner", 0));
+    assert!(xt_match_supported_rev(false, "owner", 1));
+    assert!(!xt_match_supported_rev(false, "multiport", 0));
+}

@@ -277,14 +277,20 @@ def main() -> int:
     args = ap.parse_args()
 
     mode = "stock" if args.stock_kernel else "rust"
+    # The harness logs in through serial root autologin, which only the
+    # test-VM images have (nixos/dev-vm.nix; build-image.sh <phase>-dev).
+    # Release images built since the dev/release split ask for a password.
     img_map = {
-        "n1": "avos-nixos-base.ext4",
-        "n2": "avos-nixos-niri.ext4",
-        "n3": "avos-nixos-desktop.ext4",
-        "n4": "avos-nixos-desktop.ext4",
+        "n1": "avos-nixos-base-dev.ext4",
+        "n2": "avos-nixos-niri-dev.ext4",
+        "n3": "avos-nixos-desktop-dev.ext4",
+        "n4": "avos-nixos-desktop-dev.ext4",
     }
+    legacy_map = {k: v.replace("-dev.ext4", ".ext4") for k, v in img_map.items()}
     default_img = os.path.join(OUT_DIR, img_map[args.phase])
-    desktop_img = os.path.join(OUT_DIR, "avos-nixos-desktop.ext4")
+    desktop_img = os.path.join(OUT_DIR, "avos-nixos-desktop-dev.ext4")
+    legacy_img = os.path.join(OUT_DIR, legacy_map[args.phase])
+    legacy_desktop = os.path.join(OUT_DIR, "avos-nixos-desktop.ext4")
     if args.image:
         image = args.image
     elif os.path.exists(default_img):
@@ -292,6 +298,11 @@ def main() -> int:
     elif os.path.exists(desktop_img):
         print(f"[verify-phase] note: {img_map[args.phase]} absent; using {desktop_img}")
         image = desktop_img
+    elif os.path.exists(legacy_img) or os.path.exists(legacy_desktop):
+        image = legacy_img if os.path.exists(legacy_img) else legacy_desktop
+        print(f"[verify-phase] WARNING: no -dev image; using release image {image}. "
+              "It logs in unattended only if it was built before the dev/release split "
+              "(build one with: levia_os/build-image.sh desktop-dev)")
     else:
         image = default_img
 

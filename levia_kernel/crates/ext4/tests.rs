@@ -2323,3 +2323,22 @@ fn m3_ext4_rename_cycle_dirty_map_and_max_bytes() {
     assert_eq!(fs.truncate(big_ino, over_max), Err(Error::FileTooBig));
     fs.unmount().unwrap();
 }
+
+/// A checksum error in a descriptor or revoke block of a transaction that a
+/// later, valid commit block (no older than the last one) closes is
+/// corruption of committed data: Linux `do_one_pass` fails recovery with
+/// EFSBADCRC instead of treating the bad block as the end of the log and
+/// clearing the journal. testdata/journal.ext4 (1 KiB blocks, csum v3) has
+/// descriptor 49 / commit 53 (seq 1), descriptor 54 / commit 56 (seq 2),
+/// revoke 57 / commit 58 (seq 3).
+#[test]
+fn jbd2_scan_bad_descriptor_or_revoke_csum_before_valid_commit_fails_recovery() {
+    let pristine = std::fs::read("levia_kernel/crates/ext4/testdata/journal.ext4").expect("testdata/journal.ext4");
+    for &blk in &[49usize, 54, 57] {
+        let mut img = pristine.clone();
+        assert_eq!(&img[blk * 1024..blk * 1024 + 4], &[0xc0, 0x3b, 0x39, 0x98], "block {blk} is a jbd2 block");
+        img[blk * 1024 + 1023] ^= 0x5a; // break the block-tail checksum only
+        let r = Ext4::mount(MemDisk::new(img));
+        assert!(r.is_err(), "recovery accepted a bad checksum in block {blk} of a committed transaction");
+    }
+}

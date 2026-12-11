@@ -4593,7 +4593,7 @@ pub fn schedule() {
             );
             if crate::cgroup::CPU_WEIGHT_CUSTOM.load_relaxed() {
                 let cg_w = match prev.thread() {
-                    Some(t) => crate::cgroup::cpu_weight_of_raw(t.process.cg_v2_raw.load_relaxed()),
+                    Some(t) => crate::cgroup::cpu_weight_of_proc(&t.process),
                     None => 100,
                 };
                 dv = cgroup_weighted_delta(dv, cg_w);
@@ -5412,7 +5412,7 @@ pub fn tick() {
                 );
                 if crate::cgroup::CPU_WEIGHT_CUSTOM.load_relaxed() {
                     let cg_w = match cur.thread() {
-                        Some(t) => crate::cgroup::cpu_weight_of_raw(t.process.cg_v2_raw.load_relaxed()),
+                        Some(t) => crate::cgroup::cpu_weight_of_proc(&t.process),
                         None => 100,
                     };
                     dv = cgroup_weighted_delta(dv, cg_w);

@@ -63,7 +63,7 @@ if [ "$FULL" = "1" ]; then
   bash tools/m5-verify.sh
   python3 tools/verify_track_b.py --kernel rust --mode headless
   python3 tools/verify_track_c_d6.py --kernel rust
-  python3 levia_os/verify-phase.py --phase n1 --rust --image .build/vm/avos-nixos-desktop.ext4
+  python3 levia_os/verify-phase.py --phase n1 --rust
   XFAIL_ARG=()
   if [ -f tools/diff-suites-xfail.json ]; then
     XFAIL_ARG=(--xfail tools/diff-suites-xfail.json)

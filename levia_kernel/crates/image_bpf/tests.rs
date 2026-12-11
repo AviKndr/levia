@@ -780,3 +780,54 @@ fn bpf_a3_hostile_verifier_and_jit_rejections() {
     let jit_m = bpf::jit_encode_with_maps(&map_load_prog, &toks).expect("jit with map token");
     assert!(!jit_m.contains(&0xd63f_0340u32), "JIT BPF_PSEUDO_MAP_FD must not emit blr x26!");
 }
+
+/// A value with signed range [x, 5] where x < 0 can still be any huge
+/// unsigned number (-1 == u64::MAX). The checker must not lower umax to 5
+/// unless smin >= 0; otherwise the unsigned `> 5` branch below is wrongly
+/// treated as dead and its invalid read is never checked.
+#[test]
+fn bpf_verifier_signed_range_does_not_clamp_umax_when_smin_negative() {
+    use image_sec::bpf::{BPF_JA, BPF_JSGT, BPF_PROG_TYPE_CGROUP_DEVICE, BPF_SUB};
+    let build = |dead_branch: BpfInsn| {
+        vec![
+            // r6 = *(u32 *)(r1 + 0)            [0, 2^32-1]
+            BpfInsn { code: BPF_LDX | BPF_MEM | BPF_W, regs: (1 << 4) | 6, off: 0, imm: 0 },
+            // r6 -= 1                           may be -1
+            BpfInsn { code: BPF_ALU64 | BPF_SUB, regs: 6, off: 0, imm: 1 },
+            // if r6 s> 5 goto out
+            BpfInsn { code: BPF_JMP | BPF_JSGT, regs: 6, off: 3, imm: 5 },
+            // if r6 > 5 (unsigned) goto bad     taken at run time when r6 == -1
+            BpfInsn { code: BPF_JMP | BPF_JGT, regs: 6, off: 1, imm: 5 },
+            BpfInsn { code: BPF_JMP | BPF_JA, regs: 0, off: 1, imm: 0 },
+            dead_branch,
+            // out: r0 = 0; exit
+            BpfInsn { code: BPF_ALU64 | BPF_MOV, regs: 0, off: 0, imm: 0 },
+            BpfInsn { code: BPF_JMP | BPF_EXIT, regs: 0, off: 0, imm: 0 },
+        ]
+    };
+    // Control: with a harmless instruction in the branch the program verifies.
+    let ok = build(BpfInsn { code: BPF_ALU64 | BPF_MOV, regs: 0, off: 0, imm: 1 });
+    let mut log = Vec::new();
+    let r = verify_program_core_compat(
+        &ok,
+        &vec![false; ok.len()],
+        &vec![usize::MAX; ok.len()],
+        &[],
+        BPF_PROG_TYPE_CGROUP_DEVICE,
+        &mut log,
+    );
+    assert!(r.is_ok(), "control program must verify: {:?}", r);
+    // The branch is reachable (r6 == -1), so a load through uninitialised r9
+    // there must be rejected.
+    let bad = build(BpfInsn { code: BPF_LDX | BPF_MEM | BPF_DW, regs: (9 << 4), off: 0, imm: 0 });
+    let mut log2 = Vec::new();
+    let r2 = verify_program_core_compat(
+        &bad,
+        &vec![false; bad.len()],
+        &vec![usize::MAX; bad.len()],
+        &[],
+        BPF_PROG_TYPE_CGROUP_DEVICE,
+        &mut log2,
+    );
+    assert!(r2.is_err(), "reachable uninitialised load was accepted");
+}

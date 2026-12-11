@@ -2174,12 +2174,10 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, skip_pos_lo
         if count > 256 {
             if let Kind::Socket(sk) = &f.kind {
                 if let crate::net::SocketHandle::Tcp(t) = &sk.0 {
-                    let fam = crate::net::Socket::family(t.get());
+                    // recv_to_user declines when an ingress program applies,
+                    // so the kernel-buffer path below filters before copying.
                     if let Some(r) = t.get().recv_to_user(ubuf, count, 0, f.nonblock()) {
                         let n = r?;
-                        if n > 0 && !crate::net::cgroup_skb_allow(fam, 0, n)? {
-                            return Err(EAGAIN);
-                        }
                         if n > 0 {
                             crate::cgroup::account_io_current(false, n as u64);
                         }
@@ -4812,7 +4810,7 @@ pub(crate) fn sys_unlinkat(dirfd: i32, path: u64, flags: u32) -> R {
                                             && vfs::is_dir(dir_hit.attr.mode)
                                             && !dir_hit.has_xattrs
                                             && (dir_hit.iflags & (FS_IMMUTABLE_FL | FS_APPEND_FL | FS_VERITY_FL)) == 0
-                                            && ((dir_hit.attr.mode & vfs::S_ISVTX) == 0 || crate::perm::current_euid() == 0)
+                                            && ((dir_hit.attr.mode & vfs::S_ISVTX) == 0 || crate::perm::has(crate::perm::CAP_FOWNER))
                                             && !(crate::anon::has_inotify_watches()
                                                 && (crate::anon::has_inotify_mask(0x400 | 0x4)
                                                     || crate::anon::inotify_may_match((fs_id, dir_loc.ino), None, 0x200)))

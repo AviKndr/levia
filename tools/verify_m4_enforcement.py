@@ -16,6 +16,7 @@ CASE_RE = re.compile(r"^M4_CASE\s+(\S+)\s+(PASS|FAIL)\s+detail=(.*)$")
 
 EXPECTED_CASES = [
     "a61_selinux_binary_policydb",
+    "a61_selinux_procattr_policy",
     "a62_iptables_packet_filtering",
     "a62_fail_closed_stubs",
     "a63_cgroup_device_bpf",
@@ -53,7 +54,8 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(VM_OUT, exist_ok=True)
-    kernel_img = os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image")
+    # LEVIA_KERNEL_IMAGE tests another image (e.g. a saved build) without touching bazel-bin.
+    kernel_img = os.environ.get("LEVIA_KERNEL_IMAGE") or os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image")
     base_initrd = os.path.join(VM_OUT, "test-initramfs.cpio.gz")
     ext4_fixture = os.path.join(REPO_ROOT, "levia_kernel", "crates", "ext4", "testdata", "small.ext4")
     if not os.path.isfile(kernel_img):

@@ -3068,6 +3068,9 @@ impl Tcp {
             || (flags & (MSG_OOB | MSG_PEEK | MSG_ERRQUEUE)) != 0
             || super::BPF_SOCKMAP_ACTIVE.load_relaxed()
             || self.common.peek_off.load() > 0
+            // An ingress cgroup program must decide before any byte reaches
+            // user memory; the callers' kernel-buffer path filters first.
+            || super::cgroup_skb_ingress_may_apply(self.family.load())
         {
             return None;
         }

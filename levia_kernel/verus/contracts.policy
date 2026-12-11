@@ -9,24 +9,24 @@
 # `ensures` clause (zero assume/admit, zero `ensures true`).
 
 # ---- Per-crate minimum contract ratchets (all 18 Lane B crates) ----
-crate crates/collections    min_ensures=27   min_proof=11  min_spec=13
-crate crates/uapi           min_ensures=5    min_proof=0   min_spec=3
-crate crates/dt             min_ensures=20   min_proof=0   min_spec=17
-crate vdso                  min_ensures=24   min_proof=1   min_spec=1
-crate crates/ext4           min_ensures=408  min_proof=34  min_spec=67
-crate crates/mm             min_ensures=207  min_proof=53  min_spec=115
-crate crates/sync           min_ensures=128  min_proof=27  min_spec=106
-crate crates/vfs            min_ensures=262  min_proof=34  min_spec=80
-crate crates/image_arch     min_ensures=308  min_proof=16  min_spec=74
-crate crates/image_bpf      min_ensures=53   min_proof=3   min_spec=21
-crate crates/image_fs       min_ensures=148  min_proof=32  min_spec=63
-crate crates/image_io       min_ensures=293  min_proof=25  min_spec=65
-crate crates/image_mm_sched min_ensures=269  min_proof=43  min_spec=79
-crate crates/image_net      min_ensures=403  min_proof=18  min_spec=62
-crate crates/image_proc     min_ensures=206  min_proof=19  min_spec=88
-crate crates/image_sec      min_ensures=224  min_proof=21  min_spec=71
-crate crates/image_tty      min_ensures=105  min_proof=3   min_spec=18
-crate image                 min_ensures=720  min_proof=57  min_spec=177
+crate crates/collections   min_ensures=27   min_proof=11  min_spec=13
+crate crates/uapi          min_ensures=5    min_proof=0   min_spec=3
+crate crates/dt            min_ensures=20   min_proof=0   min_spec=17
+crate vdso                 min_ensures=24   min_proof=1   min_spec=1
+crate crates/ext4          min_ensures=460  min_proof=38  min_spec=74
+crate crates/mm            min_ensures=211  min_proof=53  min_spec=115
+crate crates/sync          min_ensures=129  min_proof=27  min_spec=106
+crate crates/vfs           min_ensures=278  min_proof=38  min_spec=81
+crate crates/image_arch    min_ensures=317  min_proof=16  min_spec=78
+crate crates/image_bpf     min_ensures=62   min_proof=3   min_spec=22
+crate crates/image_fs      min_ensures=156  min_proof=32  min_spec=63
+crate crates/image_io      min_ensures=342  min_proof=31  min_spec=71
+crate crates/image_mm_sched min_ensures=291  min_proof=43  min_spec=82
+crate crates/image_net     min_ensures=422  min_proof=18  min_spec=64
+crate crates/image_proc    min_ensures=209  min_proof=19  min_spec=88
+crate crates/image_sec     min_ensures=227  min_proof=21  min_spec=71
+crate crates/image_tty     min_ensures=105  min_proof=3   min_spec=18
+crate image                min_ensures=769  min_proof=57  min_spec=183
 
 # ---- Named Security Contracts ----
 contract security image src/uaccess.rs theorem_user_kernel_va_disjoint

@@ -24,6 +24,10 @@ CACHE_SCHEMA_VERSION = "v2"
 EXTERNAL_BODY_MAX = 14
 UNCALLED_TRANSITIVE_MAX = 255  # standalone levia_kernel baseline without Lane A tokens
 NO_DECREASES_MAX = 218
+# Honest-reporting ratchets (PLAN A8.1): bodies Verus never sees, and exec fns
+# inside verus! that carry no ensures. Measured 2026-12-10; may only go down.
+CFG_NOT_GHOST_MAX = 588  # ratchet: never increase (measured 2026-12-10)
+EXEC_NO_ENSURES_MAX = 7157  # ratchet: never increase (measured 2026-12-10)
 
 ENSURES_RE = re.compile(r"(?m)^[ \t]*ensures\b")
 REQUIRES_RE = re.compile(r"(?m)^[ \t]*requires\b")
@@ -37,6 +41,8 @@ FN_RE = re.compile(
 CONST_RE = re.compile(r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?const\s+[A-Za-z_][A-Za-z0-9_]*\s*:")
 EXT_BODY_RE = re.compile(r"#\[\s*verifier::external_body\s*\]")
 NO_DECREASES_RE = re.compile(r"#\[\s*verifier::exec_allows_no_decreases_clause\s*\]")
+CFG_NOT_GHOST_RE = re.compile(r"cfg\s*\(\s*not\s*\(\s*verus_keep_ghost\s*\)\s*\)")
+ENSURES_WORD_RE = re.compile(r"\bensures\b")
 FORBIDDEN_VERUS_RE = re.compile(r"\b(assume|admit|assume_specification)\b|#\[\s*verifier::external\s*\]")
 GLOBAL_SIZEOF_RE = re.compile(r"\bglobal\s+size_of\s+([A-Za-z_][A-Za-z0-9_:]*)\s*==\s*([0-9_]+)\s*;")
 IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
@@ -281,7 +287,7 @@ def audit_sources(rk, entries):
 
     for crate_rel, _, _, max_eb, max_out, _ in entries:
         cdir = os.path.join(rk, crate_rel)
-        st = {"exec": 0, "proof": 0, "spec": 0, "const": 0, "ensures": 0, "requires": 0, "external_body": 0, "no_decreases": 0, "outside_fn": 0, "max_eb": max_eb, "max_outside": max_out}
+        st = {"exec": 0, "proof": 0, "spec": 0, "const": 0, "ensures": 0, "requires": 0, "external_body": 0, "no_decreases": 0, "outside_fn": 0, "cfg_not_ghost": 0, "exec_no_ensures": 0, "max_eb": max_eb, "max_outside": max_out}
         for dp, dns, fns in os.walk(cdir):
             dns[:] = [d for d in dns if d != "target"]
             for fn in sorted(fns):
@@ -295,6 +301,7 @@ def audit_sources(rk, entries):
                 raw = open(p, encoding="utf-8").read()
                 clean = strip_comments_and_strings(raw)
                 spans, _, out_txt = split_verus_spans(clean)
+                st["cfg_not_ghost"] += len(CFG_NOT_GHOST_RE.findall(clean))
                 for a, b in spans:
                     seg = clean[a:b]
                     for m in EXT_BODY_RE.finditer(seg):
@@ -333,6 +340,13 @@ def audit_sources(rk, entries):
                         else:
                             st["exec"] += 1
                             exec_items.append((crate_rel, rel_p, name))
+                            body_open = seg.find("{", fm.end())
+                            sig_end = body_open if body_open != -1 else len(seg)
+                            semi = seg.find(";", fm.end())
+                            if semi != -1 and semi < sig_end:
+                                sig_end = semi
+                            if not ENSURES_WORD_RE.search(seg[fm.end() : sig_end]):
+                                st["exec_no_ensures"] += 1
                             pstart = fm.start()
                             while pstart > 0 and seg[pstart - 1] not in "{};":
                                 pstart -= 1
@@ -387,7 +401,7 @@ def audit_sources(rk, entries):
                     frontier.append(tok)
     transitive_uncalled = [(c, p, n) for (c, p, n) in exec_items if n not in reach]
 
-    totals = {k: sum(st[k] for st in per_crate.values()) for k in ("exec", "proof", "spec", "const", "ensures", "requires", "external_body", "outside_fn", "no_decreases")}
+    totals = {k: sum(st[k] for st in per_crate.values()) for k in ("exec", "proof", "spec", "const", "ensures", "requires", "external_body", "outside_fn", "no_decreases", "cfg_not_ghost", "exec_no_ensures")}
     totals["tcb_eb"] = sum(actual_eb[k] for k in actual_eb if manifest_classes.get(k) == "tcb")
     totals["debt_eb"] = sum(actual_eb[k] for k in actual_eb if manifest_classes.get(k) == "debt")
 
@@ -412,6 +426,10 @@ def audit_sources(rk, entries):
 
     if totals["external_body"] > EXTERNAL_BODY_MAX:
         violations.append(f"#[verifier::external_body] count {totals['external_body']} exceeds global ceiling {EXTERNAL_BODY_MAX}")
+    if CFG_NOT_GHOST_MAX is not None and totals["cfg_not_ghost"] > CFG_NOT_GHOST_MAX:
+        violations.append(f"cfg(not(verus_keep_ghost)) unverified bodies {totals['cfg_not_ghost']} exceeds ratchet {CFG_NOT_GHOST_MAX}")
+    if EXEC_NO_ENSURES_MAX is not None and totals["exec_no_ensures"] > EXEC_NO_ENSURES_MAX:
+        violations.append(f"verus! exec fns without ensures {totals['exec_no_ensures']} exceeds ratchet {EXEC_NO_ENSURES_MAX}")
     if totals["no_decreases"] > NO_DECREASES_MAX:
         violations.append(f"#[verifier::exec_allows_no_decreases_clause] count {totals['no_decreases']} exceeds global ceiling {NO_DECREASES_MAX}")
     if len(transitive_uncalled) > UNCALLED_TRANSITIVE_MAX:
@@ -748,6 +766,8 @@ def main():
     ap.add_argument("--short-errors", action="store_true", help="Pass --error-format=short to Verus and print full diagnostic output on failure")
     ap.add_argument("--full-errors", action="store_true", help="Print full Verus diagnostic output on failure without tail truncation")
     ap.add_argument("--contract-report", action="store_true", help="Print per-crate and per-category contract-coverage summary")
+    ap.add_argument("--static-only", action="store_true",
+                    help="Run only the source audit and ratchets (counts, contracts.policy floors, named contracts); no Verus/Z3. Not a verification result.")
     args = ap.parse_args()
 
     verus = find_verus()
@@ -764,6 +784,20 @@ def main():
         return 1
 
     rk = os.path.join(ROOT, "levia_kernel")
+    if args.static_only:
+        per_crate, totals, _direct_uncalled, transitive_uncalled, violations = audit_sources(rk, entries)
+        for cr in sorted(per_crate):
+            st = per_crate[cr]
+            print(f"  {cr:28s} exec={st['exec']:5d} ensures={st['ensures']:5d} proof={st['proof']:4d} spec={st['spec']:4d} "
+                  f"cfg_not_ghost={st['cfg_not_ghost']:4d} exec_no_ensures={st['exec_no_ensures']:5d} no_dec={st['no_decreases']:3d}")
+        print(f"STATIC exec={totals['exec']} ensures={totals['ensures']} cfg_not_ghost={totals['cfg_not_ghost']}/{CFG_NOT_GHOST_MAX} "
+              f"exec_no_ensures={totals['exec_no_ensures']}/{EXEC_NO_ENSURES_MAX} no_decreases={totals['no_decreases']}/{NO_DECREASES_MAX} "
+              f"external_body={totals['external_body']}/{EXTERNAL_BODY_MAX} uncalled={len(transitive_uncalled)}/{UNCALLED_TRANSITIVE_MAX} "
+              f"contracts={totals['contracts_total']}")
+        for v in violations:
+            print(f"  VIOLATION: {v}")
+        print("STATIC " + ("FAIL" if violations else "CLEAN") + " (source audit only; Verus was not run)")
+        return 1 if violations else 0
     specs = [parse_entry_spec(rk, e) for e in entries]
     targeted = bool(args.crate or args.verify_module or args.verify_only_module or args.verify_function)
     target_cname = None
@@ -899,6 +933,7 @@ def main():
         f"outside_fn={totals['outside_fn']} "
         f"eb={totals['external_body']}/{EXTERNAL_BODY_MAX} (tcb={totals['tcb_eb']}, debt={totals['debt_eb']}) "
         f"no_decreases={totals['no_decreases']}/{NO_DECREASES_MAX} "
+        f"cfg_not_ghost={totals['cfg_not_ghost']}/{CFG_NOT_GHOST_MAX} exec_without_ensures={totals['exec_no_ensures']}/{totals['exec']} (max {EXEC_NO_ENSURES_MAX}) "
         f"assume/admit=0 contracts={totals['contracts_total']} (ens={totals['ensures']} req={totals['requires']}) "
         f"[verus_items={total_verified}: proof={totals['proof']} spec={totals['spec']} const={totals['const']}] "
         f"(cached={n_cached}/{len(entries)}, wall={wall_s:.2f}s)"

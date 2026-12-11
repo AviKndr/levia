@@ -23,6 +23,7 @@ EXPECTED_CASES = [
     "a22_cgroup_freeze_syscall",
     "a23_dos_caps",
     "a3_ebpf_soundness_and_testrun",
+    "a3_ebpf_rejections_errno_and_log",
 ]
 
 
@@ -55,7 +56,8 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(VM_OUT, exist_ok=True)
-    kernel_img = os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image")
+    # LEVIA_KERNEL_IMAGE tests another image (e.g. a saved build) without touching bazel-bin.
+    kernel_img = os.environ.get("LEVIA_KERNEL_IMAGE") or os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image")
     base_initrd = os.path.join(VM_OUT, "test-initramfs.cpio.gz")
     if not os.path.isfile(kernel_img):
         sys.exit(f"Missing kernel image: {kernel_img}")

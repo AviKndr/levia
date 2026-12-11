@@ -4247,8 +4247,14 @@ impl Vfs {
         self.umount_opts(l, true)
     }
 
-    #[verifier::exec_allows_no_decreases_clause]
     fn umount_opts(&self, l: Loc, detach: bool) -> Result<()> {
+        self.umount_ns_opts(self.ns_id, l, detach)
+    }
+
+    /// Unmount `l` in mount namespace `ns_id` (normally `self.ns_id`; another
+    /// namespace only for `detach_foreign_mounts_on`).
+    #[verifier::exec_allows_no_decreases_clause]
+    fn umount_ns_opts(&self, ns_id: u64, l: Loc, detach: bool) -> Result<()> {
         let mut drop_fs: Vec<FsHandle> = Vec::new();
         let mut removed_fs: Vec<(FsHandle, usize)> = Vec::new();
         let mut add_pins: Vec<(FsHandle, Ino)> = Vec::new();
@@ -4258,7 +4264,7 @@ impl Vfs {
             let t = &mut *tbl;
             let dead_fs = t.dead_fs.clone();
             let (direct_fs, direct_fid) = {
-                let m = t.ns(self.ns_id);
+                let m = t.ns(ns_id);
                 mount_check_umount_preconditions(&m.metas, l, detach)?;
                 if l.mnt >= m.aux.len() {
                     return Err(EINVAL);
@@ -4267,11 +4273,11 @@ impl Vfs {
             };
             let set: Vec<(u64, usize)> = if !detach {
                 let mut s = Vec::new();
-                s.push((self.ns_id, l.mnt));
+                s.push((ns_id, l.mnt));
                 s
             } else {
                 let mut all_sub: Vec<(u64, usize)> = Vec::new();
-                all_sub.push((self.ns_id, l.mnt));
+                all_sub.push((ns_id, l.mnt));
                 let mut head: usize = 0;
                 while head < all_sub.len() {
                     let (d_ns, d_mnt) = all_sub[head];
@@ -5314,34 +5320,80 @@ impl Vfs {
         self.own_new(&da, Loc { mnt: d.mnt, ino }, false)
     }
 
+    /// Linux `is_local_mountpoint`: only a mount in the caller's own mount
+    /// namespace makes unlink/rmdir/rename fail with EBUSY. A mount another
+    /// namespace placed on the same inode must not let that namespace (for
+    /// example an unprivileged user namespace with its own bind mounts) block
+    /// removal for everyone; those mounts are detached instead
+    /// (`detach_foreign_mounts_on`).
     fn is_active_mountpoint(&self, fs_id: usize, ino: Ino, ino_gen: u32) -> bool {
         let tbl = self.table.read();
-        let ns_keys = vops::btree_keys(&tbl.nss);
-        let mut ki: usize = 0;
-        while ki < ns_keys.len()
-            invariant 0 <= ki <= ns_keys@.len(),
-            decreases ns_keys@.len() - ki,
-        {
-            if let Some(ns) = tbl.nss.get(&ns_keys[ki]) {
-                let cnt = if ns.metas.len() < ns.aux.len() { ns.metas.len() } else { ns.aux.len() };
-                let mut i: usize = 0;
-                while i < cnt
-                    invariant 0 <= i <= cnt, cnt <= ns.metas@.len(), cnt <= ns.aux@.len(),
-                    decreases cnt - i,
-                {
-                    if ns.metas[i].live {
-                        if let Some((pfid, pino, pgen)) = ns.aux[i].on_key {
-                            if pfid == fs_id && pino == ino && (pgen == 0 || ino_gen == 0 || pgen == ino_gen) {
-                                return true;
-                            }
+        if let Some(ns) = tbl.nss.get(&self.ns_id) {
+            let cnt = if ns.metas.len() < ns.aux.len() { ns.metas.len() } else { ns.aux.len() };
+            let mut i: usize = 0;
+            while i < cnt
+                invariant 0 <= i <= cnt, cnt <= ns.metas@.len(), cnt <= ns.aux@.len(),
+                decreases cnt - i,
+            {
+                if ns.metas[i].live {
+                    if let Some((pfid, pino, pgen)) = ns.aux[i].on_key {
+                        if pfid == fs_id && pino == ino && (pgen == 0 || ino_gen == 0 || pgen == ino_gen) {
+                            return true;
                         }
                     }
-                    i += 1;
                 }
+                i += 1;
             }
-            ki += 1;
         }
         false
+    }
+
+    /// Linux `detach_mounts`: after the inode a mount sits on has been
+    /// unlinked, removed or renamed over, lazily unmount every mount on it
+    /// that lives in another mount namespace (the caller's own namespace had
+    /// none, or `is_active_mountpoint` would have returned EBUSY).
+    fn detach_foreign_mounts_on(&self, fs_id: usize, ino: Ino, ino_gen: u32) {
+        let mut found: Vec<(u64, usize, Ino)> = Vec::new();
+        {
+            let tbl = self.table.read();
+            let ns_keys = vops::btree_keys(&tbl.nss);
+            let mut ki: usize = 0;
+            while ki < ns_keys.len()
+                invariant 0 <= ki <= ns_keys@.len(),
+                decreases ns_keys@.len() - ki,
+            {
+                let nk = ns_keys[ki];
+                if nk != self.ns_id {
+                    if let Some(ns) = tbl.nss.get(&nk) {
+                        let cnt = if ns.metas.len() < ns.aux.len() { ns.metas.len() } else { ns.aux.len() };
+                        let mut i: usize = 0;
+                        while i < cnt
+                            invariant 0 <= i <= cnt, cnt <= ns.metas@.len(), cnt <= ns.aux@.len(),
+                            decreases cnt - i,
+                        {
+                            if ns.metas[i].live {
+                                if let Some((pfid, pino, pgen)) = ns.aux[i].on_key {
+                                    if pfid == fs_id && pino == ino && (pgen == 0 || ino_gen == 0 || pgen == ino_gen) {
+                                        found.push((nk, i, ns.metas[i].root));
+                                    }
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                ki += 1;
+            }
+        }
+        let mut j: usize = 0;
+        while j < found.len()
+            invariant 0 <= j <= found@.len(),
+            decreases found@.len() - j,
+        {
+            let (nk, idx, root) = found[j];
+            let _ = self.umount_ns_opts(nk, Loc { mnt: idx, ino: root }, true);
+            j += 1;
+        }
     }
 
     pub fn unlink(&self, cwd: Loc, path: &str) -> Result<()> {
@@ -5370,6 +5422,7 @@ impl Vfs {
         if self.is_active_mountpoint(fid, l.ino, lgen) { return Err(EBUSY); }
         self.may_delete_with_attr(d, &da, &st)?;
         fs_d.unlink(d.ino, &name)?;
+        self.detach_foreign_mounts_on(fid, l.ino, lgen);
         if d.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
         }
@@ -5391,6 +5444,7 @@ impl Vfs {
         let lgen = FileSystem::inode_gen(&fs_d, l.ino);
         if self.is_active_mountpoint(fid_d, l.ino, lgen) { return Err(EBUSY); }
         fs_d.rmdir(d.ino, &name)?;
+        self.detach_foreign_mounts_on(fid_d, l.ino, lgen);
         if d.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
         }
@@ -5438,9 +5492,11 @@ impl Vfs {
         if is_dir(src_attr.mode) && od.ino != nd.ino {
             Self::check_rename_not_descendant(&fs, fs_root, mnt_root, src.ino, nd.ino)?;
         }
+        let mut dst_gen: u32 = 0;
         let dst_ino = match self.lookup_one(nd, &nn) {
             Ok(dst) => {
-                if dst.mnt != nd.mnt || self.is_active_mountpoint(fsid, dst.ino, FileSystem::inode_gen(&fs, dst.ino)) {
+                dst_gen = FileSystem::inode_gen(&fs, dst.ino);
+                if dst.mnt != nd.mnt || self.is_active_mountpoint(fsid, dst.ino, dst_gen) {
                     return Err(EBUSY);
                 }
                 self.may_delete(nd, dst)?;
@@ -5452,6 +5508,11 @@ impl Vfs {
             }
         };
         fs.rename(od.ino, &on, nd.ino, &nn)?;
+        if let Some(di) = dst_ino {
+            if di != src.ino {
+                self.detach_foreign_mounts_on(fsid, di, dst_gen);
+            }
+        }
         let _ = RENAME_GEN.fetch_add(1);
         if od.mnt == 0 || nd.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);

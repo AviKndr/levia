@@ -1,0 +1,27 @@
+# Ratchet on the amount of code inside `unsafe { ... }` blocks and inside
+# asm!/global_asm!/naked_asm! invocations, per crate (tools/check-unsafe-budget.py).
+# Format: <crate> <max_lines_inside_unsafe_blocks> <max_asm_lines>
+# Values are the measured counts at the time of writing (2026-12-10); they may
+# only go down. Comments and string literals are blanked but newlines are kept,
+# so asm! templates count by their real line span. Nested unsafe blocks are
+# counted once (outermost span). The largest single block is image/src/sched.rs
+# (arch_sched_op, 1,384 lines): PLAN A8.1 asks for it to be split into small,
+# tightly scoped unsafe primitives, which will lower the image ceiling.
+crates/collections    0     0
+crates/dt             0     0
+crates/ext4          56     0
+crates/image_arch   876   164
+crates/image_bpf      0     0
+crates/image_fs       0     0
+crates/image_io       0     0
+crates/image_mm_sched 4     0
+crates/image_net      0     0
+crates/image_proc     0     0
+crates/image_sec      0     0
+crates/image_tty      0     0
+crates/mm            73     0
+crates/sync           2     0
+crates/uapi           0     0
+crates/vfs            0     0
+vdso                 84    67
+image              1776  2190

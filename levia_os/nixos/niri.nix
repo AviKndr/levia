@@ -16,10 +16,8 @@
         command = "${pkgs.tuigreet}/bin/tuigreet --time --cmd ${pkgs.niri}/bin/niri-session";
         user = "greeter";
       };
-      initial_session = {
-        command = "${pkgs.niri}/bin/niri-session";
-        user = "avos";
-      };
+      # No initial_session (autologin) here: release images must ask for a
+      # login. nixos/dev-vm.nix adds it for unattended test VMs.
     };
   };
 

@@ -20,7 +20,8 @@ EXPECTED_CASES = [
     "a4_ext4_efbig_and_loop_blkroset",
     "a51_sysctl_redirects_and_reuseport_euid",
     "a51_unix_scm_rights_deep_chain_and_bridge_loop",
-    "a52_uffd_sigkill_and_rlimit_nproc_and_drm",
+    "a52_uffd_sigkill_and_rlimit_nproc",
+    "a52_drm_gem_scoping_and_lock_order",
 ]
 
 
@@ -53,7 +54,8 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(VM_OUT, exist_ok=True)
-    kernel_img = os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image")
+    # LEVIA_KERNEL_IMAGE tests another image (e.g. a saved build) without touching bazel-bin.
+    kernel_img = os.environ.get("LEVIA_KERNEL_IMAGE") or os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image")
     base_initrd = os.path.join(VM_OUT, "test-initramfs.cpio.gz")
     ext4_fixture = os.path.join(REPO_ROOT, "levia_kernel", "crates", "ext4", "testdata", "small.ext4")
     if not os.path.isfile(kernel_img):
@@ -113,6 +115,8 @@ def main():
         f"file={disk_copy},format=raw,if=none,id=d0",
         "-device",
         "virtio-blk-pci,drive=d0",
+        "-device",
+        "virtio-gpu-pci",
         "-append",
         "console=ttyAMA0 quiet root=/dev/ram0 rw rdinit=/init",
     ]

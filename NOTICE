@@ -1,0 +1,18 @@
+Levia
+Copyright 2026 The Levia Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+No third-party source code is vendored in this repository. See
+docs/PROVENANCE.md for the provenance audit, including:
+
+  * Linux user-space ABI facts (system call numbers, errno values, ioctl
+    numbers, structure layouts, magic numbers) are implemented from the
+    published interface; no Linux kernel source code is included. The Linux
+    UAPI headers are used only to compile test programs under tools/ and
+    levia_android/, which are not part of the kernel image.
+  * External test suites (gVisor syscall tests, Linux kselftests, LTP) and
+    reference images (stock Linux, Android/LineageOS) are fetched and built
+    outside the repository at test time and are not redistributed.
+  * Build tools (Bazel rules, LLVM, Rust toolchain, Verus) are fetched by
+    the build and are not part of the kernel image.

@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Regression harness for the defects found by the 2026-12-10 progress check.
+
+Boots a kernel with tools/test_remediation.c and checks:
+  * every RM_CASE passes,
+  * the boot-time W^X audit line reports rwx=0 and all sections correct,
+  * the console has no lockdep/BUG/WARN/Oops/panic lines.
+
+--kernel picks another image, e.g. the pre-fix baseline
+(.build/a7-inherited-snapshot/Image.baseline-0637) to see each case fail, or
+.build/vm/stock-linux-7.3-arm64.Image as a Linux oracle (with --oracle, which
+skips the Levia-only W^X audit line and the cases Linux cannot run here).
+--json writes the per-case results to a file.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+VM_OUT = os.environ.get("LEVIA_OUT_DIR", os.path.join(REPO_ROOT, ".build", "vm"))
+sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+from console_health import format_findings, scan_text  # noqa: E402
+
+CASE_RE = re.compile(r"^RM_CASE\s+(\S+)\s+(PASS|FAIL)\s+detail=(.*)$")
+WX_RE = re.compile(r"kernel W\^X\+PXN verified: rwx=0 text_rx=1 ro_pxn=1 data_pxn=1")
+
+EXPECTED_CASES = [
+    "xt_udp_loopback_no_raw_socket",
+    "xt_unsolicited_ack_not_established",
+    "tcp_ingress_filter_before_copy",
+    "mountpoint_ebusy_is_namespace_local",
+    "sticky_unlink_needs_cap_fowner",
+    "cpu_weight_high_cgroup_ids",
+    "pty_slot_release_race",
+    "protected_hardlinks",
+    "iouring_nop_read_batch",
+]
+
+
+def make_overlay_initrd(base_initrd, probe_bin, autorun_script, out_initrd):
+    with tempfile.TemporaryDirectory(prefix="levia_rm_ovl_") as td:
+        os.makedirs(os.path.join(td, "bin"), exist_ok=True)
+        shutil.copy2(probe_bin, os.path.join(td, "bin", "test_remediation"))
+        os.chmod(os.path.join(td, "bin", "test_remediation"), 0o755)
+        ap = os.path.join(td, "autorun.sh")
+        with open(ap, "w", encoding="utf-8") as f:
+            f.write(autorun_script)
+        os.chmod(ap, 0o755)
+        ovl_gz = os.path.join(td, "ovl.cpio.gz")
+        subprocess.run(
+            f"(cd '{td}' && find bin autorun.sh | cpio -o -H newc --quiet | gzip -1) > '{ovl_gz}'",
+            shell=True,
+            check=True,
+        )
+        with open(out_initrd, "wb") as out_f:
+            with open(base_initrd, "rb") as bf:
+                shutil.copyfileobj(bf, out_f)
+            with open(ovl_gz, "rb") as of:
+                shutil.copyfileobj(of, out_f)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--kernel", default=os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image"))
+    ap.add_argument("--oracle", action="store_true", help="Kernel is stock Linux: skip the Levia W^X audit line")
+    ap.add_argument("--only", default="", help="Comma-free substring filter passed to the probe")
+    ap.add_argument("--tcg", action="store_true")
+    ap.add_argument("--timeout", type=int, default=120)
+    ap.add_argument("--json", default="")
+    args = ap.parse_args()
+
+    base_initrd = os.path.join(VM_OUT, "test-initramfs.cpio.gz")
+    for p in (args.kernel, base_initrd):
+        if not os.path.isfile(p):
+            sys.exit(f"missing: {p}")
+
+    bin_path = os.path.join(VM_OUT, "test_remediation")
+    subprocess.run(
+        [os.path.join(REPO_ROOT, "tools", "aarch64-cc.sh"), os.path.join(REPO_ROOT, "tools", "test_remediation.c"),
+         "-O2", "-pthread", "-Wall", "-o", bin_path],
+        check=True,
+    )
+    autorun = (
+        "#!/bin/sh\n"
+        f"/bin/test_remediation {args.only}\n"
+        "echo RM_RC=$?\n"
+        "poweroff -f\n"
+    )
+    initrd_path = os.path.join(VM_OUT, "remediation-initramfs.cpio.gz")
+    make_overlay_initrd(base_initrd, bin_path, autorun, initrd_path)
+
+    accel = ["-accel", "tcg", "-cpu", "max"] if args.tcg else ["-accel", "hvf", "-cpu", "host"]
+    qemu_cmd = [
+        "qemu-system-aarch64", "-M", "virt", *accel, "-smp", "4", "-m", "4096", "-nographic",
+        "-kernel", args.kernel, "-initrd", initrd_path,
+        "-append", "console=ttyAMA0 root=/dev/ram0 rw rdinit=/init panic=-1",
+    ]
+    t0 = time.time()
+    try:
+        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
+        out = proc.stdout + "\n" + proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        print(out)
+        sys.exit(f"FAIL: QEMU timed out after {args.timeout}s")
+
+    results = {}
+    for line in out.splitlines():
+        m = CASE_RE.match(line.strip())
+        if m:
+            results[m.group(1)] = (m.group(2), m.group(3))
+
+    failed = False
+    expected = [c for c in EXPECTED_CASES if not args.only or args.only in c]
+    for name in expected:
+        if name not in results:
+            print(f"MISSING {name}")
+            failed = True
+        else:
+            st, det = results[name]
+            print(f"{st:4s} {name}: {det}")
+            failed |= st != "PASS"
+
+    wx_ok = True
+    if not args.oracle:
+        wx_ok = bool(WX_RE.search(out))
+        print(f"{'PASS' if wx_ok else 'FAIL'} boot_wx_audit: {'rwx=0 and every section correct' if wx_ok else 'audit line missing or not clean'}")
+        failed |= not wx_ok
+
+    findings = scan_text(out)
+    if findings:
+        print(f"FAIL console_health: {format_findings(findings, label='verify_remediation')}")
+        failed = True
+
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as f:
+            json.dump({
+                "kernel": os.path.abspath(args.kernel),
+                "oracle": args.oracle,
+                "elapsed_s": round(time.time() - t0, 1),
+                "cases": {k: {"status": v[0], "detail": v[1]} for k, v in results.items()},
+                "boot_wx_audit": None if args.oracle else wx_ok,
+                "console_findings": [str(x) for x in findings] if findings else [],
+                "pass": not failed,
+            }, f, indent=2)
+
+    if failed:
+        print("\n--- VM OUTPUT (tail) ---")
+        print("\n".join(out.splitlines()[-80:]))
+        sys.exit(1)
+    print(f"\nRemediation regression suite PASSED ({len(expected)} cases + W^X audit + console)")
+
+
+if __name__ == "__main__":
+    main()

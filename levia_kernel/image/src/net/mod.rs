@@ -1497,6 +1497,19 @@ fn put_net_io_buf(v: Vec<u8>) {
     }
 }
 
+/// True when a `BPF_CGROUP_INET_INGRESS` program may run for the current
+/// task on an `family` socket. Receive paths that copy straight into user
+/// memory must not be used then: the program has to see the data first.
+pub(crate) fn cgroup_skb_ingress_may_apply(family: u16) -> bool {
+    if (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & 1u64) == 0 {
+        return false;
+    }
+    if family != AF_INET && family != AF_INET6 {
+        return false;
+    }
+    crate::cgroup::v2_raw_has_bpf_type(crate::sched::current_cg_v2_raw(), 0)
+}
+
 pub(crate) fn cgroup_skb_allow(family: u16, attach_type: u32, payload_len: usize) -> Result<bool, i32> {
     if attach_type < 64 && (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & (1u64 << (attach_type as u64))) == 0 {
         return Ok(true);

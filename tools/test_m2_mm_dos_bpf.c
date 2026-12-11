@@ -114,6 +114,53 @@ static int load_bpf_prog(uint32_t prog_type, const struct bpf_insn *insns, uint3
     return (int)sys_bpf(BPF_PROG_LOAD, &attr, sizeof(attr));
 }
 
+static char g_bpf_log[65536];
+
+static int load_bpf_prog_at(uint32_t prog_type, uint32_t attach, const struct bpf_insn *insns, uint32_t cnt) {
+    union bpf_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    memset(g_bpf_log, 0, sizeof(g_bpf_log));
+    attr.prog_type = prog_type;
+    attr.expected_attach_type = attach;
+    attr.insn_cnt = cnt;
+    attr.insns = (uint64_t)(uintptr_t)insns;
+    attr.license = (uint64_t)(uintptr_t)"GPL";
+    attr.log_level = 1;
+    attr.log_size = sizeof(g_bpf_log);
+    attr.log_buf = (uint64_t)(uintptr_t)g_bpf_log;
+    return (int)sys_bpf(BPF_PROG_LOAD, &attr, sizeof(attr));
+}
+
+/* Last non-empty verifier log line that is not the "processed N insns" footer. */
+static void bpf_log_reason(char *out, size_t osz) {
+    out[0] = '\0';
+    char *save = NULL;
+    for (char *ln = strtok_r(g_bpf_log, "\n", &save); ln; ln = strtok_r(NULL, "\n", &save)) {
+        if (ln[0] == '\0' || strncmp(ln, "processed ", 10) == 0) continue;
+        snprintf(out, osz, "%s", ln);
+    }
+}
+
+/* A hostile program must be rejected by the verifier with EACCES and a specific
+ * log line: a rejection for an unrelated reason (EINVAL at attach-type check,
+ * ENOSPC log truncation, a generic message) does not count. */
+static int bpf_expect_reject(const char *tag, uint32_t type, uint32_t attach, const struct bpf_insn *insns,
+                             uint32_t cnt, char *det, size_t dsz) {
+    errno = 0;
+    int fd = load_bpf_prog_at(type, attach, insns, cnt);
+    int e = errno;
+    char why[160];
+    bpf_log_reason(why, sizeof(why));
+    size_t n = strlen(det);
+    if (fd >= 0) {
+        close(fd);
+        snprintf(det + n, dsz - n, "%s=LOADED; ", tag);
+        return 0;
+    }
+    snprintf(det + n, dsz - n, "%s=e%d[%.70s]; ", tag, e, why);
+    return e == EACCES && why[0] != '\0' && strcmp(why, "verification failed") != 0;
+}
+
 static void *membarrier_worker(void *arg) {
     volatile int *done = (volatile int *)arg;
     while (!*done) {
@@ -341,6 +388,7 @@ int main(int argc, char **argv) {
         INSN_RAW(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
     };
     int fd_be64 = (mapfd >= 0) ? load_bpf_prog(BPF_PROG_TYPE_SOCKET_FILTER, h_be64, 15, NULL, 0) : -1;
+    int map_fixture_ok = mapfd >= 0;
 
     /* 8c: Callee stack frame read of uninitialized callee stack (missing st.stack_init = 0) */
     struct bpf_insn h_stk[] = {
@@ -435,10 +483,61 @@ int main(int argc, char **argv) {
     if (fd_good >= 0) close(fd_good);
     if (mapfd >= 0) close(mapfd);
 
-    int bpf_ok = (fd_ctx < 0 && fd_be64 < 0 && fd_stk < 0 && fd_del < 0 && test_run_ok && kp_test_rej && attach_rej);
-    snprintf(det, sizeof(det), "ctx=%d be64=%d stk=%d del=%d good=%d tr=%d kp_tr=%d so_att=%d",
-             fd_ctx, fd_be64, fd_stk, fd_del, fd_good, test_run_ok, kp_test_rej, attach_rej);
+    int bpf_ok = (map_fixture_ok && fd_ctx < 0 && fd_be64 < 0 && fd_stk < 0 && fd_del < 0 && test_run_ok && kp_test_rej && attach_rej);
+    snprintf(det, sizeof(det), "map=%d ctx=%d be64=%d stk=%d del=%d good=%d tr=%d kp_tr=%d so_att=%d",
+             map_fixture_ok, fd_ctx, fd_be64, fd_stk, fd_del, fd_good, test_run_ok, kp_test_rej, attach_rej);
     report("a3_ebpf_soundness_and_testrun", bpf_ok, det);
+
+    /* 9. The same hostile classes, each pinned to EACCES plus a verifier log
+     * reason, and the normalize_scalar signed-range case. 8c and 8d are stricter
+     * than Linux: Linux accepts an uninitialised stack read for CAP_PERFMON
+     * (allow_uninit_stack) and keeps map-value pointers valid after
+     * map_delete_elem under RCU; Levia rejects both by design. */
+    {
+        char rdet[1024] = "";
+        int ok = 1;
+        memset(&mattr, 0, sizeof(mattr));
+        mattr.map_type = BPF_MAP_TYPE_ARRAY;
+        mattr.key_size = 4;
+        mattr.value_size = 8;
+        mattr.max_entries = 1;
+        int mfd2 = (int)sys_bpf(BPF_MAP_CREATE, &mattr, sizeof(mattr));
+        if (mfd2 < 0) {
+            snprintf(rdet, sizeof(rdet), "map fixture: errno %d", errno);
+            ok = 0;
+        } else {
+            h_be64[2].imm = mfd2;
+            h_del[2].imm = mfd2;
+            h_del[9].imm = mfd2;
+            ok &= bpf_expect_reject("ctx_wr", BPF_PROG_TYPE_CGROUP_SOCKOPT, BPF_CGROUP_SETSOCKOPT, h_ctx, 3, rdet, sizeof(rdet));
+            ok &= bpf_expect_reject("be64", BPF_PROG_TYPE_SOCKET_FILTER, 0, h_be64, 15, rdet, sizeof(rdet));
+            ok &= bpf_expect_reject("stk", BPF_PROG_TYPE_SOCKET_FILTER, 0, h_stk, 6, rdet, sizeof(rdet));
+            ok &= bpf_expect_reject("del", BPF_PROG_TYPE_SOCKET_FILTER, 0, h_del, 18, rdet, sizeof(rdet));
+            close(mfd2);
+        }
+        /* normalize_scalar: r6 = u32 ctx field - 1 may be -1; "r6 s<= 5" must not
+         * clamp umax to 5, so the "r6 > 5" branch stays reachable. */
+        struct bpf_insn ns_ok[] = {
+            INSN_RAW(BPF_LDX | BPF_MEM | BPF_W, 6, 1, 0, 0),
+            INSN_RAW(BPF_ALU64 | BPF_SUB | BPF_K, 6, 0, 0, 1),
+            INSN_RAW(BPF_JMP | BPF_JSGT | BPF_K, 6, 0, 3, 5),
+            INSN_RAW(BPF_JMP | BPF_JGT | BPF_K, 6, 0, 1, 5),
+            INSN_RAW(BPF_JMP | BPF_JA, 0, 0, 1, 0),
+            INSN_RAW(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 1),
+            INSN_RAW(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+            INSN_RAW(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        };
+        struct bpf_insn ns_bad[8];
+        memcpy(ns_bad, ns_ok, sizeof(ns_ok));
+        ns_bad[5] = INSN_RAW(BPF_LDX | BPF_MEM | BPF_DW, 0, 9, 0, 0);
+        errno = 0;
+        int fd_ns = load_bpf_prog_at(BPF_PROG_TYPE_CGROUP_DEVICE, BPF_CGROUP_DEVICE, ns_ok, 8);
+        size_t n = strlen(rdet);
+        snprintf(rdet + n, sizeof(rdet) - n, "ns_ctl=%d(e%d); ", fd_ns >= 0, fd_ns >= 0 ? 0 : errno);
+        if (fd_ns >= 0) close(fd_ns); else ok = 0;
+        ok &= bpf_expect_reject("ns_signed", BPF_PROG_TYPE_CGROUP_DEVICE, BPF_CGROUP_DEVICE, ns_bad, 8, rdet, sizeof(rdet));
+        report("a3_ebpf_rejections_errno_and_log", ok, rdet);
+    }
 
     return g_fails ? 1 : 0;
 }

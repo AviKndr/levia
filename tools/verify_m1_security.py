@@ -19,6 +19,11 @@ EXPECTED_CASES = [
     "a0_userns_seccomp_landlock_allowed",
     "a0_aio_creds",
     "a0_iouring_shared_checks",
+    "a1_setuid_clears_dumpable",
+    "a1_write_kills_suid",
+    "a0_aio_worker_kills_suid",
+    "a0_iouring_async_worker_creds",
+    "a0_iouring_sqpoll_creds",
     "a1_xattr_inode_perm",
     "a1_coredump_no_symlink_trunc",
     "a1_mounts_lock_and_nodev",
@@ -62,7 +67,8 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(VM_OUT, exist_ok=True)
-    kernel_img = os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image")
+    # LEVIA_KERNEL_IMAGE tests another image (e.g. a saved build) without touching bazel-bin.
+    kernel_img = os.environ.get("LEVIA_KERNEL_IMAGE") or os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image")
     base_initrd = os.path.join(VM_OUT, "test-initramfs.cpio.gz")
     if not os.path.isfile(kernel_img):
         sys.exit(f"Missing kernel image: {kernel_img}")

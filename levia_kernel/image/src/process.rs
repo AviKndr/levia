@@ -2612,6 +2612,10 @@ pub struct Process {
     pub cg_frozen: AtomicBoolCell,
     /// Lock-free mirror of raw cgroup v2 node id (`0` = root).
     pub cg_v2_raw: AtomicU64Cell,
+    /// `cpu.weight` of the cgroup v2 node in `cg_v2_raw` (0 = default 100).
+    /// Written only with `cgroup::CG_STATE` held, read lock-free by the
+    /// scheduler; unlike a table indexed by cgroup id it has no id limit.
+    pub cg_cpu_weight: AtomicU32Cell,
     /// Number of threads currently parked inside `cgroup::park_if_frozen()`.
     pub cg_parked_threads: AtomicU32Cell,
     /// Cgroup v2 `cpu.max` throttle deadline (monotonic ns, 0 if unthrottled).
@@ -3084,6 +3088,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         ioprio: AtomicU16Cell::new(0),
         cg_frozen: AtomicBoolCell::new(false),
         cg_v2_raw: AtomicU64Cell::new(0),
+        cg_cpu_weight: AtomicU32Cell::new(0),
         cg_parked_threads: AtomicU32Cell::new(0),
         cg_cpu_throttle_until: AtomicU64Cell::new(0),
         cg_mem_high_over: AtomicU64Cell::new(0),

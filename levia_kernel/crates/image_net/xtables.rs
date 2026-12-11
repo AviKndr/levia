@@ -102,6 +102,8 @@ pub struct XtPktMeta {
     pub nflog_hits: u32,
     pub pkt_head: [u8; 128],
     pub pkt_head_len: usize,
+    /// Monotonic time in ns when the packet reached the hook (`limit` match).
+    pub now_ns: u64,
 }
 
 impl XtPktMeta {
@@ -135,6 +137,7 @@ impl XtPktMeta {
             nflog_hits: 0,
             pkt_head: [0u8; 128],
             pkt_head_len: 0,
+            now_ns: 0,
         }
     }
 
@@ -223,11 +226,13 @@ pub fn xt_match_supported_rev(is_v6: bool, name: &str, rev: u8) -> bool {
     {
         return rev == 0;
     }
-    if vfs::vops::str_eq(name, "mark")
-        || vfs::vops::str_eq(name, "owner")
-        || vfs::vops::str_eq(name, "multiport")
-        || vfs::vops::str_eq(name, "connmark")
-    {
+    // owner rev 0 (ipt_owner_info: pid/sid/comm) and multiport rev 0
+    // (xt_multiport without per-port flags) have layouts the evaluator does
+    // not decode; Linux itself only registers revision 1 of both.
+    if vfs::vops::str_eq(name, "owner") || vfs::vops::str_eq(name, "multiport") {
+        return rev == 1;
+    }
+    if vfs::vops::str_eq(name, "mark") || vfs::vops::str_eq(name, "connmark") {
         return rev <= 1;
     }
     if vfs::vops::str_eq(name, "conntrack") {
@@ -241,6 +246,80 @@ pub fn xt_match_supported_rev(is_v6: bool, name: &str, rev: u8) -> bool {
     } else {
         vfs::vops::str_eq(name, "icmp") && rev == 0
     }
+}
+
+/// `xt_conntrack` match_flags the evaluator implements: STATE (0x1), PROTO
+/// (0x2) and STATE_ALIAS (0x2000, set for `-m state` translated by
+/// iptables-nft). Any other criterion (addresses, ports, status, expiry,
+/// direction) is refused at SET_REPLACE rather than silently ignored.
+pub const XT_CONNTRACK_SUPPORTED_FLAGS: u16 = 0x0001 | 0x0002 | 0x2000;
+
+/// Per-match checks of the match data itself, done once at SET_REPLACE (the
+/// role of Linux `checkentry`). A rule the evaluator cannot honour exactly is
+/// refused with EOPNOTSUPP, never accepted and silently ignored.
+pub fn xt_match_data_supported(name: &str, rev: u8, data: &[u8]) -> Result<(), i32> {
+    if vfs::vops::str_eq(name, "conntrack") {
+        if data.len() < 152 {
+            return Err(EINVAL);
+        }
+        let mflags = r16_le(data, 146);
+        if (mflags & !XT_CONNTRACK_SUPPORTED_FLAGS) != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let _ = rev;
+        return Ok(());
+    }
+    if vfs::vops::str_eq(name, "limit") {
+        // xt_rateinfo: avg, burst, then kernel-private state (>= 24 bytes used)
+        if data.len() < 24 {
+            return Err(EINVAL);
+        }
+        if r32_le(data, 0) == 0 || r32_le(data, 4) == 0 {
+            return Err(EINVAL);
+        }
+        return Ok(());
+    }
+    if vfs::vops::str_eq(name, "rpfilter") || vfs::vops::str_eq(name, "policy") {
+        // The packet path has no reverse-route lookup or inbound-SA state to
+        // feed these matches; refuse them instead of matching on constants.
+        return Err(EOPNOTSUPP);
+    }
+    Ok(())
+}
+
+/// Token-bucket `limit` match (Linux xt_limit) over the rule's own
+/// kernel-private bytes: `prev_ns` at 8 and `credit_ns` at 16. `avg` is the
+/// period per packet in 1/10000 s (XT_LIMIT_SCALE) and `burst` the bucket size.
+pub fn xt_limit_match(data: &mut [u8], now_ns: u64) -> bool {
+    if data.len() < 24 {
+        return false;
+    }
+    let avg = r32_le(data, 0) as u64;
+    let burst = r32_le(data, 4) as u64;
+    if avg == 0 || burst == 0 {
+        return false;
+    }
+    let cost = avg * 100_000u64;
+    let cap = if cost > u64::MAX / burst { u64::MAX } else { cost * burst };
+    let prev = r64_le(data, 8);
+    let mut credit = r64_le(data, 16);
+    if prev == 0 || prev > now_ns {
+        // first packet (or garbage from user space): start with a full bucket
+        credit = cap;
+    } else {
+        let elapsed = now_ns - prev;
+        credit = if credit > u64::MAX - elapsed { u64::MAX } else { credit + elapsed };
+        if credit > cap {
+            credit = cap;
+        }
+    }
+    let hit = credit >= cost;
+    if hit {
+        credit = credit - cost;
+    }
+    w64_le(data, 8, if now_ns == 0 { 1 } else { now_ns });
+    w64_le(data, 16, credit);
+    hit
 }
 
 pub fn xt_match_supported(is_v6: bool, name: &str) -> bool {
@@ -355,6 +434,10 @@ pub fn validate_xt_table(
             let mrev = entries[mp + 31];
             if !xt_match_supported_rev(is_v6, mname.as_str(), mrev) {
                 return Err(ENOENT);
+            }
+            let mdata = &entries[mp + XT_EXT_HDR_LEN..mp + msz];
+            if let Err(e) = xt_match_data_supported(mname.as_str(), mrev, mdata) {
+                return Err(e);
             }
             has_rules = true;
             mp += msz;
@@ -779,9 +862,21 @@ fn eval_single_match<H: XtBpfHook>(mname: &str, mrev: u8, data: &[u8], m: &XtPkt
         }
         let mflags = r16_le(data, 146);
         let iflags = r16_le(data, 148);
-        let smask = r16_le(data, 150) as u32;
-        if (mflags & 1u16) != 0 {
-            return ((m.ct_state & smask) != 0) ^ ((iflags & 1u16) != 0);
+        if (mflags & !XT_CONNTRACK_SUPPORTED_FLAGS) != 0 {
+            return false;
+        }
+        // rev 1 (xt_conntrack_mtinfo1) has a u8 state_mask; rev 2/3 a u16
+        let smask = if mrev == 1 { data[150] as u32 } else { r16_le(data, 150) as u32 };
+        if (mflags & 0x2001u16) != 0 {
+            if !(((m.ct_state & smask) != 0) ^ ((iflags & 0x2001u16) != 0)) {
+                return false;
+            }
+        }
+        if (mflags & 2u16) != 0 {
+            let l4 = r16_le(data, 136);
+            if !(((m.proto as u16) == l4) ^ ((iflags & 2u16) != 0)) {
+                return false;
+            }
         }
         return true;
     }
@@ -931,9 +1026,8 @@ fn eval_single_match<H: XtBpfHook>(mname: &str, mrev: u8, data: &[u8], m: &XtPkt
         let inv = (data[0] & 0x08u8) != 0;
         return m.has_rev_route ^ inv;
     }
-    if vfs::vops::str_eq(mname, "limit") {
-        return data.len() >= 8;
-    }
+    // `limit` is evaluated by `xt_limit_match` on the mutable rule bytes;
+    // `rpfilter` and `policy` are refused at SET_REPLACE.
     false
 }
 
@@ -1016,7 +1110,12 @@ pub fn eval_xt_table<H: XtBpfHook>(
                     return XtVerdict::Drop;
                 };
                 let mrev = entries[mp + 31];
-                if !eval_single_match(mname.as_str(), mrev, &entries[mp + XT_EXT_HDR_LEN..mp + msz], meta, bpf_hook) {
+                let hit = if vfs::vops::str_eq(mname.as_str(), "limit") {
+                    xt_limit_match(&mut entries[mp + XT_EXT_HDR_LEN..mp + msz], meta.now_ns)
+                } else {
+                    eval_single_match(mname.as_str(), mrev, &entries[mp + XT_EXT_HDR_LEN..mp + msz], meta, bpf_hook)
+                };
+                if !hit {
                     matched = false;
                     break;
                 }
@@ -1049,9 +1148,11 @@ pub fn eval_xt_table<H: XtBpfHook>(
                 }
                 let v = r32_le(entries, tp + 32);
                 if v >= 0x8000_0000_u32 {
-                    if v == XT_VERDICT_ACCEPT || v == XT_VERDICT_QUEUE || v == XT_VERDICT_STOLEN {
+                    if v == XT_VERDICT_ACCEPT {
                         return XtVerdict::Accept;
-                    } else if v == XT_VERDICT_DROP {
+                    } else if v == XT_VERDICT_DROP || v == XT_VERDICT_QUEUE || v == XT_VERDICT_STOLEN {
+                        // No userspace queue exists (Linux drops NF_QUEUE
+                        // without a listener); STOLEN means no delivery.
                         return XtVerdict::Drop;
                     } else if v == XT_RETURN_VERDICT {
                         if sp > 0 {

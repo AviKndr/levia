@@ -60,7 +60,8 @@ const XT_CT_MAX_ENTRIES: usize = 4096;
 pub struct XtNsTables {
     pub v4: BTreeMap<String, XtTable>,
     pub v6: BTreeMap<String, XtTable>,
-    pub ct: BTreeMap<(bool, u8, u128, u128, u16, u16), (u32, bool, u128)>,
+    /// key -> (ctmark, reply seen, original source address, original source port)
+    pub ct: BTreeMap<(bool, u8, u128, u128, u16, u16), (u32, bool, u128, u16)>,
 }
 
 struct KernelXtBpfHook;
@@ -636,36 +637,68 @@ fn ct_key(is_v6: bool, meta: &XtPktMeta) -> (bool, u8, u128, u128, u16, u16) {
     }
 }
 
-fn ct_prepare_meta(is_v6: bool, tables: &XtNsTables, meta: &mut XtPktMeta) -> ((bool, u8, u128, u128, u16, u16), u128) {
+/// Linux conntrack states: the first packet of a flow is NEW whatever its
+/// TCP flags (even with nf_conntrack_tcp_loose a mid-stream ACK creates a
+/// NEW entry); a flow is ESTABLISHED only once a packet has been seen in the
+/// reply direction. An unsolicited ACK must never match `--state ESTABLISHED`.
+fn ct_prepare_meta(is_v6: bool, tables: &XtNsTables, meta: &mut XtPktMeta) -> ((bool, u8, u128, u128, u16, u16), (u128, u16)) {
     let key = ct_key(is_v6, meta);
     let pkt_src = if is_v6 { meta.src_v6 } else { meta.src_v4 as u128 };
-    let non_syn_ack = meta.proto == 6 && (meta.tcp_flags & 0x10) != 0 && (meta.tcp_flags & 0x02) == 0;
-    if let Some((saved_mark, saved_est, first_src)) = tables.ct.get(&key) {
+    if let Some((saved_mark, saved_est, first_src, first_sport)) = tables.ct.get(&key) {
         meta.ct_mark = *saved_mark;
-        let is_reply = pkt_src != *first_src;
-        let est = *saved_est || is_reply || non_syn_ack;
+        let is_reply = pkt_src != *first_src || meta.sport != *first_sport;
+        let est = *saved_est || is_reply;
         meta.ct_state = if est { XT_STATE_ESTABLISHED } else { XT_STATE_NEW };
     } else {
-        meta.ct_state = if non_syn_ack { XT_STATE_ESTABLISHED } else { XT_STATE_NEW };
+        meta.ct_state = XT_STATE_NEW;
     }
-    (key, pkt_src)
+    (key, (pkt_src, meta.sport))
 }
 
+/// Record the flow after the ruleset accepted the packet. When the table is
+/// full, evict one flow that never saw a reply (Linux early_drop of a
+/// non-assured entry); if every entry is established, refuse the new flow
+/// (Linux drops the packet: "table full") instead of discarding all state.
+/// Returns false when the packet must be dropped.
 fn ct_commit_meta(
     tables: &mut XtNsTables,
     key: (bool, u8, u128, u128, u16, u16),
-    pkt_src: u128,
+    pkt_orig: (u128, u16),
     meta: &XtPktMeta,
-) {
+) -> bool {
     if !tables.ct.contains_key(&key) && tables.ct.len() >= XT_CT_MAX_ENTRIES {
-        tables.ct = BTreeMap::new();
+        let mut victim: Option<(bool, u8, u128, u128, u16, u16)> = None;
+        {
+            let mut it = tables.ct.iter();
+            let mut scanned: usize = 0;
+            while scanned < XT_CT_MAX_ENTRIES
+                invariant 0usize <= scanned <= XT_CT_MAX_ENTRIES,
+                decreases XT_CT_MAX_ENTRIES - scanned,
+            {
+                scanned += 1;
+                match it.next() {
+                    Some((k, v)) => {
+                        if !v.1 {
+                            victim = Some(*k);
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        match victim {
+            Some(k) => { let _ = tables.ct.remove(&k); }
+            None => return false,
+        }
     }
-    let first_src = match tables.ct.get(&key) {
-        Some((_, _, fs)) => *fs,
-        None => pkt_src,
+    let (first_src, first_sport) = match tables.ct.get(&key) {
+        Some((_, _, fs, fp)) => (*fs, *fp),
+        None => pkt_orig,
     };
     let is_est = meta.ct_state == XT_STATE_ESTABLISHED;
-    tables.ct.insert(key, (meta.ct_mark, is_est, first_src));
+    tables.ct.insert(key, (meta.ct_mark, is_est, first_src, first_sport));
+    true
 }
 
 pub fn build_meta_v4_parts(
@@ -693,6 +726,7 @@ pub fn build_meta_v4_parts(
     m.uid = uid;
     m.gid = gid;
     m.has_owner = has_owner;
+    m.now_ns = crate::time::now_ns();
     if !in_if.is_empty() {
         fill_ifname(&mut m.in_if, in_if);
     }
@@ -734,6 +768,7 @@ pub fn build_meta_v6_parts(
     m.uid = uid;
     m.gid = gid;
     m.has_owner = has_owner;
+    m.now_ns = crate::time::now_ns();
     if !in_if.is_empty() {
         fill_ifname(&mut m.in_if, in_if);
     }
@@ -788,8 +823,8 @@ pub fn eval_hook_v4(ns: &NetNs, hook: usize, meta: &mut XtPktMeta) -> XtVerdict 
         }
         ti += 1;
     }
-    if verdict == XtVerdict::Accept {
-        ct_commit_meta(tables, ct_k, pkt_src, meta);
+    if verdict == XtVerdict::Accept && !ct_commit_meta(tables, ct_k, pkt_src, meta) {
+        verdict = XtVerdict::Drop;
     }
     verdict
 }
@@ -832,8 +867,8 @@ pub fn eval_hook_v6(ns: &NetNs, hook: usize, meta: &mut XtPktMeta) -> XtVerdict 
         }
         ti += 1;
     }
-    if verdict == XtVerdict::Accept {
-        ct_commit_meta(tables, ct_k, pkt_src, meta);
+    if verdict == XtVerdict::Accept && !ct_commit_meta(tables, ct_k, pkt_src, meta) {
+        verdict = XtVerdict::Drop;
     }
     verdict
 }

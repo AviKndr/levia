@@ -196,10 +196,10 @@ static size_t build_test_policydb_v30(uint8_t **out_buf) {
 
     /* sym 1: classes (4 classes: 1=process, 2=file, 3=dir, 4=security) */
     bb_u32(&b, 4); bb_u32(&b, 4);
-    const char *proc_p[] = {"transition", "dyntransition", "setcurrent", "fork"};
-    bb_class(&b, "process", 1, proc_p, 4);
-    const char *file_p[] = {"read", "write", "open", "getattr"};
-    bb_class(&b, "file", 2, file_p, 4);
+    const char *proc_p[] = {"transition", "dyntransition", "setcurrent", "fork", "setexec"};
+    bb_class(&b, "process", 1, proc_p, 5);
+    const char *file_p[] = {"read", "write", "open", "getattr", "entrypoint", "execute"};
+    bb_class(&b, "file", 2, file_p, 6);
     const char *dir_p[] = {"read", "write", "open", "search", "add_name", "getattr"};
     bb_class(&b, "dir", 3, dir_p, 6);
     const char *sec_p[] = {"setenforce", "load_policy", "check_context"};
@@ -244,7 +244,8 @@ static size_t build_test_policydb_v30(uint8_t **out_buf) {
      * Also no rule for (kernel=1, denied_t=4, file=2) so dom_t opening denied_t is denied too.
      */
     struct { uint16_t s, t, c, spec; uint32_t mask; } rules[] = {
-        {1, 1, 1, 0x0001, 0x0f}, /* kernel -> kernel process */
+        {1, 1, 1, 0x0001, 0x1f}, /* kernel -> kernel process (incl. setcurrent, setexec) */
+        {1, 2, 1, 0x0001, 0x01}, /* kernel -> dom_t process: transition only, NO dyntransition */
         {1, 1, 2, 0x0001, 0x0f}, /* kernel -> kernel file */
         {1, 1, 3, 0x0001, 0x3f}, /* kernel -> kernel dir */
         {1, 1, 4, 0x0001, 0x07}, /* kernel -> kernel security */
@@ -252,7 +253,7 @@ static size_t build_test_policydb_v30(uint8_t **out_buf) {
         {1, 5, 3, 0x0001, 0x3f}, /* kernel -> unlabeled dir */
         {1, 3, 2, 0x0001, 0x0f}, /* kernel -> allowed_t file */
         {2, 2, 1, 0x0001, 0x0f}, /* dom_t -> dom_t process */
-        {2, 3, 2, 0x0001, (1U << 0) | (1U << 2) | (1U << 3)}, /* dom_t -> allowed_t file: read|open|getattr */
+        {2, 3, 2, 0x0001, (1U << 0) | (1U << 2) | (1U << 3) | (1U << 4)}, /* dom_t -> allowed_t file: read|open|getattr|entrypoint */
         {2, 5, 2, 0x0001, 0x0f}, /* dom_t -> unlabeled file */
         {2, 5, 3, 0x0001, 0x3f}, /* dom_t -> unlabeled dir */
     };
@@ -403,6 +404,138 @@ static void test_a61_selinux_binary_policydb(void) {
              "deny_unk=%d allow_mask=0x%x deny_mask=0x%x x=%d/%d open_allow_err=%d open_deny_err=%d",
              deny_unk, allow_mask, deny_mask, x1, x2, res[0], res[1]);
     report_case("a61_selinux_binary_policydb", ok, det);
+}
+
+/* ---------- Case 1b: process label changes are checked against the policy ----------
+ * Linux selinux_setprocattr() / selinux_bprm_creds_for_exec(): with a policy
+ * loaded, euid 0 does not bypass process:setcurrent/dyntransition, and an
+ * attr/exec domain change needs process:transition plus file:entrypoint.
+ * Permissive mode computes the same decision and logs "avc: denied ...
+ * permissive=1" without denying. Uses the a61 policy (still loaded):
+ * kernel->kernel process has setcurrent|setexec; kernel->dom_t has only
+ * transition; dom_t->allowed_t file has entrypoint, dom_t->denied_t has none. */
+static const char *g_self = "/proc/self/exe";
+
+static int copy_file(const char *src, const char *dst) {
+    int in = open(src, O_RDONLY);
+    if (in < 0) return -1;
+    int out = open(dst, O_CREAT | O_WRONLY | O_TRUNC, 0755);
+    if (out < 0) { close(in); return -1; }
+    char buf[65536];
+    ssize_t n;
+    int rc = 0;
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        if (write(out, buf, (size_t)n) != n) { rc = -1; break; }
+    }
+    if (n < 0) rc = -1;
+    close(in);
+    close(out);
+    return rc;
+}
+
+/* Run one step in a child as root in domain kernel: `prep` runs permissive,
+ * then the parent sets enforce=`enf` and the child runs `act`. Returns the
+ * child's reported errno (0 = success), or -2 when an exec succeeded and the
+ * new image exited 0. */
+enum { ACT_SETCUR_DOM, ACT_SETCUR_SAME, ACT_EXEC_OK, ACT_EXEC_DENIED_EP, ACT_EXEC_NO_TRANS };
+static int procattr_step(int act, int enf) {
+    int go[2], res[2], rdy[2];
+    if (pipe(go) || pipe2(res, O_CLOEXEC) || pipe(rdy)) return -100;
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(go[1]); close(res[0]); close(rdy[0]);
+        int afd = open("/proc/self/attr/current", O_WRONLY);
+        int efd = open("/proc/self/attr/exec", O_WRONLY);
+        const char *exec_path = NULL;
+        if (act == ACT_EXEC_OK || act == ACT_EXEC_DENIED_EP) {
+            const char *d = "u:r:dom_t:s0";
+            if (efd < 0 || write(efd, d, strlen(d)) != (ssize_t)strlen(d)) _exit(90);
+            exec_path = act == ACT_EXEC_OK ? "/tmp/m4_ep_ok" : "/tmp/m4_ep_bad";
+        } else if (act == ACT_EXEC_NO_TRANS) {
+            /* kernel -> denied_t: no transition permission at all */
+            const char *d = "u:r:denied_t:s0";
+            if (efd < 0 || write(efd, d, strlen(d)) != (ssize_t)strlen(d)) _exit(91);
+            exec_path = "/tmp/m4_ep_ok";
+        }
+        char c = 'r';
+        (void)write(rdy[1], &c, 1);
+        (void)read(go[0], &c, 1);
+        int err = 0;
+        if (act == ACT_SETCUR_DOM || act == ACT_SETCUR_SAME) {
+            const char *v = act == ACT_SETCUR_DOM ? "u:r:dom_t:s0" : "u:r:kernel:s0";
+            if (afd < 0) err = 999;
+            else if (write(afd, v, strlen(v)) < 0) err = errno;
+        } else {
+            char *av[] = { (char *)exec_path, (char *)"--m4-exit0", NULL };
+            char *ev[] = { NULL };
+            execve(exec_path, av, ev);
+            err = errno;
+        }
+        (void)write(res[1], &err, sizeof(err));
+        _exit(err ? 1 : 0);
+    }
+    close(go[0]); close(res[1]); close(rdy[1]);
+    char c = 0;
+    (void)read(rdy[0], &c, 1);
+    if (enf) (void)write_str_file("/sys/fs/selinux/enforce", "1\n");
+    (void)write(go[1], "g", 1);
+    int err = -1;
+    ssize_t n = read(res[0], &err, sizeof(err));
+    int st = 0;
+    waitpid(pid, &st, 0);
+    if (enf) (void)write_str_file("/sys/fs/selinux/enforce", "0\n");
+    close(go[1]); close(res[0]); close(rdy[0]);
+    if (n == 0) return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? -2 : -3;
+    return n == (ssize_t)sizeof(err) ? err : -4;
+}
+
+static int kmsg_has(const char *a, const char *b) {
+    int fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK);
+    if (fd < 0) return 0;
+    char rec[8192];
+    int found = 0;
+    for (int i = 0; i < 100000; i++) {
+        ssize_t n = read(fd, rec, sizeof(rec) - 1);
+        if (n < 0) {
+            if (errno == EPIPE) continue;
+            break;
+        }
+        rec[n] = 0;
+        if (strstr(rec, a) && strstr(rec, b)) { found = 1; break; }
+    }
+    close(fd);
+    return found;
+}
+
+static void test_a61_selinux_procattr_policy(void) {
+    char ldet[96] = {0};
+    int lab_ok = copy_file(g_self, "/tmp/m4_ep_ok") == 0
+        && copy_file(g_self, "/tmp/m4_ep_bad") == 0;
+    const char *la = "u:object_r:allowed_t:s0";
+    const char *ld = "u:object_r:denied_t:s0";
+    lab_ok = lab_ok
+        && setxattr("/tmp/m4_ep_ok", "security.selinux", la, strlen(la) + 1, 0) == 0
+        && setxattr("/tmp/m4_ep_bad", "security.selinux", ld, strlen(ld) + 1, 0) == 0;
+    snprintf(ldet, sizeof(ldet), "label_ok=%d", lab_ok);
+
+    int e_dom = procattr_step(ACT_SETCUR_DOM, 1);     /* root, no dyntransition: EACCES */
+    int e_same = procattr_step(ACT_SETCUR_SAME, 1);   /* setcurrent to itself: allowed */
+    int e_exok = procattr_step(ACT_EXEC_OK, 1);       /* transition + entrypoint: exec runs */
+    int e_exep = procattr_step(ACT_EXEC_DENIED_EP, 1);/* no entrypoint on denied_t: EACCES */
+    int e_exnt = procattr_step(ACT_EXEC_NO_TRANS, 1); /* no kernel->denied_t transition: EACCES */
+    int e_perm = procattr_step(ACT_SETCUR_DOM, 0);    /* permissive: allowed but logged */
+    int logged = kmsg_has("dyntransition", "permissive=1");
+    unlink("/tmp/m4_ep_ok");
+    unlink("/tmp/m4_ep_bad");
+
+    int ok = lab_ok && e_dom == EACCES && e_same == 0 && e_exok == -2
+        && e_exep == EACCES && e_exnt == EACCES && e_perm == 0 && logged;
+    char det[256];
+    snprintf(det, sizeof(det),
+             "%s setcur_dom=%d setcur_same=%d exec_ok=%d exec_no_entrypoint=%d exec_no_transition=%d "
+             "permissive_setcur=%d avc_logged=%d",
+             ldet, e_dom, e_same, e_exok, e_exep, e_exnt, e_perm, logged);
+    report_case("a61_selinux_procattr_policy", ok, det);
 }
 
 /* ---------- Case 2: iptables / xtables packet evaluation & counters ---------- */
@@ -970,8 +1103,11 @@ static void test_a63_cgroup_mem_high_and_io_max(void) {
     report_case("a63_cgroup_mem_high_and_io_max", ok, det);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--m4-exit0") == 0) _exit(0);
+    if (argc > 0 && argv[0] && argv[0][0] == '/') g_self = argv[0];
     test_a61_selinux_binary_policydb();
+    test_a61_selinux_procattr_policy();
     test_a62_iptables_packet_filtering();
     test_a62_fail_closed_stubs();
     test_a63_cgroup_device_bpf();
