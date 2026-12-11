@@ -2,7 +2,7 @@
 """Differential HVF QEMU runner for upstream gVisor syscall tests and arm64 kselftests.
 
 Executes identical compiled binaries from suites-arm64.ext4 side-by-side on:
-  - stock-linux-6.18-arm64.Image (differential oracle)
+  - stock-linux-7.3-arm64.Image (differential oracle; 6.18 if 7.3 is absent)
   - bazel-bin/levia_kernel/image/Image (levia_kernel)
 """
 import argparse

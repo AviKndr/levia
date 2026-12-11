@@ -892,15 +892,20 @@ pub fn get_notif_sizes() -> (s: SeccompNotifSizes)
     }
 }
 
+/// Linux seccomp_set_mode_filter() flag rules: unknown flags, TSYNC with
+/// NEW_LISTENER unless TSYNC_ESRCH, and WAIT_KILLABLE_RECV without
+/// NEW_LISTENER are EINVAL. TSYNC_ESRCH on its own is accepted.
 pub fn validate_filter_flags(flags: u32) -> (res: Result<(), i32>)
     ensures
         res.is_err() ==> res.unwrap_err() == EINVAL,
         res.is_ok() ==> (flags & !SECCOMP_FILTER_FLAG_MASK) == 0u32,
+        res.is_ok() ==> ((flags & SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV) != 0u32
+            ==> (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0u32),
 {
     if (flags & !SECCOMP_FILTER_FLAG_MASK) != 0 {
         return Err(EINVAL);
     }
-    if (flags & SECCOMP_FILTER_FLAG_TSYNC_ESRCH) != 0 && (flags & SECCOMP_FILTER_FLAG_TSYNC) == 0 {
+    if (flags & SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV) != 0 && (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) == 0 {
         return Err(EINVAL);
     }
     if (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0
@@ -1140,10 +1145,16 @@ pub fn validate_notif_set_flags(flags: u64) -> (res: Result<(), i32>)
     }
 }
 
-pub fn seccomp_errno_from_ret(best: u32) -> i32 {
-    #[verifier::truncate]
-    let err = (best & 0x0fff) as i32;
-    err
+/// SECCOMP_RET_ERRNO: the 16 data bits, capped at MAX_ERRNO (4095) as Linux
+/// __seccomp_filter() does (not masked, so ERRNO|4096 is 4095, not 0).
+pub fn seccomp_errno_from_ret(best: u32) -> (err: i32)
+    ensures
+        0i32 <= err <= 4095i32,
+        (best & 0xffffu32) <= 4095u32 ==> err as u32 == (best & 0xffffu32),
+        (best & 0xffffu32) > 4095u32 ==> err == 4095i32,
+{
+    let data = best & 0xffffu32;
+    if data > 4095u32 { 4095i32 } else { data as i32 }
 }
 
 pub fn seccomp_trace_msg_from_ret(best: u32) -> u64 {

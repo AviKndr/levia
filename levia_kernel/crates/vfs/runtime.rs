@@ -1866,7 +1866,7 @@ impl Vfs {
                 return Err(EXDEV);
             }
             let a = self.fs(next).getattr(next.ino)?;
-            if is_lnk(a.mode) && (!last || cur_follow || cur_must_be_dir || (resolve & RESOLVE_NO_SYMLINKS != 0)) {
+            if is_lnk(a.mode) && (!last || cur_follow || cur_must_be_dir) {
                 if *budget == 0 {
                     return Err(ELOOP);
                 }

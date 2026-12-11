@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! seccomp(2) strict & cBPF filter mode (`kernel/seccomp.c`).
 extern crate alloc;
-use crate::anon::{global_poll_hub, install_anon, AnonFile, AnonHandle, POLLERR, POLLHUP, POLLIN};
+use crate::anon::{global_poll_hub, install_anon, AnonFile, AnonHandle, POLLERR, POLLHUP, POLLIN, POLLOUT};
 use crate::net::EINPROGRESS;
 use crate::process::{current_process, current_thread, Fd};
 use crate::sched::WaitQueue;
@@ -169,6 +169,42 @@ impl SeccompNotifInner {
         false
     }
 
+    /// seccomp_notify_poll(): POLLIN while a notification waits to be
+    /// received (INIT), POLLOUT while a received one waits for its reply (SENT).
+    fn ready_mask(&self) -> (m: u16)
+        ensures
+            m == 0u16 || m == POLLIN || m == POLLOUT || m == (POLLIN | POLLOUT),
+    {
+        let g = self.queue.lock_irqsave();
+        let items: &Vec<Shared<PendingNotif>> = &*g;
+        let mut has_in = false;
+        let mut has_out = false;
+        let mut i: usize = 0;
+        while i < items.len()
+            invariant
+                0 <= i <= items@.len(),
+            decreases items@.len() - i,
+        {
+            let st = items[i].state.load();
+            if st == NOTIF_INIT {
+                has_in = true;
+            }
+            if st == NOTIF_SENT {
+                has_out = true;
+            }
+            i += 1;
+        }
+        if has_in && has_out {
+            POLLIN | POLLOUT
+        } else if has_in {
+            POLLIN
+        } else if has_out {
+            POLLOUT
+        } else {
+            0
+        }
+    }
+
     fn claim_init_notif(&self) -> Option<SeccompNotif> {
         let g = self.queue.lock_irqsave();
         let items: &Vec<Shared<PendingNotif>> = &*g;
@@ -261,11 +297,7 @@ impl AnonFile for SeccompNotifListener {
         if self.inner.closed.load() {
             return POLLHUP | POLLERR;
         }
-        if self.inner.has_init_notif() {
-            POLLIN
-        } else {
-            0
-        }
+        self.inner.ready_mask()
     }
 
     #[verifier::exec_allows_no_decreases_clause]
@@ -274,11 +306,30 @@ impl AnonFile for SeccompNotifListener {
         match cmd {
             SECCOMP_IOCTL_NOTIF_RECV => {
                 if arg == 0 { return Err(EFAULT); }
+                // Linux seccomp_notify_recv(): the caller's struct must be
+                // zeroed (check_zeroed_user) so it can grow; else EINVAL.
+                let mut zbuf = [0u8; 80];
+                if copy_from_user(&mut zbuf, arg).is_err() {
+                    return Err(EFAULT);
+                }
+                let mut zi: usize = 0;
+                while zi < 80usize
+                    invariant
+                        zi <= 80usize,
+                    decreases 80usize - zi,
+                {
+                    if zbuf[zi] != 0u8 {
+                        return Err(EINVAL);
+                    }
+                    zi += 1;
+                }
                 loop {
                     if st.closed.load() {
                         return Err(ENOENT);
                     }
                     if let Some(n) = st.claim_init_notif() {
+                        // INIT -> SENT: the listener is now writable (POLLOUT).
+                        global_poll_hub().notify();
                         let bytes = encode_notif_bytes(&n);
                         if copy_to_user(arg, &bytes).is_err() {
                             return Err(EFAULT);
@@ -906,13 +957,12 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize) -> bool {
         }
         SECCOMP_RET_TRAP => {
             let mut si = crate::signal::info(crate::signal::SIGSYS, 1); // SYS_SECCOMP = 1
+            slice_copy(&mut si[4..8], &u32_to_le(best & SECCOMP_RET_DATA)); // si_errno
             slice_copy(&mut si[16..24], &u64_to_le(regs.user_regs.pc));
             slice_copy(&mut si[24..28], &i32_to_le(nr_i32));
             slice_copy(&mut si[28..32], &u32_to_le(AUDIT_ARCH_AARCH64));
-            if let Some(th) = current_thread() {
-                crate::signal::send_thread_info(&th, crate::signal::SIGSYS, si);
-            }
-            regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
+            let _ = crate::signal::force_info(crate::signal::SIGSYS, si);
+            regs.user_regs.regs[0] = regs.orig_x0; // syscall_rollback()
             false
         }
         SECCOMP_RET_USER_NOTIF => {
@@ -1011,13 +1061,15 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize) -> bool {
             }
             true
         }
-        SECCOMP_RET_KILL_PROCESS => {
-            vfs::vops::drop_val(filters_arc);
-            crate::process::exit_thread(crate::signal::SIGSYS as i32, true);
-        }
-        _ => {
+        SECCOMP_RET_KILL_THREAD => {
             vfs::vops::drop_val(filters_arc);
             crate::process::exit_thread(crate::signal::SIGSYS as i32, false);
+        }
+        _ => {
+            // SECCOMP_RET_KILL_PROCESS and, as in Linux __seccomp_filter()'s
+            // default case, any action value this kernel does not know.
+            vfs::vops::drop_val(filters_arc);
+            crate::process::exit_thread(crate::signal::SIGSYS as i32, true);
         }
     }
 }

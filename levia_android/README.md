@@ -17,5 +17,6 @@ This directory builds and benchmarks a separate, standalone **Android 17 (API 37
 - [`extract_super.py`](extract_super.py): extracts `system`, `system_ext`, `product`, `system_dlkm`, and `vendor` partitions from the Android 37 SDK system image.
 - [`extract_payload.py`](extract_payload.py): pure-Python Android OTA `payload.bin` extractor for LineageOS 24 (`odin3`).
 - [`build-distro.py`](build-distro.py): builds writable `userdata`/`metadata` images, pure-VirtIO `vendor_overlay` (including `vulkan.pastel.so` + `fstab.ranchu` + `init.levia.rc`), and stage-1 boot initrds for both distros under `.build/android17/distros/`.
-- [`verify_android17_cocoon.py`](verify_android17_cocoon.py): end-to-end boot, ADB, SurfaceFlinger, CocoonFE Home shell, and Cromite live web-page verification.
-- [`bench_android_apps.py`](bench_android_apps.py): apples-to-apples comparison + `/proc/levia/*` kernel profiling running CocoonFE, Cromite, ART/dex2oat, Binder, and Android workloads on `levia-android17-cocoon` vs `lineage24-android17`.
+- [`vm_runner.py`](vm_runner.py): shared QEMU virt ARM64 runner and ADB controller for both distros.
+- [`test-android17-general.py`](test-android17-general.py): the integration suite (boot/init/SELinux, storage and filesystems, networking and IPC, processes/signals/memory/security, Binder and framework, graphics and real apps, LineageOS 24 userland compatibility) on `levia-android17-cocoon` and on `levia-on-lineage24` (unmodified LineageOS 24 userland on `levia_kernel`).
+- [`bench-android17.py`](bench-android17.py): Track 2 benchmark and profiling harness comparing `levia-android17-cocoon` with `lineage24-android17` (boot, memory footprint, Binder/BufferQueue, CocoonFE, Cromite, sustained multi-app cycles).

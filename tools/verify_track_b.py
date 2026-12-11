@@ -30,7 +30,8 @@ OUT_DIR = os.environ.get(
 )
 _STOCK_73 = os.path.join(OUT_DIR, "stock-linux-7.3-arm64.Image")
 STOCK_KERNEL = _STOCK_73 if os.path.isfile(_STOCK_73) else os.path.join(OUT_DIR, "stock-linux-6.18-arm64.Image")
-RUST_KERNEL = os.path.join(REPO, "bazel-bin/levia_kernel/image/Image")
+# LEVIA_KERNEL_IMAGE tests another image (e.g. a saved build) without touching bazel-bin.
+RUST_KERNEL = os.environ.get("LEVIA_KERNEL_IMAGE") or os.path.join(REPO, "bazel-bin/levia_kernel/image/Image")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from vm_images import nixos_test_image  # noqa: E402
 DISK_IMG = nixos_test_image(OUT_DIR, "desktop")

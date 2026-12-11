@@ -76,7 +76,10 @@ def run_target(target_name: str, selftest_bin: str, binder_bin: str, sec_bin: st
     print(f"\n==================== GENERAL ANDROID 17 TEST SUITE: {target_name} ====================")
     is_lineage = target_name == "levia-on-lineage24"
     distro = "lineage24-android17" if is_lineage else "levia-android17-cocoon"
-    k_ov = os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image") if is_lineage else None
+    # LEVIA_KERNEL_IMAGE tests another image (e.g. a saved build) without touching bazel-bin;
+    # the cocoon distro's launch spec otherwise boots bazel-bin too.
+    k_env = os.environ.get("LEVIA_KERNEL_IMAGE")
+    k_ov = k_env or (os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image") if is_lineage else None)
     i_ov = (
         os.path.join(REPO_ROOT, ".build", "android17", "distros", "_shared", "stage1-initrd-levia.cpio.gz")
         if is_lineage

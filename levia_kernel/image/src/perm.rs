@@ -58,11 +58,12 @@ pub fn has(cap: u32) -> (r: bool)
     if cap >= 64u32 {
         return false;
     }
-    if crate::sched::current_cred_userns_fast() != 0u32 {
+    let userns = crate::sched::current_cred_userns_fast();
+    if userns != 0u32 {
         return false;
     }
     let cap_eff = crate::sched::current_cred_cap_eff_fast();
-    ((cap_eff >> (cap as u64)) & 1u64) != 0u64
+    image_sec::perm::cred_grants_cap(userns, cap_eff, cap)
         && crate::landlock::landlock_may_capability(cap).is_ok()
 }
 

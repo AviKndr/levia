@@ -4318,6 +4318,19 @@ fn sys_kill(pid: i32, sig: u32) -> R {
             }
         }
     }
+    // kill_pid_info(): the id of any thread names its thread group, so
+    // kill(gettid(), sig) from a non-leader thread signals the process.
+    if pid > 0 && raw_targets.is_empty() {
+        if let Some(hp) = h_pos {
+            let th_opt = match process::TIDS.lock_irqsave().get(&hp) {
+                Some(x) => Some(x.clone()),
+                None => None,
+            };
+            if let Some(th) = th_opt {
+                raw_targets.push(th.process.clone());
+            }
+        }
+    }
     let mut targets: Vec<Arc<process::Process>> = Vec::new();
     let mut ti: usize = 0;
     while ti < raw_targets.len()
@@ -4336,7 +4349,10 @@ fn sys_kill(pid: i32, sig: u32) -> R {
         decreases targets.len() - i,
     {
         let p = &targets[i];
-        if crate::perm::may_signal(&p.cred()) && crate::landlock::check_scope_signal(p).is_ok() {
+        // check_kill_permission(): SIGCONT may also go to any task in the
+        // caller's session, whatever its credentials.
+        let cont_same_session = sig == signal::SIGCONT && p.sid.load() == me.sid.load();
+        if (cont_same_session || crate::perm::may_signal(&p.cred())) && crate::landlock::check_scope_signal(p).is_ok() {
             allowed.push(p.clone());
         }
         i += 1;
@@ -4376,7 +4392,12 @@ fn sys_tgkill(tgid: Option<i32>, tid: i32, sig: u32) -> R {
     if let Some(tg) = htgid {
         if t.process.pid != tg { return Err(ESRCH); }
     }
-    if !crate::perm::may_signal(&t.process.cred()) { return Err(EPERM); }
+    let cont_same_session = sig == signal::SIGCONT
+        && match current_process() {
+            Some(me) => me.sid.load() == t.process.sid.load(),
+            None => false,
+        };
+    if !cont_same_session && !crate::perm::may_signal(&t.process.cred()) { return Err(EPERM); }
     crate::landlock::check_scope_signal(&t.process)?;
     if sig == 0 { return Ok(0); }
     if sig >= 32 {
@@ -4442,7 +4463,8 @@ fn sys_sigqueueinfo(tgid: i32, tid: Option<i32>, sig: u32, uinfo: u64) -> R {
     };
     if (code >= 0 || code == signal::SI_TKILL) && p.pid != me.pid { return Err(EPERM); }
     put_le32(&mut info, 0, sig);
-    if !crate::perm::may_signal(&p.cred()) { return Err(EPERM); }
+    let cont_same_session = sig == signal::SIGCONT && p.sid.load() == me.sid.load();
+    if !cont_same_session && !crate::perm::may_signal(&p.cred()) { return Err(EPERM); }
     crate::landlock::check_scope_signal(&p)?;
     if sig == 0 { return Ok(0); }
     if sig >= 32 {
@@ -4654,12 +4676,6 @@ fn sys_rt_sigprocmask(how: u32, set: u64, old: u64, size: usize) -> R {
         None => return Err(EINVAL),
     };
     let cur = t.sigmask.load();
-    if old != 0 {
-        match write_val(old, &cur) {
-            Ok(_) => {}
-            Err(e) => return Err(efault(e)),
-        }
-    }
     if set != 0 {
         let s: u64 = match read_val(set) {
             Ok(x) => x,
@@ -4667,6 +4683,12 @@ fn sys_rt_sigprocmask(how: u32, set: u64, old: u64, size: usize) -> R {
         };
         let n = match how { 0 => cur | s, 1 => cur & !s, 2 => s, _ => return Err(EINVAL) };
         t.sigmask.store(n & !((1 << 8) | (1 << 18)));
+    }
+    if old != 0 {
+        match write_val(old, &cur) {
+            Ok(_) => {}
+            Err(e) => return Err(efault(e)),
+        }
     }
     Ok(0)
 }
@@ -7000,16 +7022,22 @@ pub fn dispatch(regs: &mut PtRegs) {
     {
         let off_raw = regs.user_regs.regs[3] as i64;
         if off_raw >= 0 {
-            if let Ok(n) = sys_read(
+            match sys_read(
                 regs.user_regs.regs[0] as i32,
                 regs.user_regs.regs[1],
                 regs.user_regs.regs[2] as usize,
                 Some(off_raw as u64),
             ) {
-                regs.user_regs.regs[0] = n as u64;
-                regs.syscallno = -1;
-                return;
+                Ok(n) => {
+                    regs.user_regs.regs[0] = n as u64;
+                    regs.syscallno = -1;
+                }
+                Err(e) => {
+                    // Never re-run a failed call through the table.
+                    regs.user_regs.regs[0] = encode_syscall_ret(Err(e));
+                }
             }
+            return;
         }
     }
     if nr == 68
@@ -7018,16 +7046,22 @@ pub fn dispatch(regs: &mut PtRegs) {
     {
         let off_raw = regs.user_regs.regs[3] as i64;
         if off_raw >= 0 {
-            if let Ok(n) = sys_write(
+            match sys_write(
                 regs.user_regs.regs[0] as i32,
                 regs.user_regs.regs[1],
                 regs.user_regs.regs[2] as usize,
                 Some(off_raw as u64),
             ) {
-                regs.user_regs.regs[0] = n as u64;
-                regs.syscallno = -1;
-                return;
+                Ok(n) => {
+                    regs.user_regs.regs[0] = n as u64;
+                    regs.syscallno = -1;
+                }
+                Err(e) => {
+                    // Never re-run a failed call through the table.
+                    regs.user_regs.regs[0] = encode_syscall_ret(Err(e));
+                }
             }
+            return;
         }
     }
     if nr == 98

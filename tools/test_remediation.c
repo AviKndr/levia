@@ -23,7 +23,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/filter.h>
+#include <signal.h>
+#include <stddef.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/mman.h>
 #include <net/if.h>
 #include <sys/mount.h>
@@ -714,7 +721,11 @@ static void case_iouring_nop_read_batch(void) {
         n++;
     }
     __atomic_store_n(sq_tail, t + n, __ATOMIC_RELEASE);
-    int sub = (int)syscall(__NR_io_uring_enter, ring, n, 13, 1 /* GETEVENTS */, NULL, 0);
+    /* 6 NOP + 7 READ completions, plus the failed READ: CQE_SKIP_SUCCESS
+     * never suppresses an error CQE. */
+    int want_cqes = 0;
+    for (int i = 1; i <= 17; i++) if (expect[i] != -1000) want_cqes++;
+    int sub = (int)syscall(__NR_io_uring_enter, ring, n, want_cqes, 1 /* GETEVENTS */, NULL, 0);
     int sub_err = sub < 0 ? errno : 0;
     usleep(50000);
     int got[18];
@@ -731,10 +742,10 @@ static void case_iouring_nop_read_batch(void) {
     int mism = 0, first_bad = 0;
     for (int i = 1; i <= 17; i++) if (got[i] != expect[i]) { mism++; if (!first_bad) first_bad = i; }
     int data_ok = memcmp(bufs, pat, sizeof(bufs)) == 0;
-    snprintf(det, sizeof(det), "submitted=%d(err %d) cqes=%d/13 mismatches=%d first_bad_ud=%d (got %d want %d) bad_ud=%d data_ok=%d",
-             sub, sub_err, ncqe, mism, first_bad, first_bad ? got[first_bad] : 0, first_bad ? expect[first_bad] : 0,
+    snprintf(det, sizeof(det), "submitted=%d(err %d) cqes=%d/%d mismatches=%d first_bad_ud=%d (got %d want %d) bad_ud=%d data_ok=%d",
+             sub, sub_err, ncqe, want_cqes, mism, first_bad, first_bad ? got[first_bad] : 0, first_bad ? expect[first_bad] : 0,
              bad_ud, data_ok);
-    report_case("iouring_nop_read_batch", sub == n && ncqe == 13 && mism == 0 && bad_ud == 0 && data_ok, det);
+    report_case("iouring_nop_read_batch", sub == n && ncqe == want_cqes && mism == 0 && bad_ud == 0 && data_ok, det);
     close(ring);
     close(fd);
     unlink("/tmp/rm_uring_data");
@@ -866,6 +877,317 @@ static void case_cpu_weight_high_cgroup_ids(void) {
 
 /* Each case runs in its own process with a watchdog, so a hang in one case
  * (or a kernel that lacks a feature) cannot stop the others. */
+/* ---- batch 7: diff-suites hang and errno regressions ------------------- */
+
+static volatile sig_atomic_t g_alarm_hit;
+static void rm_on_alarm(int s) { (void)s; g_alarm_hit = 1; }
+static void rm_arm_alarm(unsigned secs) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = rm_on_alarm; /* no SA_RESTART: a hung call returns EINTR */
+    sigaction(SIGALRM, &sa, NULL);
+    g_alarm_hit = 0;
+    alarm(secs);
+}
+
+/* Linux wait_consider_task(): without WEXITED a zombie child can never be
+ * reported, so waitid() is ECHILD -- immediately, or once the child exits. */
+static void case_waitid_nowexited_zombie(void) {
+    char det[200];
+    siginfo_t si;
+    pid_t c = fork();
+    if (c == 0) _exit(0);
+    usleep(200000);
+    memset(&si, 0, sizeof(si));
+    rm_arm_alarm(3);
+    errno = 0;
+    int r1 = waitid(P_PID, c, &si, WSTOPPED);
+    int e1 = errno, hang1 = g_alarm_hit;
+    alarm(0);
+    int reap1 = waitid(P_PID, c, &si, WEXITED);
+    c = fork();
+    if (c == 0) { usleep(300000); _exit(0); }
+    rm_arm_alarm(3);
+    errno = 0;
+    int r2 = waitid(P_PID, c, &si, WSTOPPED | WCONTINUED);
+    int e2 = errno, hang2 = g_alarm_hit;
+    alarm(0);
+    int reap2 = waitid(P_PID, c, &si, WEXITED);
+    snprintf(det, sizeof(det), "zombie: r=%d errno=%d hang=%d reap=%d; exits_while_waiting: r=%d errno=%d hang=%d reap=%d",
+             r1, e1, hang1, reap1, r2, e2, hang2, reap2);
+    report_case("waitid_nowexited_zombie",
+                r1 == -1 && e1 == ECHILD && !hang1 && reap1 == 0 && r2 == -1 && e2 == ECHILD && !hang2 && reap2 == 0, det);
+}
+
+/* check_kill_permission(): SIGCONT reaches a task in the caller's session
+ * whatever its credentials; other signals still need kill_ok_by_cred(). */
+static void case_kill_sigcont_same_session(void) {
+    char det[200];
+    int st = 0;
+    pid_t t = fork();
+    if (t == 0) { raise(SIGSTOP); _exit(0); }
+    waitpid(t, &st, WUNTRACED);
+    int stopped = WIFSTOPPED(st);
+    pid_t s = fork();
+    if (s == 0) {
+        if (setresgid(65534, 65534, 65534) != 0 || setresuid(65534, 65534, 65534) != 0) _exit(20);
+        int term = kill(t, SIGTERM);
+        int eterm = errno;
+        int cont = kill(t, SIGCONT);
+        _exit((term == -1 && eterm == EPERM ? 0 : 1) | (cont == 0 ? 0 : 2));
+    }
+    waitpid(s, &st, 0);
+    int s_code = WIFEXITED(st) ? WEXITSTATUS(st) : 100 + WTERMSIG(st);
+    int tst = 0;
+    rm_arm_alarm(3);
+    pid_t w = waitpid(t, &tst, 0);
+    alarm(0);
+    if (w != t) { kill(t, SIGKILL); waitpid(t, &tst, 0); }
+    snprintf(det, sizeof(det), "stopped=%d sender_code=%d (1=SIGTERM not EPERM, 2=SIGCONT refused) target_continued=%d",
+             stopped, s_code, w == t && WIFEXITED(tst) && WEXITSTATUS(tst) == 0);
+    report_case("kill_sigcont_same_session", stopped && s_code == 0 && w == t && WIFEXITED(tst) && WEXITSTATUS(tst) == 0, det);
+}
+
+struct rm_notif {
+    uint64_t id;
+    uint32_t pid, flags;
+    struct { int32_t nr; uint32_t arch; uint64_t ip; uint64_t args[6]; } data;
+};
+struct rm_notif_resp { uint64_t id; int64_t val; int32_t error; uint32_t flags; };
+#define RM_SECCOMP_SET_MODE_FILTER 1
+#define RM_FLAG_NEW_LISTENER (1U << 3)
+#define RM_FLAG_TSYNC_ESRCH (1U << 4)
+#define RM_FLAG_WAIT_KILLABLE_RECV (1U << 5)
+#define RM_RET_ALLOW 0x7fff0000U
+#define RM_RET_ERRNO 0x00050000U
+#define RM_RET_USER_NOTIF 0x7fc00000U
+#define RM_IOCTL_NOTIF_RECV _IOWR('!', 0, struct rm_notif)
+#define RM_IOCTL_NOTIF_SEND _IOWR('!', 1, struct rm_notif_resp)
+
+/* filter: getppid -> action, everything else allowed */
+static int rm_seccomp_install(unsigned flags, uint32_t action) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0 /* seccomp_data.nr */),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getppid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, action),
+        BPF_STMT(BPF_RET | BPF_K, RM_RET_ALLOW),
+    };
+    struct sock_fprog prog = { .len = 4, .filter = f };
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    return (int)syscall(__NR_seccomp, RM_SECCOMP_SET_MODE_FILTER, flags, &prog);
+}
+
+/* seccomp_notify_poll(): POLLIN while a notification waits, POLLOUT once it is
+ * received; seccomp_notify_recv(): a non-zeroed buffer is EINVAL. */
+static void case_seccomp_listener_recv_poll(void) {
+    char det[256];
+    int listener = rm_seccomp_install(RM_FLAG_NEW_LISTENER, RM_RET_USER_NOTIF);
+    if (listener < 0) {
+        snprintf(det, sizeof(det), "install errno=%d", errno);
+        report_case("seccomp_listener_recv_poll", 0, det);
+        return;
+    }
+    pid_t c = fork();
+    if (c == 0) {
+        long r = syscall(__NR_getppid);
+        _exit(r == 4242 ? 0 : 1);
+    }
+    struct pollfd pf = { .fd = listener, .events = POLLIN | POLLOUT };
+    int pr1 = poll(&pf, 1, 2000);
+    short rev1 = pf.revents;
+    struct rm_notif req;
+    memset(&req, 0, sizeof(req));
+    req.pid = (uint32_t)-1;
+    errno = 0;
+    int r_bad = ioctl(listener, RM_IOCTL_NOTIF_RECV, &req);
+    int e_bad = errno;
+    int r_ok = 0;
+    if (r_bad != 0) {
+        memset(&req, 0, sizeof(req));
+        r_ok = ioctl(listener, RM_IOCTL_NOTIF_RECV, &req);
+    }
+    pf.revents = 0;
+    int pr2 = poll(&pf, 1, 2000);
+    short rev2 = pf.revents;
+    struct rm_notif_resp resp = { .id = req.id, .val = 4242, .error = 0, .flags = 0 };
+    int r_send = ioctl(listener, RM_IOCTL_NOTIF_SEND, &resp);
+    if (r_send != 0) kill(c, SIGKILL);
+    int st = 0;
+    waitpid(c, &st, 0);
+    snprintf(det, sizeof(det),
+             "poll1=%d rev=0x%x recv_garbage=%d errno=%d recv=%d poll2=%d rev=0x%x send=%d child_ok=%d",
+             pr1, rev1, r_bad, e_bad, r_ok, pr2, rev2, r_send, WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    report_case("seccomp_listener_recv_poll",
+                pr1 == 1 && rev1 == POLLIN && r_bad == -1 && e_bad == EINVAL && r_ok == 0 && pr2 == 1 &&
+                    rev2 == POLLOUT && r_send == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+                det);
+}
+
+static void *rm_getppid_thread(void *arg) { (void)arg; syscall(__NR_getppid); return NULL; }
+
+/* __seccomp_filter(): RET_ERRNO data is capped at MAX_ERRNO; an unknown
+ * action kills the whole process; seccomp_set_mode_filter() flag rules. */
+static void case_seccomp_actions_and_flags(void) {
+    char det[200];
+    int st = 0;
+    pid_t c = fork();
+    if (c == 0) {
+        if (rm_seccomp_install(0, RM_RET_ERRNO | 4096) != 0) _exit(10);
+        errno = 0;
+        long r = syscall(__NR_getppid);
+        _exit(r == -1 && errno == 4095 ? 0 : 11);
+    }
+    waitpid(c, &st, 0);
+    int cap_ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    int cap_st = st;
+    c = fork();
+    if (c == 0) {
+        if (rm_seccomp_install(0, 0x10000000U) != 0) _exit(10);
+        pthread_t th;
+        pthread_create(&th, NULL, rm_getppid_thread, NULL);
+        pthread_join(th, NULL);
+        _exit(42);
+    }
+    waitpid(c, &st, 0);
+    int unk_ok = WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS;
+    int unk_st = st;
+    errno = 0;
+    long f1 = syscall(__NR_seccomp, RM_SECCOMP_SET_MODE_FILTER, RM_FLAG_TSYNC_ESRCH, NULL);
+    int e1 = errno;
+    errno = 0;
+    long f2 = syscall(__NR_seccomp, RM_SECCOMP_SET_MODE_FILTER, RM_FLAG_WAIT_KILLABLE_RECV, NULL);
+    int e2 = errno;
+    int flags_ok = f1 == -1 && e1 == EFAULT && f2 == -1 && e2 == EINVAL;
+    snprintf(det, sizeof(det), "errno_cap=%d(st=0x%x) unknown_kills_process=%d(st=0x%x) tsync_esrch_errno=%d wait_killable_errno=%d",
+             cap_ok, cap_st, unk_ok, unk_st, e1, e2);
+    report_case("seccomp_actions_and_flags", cap_ok && unk_ok && flags_ok, det);
+}
+
+/* unix_poll(): POLLHUP once sk_shutdown == SHUTDOWN_MASK, which the peer's
+ * shutdown(SHUT_RDWR) sets; the peer's SHUT_WR alone is POLLIN|POLLRDHUP. */
+static void case_unix_shutdown_pollhup(void) {
+    char det[160];
+    int a[2], b[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, a);
+    socketpair(AF_UNIX, SOCK_STREAM, 0, b);
+    shutdown(a[1], SHUT_RDWR);
+    shutdown(b[1], SHUT_WR);
+    struct pollfd pa = { .fd = a[0], .events = 0 };
+    struct pollfd pb = { .fd = b[0], .events = POLLIN | POLLRDHUP };
+    int ra = poll(&pa, 1, 1000);
+    int rb = poll(&pb, 1, 1000);
+    snprintf(det, sizeof(det), "rdwr: poll=%d revents=0x%x; wr_only: poll=%d revents=0x%x", ra, pa.revents, rb, pb.revents);
+    report_case("unix_shutdown_pollhup",
+                ra == 1 && (pa.revents & POLLHUP) && rb == 1 && pb.revents == (POLLIN | POLLRDHUP), det);
+}
+
+static char g_errtab[400];
+static void rm_check(const char *name, int ok) {
+    if (!ok && strlen(g_errtab) + strlen(name) + 2 < sizeof(g_errtab)) {
+        strcat(g_errtab, name);
+        strcat(g_errtab, " ");
+    }
+}
+static void *rm_kill_own_tid(void *arg) {
+    long r = syscall(SYS_kill, (pid_t)syscall(SYS_gettid), 0);
+    *(long *)arg = r == 0 ? 0 : errno;
+    return NULL;
+}
+
+/* Linux errno rules the batch-1 diff-suites run found broken. */
+static void case_errno_table(void) {
+    g_errtab[0] = 0;
+    char buf[64];
+    memset(buf, 'x', sizeof(buf));
+    long kres = -1;
+    pthread_t th;
+    pthread_create(&th, NULL, rm_kill_own_tid, &kres);
+    pthread_join(th, NULL);
+    rm_check("kill_tid", kres == 0);
+    int fds[2];
+    errno = 0;
+    rm_check("pipe2_flags", syscall(SYS_pipe2, fds, 0xDEAD) == -1 && errno == EINVAL);
+    int fd = open("/tmp/rm_errtab", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    rm_check("setup_write", write(fd, buf, 16) == 16);
+    errno = 0;
+    rm_check("pread_llong_max", pread(fd, buf, 16, 0x7fffffffffffffffLL) == -1 && errno == EINVAL);
+    errno = 0;
+    rm_check("pwrite_llong_max", pwrite(fd, buf, 16, 0x7fffffffffffffffLL) == -1 && errno == EINVAL);
+    errno = 0;
+    rm_check("symlink_empty", symlink("", "/tmp/rm_errtab_sl") == -1 && errno == ENOENT);
+    unlink("/tmp/rm_errtab_sl");
+    errno = 0;
+    int ur = unlink("/tmp/rm_errtab/");
+    int ue = errno;
+    struct stat stt;
+    rm_check("unlink_trailing_slash", ur == -1 && ue == ENOTDIR && stat("/tmp/rm_errtab", &stt) == 0);
+    errno = 0;
+    rm_check("rmdir_root", rmdir("/") == -1 && errno == EBUSY);
+    int efd = eventfd(0, 0);
+    uint64_t big[2] = {1, 1};
+    errno = 0;
+    rm_check("eventfd_write16", write(efd, big, sizeof(big)) == -1 && errno == EINVAL);
+    close(efd);
+    int ep = epoll_create1(0);
+    int pp[2];
+    rm_check("setup_pipe", pipe(pp) == 0);
+    errno = 0;
+    rm_check("epoll_null_event", epoll_ctl(ep, EPOLL_CTL_ADD, pp[0], NULL) == -1 && errno == EFAULT);
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    errno = 0;
+    rm_check("epoll_badfd_before_einval", epoll_ctl(pp[0], EPOLL_CTL_ADD, -1, &ev) == -1 && errno == EBADF);
+    symlink("/tmp/rm_errtab", "/tmp/rm_errtab_ln");
+    errno = 0;
+    int of = open("/tmp/rm_errtab_ln", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    rm_check("open_dir_nofollow", of == -1 && errno == ENOTDIR);
+    if (of >= 0) close(of);
+    unlink("/tmp/rm_errtab_ln");
+    int out = open("/tmp/rm_errtab2", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    int64_t oin = -1, oout = 0;
+    errno = 0;
+    rm_check("cfr_wrap_eoverflow", syscall(SYS_copy_file_range, fd, &oin, out, &oout, 1, 0) == -1 && errno == EOVERFLOW);
+    int mfd = (int)syscall(SYS_memfd_create, "rm", 2 /* MFD_ALLOW_SEALING */);
+    int w_setup = (int)write(mfd, "a", 1);
+    int sealr = fcntl(mfd, 1033 /* F_ADD_SEALS */, 0x0008 /* F_SEAL_WRITE */);
+    int w0 = (int)write(mfd, buf, 0);
+    errno = 0;
+    int w1 = (int)write(mfd, buf, 1);
+    int w1e = errno;
+    rm_check("memfd_sealed_zero_write", w_setup == 1 && sealr == 0 && w0 == 0 && w1 == -1 && w1e == EPERM);
+    int st = 0;
+    pid_t c = fork();
+    if (c == 0) {
+        sigset_t m;
+        sigemptyset(&m);
+        sigaddset(&m, SIGXFSZ);
+        sigprocmask(SIG_BLOCK, &m, NULL);
+        struct rlimit rl = {1024, 1024};
+        setrlimit(RLIMIT_FSIZE, &rl);
+        int f = open("/tmp/rm_errtab3", O_CREAT | O_RDWR | O_TRUNC, 0644);
+        char b[16] = {0};
+        errno = 0;
+        ssize_t w = pwrite(f, b, 16, 2048);
+        int we = errno;
+        siginfo_t si;
+        memset(&si, 0, sizeof(si));
+        struct timespec z = {0, 0};
+        int sg = sigtimedwait(&m, &si, &z);
+        _exit((w == -1 && we == EFBIG ? 0 : 1) | (sg == SIGXFSZ ? 0 : 2) | (si.si_code == SI_USER ? 0 : 4) |
+              (si.si_pid == getpid() ? 0 : 8));
+    }
+    waitpid(c, &st, 0);
+    rm_check("sigxfsz_si_user", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    close(fd);
+    close(out);
+    close(mfd);
+    unlink("/tmp/rm_errtab");
+    unlink("/tmp/rm_errtab2");
+    unlink("/tmp/rm_errtab3");
+    report_case("errno_table", g_errtab[0] == 0, g_errtab[0] ? g_errtab : "all ok");
+}
+
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -916,6 +1238,12 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "pty")) run_case("pty_slot_release_race", case_pty_slot_release_race);
     if (!only || strstr(only, "hardlink")) run_case("protected_hardlinks", case_protected_hardlinks);
     if (!only || strstr(only, "uring")) run_case("iouring_nop_read_batch", case_iouring_nop_read_batch);
+    if (!only || strstr(only, "waitid")) run_case("waitid_nowexited_zombie", case_waitid_nowexited_zombie);
+    if (!only || strstr(only, "sigcont")) run_case("kill_sigcont_same_session", case_kill_sigcont_same_session);
+    if (!only || strstr(only, "seccomp")) run_case("seccomp_listener_recv_poll", case_seccomp_listener_recv_poll);
+    if (!only || strstr(only, "seccomp")) run_case("seccomp_actions_and_flags", case_seccomp_actions_and_flags);
+    if (!only || strstr(only, "unixhup")) run_case("unix_shutdown_pollhup", case_unix_shutdown_pollhup);
+    if (!only || strstr(only, "errno")) run_case("errno_table", case_errno_table);
     printf("RM_DONE fail=%d\n", g_fail);
     return g_fail ? 1 : 0;
 }

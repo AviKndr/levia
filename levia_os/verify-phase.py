@@ -310,7 +310,7 @@ def main() -> int:
     stock_618 = os.path.join(OUT_DIR, "stock-linux-6.18-arm64.Image")
     default_stock = stock_73 if os.path.exists(stock_73) else stock_618
     kernel = args.kernel or (
-        default_stock if mode == "stock" else os.path.join(REPO_ROOT, "bazel-bin/levia_kernel/image/Image")
+        default_stock if mode == "stock" else (os.environ.get("LEVIA_KERNEL_IMAGE") or os.path.join(REPO_ROOT, "bazel-bin/levia_kernel/image/Image"))
     )
     qemu_bin = QEMU_DEFAULT if os.path.exists(QEMU_DEFAULT) else shutil.which("qemu-system-aarch64")
     log_path = args.log or os.path.join(OUT_DIR, f"verify-{args.phase}-{mode}.log")

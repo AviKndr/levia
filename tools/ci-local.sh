@@ -34,6 +34,8 @@ python3 tools/check-unsafe-budget.py
 python3 tools/check-crate-graph.py
 python3 tools/check-abi.py
 python3 tools/check-no-c-in-image.py
+python3 tools/check-verus.py --static-only
+python3 tools/check-doc-claims.py
 ./tools/bhost //levia_kernel/crates/...
 (cd levia_os/daemons && cargo test)
 

@@ -27,7 +27,7 @@ NO_DECREASES_MAX = 218
 # Honest-reporting ratchets (PLAN A8.1): bodies Verus never sees, and exec fns
 # inside verus! that carry no ensures. Measured 2026-12-10; may only go down.
 CFG_NOT_GHOST_MAX = 588  # ratchet: never increase (measured 2026-12-10)
-EXEC_NO_ENSURES_MAX = 7157  # ratchet: never increase (measured 2026-12-10)
+EXEC_NO_ENSURES_MAX = 7153  # ratchet: never increase (measured 2026-12-10, after batches 7-8)
 
 ENSURES_RE = re.compile(r"(?m)^[ \t]*ensures\b")
 REQUIRES_RE = re.compile(r"(?m)^[ \t]*requires\b")

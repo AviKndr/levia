@@ -1450,13 +1450,21 @@ impl Socket for Unix {
             return r | 0x8000;
         }
         if g.stream.len() != 0 || !vfs::vops::vecdeque_is_empty(&g.rx) { r |= POLLIN; }
-        if g.shut_rd || g.peer_shut_wr { r |= POLLIN | POLLRDHUP; }
+        let rcv_shut = g.shut_rd || g.peer_shut_wr;
+        if rcv_shut { r |= POLLIN | POLLRDHUP; }
         if (g.shut_rd && g.shut_wr) || g.peer_gone { r |= POLLHUP | POLLIN; }
+        let own_shut_wr = g.shut_wr;
         let peer = upgrade_peer(&g.peer);
         let connected = g.state == State::Connected;
         vfs::vops::drop_val(g);
         match peer {
-            Some(p) => { let pg = p.inner.lock_irqsave(); if pg.rx_bytes < p.limit() && (self.ty == SOCK_STREAM || pg.rx.len() < MAX_DGRAM_QLEN) { r |= POLLOUT; } }
+            Some(p) => {
+                let pg = p.inner.lock_irqsave();
+                if pg.rx_bytes < p.limit() && (self.ty == SOCK_STREAM || pg.rx.len() < MAX_DGRAM_QLEN) { r |= POLLOUT; }
+                // unix_shutdown(): the peer's SHUT_RD sets our SEND_SHUTDOWN;
+                // with our receive side shut too, sk_shutdown == SHUTDOWN_MASK.
+                if self.ty != SOCK_DGRAM && rcv_shut && (own_shut_wr || pg.shut_rd) { r |= POLLHUP; }
+            }
             None if self.ty == SOCK_DGRAM => r |= POLLOUT,
             None => if connected { r |= POLLOUT; },
         }

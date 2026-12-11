@@ -678,13 +678,13 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                             } else {
                                 crate::trace::on_openat(dirfd, p_str, flags, mode);
                                 let a = hit.attr;
-                                if !follow_final && vfs::is_lnk(a.mode) {
-                                    fs.release(loc.ino);
-                                    return Err(ELOOP);
-                                }
                                 if flags & O_DIRECTORY != 0 && !vfs::is_dir(a.mode) {
                                     fs.release(loc.ino);
                                     return Err(ENOTDIR);
+                                }
+                                if !follow_final && vfs::is_lnk(a.mode) {
+                                    fs.release(loc.ino);
+                                    return Err(ELOOP);
                                 }
                                 if vfs::is_dir(a.mode) && ((flags & O_ACCMODE != O_RDONLY) || (flags & O_CREAT != 0)) {
                                     fs.release(loc.ino);
@@ -1089,8 +1089,9 @@ pub(crate) fn do_open_path_file(
             ll_ioctl_dev_denied = crate::landlock::check_path(&canon_l, crate::landlock::LANDLOCK_ACCESS_FS_IOCTL_DEV).is_err();
         }
     }
-    if flags & O_NOFOLLOW != 0 && vfs::is_lnk(a.mode) && flags & O_PATH == 0 { return Err(ELOOP); }
+    // do_open(): LOOKUP_DIRECTORY (ENOTDIR) is checked before may_open()'s ELOOP.
     if flags & O_DIRECTORY != 0 && !vfs::is_dir(a.mode) { return Err(ENOTDIR); }
+    if flags & O_NOFOLLOW != 0 && vfs::is_lnk(a.mode) && flags & O_PATH == 0 { return Err(ELOOP); }
     if vfs::is_dir(a.mode) && (flags & O_ACCMODE != O_RDONLY || (existed && flags & O_CREAT != 0) || flags & O_TRUNC != 0) { return Err(EISDIR); }
     if existed && flags & O_PATH == 0 {
         const O_NOATIME: u32 = 0o1000000;
@@ -1644,7 +1645,9 @@ pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: 
             };
             if vfs::vops::str_eq(fs_name, "memfd") {
                 let seals = memfd_seals(fs, loc.ino);
-                if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 { return Err(EPERM); }
+                // generic_write_checks() returns 0 for an empty write before
+                // shmem_write_begin() would refuse a sealed file.
+                if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 && !buf.is_empty() { return Err(EPERM); }
                 if seals & F_SEAL_GROW != 0 && pos.saturating_add(buf.len() as u64) > fs.getattr(loc.ino)?.size {
                     return Err(EPERM);
                 }
@@ -1653,7 +1656,7 @@ pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: 
             let buf = if fsize_lim != u64::MAX {
                 if buf.is_empty() { return Ok(0); }
                 if pos >= fsize_lim {
-                    crate::signal::send_current_thread(25);
+                    if let Some(xt) = crate::process::current_thread() { crate::signal::send_thread_info(&xt, 25, crate::signal::info_from_current(25, crate::signal::SI_USER)); }
                     return Err(EFBIG);
                 }
                 let take = ((fsize_lim - pos) as usize).min(buf.len());
@@ -2066,6 +2069,10 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, skip_pos_lo
     check_rw_at(f, at)?;
     if !f.readable() { return Err(EBADF); }
     if count > 0 && !crate::uaccess::access_ok(ubuf, count) { return Err(EFAULT); }
+    // rw_verify_area(): pos + count must not pass LLONG_MAX.
+    if let Some(pos) = at {
+        if pos > (i64::MAX as u64) || (count as u64) > (i64::MAX as u64) - pos { return Err(EINVAL); }
+    }
     if at.is_none() {
         if let Kind::PipeRead(p) | Kind::PipeRW(p) = &f.kind {
             crate::trace::on_func("vfs_read");
@@ -2462,6 +2469,10 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
     check_rw_at(f, at)?;
     if !f.writable() { return Err(EBADF); }
     if count > 0 && !crate::uaccess::access_ok(ubuf, count) { return Err(EFAULT); }
+    // rw_verify_area(): pos + count must not pass LLONG_MAX.
+    if let Some(pos) = at {
+        if pos > (i64::MAX as u64) || (count as u64) > (i64::MAX as u64) - pos { return Err(EINVAL); }
+    }
     if let Kind::Chr { dev, .. } = &f.kind {
         if dev.is_null_dev() {
             let n = clamp_rw_count(count);
@@ -2483,7 +2494,7 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
         }
         if let Kind::Anon(a) = &f.kind {
             if let Some(efd) = a.as_eventfd() {
-                if count < 8 { return Err(EINVAL); }
+                if count != 8 { return Err(EINVAL); }
                 let v: u64 = match read_val(ubuf) { Ok(x) => x, Err(_) => return Err(EFAULT) };
                 let res = efd.write_u64(v, f.nonblock())?;
                 crate::cgroup::account_io_char_current(true, 8);
@@ -3690,6 +3701,11 @@ pub(crate) fn sys_getdents64(fd: i32, ubuf: u64, count: usize) -> R {
 
 pub(crate) fn sys_pipe2(fds: u64, flags: u32) -> R {
     const ENOPKG: i32 = 65;
+    // __do_pipe_flags(): unknown flags are EINVAL; O_NOTIFICATION_PIPE
+    // (== O_EXCL) needs CONFIG_WATCH_QUEUE, which this kernel lacks.
+    if flags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT | O_EXCL) != 0 {
+        return Err(EINVAL);
+    }
     if flags & O_EXCL != 0 {
         return Err(ENOPKG);
     }
@@ -4775,6 +4791,33 @@ pub(crate) fn sys_unlinkat(dirfd: i32, path: u64, flags: u32) -> R {
 }
 
 pub(crate) fn do_unlinkat_path(v: &Arc<Vfs>, b: Loc, p: &str, flags: u32) -> R {
+    // do_rmdir()/do_unlinkat(): a path naming the root (LAST_ROOT) is EBUSY
+    // for rmdir and EISDIR for unlink; for unlink, a trailing slash after the
+    // last component is ENOTDIR on a non-directory and EISDIR on a directory
+    // (the "slashes" exit), never a successful unlink.
+    {
+        let pb = p.as_bytes();
+        let plen = pb.len();
+        let mut end = plen;
+        while end > 0 && pb[end - 1] == b'/'
+            invariant 0 <= end <= plen == pb@.len(),
+            decreases end,
+        {
+            end -= 1;
+        }
+        if plen > 0 && end == 0 {
+            return Err(if flags & AT_REMOVEDIR != 0 { EBUSY } else { EISDIR });
+        }
+        if end < plen && flags & AT_REMOVEDIR == 0 {
+            let stem = match vfs::vops::str_subslice(p, 0, end) {
+                Some(s) => s,
+                None => return Err(ENOENT),
+            };
+            let l = v.resolve(b, stem, false)?;
+            let a = v.stat(l)?;
+            return Err(if vfs::is_dir(a.mode) { EISDIR } else { ENOTDIR });
+        }
+    }
     if let Some(lp) = ll_path_resolved(v, b, p, false) {
         let bit = if flags & AT_REMOVEDIR != 0 {
             crate::landlock::LANDLOCK_ACCESS_FS_REMOVE_DIR
@@ -4920,6 +4963,10 @@ pub(crate) fn sys_symlinkat(target: u64, dirfd: i32, path: u64) -> R {
 }
 
 pub(crate) fn do_symlinkat_path(v: &Arc<Vfs>, b: Loc, t: &str, p: &str) -> R {
+    // getname(oldname): an empty target is ENOENT.
+    if t.is_empty() {
+        return Err(ENOENT);
+    }
     if let Some(lp) = ll_path_resolved(v, b, p, false) {
         crate::landlock::check_path(&lp, crate::landlock::LANDLOCK_ACCESS_FS_MAKE_SYM)?;
     }
@@ -5574,7 +5621,7 @@ pub(crate) fn sys_truncate(path: u64, len: i64) -> R {
         None => u64::MAX,
     };
     if (len as u64) > fsize_lim {
-        crate::signal::send_current_thread(25);
+        if let Some(xt) = crate::process::current_thread() { crate::signal::send_thread_info(&xt, 25, crate::signal::info_from_current(25, crate::signal::SI_USER)); }
         return Err(EFBIG);
     }
     let r = setattr_at(AT_FDCWD, path, 0, vfs::SetAttr { size: Some(len as u64), ..Default::default() })?;
@@ -5621,7 +5668,7 @@ pub(crate) fn sys_ftruncate(fd: i32, len: i64) -> R {
         None => u64::MAX,
     };
     if (len as u64) > fsize_lim {
-        crate::signal::send_current_thread(25);
+        if let Some(xt) = crate::process::current_thread() { crate::signal::send_thread_info(&xt, 25, crate::signal::info_from_current(25, crate::signal::SI_USER)); }
         return Err(EFBIG);
     }
     let trunc_quota_info = if crate::pstore_quota::QUOTA_ACTIVE.load() {
@@ -5837,25 +5884,46 @@ pub(crate) fn sys_copy_file_range(fin: i32, offin: u64, fout: i32, offout: u64, 
     let (ia, ib) = (stat_of_file(&a)?.1, stat_of_file(&b)?.1);
     if vfs::is_dir(ia.mode) || vfs::is_dir(ib.mode) { return Err(EISDIR); }
     if ia.mode & vfs::S_IFMT != vfs::S_IFREG || ib.mode & vfs::S_IFMT != vfs::S_IFREG { return Err(EINVAL); }
-    let mut pi: Option<u64> = if offin != 0 {
+    let raw_in: Option<i64> = if offin != 0 {
         let v: i64 = match read_val(offin) {
             Ok(x) => x,
             Err(e) => return Err(efault(e)),
         };
-        if v < 0 { return Err(EINVAL); }
-        Some(v as u64)
+        Some(v)
     } else {
         None
     };
-    let mut po: Option<u64> = if offout != 0 {
+    let raw_out: Option<i64> = if offout != 0 {
         let v: i64 = match read_val(offout) {
             Ok(x) => x,
             Err(e) => return Err(efault(e)),
         };
-        if v < 0 { return Err(EINVAL); }
-        Some(v as u64)
+        Some(v)
     } else {
         None
+    };
+    // generic_copy_file_checks(): an offset that wraps when len is added
+    // (unsigned, as C promotes loff_t + size_t) is EOVERFLOW; any other
+    // negative offset then fails rw_verify_area() with EINVAL.
+    if let Some(v) = raw_in {
+        if (v as u64) > u64::MAX - (len as u64) { return Err(EOVERFLOW_); }
+    }
+    if let Some(v) = raw_out {
+        if (v as u64) > u64::MAX - (len as u64) { return Err(EOVERFLOW_); }
+    }
+    let mut pi: Option<u64> = match raw_in {
+        Some(v) => {
+            if v < 0 { return Err(EINVAL); }
+            Some(v as u64)
+        }
+        None => None,
+    };
+    let mut po: Option<u64> = match raw_out {
+        Some(v) => {
+            if v < 0 { return Err(EINVAL); }
+            Some(v as u64)
+        }
+        None => None,
     };
     let same = match (a.loc(), b.loc()) {
         (Some((_, x)), Some((_, y))) => x == y,

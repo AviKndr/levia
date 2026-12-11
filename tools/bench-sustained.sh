@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sustained multi-window throughput & p50/p95/p99 tail-latency comparison:
-# Lane C (Linux 7.2.3) vs Lane B (Rust kernel) under identical -smp 4 -m 1024.
+# Lane C (stock Linux 7.3; 6.18 if absent) vs Lane B (Rust kernel) under identical -smp 4 -m 1024.
 # Default: 20s per workload x 5 workloads = 100s continuous sustained load per kernel.
 set -euo pipefail
 

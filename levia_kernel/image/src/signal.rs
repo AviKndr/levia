@@ -550,6 +550,38 @@ pub fn force_with_esr(regs: &mut PtRegs, sig: u32, addr: u64, esr: u64) {
     enqueue(&t.sigq, &t.pending, sig, i);
 }
 
+/// force_sig_info_to_task(HANDLER_CURRENT) with the caller's siginfo: a
+/// blocked or ignored signal is unblocked and reset to SIG_DFL, so it is
+/// always taken (force_sig_seccomp()).
+pub fn force_info(sig: u32, i: Info) -> (queued: bool)
+    ensures
+        queued ==> (1u32 <= sig && sig <= 64u32),
+{
+    if !valid_sig(sig) { return false; }
+    let t = match current_thread() {
+        Some(th) => th,
+        None => return false,
+    };
+    let h = t.process.sighand.lock_irqsave().clone();
+    let cur_mask = t.sigmask.load();
+    let new_mask = {
+        let mut acts = h.lock_irqsave();
+        let (reset_to_dfl, new_mask, _) = match prepare_force_sig(sig, acts[sig as usize].sa_handler, cur_mask, 0) {
+            Some(v) => v,
+            None => return false,
+        };
+        if reset_to_dfl {
+            let mut a_copy = acts[sig as usize];
+            a_copy.sa_handler = SIG_DFL;
+            acts[sig as usize] = a_copy;
+        }
+        new_mask
+    };
+    t.sigmask.store(new_mask);
+    enqueue(&t.sigq, &t.pending, sig, i);
+    true
+}
+
 /// A synchronous fault: the signal must be taken, so a blocked or ignored
 /// one reverts to its default (force_sig_fault()).
 pub fn force(regs: &mut PtRegs, sig: u32, addr: u64) {

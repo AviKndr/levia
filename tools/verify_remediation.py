@@ -40,6 +40,12 @@ EXPECTED_CASES = [
     "pty_slot_release_race",
     "protected_hardlinks",
     "iouring_nop_read_batch",
+    "waitid_nowexited_zombie",
+    "kill_sigcont_same_session",
+    "seccomp_listener_recv_poll",
+    "seccomp_actions_and_flags",
+    "unix_shutdown_pollhup",
+    "errno_table",
 ]
 
 
