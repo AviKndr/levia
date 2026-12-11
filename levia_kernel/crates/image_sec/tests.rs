@@ -1224,6 +1224,25 @@ fn test_selinux_binary_policydb_enforcement_and_fail_closed() {
         );
         assert_eq!(wr_deny.allowed, 0);
 
+        // A requested kernel permission the policy does not define (the test
+        // "file" class has only read/write/open: no getattr) is denied under
+        // deny_unknown, not dropped from the request.
+        let unmapped_deny = compute_kernel_access(
+            &pol, true, true, "untrusted_app", "target_file",
+            SECCLASS_FILE, FILE_PERM_READ | FILE_PERM_GETATTR, 5,
+        );
+        assert_eq!(unmapped_deny.allowed, 0);
+        assert!(!kernel_perms_all_mapped(&pol, SECCLASS_FILE, FILE_PERM_GETATTR));
+        assert!(kernel_perms_all_mapped(&pol, SECCLASS_FILE, FILE_PERM_READ | FILE_PERM_OPEN));
+        // With an allow_unknown policy (cfg bit 2) the undefined bit is allowed.
+        let pol_au = parse_policy_load(&build_test_binary_policy(ver, 5)).expect("allow_unknown policy");
+        assert!(!pol_au.bin_deny_unknown);
+        let unmapped_allow = compute_kernel_access(
+            &pol_au, true, false, "untrusted_app", "target_file",
+            SECCLASS_FILE, FILE_PERM_READ | FILE_PERM_GETATTR, 6,
+        );
+        assert_eq!(unmapped_allow.allowed, FILE_PERM_READ | FILE_PERM_GETATTR);
+
         // Unknown types / classes fail closed.
         let unk_deny = compute_kernel_access(
             &pol, true, true, "unknown_dom", "target_file",

@@ -861,6 +861,22 @@ fn find_bin_class_by_name<'a>(classes: &'a Vec<BinClass>, cname: &str) -> Option
     None
 }
 
+/// The binary-policy class id and permission bit for a class and permission
+/// named as in the policy source; (0, 0) when the loaded policy does not define
+/// them (or no binary policy is loaded).
+pub fn lookup_bin_class_perm(policy: &SePolicy, cname: &str, pname: &str) -> (r: (u16, u32))
+    ensures
+        !policy.is_binary ==> (r.0 == 0u16 && r.1 == 0u32),
+{
+    if !policy.is_binary {
+        return (0, 0);
+    }
+    match find_bin_class_by_name(&policy.bin_classes, cname) {
+        Some(c) => (c.id, find_bin_perm_bit(c, pname)),
+        None => (0, 0),
+    }
+}
+
 fn compute_bin_kernel_tables(classes: &Vec<BinClass>) -> ([u16; 22], [u32; 11], [u32; 4], [u32; 2]) {
     let mut kcls = [0u16; 22];
     let mut kfile = [0u32; 11];
@@ -2010,6 +2026,60 @@ pub fn compute_access(
     }
 }
 
+/// True when every requested kernel permission bit has a counterpart in the
+/// loaded binary policy. Under deny_unknown Linux denies a permission the
+/// policy does not define; it must not be dropped from the request.
+pub fn kernel_perms_all_mapped(policy: &SePolicy, kclass_id: u16, kperm_mask: u32) -> (ok: bool)
+    ensures
+        !policy.is_binary ==> ok,
+        (policy.is_binary && kclass_id == SECCLASS_BINDER && kperm_mask >= 16u32) ==> !ok,
+{
+    if !policy.is_binary {
+        return true;
+    }
+    if kclass_id == SECCLASS_BINDER {
+        if kperm_mask >= 16u32 {
+            return false;
+        }
+        let mut bi: usize = 0;
+        while bi < 4
+            invariant 0usize <= bi <= 4usize, policy.is_binary,
+            decreases 4usize - bi,
+        {
+            if (kperm_mask & (1u32 << (bi as u32))) != 0 && policy.kbinder_perm_masks[bi] == 0 {
+                return false;
+            }
+            bi += 1;
+        }
+        true
+    } else if kclass_id == SECCLASS_UNIX_STREAM_SOCKET || kclass_id == SECCLASS_UNIX_DGRAM_SOCKET {
+        if (kperm_mask & !SOCK_PERM_CONNECTTO) != 0 {
+            return false;
+        }
+        let m = if kclass_id == SECCLASS_UNIX_STREAM_SOCKET {
+            policy.ksock_connectto_masks[0]
+        } else {
+            policy.ksock_connectto_masks[1]
+        };
+        (kperm_mask & SOCK_PERM_CONNECTTO) == 0 || m != 0
+    } else {
+        if kperm_mask >= (1u32 << 11u32) {
+            return false;
+        }
+        let mut fi: usize = 0;
+        while fi < 11
+            invariant 0usize <= fi <= 11usize, policy.is_binary,
+            decreases 11usize - fi,
+        {
+            if (kperm_mask & (1u32 << (fi as u32))) != 0 && policy.kfile_perm_masks[fi] == 0 {
+                return false;
+            }
+            fi += 1;
+        }
+        true
+    }
+}
+
 pub fn map_kernel_perm_mask(policy: &SePolicy, kclass_id: u16, kperm_mask: u32) -> (u16, u32) {
     if !policy.is_binary {
         return (kclass_id, kperm_mask);
@@ -2086,6 +2156,16 @@ pub fn compute_kernel_access(
     let av = compute_access(policy, true, eff_deny, src_ty, dst_ty, bin_cls, bin_req, seqno);
     if av.flags & SELINUX_AVD_FLAGS_PERMISSIVE != 0 {
         return av;
+    }
+    if eff_deny && !kernel_perms_all_mapped(policy, kclass_id, krequested) {
+        return AvDecision {
+            allowed: 0,
+            decided: av.decided,
+            auditallow: av.auditallow,
+            auditdeny: av.auditdeny,
+            seqno: av.seqno,
+            flags: av.flags,
+        };
     }
     let mut k_allowed: u32 = 0;
     if (av.allowed & bin_req) == bin_req {

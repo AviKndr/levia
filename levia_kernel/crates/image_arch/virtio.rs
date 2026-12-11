@@ -700,10 +700,42 @@ pub fn quiesce_all() {
     dsb_sy();
 }
 
+/// Linux vp_modern_map_capability() minimum lengths per virtio-pci cap type.
+pub fn cap_min_len(kind: u8) -> (n: u64)
+    ensures
+        kind == 1u8 ==> n == 0x38u64,
+        kind == 2u8 ==> n == 2u64,
+        kind == 3u8 ==> n == 1u64,
+{
+    if kind == COMMON {
+        0x38
+    } else if kind == NOTIFY {
+        2
+    } else if kind == ISR {
+        1
+    } else {
+        0
+    }
+}
+
+/// The 2-byte notify register for queue_notify_off `noff` lies inside the
+/// notify capability: noff * multiplier + 2 <= notify_len.
+pub fn notify_in_bounds(noff: u16, mult: u32, notify_len: u64) -> (ok: bool)
+    ensures
+        ok ==> (noff as int) * (mult as int) + 2 <= notify_len as int,
+{
+    match (noff as u64).checked_mul(mult as u64) {
+        Some(o) => o <= notify_len && notify_len - o >= 2,
+        None => false,
+    }
+}
+
 pub struct Transport {
     pub common: u64,
     pub notify: u64,
     pub notify_mult: u32,
+    /// Length of the modern-PCI notify capability region (0 for other kinds).
+    pub notify_len: u64,
     pub isr: u64,
     pub device: u64,
     pub irq: u32,
@@ -740,6 +772,7 @@ impl Transport {
             common: va,
             notify: va + MMIO_QUEUE_NOTIFY,
             notify_mult: 0,
+            notify_len: 0,
             isr: va + MMIO_INTERRUPT_STATUS,
             device: va + MMIO_CONFIG,
             irq,
@@ -991,6 +1024,19 @@ impl Queue {
             }
         };
         let size = clamp_vq_size(dev_max, max)?;
+        // Read queue_notify_off once: the value bounds-checked here is the one
+        // used for the notify address below (the device cannot change it).
+        let mut checked_noff: u64 = 0;
+        match t.kind {
+            TransportKind::ModernPci => {
+                let noff = mmio_read16(t.common.wrapping_add(QUEUE_NOTIFY_OFF));
+                if !notify_in_bounds(noff, t.notify_mult, t.notify_len) {
+                    return None;
+                }
+                checked_noff = noff as u64;
+            }
+            _ => {}
+        }
         let layout = if legacy_align {
             compute_legacy_vq_layout(size)
         } else {
@@ -1031,8 +1077,7 @@ impl Queue {
         }
         let notify_addr = match t.kind {
             TransportKind::ModernPci => {
-                let noff = mmio_read16(t.common.wrapping_add(QUEUE_NOTIFY_OFF)) as u64;
-                t.notify.wrapping_add(noff.wrapping_mul(t.notify_mult as u64))
+                t.notify.wrapping_add(checked_noff.wrapping_mul(t.notify_mult as u64))
             }
             TransportKind::LegacyPci | TransportKind::MmioV1 | TransportKind::MmioV2 => t.notify,
         };
@@ -1367,6 +1412,7 @@ impl Transport {
             common: 0,
             notify: 0,
             notify_mult: 0,
+            notify_len: 0,
             isr: 0,
             device: 0,
             irq: d.irq,
@@ -1393,12 +1439,15 @@ impl Transport {
                     let kind = pci::read8(d, p.wrapping_add(3));
                     let bar = pci::read8(d, p.wrapping_add(4)) as usize;
                     let off = pci::read32(d, p.wrapping_add(8)) as u64;
+                    let len = pci::read32(d, p.wrapping_add(12)) as u64;
                     let base = if bar < 6 { d.bar_vas[bar] } else { 0 };
-                    if base != 0 {
+                    let bar_sz = if bar < 6 { d.bar_sizes[bar] } else { 0 };
+                    if base != 0 && len >= cap_min_len(kind) && pci::bar_range_ok(bar_sz, off, len) {
                         if kind == COMMON {
                             t.common = base.wrapping_add(off);
                         } else if kind == NOTIFY {
                             t.notify = base.wrapping_add(off);
+                            t.notify_len = len;
                             t.notify_mult = pci::read32(d, p.wrapping_add(16));
                         } else if kind == ISR {
                             t.isr = base.wrapping_add(off);

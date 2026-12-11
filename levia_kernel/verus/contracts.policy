@@ -17,16 +17,16 @@ crate crates/ext4          min_ensures=460  min_proof=38  min_spec=74
 crate crates/mm            min_ensures=211  min_proof=53  min_spec=115
 crate crates/sync          min_ensures=129  min_proof=27  min_spec=106
 crate crates/vfs           min_ensures=278  min_proof=38  min_spec=81
-crate crates/image_arch    min_ensures=317  min_proof=16  min_spec=78
+crate crates/image_arch    min_ensures=320  min_proof=16  min_spec=78
 crate crates/image_bpf     min_ensures=62   min_proof=3   min_spec=22
 crate crates/image_fs      min_ensures=156  min_proof=32  min_spec=63
 crate crates/image_io      min_ensures=342  min_proof=31  min_spec=71
 crate crates/image_mm_sched min_ensures=291  min_proof=43  min_spec=82
 crate crates/image_net     min_ensures=422  min_proof=18  min_spec=64
 crate crates/image_proc    min_ensures=209  min_proof=19  min_spec=88
-crate crates/image_sec     min_ensures=227  min_proof=21  min_spec=71
+crate crates/image_sec     min_ensures=229  min_proof=21  min_spec=71
 crate crates/image_tty     min_ensures=105  min_proof=3   min_spec=18
-crate image                min_ensures=769  min_proof=57  min_spec=183
+crate image                min_ensures=773  min_proof=57  min_spec=183
 
 # ---- Named Security Contracts ----
 contract security image src/uaccess.rs theorem_user_kernel_va_disjoint
@@ -55,6 +55,13 @@ contract security crates/image_arch highmap.rs kernel_bti_text_attrs
 contract security image src/syscall_fs.rs validate_fchroot_failfs
 contract security image src/nsproxy.rs sys_setns
 contract security image src/net/raw.rs check_ping_perm
+contract security crates/image_arch pci.rs bar_range_ok
+contract security crates/image_arch virtio.rs notify_in_bounds
+contract security crates/image_sec selinux.rs kernel_perms_all_mapped
+contract security image src/selinux.rs check_named
+contract security image src/selinux.rs check_exec_transition
+contract security image src/syscall_fs.rs safe_hardlink_mode
+contract security image src/perm.rs has
 
 # ---- Named ABI & Syscall Contracts ----
 contract abi image src/syscall.rs validate_close_range_args

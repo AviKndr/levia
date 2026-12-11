@@ -300,7 +300,10 @@ pub fn xt_limit_match(data: &mut [u8], now_ns: u64) -> bool {
         return false;
     }
     let cost = avg * 100_000u64;
-    let cap = if cost > u64::MAX / burst { u64::MAX } else { cost * burst };
+    let cap = match cost.checked_mul(burst) {
+        Some(v) => v,
+        None => u64::MAX,
+    };
     let prev = r64_le(data, 8);
     let mut credit = r64_le(data, 16);
     if prev == 0 || prev > now_ns {

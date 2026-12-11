@@ -6810,13 +6810,14 @@ fn apply_uid_cred(op: UidCredOp) -> R {
         Some(v) => *v,
         None => 0,
     };
-    let drop_amb = {
+    let (drop_amb, cred_before, cred_after) = {
         let mut g = p.cred.lock_irqsave();
+        let cred_before = *g;
         if uns.id == 0 {
             let (nc, drop_amb) = eval_uid_cred(&*g, secbits, &op)?;
             *g = nc;
             p.sync_cred_mirrors(&nc);
-            drop_amb
+            (drop_amb, cred_before, nc)
         } else {
             let prev = *g;
             let mut ns_prev = prev;
@@ -6849,9 +6850,10 @@ fn apply_uid_cred(op: UidCredOp) -> R {
             nc.userns = prev.userns;
             *g = nc;
             p.sync_cred_mirrors(&nc);
-            drop_amb
+            (drop_amb, cred_before, nc)
         }
     };
+    crate::perm::reset_dumpable_on_cred_change(&p, &cred_before, &cred_after);
     if drop_amb {
         p.prctl.lock_irqsave().insert(PR_CAP_AMBIENT, 0);
     }
@@ -6865,6 +6867,7 @@ fn apply_gid_cred(op: GidCredOp<'_>) -> R {
     };
     let uns = crate::nsproxy::current().user;
     let mut g = p.cred.lock_irqsave();
+    let cred_before = *g;
     if uns.id == 0 {
         let nc = eval_gid_cred(&*g, &op)?;
         *g = nc;
@@ -6902,6 +6905,9 @@ fn apply_gid_cred(op: GidCredOp<'_>) -> R {
         *g = nc;
         p.sync_cred_mirrors(&nc);
     }
+    let cred_after = *g;
+    vfs::vops::drop_val(g);
+    crate::perm::reset_dumpable_on_cred_change(&p, &cred_before, &cred_after);
     Ok(0)
 }
 

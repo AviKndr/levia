@@ -3710,6 +3710,8 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
              });
     proc_.rw("sys/fs/leases-enable", || fmt_u64_nl(crate::locks::LEASES_ENABLE.load() as u64),
              move |b: &[u8]| write_u32_sysctl(&crate::locks::LEASES_ENABLE, 1, b));
+    proc_.rw("sys/fs/protected_hardlinks", || fmt_u64_nl(crate::syscall_fs::PROTECTED_HARDLINKS.load() as u64),
+             move |b: &[u8]| write_u32_sysctl(&crate::syscall_fs::PROTECTED_HARDLINKS, 1, b));
     proc_.rw("sys/fs/inotify/max_user_instances", || fmt_u64_nl(INOTIFY_INST.load() as u64),
              move |b: &[u8]| write_u32_sysctl(&INOTIFY_INST, i32::MAX as u32, b));
     proc_.rw("sys/fs/inotify/max_user_watches", || fmt_u64_nl(INOTIFY_WATCH.load() as u64),

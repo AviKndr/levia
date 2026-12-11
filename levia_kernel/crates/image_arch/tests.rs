@@ -87,6 +87,28 @@ fn test_pci_bar_and_virtio_ring() {
 }
 
 #[test]
+fn test_mmio_offsets_bounded_by_bar() {
+    // MSI-X: 2048-entry table (32 KiB) at offset 0 of a 32 KiB BAR fits; one
+    // byte further does not; a huge offset cannot wrap around.
+    assert!(pci::bar_range_ok(0x8000, 0, 0x8000));
+    assert!(!pci::bar_range_ok(0x8000, 8, 0x8000));
+    assert!(!pci::bar_range_ok(0x4000, 0xffff_fff8, 16));
+    assert!(!pci::bar_range_ok(0x1000, u64::MAX, 2));
+    assert!(pci::bar_range_ok(0x1000, 0x1000, 0));
+    // virtio-pci cap minimum lengths (Linux vp_modern_map_capability).
+    assert_eq!(virtio::cap_min_len(1), 0x38);
+    assert_eq!(virtio::cap_min_len(2), 2);
+    assert_eq!(virtio::cap_min_len(3), 1);
+    assert_eq!(virtio::cap_min_len(4), 0);
+    // notify register: off * mult + 2 must fit in the notify cap.
+    assert!(virtio::notify_in_bounds(3, 4, 14));
+    assert!(!virtio::notify_in_bounds(3, 4, 13));
+    assert!(!virtio::notify_in_bounds(0xffff, u32::MAX, 0x1000));
+    assert!(virtio::notify_in_bounds(0, 0, 2));
+    assert!(!virtio::notify_in_bounds(0, 0, 1));
+}
+
+#[test]
 fn test_highmap_and_gic_helpers() {
     let low = highmap::ioremap_low_linear(0x0900_0000, 0x1000).unwrap();
     assert_eq!(Some(low), highmap::linear_p2v(0x0900_0000));

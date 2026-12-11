@@ -306,6 +306,38 @@ pub(crate) fn statx_buf(v: &Vfs, l: Loc, a: &vfs::Attr, req_mask: u32) -> [u8; S
 
 exec static INOTIFY_COOKIE: AtomicU32Cell = AtomicU32Cell::new(1);
 
+/// fs.protected_hardlinks (0 by default, as in the stock kernel).
+pub exec static PROTECTED_HARDLINKS: AtomicU32Cell = AtomicU32Cell::new(0);
+
+/// Linux may_linkat(): with fs.protected_hardlinks set, only the owner of the
+/// source inode (or a CAP_FOWNER holder) may hard-link anything; others may
+/// link only a "safe" source: a regular file that is not setuid, not
+/// setgid-executable, and that they can both read and write.
+/// Linux safe_hardlink_source() mode test: a regular file that is neither
+/// setuid nor setgid-executable (S_IFMT 0o170000, S_IFREG 0o100000,
+/// S_ISUID 0o4000, S_ISGID 0o2000, S_IXGRP 0o010).
+fn safe_hardlink_mode(mode: u32) -> (ok: bool)
+    ensures
+        ok == ((mode & 0o170000u32) == 0o100000u32
+            && (mode & 0o4000u32) == 0u32
+            && (mode & 0o2010u32) != 0o2010u32),
+{
+    (mode & 0o170000u32) == 0o100000u32 && (mode & 0o4000u32) == 0u32 && (mode & 0o2010u32) != 0o2010u32
+}
+
+fn may_linkat(v: &Arc<Vfs>, l: Loc) -> Result<(), i32> {
+    if PROTECTED_HARDLINKS.load() == 0 {
+        return Ok(());
+    }
+    let a = v.stat(l)?;
+    if a.uid == crate::perm::current().fsuid || crate::perm::capable_wrt_inode(&a, crate::perm::CAP_FOWNER) {
+        return Ok(());
+    }
+    let safe = safe_hardlink_mode(a.mode)
+        && crate::perm::check_loc(&v.fs(l), l.ino, &a, vfs::MAY_READ | vfs::MAY_WRITE).is_ok();
+    if safe { Ok(()) } else { Err(EPERM) }
+}
+
 pub(crate) fn parent_key_from_path(v: &Vfs, path: &str) -> Option<((usize, u64), String)> {
     let (dir, name) = split_parent_dir_name(path)?;
     match v.resolve(v.root(), &dir, true) {
@@ -1641,6 +1673,20 @@ pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: 
                 let cur = crate::perm::current();
                 crate::pstore_quota::quota_check_write(fs.sb_id() as u64, cur.uid, cur.gid, buf.len() as u64)?;
             }
+            // file_remove_privs(): a write by a caller without CAP_FSETID
+            // clears S_ISUID, and S_ISGID when group execute is set, on a
+            // regular file (Linux fs/inode.c should_remove_suid).
+            if !crate::perm::has(crate::perm::CAP_FSETID) {
+                let ka = fs.getattr(loc.ino)?;
+                let mut kill: u32 = 0;
+                if vfs::is_reg(ka.mode) {
+                    if ka.mode & vfs::S_ISUID != 0 { kill |= vfs::S_ISUID; }
+                    if ka.mode & (vfs::S_ISGID | 0o010) == (vfs::S_ISGID | 0o010) { kill |= vfs::S_ISGID; }
+                }
+                if kill != 0 && !crate::perm::capable_wrt_inode(&ka, crate::perm::CAP_FSETID) {
+                    fs.setattr(loc.ino, &vfs::SetAttr { mode: Some(ka.mode & 0o7777 & !kill), ..Default::default() })?;
+                }
+            }
             let n = fs.write(loc.ino, pos, buf)?;
             if n > 0 {
                 if cacheable && is_direct {
@@ -2009,139 +2055,6 @@ pub(crate) fn sys_read(fd: i32, ubuf: u64, count: usize, at: Option<u64>) -> (re
         || (sync::shared::Shared::strong_count(&f) <= 2usize
             && (crate::sched::current_syscall_fast_flags() & crate::sched::SFLAG_MULTI_THREADED) == 0u64);
     sys_read_file(&f, ubuf, count, at, skip_pos_lock)
-}
-
-pub(crate) fn sys_read_file_pub(f: &File, ubuf: u64, count: usize, at: Option<u64>) -> (res: R)
-    ensures
-        (count > 0usize
-            && !crate::uaccess::spec_access_ok(ubuf, count))
-            ==> res.is_err(),
-{
-    sys_read_file(f, ubuf, count, at, false)
-}
-
-/// Batch direct-user read for contiguous 4 KiB `IORING_OP_READ` SQEs on an uncached
-/// VFS/ramfs file (`iouring_read_4k_b8`). Fetches all `run <= 16` pages in one
-/// `read_pages_arc_into` lock acquisition, copies directly to user buffers, and charges
-/// atime/inotify/cgroup I/O once. Returns `false` if any precondition isn't met.
-pub(crate) fn io_uring_fast_read_batch_pages(
-    f: &File,
-    base_off: u64,
-    uaddrs: &[u64],
-    out_res: &mut [i32],
-) -> bool {
-    let run = uaddrs.len();
-    if run == 0 || run > 16usize || out_res.len() < run {
-        return false;
-    }
-    if !f.readable() || (f.flags.load_relaxed() & O_DIRECT) != 0 {
-        return false;
-    }
-    if !(f.no_fanotify.load_relaxed() || !crate::fanotify::has_perm_marks()) {
-        return false;
-    }
-    if FSVERITY_ACTIVE.load_relaxed() {
-        return false;
-    }
-    if (base_off & 4095u64) != 0 || base_off > (usize::MAX as u64).saturating_sub(65536u64) {
-        return false;
-    }
-    let (f_ns, fs, loc) = match &f.kind {
-        Kind::Inode { ns, fs, loc } => (ns, fs, loc),
-        _ => return false,
-    };
-    let fs_name = fs.name();
-    let is_ext4 = vfs::vops::str_eq(fs_name, "ext4");
-    if !((is_ext4 && !usermm::is_ext4_inode_cached(fs.sb_id(), loc.ino))
-        || (!is_ext4 && fs_is_mem_name(fs_name) && !usermm::is_memfs_inode_cached(fs.sb_id(), loc.ino)))
-    {
-        return false;
-    }
-    let start_pg = (base_off >> 12u64) as usize;
-    let mut pages: [Option<Arc<Vec<u8>>>; 16] = [
-        None, None, None, None, None, None, None, None,
-        None, None, None, None, None, None, None, None,
-    ];
-    let (filled, file_len, atime_sec) = match fs.read_pages_arc_fast(loc.ino, start_pg, &mut pages[..run]) {
-        Ok(Some(v)) => v,
-        Ok(None) => return false,
-        Err(e) => {
-            let mut k: usize = 0;
-            while k < run
-                invariant 0 <= k <= run <= out_res@.len(),
-                decreases run - k,
-            {
-                out_res[k] = if e == i32::MIN { -EINVAL } else { -e };
-                k += 1;
-            }
-            return true;
-        }
-    };
-    let filled_c = filled.min(run);
-    let mut total_bytes: u64 = 0;
-    let mut k: usize = 0;
-    while k < run
-        invariant
-            0 <= k <= run <= 16usize,
-            run <= uaddrs@.len(),
-            run <= out_res@.len(),
-        decreases run - k,
-    {
-        let cur_pos = (base_off as usize).saturating_add(k * 4096usize);
-        let avail = file_len.saturating_sub(cur_pos);
-        let n = 4096usize.min(avail);
-        if n == 0 {
-            out_res[k] = 0;
-        } else {
-            let ubuf = uaddrs[k];
-            let ok = if !crate::uaccess::access_ok(ubuf, n) {
-                false
-            } else if k < filled_c {
-                match &pages[k] {
-                    Some(p) if n <= p.len() => copy_to_user(ubuf, &p.as_slice()[..n]).is_ok(),
-                    _ => copy_to_user(ubuf, &ZERO_4K[..n]).is_ok(),
-                }
-            } else {
-                copy_to_user(ubuf, &ZERO_4K[..n]).is_ok()
-            };
-            if ok {
-                out_res[k] = n as i32;
-                total_bytes = total_bytes.saturating_add(n as u64);
-            } else {
-                out_res[k] = -EFAULT;
-            }
-        }
-        k += 1;
-    }
-    let rf = f.flags.load_relaxed();
-    if rf & 0o1000000 == 0 && fs.has_atime() {
-        let fast_now = crate::time::realtime_sec_fast();
-        if atime_sec != fast_now && !f_ns.is_ro(*loc) {
-            let now = crate::time::realtime_ns() / 1_000_000_000;
-            if atime_sec != now {
-                let mf = f_ns.mount_flags(*loc);
-                if mf & vfs::MNT_NOATIME == 0 {
-                    let need_update = if mf & vfs::MNT_RELATIME == 0 {
-                        true
-                    } else if let Ok(attr) = fs.getattr(loc.ino) {
-                        attr.atime <= attr.mtime
-                            || attr.atime <= attr.ctime
-                            || now.saturating_sub(attr.atime) >= 86400
-                    } else {
-                        false
-                    };
-                    if need_update {
-                        let _ = fs.setattr(loc.ino, &vfs::SetAttr { atime: Some(now), ..Default::default() });
-                    }
-                }
-            }
-        }
-    }
-    notify_file_event(f, 0x1);
-    if total_bytes > 0 {
-        crate::cgroup::account_io_current(false, total_bytes);
-    }
-    true
 }
 
 fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, skip_pos_lock: bool) -> (res: R)
@@ -5128,6 +5041,7 @@ pub(crate) fn do_linkat_path(
         if inode_flags(v, l) & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
             return Err(EPERM);
         }
+        may_linkat(v, l)?;
         v.link_loc(l, nb, n)?;
         Some(l)
     } else {
@@ -5143,6 +5057,7 @@ pub(crate) fn do_linkat_path(
             if inode_flags(v, l) & (FS_IMMUTABLE_FL | FS_APPEND_FL) != 0 {
                 return Err(EPERM);
             }
+            may_linkat(v, l)?;
         }
         if follow {
             let l = match tl {
@@ -5153,6 +5068,7 @@ pub(crate) fn do_linkat_path(
             if is_tmpfile_excl(key) {
                 return Err(ENOENT);
             }
+            may_linkat(v, l)?;
             v.link_loc(l, nb, n)?;
         } else if ob == nb {
             v.link(ob, o, n)?;
@@ -5678,6 +5594,20 @@ pub(crate) fn sys_ftruncate(fd: i32, len: i64) -> R {
     if f.ll_trunc_denied.load() { return Err(EACCES); }
     if let Kind::Inode { ns: f_ns, fs, loc } = &f.kind {
         if inode_flags(f_ns, *loc) & (FS_IMMUTABLE_FL | FS_APPEND_FL | FS_VERITY_FL) != 0 { return Err(EPERM); }
+        // file_remove_privs(): a truncate by a caller without CAP_FSETID
+        // clears S_ISUID, and S_ISGID when group execute is set, on a
+        // regular file (Linux fs/inode.c should_remove_suid).
+        if !crate::perm::has(crate::perm::CAP_FSETID) {
+            let ka = fs.getattr(loc.ino)?;
+            let mut kill: u32 = 0;
+            if vfs::is_reg(ka.mode) {
+                if ka.mode & vfs::S_ISUID != 0 { kill |= vfs::S_ISUID; }
+                if ka.mode & (vfs::S_ISGID | 0o010) == (vfs::S_ISGID | 0o010) { kill |= vfs::S_ISGID; }
+            }
+            if kill != 0 && !crate::perm::capable_wrt_inode(&ka, crate::perm::CAP_FSETID) {
+                fs.setattr(loc.ino, &vfs::SetAttr { mode: Some(ka.mode & 0o7777 & !kill), ..Default::default() })?;
+            }
+        }
         let seals = memfd_seals(fs, loc.ino);
         if seals != 0 {
             let old = fs.getattr(loc.ino)?.size;
@@ -8223,7 +8153,7 @@ pub(crate) fn check_xattr_ns(name: &str, mode: u32, write: bool) -> Result<(), i
     Err(EOPNOTSUPP)
 }
 
-fn selinux_inode_ctx(v: &Arc<Vfs>, l: Loc) -> String {
+pub(crate) fn selinux_inode_ctx(v: &Arc<Vfs>, l: Loc) -> String {
     let raw_opt = match v.fs(l).fs_ctl(l.ino, vfs::FsOp::GetXattr("security.selinux")) {
         Ok(vfs::FsOpReply::Bytes(b)) => Some(b),
         _ => {

@@ -312,6 +312,80 @@ pub fn check_access_ctx(src_ctx: &str, dst_ctx: &str, class_id: u16, perm_bit: u
     Ok(())
 }
 
+/// avc_has_perm() for a class and permission named in the loaded binary
+/// policy. Ok(true): the policy allows. Ok(false): the policy does not allow
+/// (or no binary policy is loaded) but the denial is not enforced, because
+/// SELinux or the source domain is permissive; the caller keeps its pre-policy
+/// rules as a floor. Err(EACCES): denied while enforcing. Every denial is
+/// logged ("avc:  denied" in kmsg plus the audit ring), as Linux logs denials
+/// in permissive mode.
+pub fn check_named(src_ctx: &str, dst_ctx: &str, cname: &str, pname: &str) -> (r: Result<bool, i32>)
+    ensures
+        match r { Ok(_) => true, Err(e) => e == EACCES },
+{
+    let pol = ensure_policy_loaded();
+    if !pol.is_binary {
+        return Ok(false);
+    }
+    let enforcing = is_enforcing();
+    let s = match validate_sec_context(src_ctx.as_bytes()) {
+        Ok(v) => v,
+        Err(_) => return if enforcing { Err(EACCES) } else { Ok(false) },
+    };
+    let d = match validate_sec_context(dst_ctx.as_bytes()) {
+        Ok(v) => v,
+        Err(_) => return if enforcing { Err(EACCES) } else { Ok(false) },
+    };
+    let (cls, bit) = lookup_bin_class_perm(&*pol, cname, pname);
+    let deny_unknown = DENY_UNKNOWN.load() != 0 || pol.bin_deny_unknown;
+    let mut permissive_domain = false;
+    let allowed = if cls == 0 || bit == 0 {
+        !(deny_unknown || pol.bin_reject_unknown)
+    } else {
+        let av = compute_access(&*pol, true, deny_unknown, s.ty.as_str(), d.ty.as_str(), cls, bit, SEQ_NO.load());
+        permissive_domain = (av.flags & SELINUX_AVD_FLAGS_PERMISSIVE) != 0;
+        (av.allowed & bit) == bit
+    };
+    if allowed {
+        return Ok(true);
+    }
+    let denies = enforcing && !permissive_domain;
+    crate::perm::audit_log(crate::perm::AUDIT_AVC, 0, if denies { -EACCES } else { 0 }, cls as u64, bit as u64);
+    let mut msg: Vec<u8> = Vec::new();
+    vfs::vops::vec_extend_from_slice(&mut msg, b"avc:  denied  { ");
+    vfs::vops::vec_extend_from_slice(&mut msg, pname.as_bytes());
+    vfs::vops::vec_extend_from_slice(&mut msg, b" } scontext=");
+    vfs::vops::vec_extend_from_slice(&mut msg, src_ctx.as_bytes());
+    vfs::vops::vec_extend_from_slice(&mut msg, b" tcontext=");
+    vfs::vops::vec_extend_from_slice(&mut msg, dst_ctx.as_bytes());
+    vfs::vops::vec_extend_from_slice(&mut msg, b" tclass=");
+    vfs::vops::vec_extend_from_slice(&mut msg, cname.as_bytes());
+    vfs::vops::vec_extend_from_slice(&mut msg, if denies { b" permissive=0" } else { b" permissive=1" });
+    crate::devices::kmsg_push(5, crate::time::now_ns() / 1000, msg.as_slice());
+    if denies { Err(EACCES) } else { Ok(false) }
+}
+
+/// security_bprm_creds_for_exec(): with attr/exec set, the domain change at
+/// execve needs process:transition (old -> new) and file:entrypoint
+/// (new -> executable). Checked before the point of no return.
+pub fn check_exec_transition(cur: &str, next: &str, file_ctx: &str) -> (r: Result<(), i32>)
+    ensures
+        match r { Ok(_) => true, Err(e) => e == EACCES },
+{
+    if next.is_empty() || vfs::vops::str_eq(cur, next) {
+        return Ok(());
+    }
+    match check_named(cur, next, "process", "transition") {
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    match check_named(next, file_ctx, "file", "entrypoint") {
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    Ok(())
+}
+
 pub fn check_binder_call(src_ctx: &str, dst_ctx: &str) -> Result<(), i32> {
     check_access_ctx(src_ctx, dst_ctx, SECCLASS_BINDER, BINDER_PERM_CALL)
 }
@@ -398,6 +472,57 @@ pub fn proc_attr_write(pid: u32, attr_name: &str, data: &[u8]) -> Result<usize, 
     } else {
         (false, false)
     };
+    if is_binary_policy_loaded() {
+        // selinux_setprocattr(): only a task may set its own attributes, and
+        // when enforcing the policy (not euid or capabilities) decides.
+        if me.pid != pid {
+            return Err(EACCES);
+        }
+        let cur = p.selinux.lock_irqsave().current.clone();
+        let perm = if vfs::vops::str_eq(attr_name, "current") {
+            "setcurrent"
+        } else if vfs::vops::str_eq(attr_name, "exec") {
+            "setexec"
+        } else if vfs::vops::str_eq(attr_name, "fscreate") {
+            "setfscreate"
+        } else if vfs::vops::str_eq(attr_name, "sockcreate") {
+            "setsockcreate"
+        } else if vfs::vops::str_eq(attr_name, "keycreate") {
+            "setkeycreate"
+        } else {
+            return Err(EACCES);
+        };
+        let by_self = check_named(&cur, &cur, "process", perm)?;
+        let by_trans = if vfs::vops::str_eq(attr_name, "current") && !vfs::vops::str_eq(&val, &cur) {
+            check_named(&cur, &val, "process", "dyntransition")?
+        } else {
+            true
+        };
+        if by_self && by_trans {
+            let mut se = p.selinux.lock_irqsave();
+            if vfs::vops::str_eq(attr_name, "current") {
+                se.prev = se.current.clone();
+                se.current = val;
+            } else if vfs::vops::str_eq(attr_name, "exec") {
+                se.exec = val;
+            } else if vfs::vops::str_eq(attr_name, "fscreate") {
+                if !val.is_empty() {
+                    FSCREATE_ACTIVE.store(true);
+                }
+                se.fscreate = val;
+            } else if vfs::vops::str_eq(attr_name, "sockcreate") {
+                se.sockcreate = val;
+            } else {
+                se.keycreate = val;
+            }
+            return Ok(data.len());
+        }
+        // Not allowed by the policy, but not enforced because SELinux (or this
+        // domain) is permissive: the denial was logged and the pre-policy rules
+        // below still decide. Deliberately stricter than Linux, which allows
+        // the change, so a permissive boot cannot be used to self-label as an
+        // arbitrary domain.
+    }
     let mut se = p.selinux.lock_irqsave();
     if vfs::vops::str_eq(attr_name, "current") {
         let zygote_ok = !is_enforcing()

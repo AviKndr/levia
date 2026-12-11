@@ -683,6 +683,18 @@ pub fn exec_loc(regs: &mut PtRegs, l: vfs::Loc, path_hint: &str, argv: &[String]
 
 #[verifier::exec_allows_no_decreases_clause]
 fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: &[String], depth: usize) -> Result<(), i32> {
+    if depth == 0 && crate::selinux::is_binary_policy_loaded() {
+        if let Some(cp) = current_process() {
+            let (cur, next) = {
+                let se = cp.selinux.lock_irqsave();
+                (se.current.clone(), se.exec.clone())
+            };
+            if !next.is_empty() {
+                let fctx = crate::syscall_fs::selinux_inode_ctx(&crate::storage::ns(), vfs::Loc { mnt: o.mnt, ino: o.ino });
+                crate::selinux::check_exec_transition(&cur, &next, &fctx)?;
+            }
+        }
+    }
     let head = read_at(&o, 0, 1024)?;
     if vfs::vops::bytes_starts_with(head.as_slice(), b"#!") {
         if depth > 4 || head.len() < 2 {
