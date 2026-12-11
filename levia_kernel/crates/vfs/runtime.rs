@@ -707,6 +707,26 @@ pub fn top_mount_gen() -> u64 {
     TOP_MOUNT_GEN.load()
 }
 pub exec static RENAME_GEN: AtomicU64Cell = AtomicU64Cell::new(1);
+/// Renames running now, from before the filesystem rename until the dcache
+/// has dropped the old names. A rename bumps RENAME_GEN before it leaves this
+/// count, so a scoped lookup that sees 0 here also sees the new generation.
+pub exec static RENAME_IN_FLIGHT: AtomicU64Cell = AtomicU64Cell::new(0);
+/// Bumped by every change of a mount table, under the table's write lock
+/// (`MountTable::ns_mut`). Unlike TOP_MOUNT_GEN it does not move on chmod or
+/// unlink, so scoped lookups are not failed by unrelated activity.
+pub exec static MNT_TOPO_GEN: AtomicU64Cell = AtomicU64Cell::new(1);
+
+/// Whether a ".." step of a RESOLVE_BENEATH / RESOLVE_IN_ROOT lookup can be
+/// trusted: no rename ran or is running and the mount tree did not change
+/// since the lookup started. Linux handle_dots() fails the step with EAGAIN
+/// when rename_lock or mount_lock moved, because a directory moved out of the
+/// scope lets ".." climb above the scope without passing through it.
+pub fn scoped_dotdot_safe(rgen0: u64, rgen_now: u64, renames_in_flight: u64, mgen0: u64, mgen_now: u64) -> (ok: bool)
+    ensures
+        ok == (renames_in_flight == 0u64 && rgen_now == rgen0 && mgen_now == mgen0),
+{
+    renames_in_flight == 0 && rgen_now == rgen0 && mgen_now == mgen0
+}
 
 struct MountTable {
     nss: BTreeMap<u64, NsMounts>,
@@ -723,6 +743,7 @@ impl MountTable {
     }
     fn ns_mut(&mut self, ns_id: u64) -> &mut NsMounts {
         let _ = TOP_MOUNT_GEN.fetch_add(1);
+        let _ = MNT_TOPO_GEN.fetch_add(1);
         if !self.nss.contains_key(&ns_id) {
             self.nss.insert(ns_id, NsMounts { metas: Vec::new(), aux: Vec::new(), root_mnt: 0, top_mounts: Vec::new(), top_mounts_gen: 0, root_fast: None });
         }
@@ -1748,6 +1769,19 @@ impl Vfs {
         if path.is_empty() {
             return Err(ENOENT);
         }
+        let scoped = resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
+        // rename_lock / mount_lock samples (Linux path_init for LOOKUP_IS_SCOPED).
+        // The mount generation is read under the table lock, so no mount change
+        // is half done when it is sampled.
+        let rgen0 = if scoped { RENAME_GEN.load() } else { 0 };
+        let mgen0 = if scoped {
+            let tbl = self.table.read();
+            let g = MNT_TOPO_GEN.load();
+            let _ = tbl.ns(self.ns_id);
+            g
+        } else {
+            0
+        };
         let proot = match perm() {
             Some(p) => p.root(),
             None => None,
@@ -1862,6 +1896,11 @@ impl Vfs {
                 }
             }
             let next = self.lookup_one(cur, part_str)?;
+            if scoped && part_str == ".."
+                && !scoped_dotdot_safe(rgen0, RENAME_GEN.load(), RENAME_IN_FLIGHT.load(), mgen0, MNT_TOPO_GEN.load())
+            {
+                return Err(EAGAIN);
+            }
             if resolve & RESOLVE_NO_XDEV != 0 && next.mnt != scope.mnt {
                 return Err(EXDEV);
             }
@@ -5507,7 +5546,12 @@ impl Vfs {
                 None
             }
         };
-        fs.rename(od.ino, &on, nd.ino, &nn)?;
+        let _ = RENAME_IN_FLIGHT.fetch_add(1);
+        if let Err(e) = fs.rename(od.ino, &on, nd.ino, &nn) {
+            let _ = RENAME_GEN.fetch_add(1);
+            let _ = RENAME_IN_FLIGHT.fetch_sub(1);
+            return Err(e);
+        }
         if let Some(di) = dst_ino {
             if di != src.ino {
                 self.detach_foreign_mounts_on(fsid, di, dst_gen);
@@ -5524,6 +5568,8 @@ impl Vfs {
             dc.borrow_mut().invalidate_dir(fsid, di);
         }
         dc.unlock();
+        let _ = RENAME_GEN.fetch_add(1);
+        let _ = RENAME_IN_FLIGHT.fetch_sub(1);
         Ok(())
     }
 
@@ -5559,7 +5605,12 @@ impl Vfs {
                 Self::check_rename_not_descendant(&fs, fs_root, mnt_root, dst.ino, od.ino)?;
             }
         }
-        fs.rename_exchange(od.ino, &on, nd.ino, &nn)?;
+        let _ = RENAME_IN_FLIGHT.fetch_add(1);
+        if let Err(e) = fs.rename_exchange(od.ino, &on, nd.ino, &nn) {
+            let _ = RENAME_GEN.fetch_add(1);
+            let _ = RENAME_IN_FLIGHT.fetch_sub(1);
+            return Err(e);
+        }
         let _ = RENAME_GEN.fetch_add(1);
         if od.mnt == 0 || nd.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
@@ -5568,6 +5619,8 @@ impl Vfs {
         dc.borrow_mut().invalidate_entry(fsid, od.ino, on.as_str().as_bytes());
         dc.borrow_mut().invalidate_entry(fsid, nd.ino, nn.as_str().as_bytes());
         dc.unlock();
+        let _ = RENAME_GEN.fetch_add(1);
+        let _ = RENAME_IN_FLIGHT.fetch_sub(1);
         Ok(())
     }
 

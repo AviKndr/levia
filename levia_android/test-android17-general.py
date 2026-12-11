@@ -337,10 +337,18 @@ def run_target(target_name: str, selftest_bin: str, binder_bin: str, sec_bin: st
         # Final health checks
         final_mi = bench_a17.parse_meminfo(vm.adb("shell", "cat /proc/meminfo", timeout=10).stdout)
         crash_txt = vm.adb("shell", "logcat -b crash -d -t 1500", timeout=10).stdout
-        bad_n, bad_lines = bench_a17.check_bad_crash_lines(crash_txt)
+        bad_n, bad_lines, bt_excluded = bench_a17.check_bad_crash_lines(crash_txt)
+        # Keep the raw crash buffer: the check's sample line alone cannot say
+        # which process crashed or why.
+        crash_dir = os.environ.get("LEVIA_A17_CRASH_DIR")
+        if crash_dir:
+            os.makedirs(crash_dir, exist_ok=True)
+            with open(os.path.join(crash_dir, f"{target_name}-crash.txt"), "w", encoding="utf-8") as cf:
+                cf.write(crash_txt)
         danger = vm.has_kernel_danger()
         rec.check("1_boot", "zero_kernel_dangers_final", not danger, f"MemFree={final_mi.get('MemFree')} MemAvail={final_mi.get('MemAvailable')}")
-        rec.check("1_boot", "zero_non_bt_crashes_final", bad_n == 0, f"bad_crashes={bad_n}" + (f" sample={bad_lines[0]}" if bad_lines else ""))
+        rec.check("1_boot", "zero_non_bt_crashes_final", bad_n == 0,
+                  f"bad_crashes={bad_n} bluetooth_excluded={bt_excluded}" + (f" sample={bad_lines[0]}" if bad_lines else ""))
     finally:
         srv.close()
         vm.close()

@@ -568,12 +568,20 @@ def check_bad_crash_lines(crash_txt: str) -> tuple[int, list[str], int]:
     line to the "(name)" it reports."""
     lines = [l.strip() for l in crash_txt.splitlines()]
     bt_pids: set[str] = set()
+    # crashed pid -> executable, from the tombstone header crash_dump logs:
+    # "pid: 313, ppid: 1, tid: 1008, name: android.hardwar  >>> /vendor/bin/hw/... <<<".
+    # The libc "Fatal signal ... pid 313 (android.hardwar)" line carries only
+    # the 15-byte comm, which cannot tell one android.hardware.* HAL from another.
+    crashed_exe: dict[str, str] = {}
     for i, ls in enumerate(lines):
         parts = ls.split()
         pid = parts[2] if len(parts) >= 3 else None
         m = re.search(r">>>\s*([^\s<]+)", ls)
         if m and pid and _BT_PROC_RE.search(m.group(1)):
             bt_pids.add(pid)
+        m2 = re.search(r"\bpid:\s*(\d+),(?:\s*ppid:\s*\d+,)?\s*tid:\s*\d+,\s*name:.*?>>>\s*([^\s<]+)", ls)
+        if m2:
+            crashed_exe[m2.group(1)] = m2.group(2)
         m = re.search(r"Process:\s*([^\s,]+)", ls)
         if m and pid and _BT_PROC_RE.search(m.group(1)):
             bt_pids.add(pid)
@@ -586,12 +594,13 @@ def check_bad_crash_lines(crash_txt: str) -> tuple[int, list[str], int]:
             continue
         parts = ls.split()
         pid = parts[2] if len(parts) >= 3 else None
-        fs = re.search(r"pid \d+ \(([^)]+)\)", ls)
-        is_bt = (pid in bt_pids) or bool(fs and _BT_PROC_RE.search(fs.group(1)))
+        fs = re.search(r"pid (\d+) \(([^)]+)\)", ls)
+        exe = crashed_exe.get(fs.group(1)) if fs else None
+        is_bt = (pid in bt_pids) or bool(fs and _BT_PROC_RE.search(fs.group(2))) or bool(exe and _BT_PROC_RE.search(exe))
         if is_bt:
             excluded += 1
         else:
-            bad.append(ls)
+            bad.append(f"{ls} [exe={exe}]" if exe else ls)
     return len(bad), bad[:10], excluded
 
 

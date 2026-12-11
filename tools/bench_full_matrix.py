@@ -67,7 +67,9 @@ ANDROID17_MOD_ORDER = [
 KERNELS = {
     "levia": {
         "label": "Levia (-O2)",
-        "image": os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image"),
+        # LEVIA_KERNEL_IMAGE benchmarks a saved build without touching bazel-bin.
+        "image": os.environ.get("LEVIA_KERNEL_IMAGE")
+        or os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image"),
         "append_base": "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init panic=-1 quiet",
         "needs_modules": False,
     },

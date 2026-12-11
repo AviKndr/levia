@@ -96,7 +96,11 @@ pub struct XtPktMeta {
     pub pkt_len: u64,
     pub ct_mark: u32,
     pub ct_state: u32,
-    pub xfrm_ipsec: bool,
+    /// The packet carries an xfrm sec path: an IPsec state decapsulated it
+    /// on input (`-m policy --dir in`).
+    pub xfrm_sec_path: bool,
+    /// An xfrm bundle transforms the packet on output (`-m policy --dir out`).
+    pub xfrm_bundle: bool,
     pub has_rev_route: bool,
     pub clamp_mss: Option<u16>,
     pub nflog_hits: u32,
@@ -131,7 +135,8 @@ impl XtPktMeta {
             pkt_len: 0,
             ct_mark: 0,
             ct_state: XT_STATE_NEW,
-            xfrm_ipsec: false,
+            xfrm_sec_path: false,
+            xfrm_bundle: false,
             has_rev_route: true,
             clamp_mss: None,
             nflog_hits: 0,
@@ -279,12 +284,71 @@ pub fn xt_match_data_supported(name: &str, rev: u8, data: &[u8]) -> Result<(), i
         }
         return Ok(());
     }
-    if vfs::vops::str_eq(name, "rpfilter") || vfs::vops::str_eq(name, "policy") {
-        // The packet path has no reverse-route lookup or inbound-SA state to
-        // feed these matches; refuse them instead of matching on constants.
+    if vfs::vops::str_eq(name, "policy") {
+        // struct xt_policy_info: 4 x 76-byte xt_policy_elem, then u16 flags
+        // at 304 and u16 len at 306. Linux policy_mt_check: a direction is
+        // required and at most XT_POLICY_MAX_ELEM (4) elements.
+        if data.len() < 308 {
+            return Err(EINVAL);
+        }
+        let flags = r16_le(data, 304);
+        let plen = r16_le(data, 306);
+        if (flags & (XT_POLICY_MATCH_IN | XT_POLICY_MATCH_OUT)) == 0 || plen > 4u16 {
+            return Err(EINVAL);
+        }
+        if (flags & XT_POLICY_MATCH_NONE) != 0 {
+            return Ok(());
+        }
+        // The packet path records whether a sec path or bundle exists, not
+        // the states in it, so only `--pol ipsec` without per-state criteria
+        // (one non-strict element with no match bits) can be evaluated.
+        if !xt_policy_any_ipsec(flags, plen, data[74]) {
+            return Err(EOPNOTSUPP);
+        }
+        return Ok(());
+    }
+    if vfs::vops::str_eq(name, "rpfilter") {
+        // The packet path has no reverse-route lookup to feed this match;
+        // refuse it instead of matching on a constant.
         return Err(EOPNOTSUPP);
     }
     Ok(())
+}
+
+/// `xt_policy_info.flags` bits (Linux include/uapi/linux/netfilter/xt_policy.h).
+pub const XT_POLICY_MATCH_IN: u16 = 0x1;
+pub const XT_POLICY_MATCH_OUT: u16 = 0x2;
+pub const XT_POLICY_MATCH_NONE: u16 = 0x4;
+pub const XT_POLICY_MATCH_STRICT: u16 = 0x8;
+
+/// The `--pol ipsec` form the evaluator implements: not strict, exactly one
+/// element, and that element's `match` bits (saddr, daddr, proto, mode, spi,
+/// reqid) all clear, so any sec path or bundle satisfies it.
+pub fn xt_policy_any_ipsec(flags: u16, plen: u16, elem0_match: u8) -> (ok: bool)
+    ensures ok == ((flags & XT_POLICY_MATCH_STRICT) == 0u16 && plen == 1u16 && elem0_match == 0u8),
+{
+    (flags & XT_POLICY_MATCH_STRICT) == 0 && plen == 1 && elem0_match == 0
+}
+
+/// Linux policy_mt for the forms `xt_match_data_supported` accepts:
+/// `--dir in` looks at the sec path, `--dir out` at the bundle; `--pol none`
+/// matches when there is none.
+pub fn xt_policy_eval(flags: u16, plen: u16, elem0_match: u8, sec_path: bool, bundle: bool) -> (hit: bool)
+    ensures
+        hit == ({
+            let present = if (flags & XT_POLICY_MATCH_IN) != 0u16 { sec_path } else { bundle };
+            if (flags & XT_POLICY_MATCH_NONE) != 0u16 {
+                !present
+            } else {
+                present && (flags & XT_POLICY_MATCH_STRICT) == 0u16 && plen == 1u16 && elem0_match == 0u8
+            }
+        }),
+{
+    let present = if (flags & XT_POLICY_MATCH_IN) != 0 { sec_path } else { bundle };
+    if (flags & XT_POLICY_MATCH_NONE) != 0 {
+        return !present;
+    }
+    present && xt_policy_any_ipsec(flags, plen, elem0_match)
 }
 
 /// Token-bucket `limit` match (Linux xt_limit) over the rule's own
@@ -1016,11 +1080,7 @@ fn eval_single_match<H: XtBpfHook>(mname: &str, mrev: u8, data: &[u8], m: &XtPkt
         if data.len() < 308 {
             return false;
         }
-        let flags = r16_le(data, 304);
-        if (flags & 0x04u16) != 0 {
-            return !m.xfrm_ipsec;
-        }
-        return m.xfrm_ipsec;
+        return xt_policy_eval(r16_le(data, 304), r16_le(data, 306), data[74], m.xfrm_sec_path, m.xfrm_bundle);
     }
     if vfs::vops::str_eq(mname, "rpfilter") {
         if data.is_empty() {
@@ -1030,7 +1090,7 @@ fn eval_single_match<H: XtBpfHook>(mname: &str, mrev: u8, data: &[u8], m: &XtPkt
         return m.has_rev_route ^ inv;
     }
     // `limit` is evaluated by `xt_limit_match` on the mutable rule bytes;
-    // `rpfilter` and `policy` are refused at SET_REPLACE.
+    // `rpfilter` is refused at SET_REPLACE.
     false
 }
 

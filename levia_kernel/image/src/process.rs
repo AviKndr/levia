@@ -3577,6 +3577,7 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     let cur_comm = me.comm.lock_irqsave().clone();
     let t = new_thread(tid, proc_.clone(), me.sigmask.load());
     *t.comm.lock_irqsave() = cur_comm;
+    crate::keys::on_clone(p.pid, proc_.pid, tid, new_proc);
     if (flags & (CLONE_VM | CLONE_VFORK)) != CLONE_VM && me.has_altstack.load() {
         let ss = *me.altstack.lock_irqsave();
         *t.altstack.lock_irqsave() = ss;
@@ -3726,6 +3727,7 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
             }
             proc_.ns.lock_irqsave().pid.clone().unregister_host_id(tid);
             crate::cgroup::on_thread_exit(tid);
+            crate::keys::drop_task_bindings(proc_.pid, tid, new_proc, new_proc);
             if new_proc {
                 let parent_pid = *proc_.parent.lock_irqsave();
                 if parent_pid != 0 {
@@ -3997,12 +3999,14 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             pns.unregister_host_id(t.tid);
         }
         crate::cgroup::on_thread_exit(t.tid);
+        crate::keys::drop_task_bindings(p.pid, t.tid, false, false);
     } else {
         crate::tty::disassociate_ctty(&p);
         crate::ipc::exit(p.pid);
         crate::binder::on_process_exit(p.pid);
         crate::numa_mm::on_process_exit(p.pid);
         crate::cgroup::on_exit(p.pid);
+        crate::keys::drop_task_bindings(p.pid, t.tid, true, true);
         if pns.is_ns_init(p.pid) {
             let victim_pids = pns.mark_init_dead();
             let mut vi: usize = 0;

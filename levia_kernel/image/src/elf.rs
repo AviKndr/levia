@@ -960,6 +960,9 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
     vfs::vops::drop_val(old);
     p.aio.lock_irqsave().clear();
     if let Some(me) = current_thread() {
+        // prepare_exec_creds: the new image keeps the session keyring but
+        // starts without thread and process keyrings.
+        crate::keys::drop_task_bindings(p.pid, me.tid, true, false);
         me.clear_child_tid.store(0);
         *me.altstack.lock_irqsave() = (0, 0, 2);
         me.has_altstack.store(false);

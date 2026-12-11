@@ -715,6 +715,8 @@ pub fn build_meta_v4_parts(
     uid: u32,
     gid: u32,
     has_owner: bool,
+    xfrm_sec_path: bool,
+    xfrm_bundle: bool,
 ) -> XtPktMeta {
     let mut m = XtPktMeta::empty_v4();
     m.src_v4 = src;
@@ -726,6 +728,8 @@ pub fn build_meta_v4_parts(
     m.uid = uid;
     m.gid = gid;
     m.has_owner = has_owner;
+    m.xfrm_sec_path = xfrm_sec_path;
+    m.xfrm_bundle = xfrm_bundle;
     m.now_ns = crate::time::now_ns();
     if !in_if.is_empty() {
         fill_ifname(&mut m.in_if, in_if);
@@ -757,6 +761,8 @@ pub fn build_meta_v6_parts(
     uid: u32,
     gid: u32,
     has_owner: bool,
+    xfrm_sec_path: bool,
+    xfrm_bundle: bool,
 ) -> XtPktMeta {
     let mut m = XtPktMeta::empty_v6();
     m.src_v6 = src;
@@ -768,6 +774,8 @@ pub fn build_meta_v6_parts(
     m.uid = uid;
     m.gid = gid;
     m.has_owner = has_owner;
+    m.xfrm_sec_path = xfrm_sec_path;
+    m.xfrm_bundle = xfrm_bundle;
     m.now_ns = crate::time::now_ns();
     if !in_if.is_empty() {
         fill_ifname(&mut m.in_if, in_if);
@@ -889,13 +897,15 @@ pub fn eval_pkt_v4(
     uid: u32,
     gid: u32,
     has_owner: bool,
+    xfrm_sec_path: bool,
+    xfrm_bundle: bool,
 ) -> Result<(), i32> {
     if !XTABLES_ACTIVE.load_relaxed() {
         return Ok(());
     }
     let mut xm = build_meta_v4_parts(
         src, dst, proto, tos, is_frag, l4, pkt_len as u64,
-        in_if, out_if, *fwmark, uid, gid, has_owner,
+        in_if, out_if, *fwmark, uid, gid, has_owner, xfrm_sec_path, xfrm_bundle,
     );
     let v = eval_hook_v4(ns, hook, &mut xm);
     *fwmark = xm.fwmark;
@@ -921,13 +931,15 @@ pub fn eval_pkt_v6(
     uid: u32,
     gid: u32,
     has_owner: bool,
+    xfrm_sec_path: bool,
+    xfrm_bundle: bool,
 ) -> Result<(), i32> {
     if !XTABLES_ACTIVE.load_relaxed() {
         return Ok(());
     }
     let mut xm = build_meta_v6_parts(
         src, dst, nh, tclass, is_frag, l4, pkt_len as u64,
-        in_if, out_if, *fwmark, uid, gid, has_owner,
+        in_if, out_if, *fwmark, uid, gid, has_owner, xfrm_sec_path, xfrm_bundle,
     );
     let v = eval_hook_v6(ns, hook, &mut xm);
     *fwmark = xm.fwmark;

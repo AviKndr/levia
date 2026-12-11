@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <linux/filter.h>
+#include <linux/netlink.h>
+#include <linux/xfrm.h>
 #include <signal.h>
 #include <stddef.h>
 #include <sys/epoll.h>
@@ -159,8 +161,10 @@ static int ipt_restore(void) {
     return rc;
 }
 
-/* Installs the table; returns 0 or -errno. *esz_out gets the entries size. */
-static int ipt_install(const struct ipt_rule *rules, int nrules, uint32_t *esz_out) {
+/* Installs a filter table whose `hook` chain (1 INPUT, 3 OUTPUT) holds
+ * `rules`; every other chain is empty with an ACCEPT policy. Returns 0 or
+ * -errno. *esz_out gets the entries size. */
+static int ipt_install_hook(int hook, const struct ipt_rule *rules, int nrules, uint32_t *esz_out) {
     const uint32_t std_sz = IPT_ENTRY_HDR_LEN + XT_STD_TARGET_LEN;
     const uint32_t err_sz = IPT_ENTRY_HDR_LEN + XT_ERR_TARGET_LEN;
     uint32_t rules_sz = 0;
@@ -171,26 +175,24 @@ static int ipt_install(const struct ipt_rule *rules, int nrules, uint32_t *esz_o
     put_u32_le(rep + 32, 0x0e);
     put_u32_le(rep + 36, (uint32_t)nrules + 4);
     put_u32_le(rep + 40, esz);
-    put_u32_le(rep + 44 + 1 * 4, 0);
-    put_u32_le(rep + 44 + 2 * 4, rules_sz + std_sz);
-    put_u32_le(rep + 44 + 3 * 4, rules_sz + 2 * std_sz);
-    put_u32_le(rep + 64 + 1 * 4, rules_sz);
-    put_u32_le(rep + 64 + 2 * 4, rules_sz + std_sz);
-    put_u32_le(rep + 64 + 3 * 4, rules_sz + 2 * std_sz);
     uint8_t *e = rep + 96;
     uint32_t off = 0;
-    for (int i = 0; i < nrules; i++) {
-        uint8_t *b = e + off;
-        put_u16_le(b + 80, rules[i].proto);
-        put_u16_le(b + 88, (uint16_t)(IPT_ENTRY_HDR_LEN + rules[i].mlen));
-        put_u16_le(b + 90, (uint16_t)(IPT_ENTRY_HDR_LEN + rules[i].mlen + XT_STD_TARGET_LEN));
-        memcpy(b + IPT_ENTRY_HDR_LEN, rules[i].matches, rules[i].mlen);
-        uint8_t *t = b + IPT_ENTRY_HDR_LEN + rules[i].mlen;
-        put_u16_le(t, XT_STD_TARGET_LEN);
-        put_u32_le(t + 32, (uint32_t)rules[i].verdict);
-        off += IPT_ENTRY_HDR_LEN + rules[i].mlen + XT_STD_TARGET_LEN;
-    }
-    for (int k = 0; k < 3; k++) {
+    for (int h = 1; h <= 3; h++) {
+        put_u32_le(rep + 44 + h * 4, off); /* hook_entry */
+        if (h == hook) {
+            for (int i = 0; i < nrules; i++) {
+                uint8_t *b = e + off;
+                put_u16_le(b + 80, rules[i].proto);
+                put_u16_le(b + 88, (uint16_t)(IPT_ENTRY_HDR_LEN + rules[i].mlen));
+                put_u16_le(b + 90, (uint16_t)(IPT_ENTRY_HDR_LEN + rules[i].mlen + XT_STD_TARGET_LEN));
+                memcpy(b + IPT_ENTRY_HDR_LEN, rules[i].matches, rules[i].mlen);
+                uint8_t *t = b + IPT_ENTRY_HDR_LEN + rules[i].mlen;
+                put_u16_le(t, XT_STD_TARGET_LEN);
+                put_u32_le(t + 32, (uint32_t)rules[i].verdict);
+                off += IPT_ENTRY_HDR_LEN + rules[i].mlen + XT_STD_TARGET_LEN;
+            }
+        }
+        put_u32_le(rep + 64 + h * 4, off); /* underflow: the chain's ACCEPT policy */
         uint8_t *b = e + off;
         put_u16_le(b + 88, IPT_ENTRY_HDR_LEN);
         put_u16_le(b + 90, IPT_ENTRY_HDR_LEN + XT_STD_TARGET_LEN);
@@ -210,6 +212,10 @@ static int ipt_install(const struct ipt_rule *rules, int nrules, uint32_t *esz_o
     free(rep);
     if (esz_out) *esz_out = esz;
     return rc;
+}
+
+static int ipt_install(const struct ipt_rule *rules, int nrules, uint32_t *esz_out) {
+    return ipt_install_hook(1, rules, nrules, esz_out);
 }
 
 /* Packet counter of the INPUT rule at index `idx` (rules laid out as installed). */
@@ -284,6 +290,437 @@ static void case_xt_udp_loopback_no_raw_socket(void) {
     char det[96];
     snprintf(det, sizeof(det), "set=%d delivered_drop_port=%d delivered_other=%d", set, drop, pass);
     report_case("xt_udp_loopback_no_raw_socket", set == 0 && drop == 0 && pass == 1, det);
+}
+
+/* `-m policy` (xt_policy). Android netd's startup iptables-restore installs
+ * `-m policy --pol ipsec --dir in|out -j RETURN`; refusing the match made
+ * netd exit and the boot stall. The match must load, honour its direction
+ * flags, and on plain loopback UDP (no sec path) `--pol ipsec` must not match
+ * while `--pol none` must. Linux policy_mt_check rejects a rule with neither
+ * --dir in nor --dir out, or more than 4 elements, with EINVAL. */
+static size_t xt_policy(uint8_t *out, uint16_t flags, uint16_t len) {
+    uint8_t d[308] = {0};
+    put_u16_le(d + 304, flags);
+    put_u16_le(d + 306, len);
+    return xt_match(out, "policy", 0, d, sizeof(d));
+}
+
+static void case_xt_policy_match(void) {
+    const uint16_t port = 18537;
+    uint8_t m[512];
+    size_t ul = xt_udp_dport(m, port);
+    struct ipt_rule r = { IPPROTO_UDP, m, 0, -1 };
+    r.mlen = (uint32_t)(ul + xt_policy(m + ul, 0x1 /* in */, 1));
+    int set_ipsec = ipt_install(&r, 1, NULL);
+    int got_ipsec = udp_loopback_delivered(port);
+    r.mlen = (uint32_t)(ul + xt_policy(m + ul, 0x1 | 0x4 /* in, none */, 0));
+    int set_none = ipt_install(&r, 1, NULL);
+    int got_none = udp_loopback_delivered(port);
+    r.mlen = (uint32_t)(ul + xt_policy(m + ul, 0, 1));
+    int set_nodir = ipt_install(&r, 1, NULL);
+    r.mlen = (uint32_t)(ul + xt_policy(m + ul, 0x1, 5));
+    int set_toolong = ipt_install(&r, 1, NULL);
+    char det[160];
+    snprintf(det, sizeof(det), "set_ipsec=%d delivered=%d set_none=%d delivered=%d set_nodir=%d set_5elem=%d",
+             set_ipsec, got_ipsec, set_none, got_none, set_nodir, set_toolong);
+    report_case("xt_policy_match", set_ipsec == 0 && got_ipsec == 1 && set_none == 0 && got_none == 0 &&
+                set_nodir == -EINVAL && set_toolong == -EINVAL, det);
+}
+
+/* One NETLINK_XFRM request; returns the kernel's ack (0 or -errno). */
+static int xfrm_req(uint16_t type, const void *payload, size_t plen) {
+    int sk = socket(AF_NETLINK, SOCK_RAW, NETLINK_XFRM);
+    if (sk < 0) return -errno;
+    uint8_t buf[1024];
+    memset(buf, 0, sizeof(buf));
+    struct nlmsghdr *nh = (struct nlmsghdr *)buf;
+    nh->nlmsg_len = NLMSG_LENGTH(plen);
+    nh->nlmsg_type = type;
+    nh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    nh->nlmsg_seq = 1;
+    if (plen) memcpy(NLMSG_DATA(nh), payload, plen);
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+    int rc = -EIO;
+    if (sendto(sk, buf, nh->nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        rc = -errno;
+    } else {
+        uint8_t r[512];
+        ssize_t n = recv(sk, r, sizeof(r), 0);
+        struct nlmsghdr *rh = (struct nlmsghdr *)r;
+        if (n >= (ssize_t)NLMSG_LENGTH(sizeof(int)) && rh->nlmsg_type == NLMSG_ERROR) rc = *(int *)NLMSG_DATA(rh);
+    }
+    close(sk);
+    return rc;
+}
+
+static size_t nla_put(uint8_t *p, uint16_t type, const void *data, size_t len) {
+    struct nlattr *a = (struct nlattr *)p;
+    a->nla_len = (uint16_t)(NLA_HDRLEN + len);
+    a->nla_type = type;
+    memcpy(p + NLA_HDRLEN, data, len);
+    return NLA_ALIGN(a->nla_len);
+}
+
+static void xfrm_lft_inf(struct xfrm_lifetime_cfg *l) {
+    l->soft_byte_limit = l->hard_byte_limit = XFRM_INF;
+    l->soft_packet_limit = l->hard_packet_limit = XFRM_INF;
+}
+
+/* Transport-mode ESP (rfc4106 AES-GCM) on 127.0.0.1 for UDP to `port`: one
+ * SA and an OUT and an IN policy. Returns 0 or the first -errno. */
+static int xfrm_lo_udp_setup(uint16_t port) {
+    uint8_t p[512];
+    memset(p, 0, sizeof(p));
+    struct xfrm_usersa_info *sa = (struct xfrm_usersa_info *)p;
+    sa->sel.family = AF_INET;
+    sa->id.daddr.a4 = htonl(INADDR_LOOPBACK);
+    sa->id.spi = htonl(0x7e570001);
+    sa->id.proto = IPPROTO_ESP;
+    sa->saddr.a4 = htonl(INADDR_LOOPBACK);
+    sa->family = AF_INET;
+    sa->mode = XFRM_MODE_TRANSPORT;
+    sa->reqid = 0x7e57;
+    sa->replay_window = 32;
+    xfrm_lft_inf(&sa->lft);
+    uint8_t aead[sizeof(struct xfrm_algo_aead) + 20];
+    memset(aead, 0x11, sizeof(aead));
+    struct xfrm_algo_aead *ag = (struct xfrm_algo_aead *)aead;
+    memset(ag->alg_name, 0, sizeof(ag->alg_name));
+    strcpy(ag->alg_name, "rfc4106(gcm(aes))");
+    ag->alg_key_len = 160; /* 128-bit key + 32-bit salt */
+    ag->alg_icv_len = 128;
+    size_t off = sizeof(*sa) + nla_put(p + sizeof(*sa), XFRMA_ALG_AEAD, aead, sizeof(aead));
+    int rc = xfrm_req(XFRM_MSG_NEWSA, p, off);
+    if (rc != 0) return rc;
+    for (int dir = XFRM_POLICY_IN; dir <= XFRM_POLICY_OUT; dir++) {
+        memset(p, 0, sizeof(p));
+        struct xfrm_userpolicy_info *pi = (struct xfrm_userpolicy_info *)p;
+        pi->sel.daddr.a4 = htonl(INADDR_LOOPBACK);
+        pi->sel.saddr.a4 = htonl(INADDR_LOOPBACK);
+        pi->sel.dport = htons(port);
+        pi->sel.dport_mask = 0xffff;
+        pi->sel.family = AF_INET;
+        pi->sel.prefixlen_d = 32;
+        pi->sel.prefixlen_s = 32;
+        pi->sel.proto = IPPROTO_UDP;
+        xfrm_lft_inf(&pi->lft);
+        pi->priority = 0x100;
+        pi->dir = (uint8_t)dir;
+        pi->action = XFRM_POLICY_ALLOW;
+        struct xfrm_user_tmpl tm;
+        memset(&tm, 0, sizeof(tm));
+        tm.id.daddr.a4 = htonl(INADDR_LOOPBACK);
+        tm.id.proto = IPPROTO_ESP;
+        tm.family = AF_INET;
+        tm.saddr.a4 = htonl(INADDR_LOOPBACK);
+        tm.reqid = 0x7e57;
+        tm.mode = XFRM_MODE_TRANSPORT;
+        tm.aalgos = tm.ealgos = tm.calgos = ~0u;
+        off = sizeof(*pi) + nla_put(p + sizeof(*pi), XFRMA_TMPL, &tm, sizeof(tm));
+        rc = xfrm_req(XFRM_MSG_NEWPOLICY, p, off);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+static void xfrm_flush_all(void) {
+    struct xfrm_usersa_flush f = { .proto = 255 /* IPSEC_PROTO_ANY */ };
+    (void)xfrm_req(XFRM_MSG_FLUSHSA, &f, sizeof(f));
+    (void)xfrm_req(XFRM_MSG_FLUSHPOLICY, NULL, 0);
+}
+
+/* `-m policy` against real IPsec traffic: UDP to `port` over loopback runs
+ * through a transport-mode ESP SA. The decapsulated packet carries a sec
+ * path, so INPUT `--dir in --pol ipsec` drops it and `--pol none` lets it
+ * through (the plain-UDP case in xt_policy_match shows the reverse); on
+ * OUTPUT the packet has an xfrm bundle, so `--dir out --pol ipsec` drops it
+ * and `--pol none` does not. */
+static void case_xt_policy_ipsec_loopback(void) {
+    const uint16_t port = 18539;
+    int xs = xfrm_lo_udp_setup(port);
+    int plain = udp_loopback_delivered(port); /* through ESP, no filter rules yet */
+    uint8_t m[512];
+    size_t ul = xt_udp_dport(m, port);
+    struct ipt_rule r = { IPPROTO_UDP, m, 0, -1 };
+    int got[4], set[4];
+    const uint16_t flags[4] = { 0x1, 0x1 | 0x4, 0x2, 0x2 | 0x4 }; /* in, in+none, out, out+none */
+    for (int k = 0; k < 4; k++) {
+        r.mlen = (uint32_t)(ul + xt_policy(m + ul, flags[k], (flags[k] & 0x4) ? 0 : 1));
+        set[k] = ipt_install_hook(k < 2 ? 1 : 3, &r, 1, NULL);
+        got[k] = udp_loopback_delivered(port);
+    }
+    xfrm_flush_all();
+    char det[200];
+    snprintf(det, sizeof(det),
+             "xfrm=%d delivered_no_rules=%d in_ipsec=%d/%d in_none=%d/%d out_ipsec=%d/%d out_none=%d/%d (set/delivered)",
+             xs, plain, set[0], got[0], set[1], got[1], set[2], got[2], set[3], got[3]);
+    report_case("xt_policy_ipsec_loopback",
+                xs == 0 && plain == 1 && set[0] == 0 && got[0] == 0 && set[1] == 0 && got[1] == 1 &&
+                set[2] == 0 && got[2] == 0 && set[3] == 0 && got[3] == 1, det);
+}
+
+/* systemd's per-unit keyring setup (setup_keyring) run by many processes at
+ * once: join a new anonymous session keyring, add "invocation_id" to it and
+ * restrict that key with KEYCTL_SETPERM. A session keyring belongs to the
+ * process's credentials, so one process joining a new one must never move
+ * another process's, whether or not they share a POSIX session. Levia kept
+ * them per session id, and NixOS boots failed now and then with
+ * "Failed to restrict invocation ID permission: Permission denied"
+ * (status=237/KEYRING). Child exit codes: step*50 + errno (step 1 join,
+ * 2 add_key, 3 setperm, 4 session keyring no longer the joined one). */
+static long keyctl5(int cmd, unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5) {
+    return syscall(__NR_keyctl, cmd, a2, a3, a4, a5);
+}
+
+/* exit-code histogram: "code:count,..." for the codes seen */
+static void keyring_hist(const int *hist, char *out, size_t cap) {
+    size_t n = 0;
+    out[0] = 0;
+    for (int c = 1; c < 256 && n + 12 < cap; c++)
+        if (hist[c]) n += (size_t)snprintf(out + n, cap - n, "%s%d:%d", n ? "," : "", c, hist[c]);
+    if (!n) snprintf(out, cap, "none");
+}
+
+static int keyring_setup_child(int own_session) {
+    if (own_session) setsid();
+    long ring = keyctl5(1 /* KEYCTL_JOIN_SESSION_KEYRING */, 0, 0, 0, 0);
+    if (ring < 0) return 50 + (errno < 50 ? errno : 49);
+    uint8_t id[16];
+    memset(id, (int)(getpid() & 0xff), sizeof(id));
+    long key = syscall(__NR_add_key, "user", "invocation_id", id, sizeof(id), -3 /* KEY_SPEC_SESSION_KEYRING */);
+    if (key < 0) return 100 + (errno < 50 ? errno : 49);
+    /* KEY_POS_VIEW|READ|SEARCH | KEY_USR_VIEW|READ|SEARCH, as systemd sets it */
+    if (keyctl5(5 /* KEYCTL_SETPERM */, (unsigned long)key, 0x0b0b0000, 0, 0) < 0) return 150 + (errno < 50 ? errno : 49);
+    usleep(2000);
+    long now_ring = keyctl5(0 /* KEYCTL_GET_KEYRING_ID */, (unsigned long)-3, 0, 0, 0);
+    if (now_ring != ring) return 200;
+    return 0;
+}
+
+static void case_keyring_join_session_parallel(void) {
+    enum { NPROC = 24, ROUNDS = 6 };
+    int fails[2] = { 0, 0 }, runs[2] = { 0, 0 };
+    static int hist[2][256];
+    memset(hist, 0, sizeof(hist));
+    for (int variant = 0; variant < 2; variant++) {
+        for (int r = 0; r < ROUNDS; r++) {
+            int gate[2];
+            if (pipe(gate) != 0) break;
+            pid_t kids[NPROC];
+            for (int i = 0; i < NPROC; i++) {
+                kids[i] = fork();
+                if (kids[i] == 0) {
+                    char c;
+                    close(gate[1]);
+                    (void)read(gate[0], &c, 1); /* start together */
+                    _exit(keyring_setup_child(variant == 0));
+                }
+            }
+            close(gate[0]);
+            close(gate[1]);
+            for (int i = 0; i < NPROC; i++) {
+                int st = 0;
+                if (kids[i] <= 0 || waitpid(kids[i], &st, 0) != kids[i]) { fails[variant]++; continue; }
+                runs[variant]++;
+                int code = WIFEXITED(st) ? WEXITSTATUS(st) : 255;
+                if (code != 0) {
+                    fails[variant]++;
+                    hist[variant][code & 0xff]++;
+                }
+            }
+        }
+    }
+    char h0[96], h1[96], det[260];
+    keyring_hist(hist[0], h0, sizeof(h0));
+    keyring_hist(hist[1], h1, sizeof(h1));
+    snprintf(det, sizeof(det), "own_session: %d/%d failed (codes %s); shared_session: %d/%d failed (codes %s)",
+             fails[0], runs[0], h0, fails[1], runs[1], h1);
+    report_case("keyring_join_session_parallel", fails[0] == 0 && fails[1] == 0 && runs[0] == NPROC * ROUNDS &&
+                runs[1] == NPROC * ROUNDS, det);
+}
+
+/* systemd's executor, step for step: pid 1 spawns each unit with vfork+exec
+ * and the executor runs setsid(), then setup_keyring(): (for User= units)
+ * setregid/setreuid of the real ids to the service user, JOIN, (KeyringMode=
+ * shared) LINK the user keyring into the new session keyring, back to root,
+ * add_key "invocation_id" to the session keyring, SETPERM it. Every exec'd
+ * child must get through. Exit code: step*40 + errno (1 setsid, 2 join,
+ * 3 link, 4 add_key, 5 setperm, 6 ids back). */
+static int keyring_exec_child(int dance, int shared) {
+    if (setsid() < 0) return 40 + (errno < 40 ? errno : 39);
+    if (dance) {
+        if (setregid(65534, (gid_t)-1) < 0 || setreuid(65534, (uid_t)-1) < 0) return 239;
+    }
+    long ring = keyctl5(1, 0, 0, 0, 0);
+    if (ring < 0) return 80 + (errno < 40 ? errno : 39);
+    if (shared && keyctl5(8 /* KEYCTL_LINK */, (unsigned long)-4, (unsigned long)-3, 0, 0) < 0)
+        return 120 + (errno < 40 ? errno : 39);
+    if (dance) {
+        if (setreuid(0, (uid_t)-1) < 0 || setregid(0, (gid_t)-1) < 0) return 240 + (errno < 15 ? errno : 14);
+    }
+    uint8_t id[16];
+    memset(id, (int)(getpid() & 0xff), sizeof(id));
+    long key = syscall(__NR_add_key, "user", "invocation_id", id, sizeof(id), -3);
+    if (key < 0) return 160 + (errno < 40 ? errno : 39);
+    if (keyctl5(5, (unsigned long)key, 0x0b0b0000, 0, 0) < 0) return 200 + (errno < 39 ? errno : 38);
+    return 0;
+}
+
+static void case_keyring_systemd_exec_flow(void) {
+    enum { NPROC = 24, ROUNDS = 6 };
+    static int hist[256];
+    memset(hist, 0, sizeof(hist));
+    int fails = 0, runs = 0;
+    for (int r = 0; r < ROUNDS; r++) {
+        pid_t kids[NPROC];
+        for (int i = 0; i < NPROC; i++) {
+            char a_dance[2] = { (char)('0' + (i % 3 == 1)), 0 };
+            char a_shared[2] = { (char)('0' + (i % 2)), 0 };
+            char *argv[] = { "test_remediation", "--keyring-exec-child", a_dance, a_shared, NULL };
+            kids[i] = vfork();
+            if (kids[i] == 0) {
+                execv("/proc/self/exe", argv);
+                _exit(255);
+            }
+        }
+        for (int i = 0; i < NPROC; i++) {
+            int st = 0;
+            if (kids[i] <= 0 || waitpid(kids[i], &st, 0) != kids[i]) { fails++; continue; }
+            runs++;
+            int code = WIFEXITED(st) ? WEXITSTATUS(st) : 254;
+            if (code != 0) { fails++; hist[code & 0xff]++; }
+        }
+    }
+    char h[96], det[200];
+    keyring_hist(hist, h, sizeof(h));
+    snprintf(det, sizeof(det), "%d/%d exec'd executors failed (codes %s)", fails, runs, h);
+    report_case("keyring_systemd_exec_flow", fails == 0 && runs == NPROC * ROUNDS, det);
+}
+
+/* The session keyring is inherited at fork and stays the child's across
+ * setsid(); a child joining a new one leaves the parent's alone. */
+static void case_keyring_session_inherited_at_fork(void) {
+    int pfd[2];
+    if (pipe(pfd) != 0) { report_case("keyring_session_inherited_at_fork", 0, "pipe failed"); return; }
+    pid_t helper = fork();
+    if (helper == 0) {
+        close(pfd[0]);
+        int res = 0;
+        long ring = keyctl5(1, 0, 0, 0, 0);
+        long key = ring < 0 ? -1 : syscall(__NR_add_key, "user", "inherit_probe", "x", 1, -3);
+        if (ring < 0 || key < 0) res = 1;
+        long child_ring = -1, child_found = -1, child_joined = -1;
+        if (!res) {
+            int cfd[2];
+            if (pipe(cfd) != 0) _exit(2);
+            pid_t c = fork();
+            if (c == 0) {
+                close(cfd[0]);
+                long v[3];
+                setsid();
+                v[0] = keyctl5(0, (unsigned long)-3, 0, 0, 0);
+                v[1] = keyctl5(10 /* KEYCTL_SEARCH */, (unsigned long)-3, (unsigned long)"user",
+                               (unsigned long)"inherit_probe", 0);
+                v[2] = keyctl5(1, 0, 0, 0, 0);
+                (void)!write(cfd[1], v, sizeof(v));
+                _exit(0);
+            }
+            close(cfd[1]);
+            long v[3] = { -1, -1, -1 };
+            (void)!read(cfd[0], v, sizeof(v));
+            waitpid(c, NULL, 0);
+            child_ring = v[0];
+            child_found = v[1];
+            child_joined = v[2];
+        }
+        long after = keyctl5(0, (unsigned long)-3, 0, 0, 0);
+        long out[6] = { ring, key, child_ring, child_found, child_joined, after };
+        (void)!write(pfd[1], out, sizeof(out));
+        _exit(res);
+    }
+    close(pfd[1]);
+    long o[6] = { -1, -1, -1, -1, -1, -1 };
+    ssize_t got = read(pfd[0], o, sizeof(o));
+    close(pfd[0]);
+    waitpid(helper, NULL, 0);
+    int ok = got == (ssize_t)sizeof(o) && o[0] > 0 && o[1] > 0 && o[2] == o[0] && o[3] == o[1] && o[4] > 0 &&
+             o[4] != o[0] && o[5] == o[0];
+    char det[200];
+    snprintf(det, sizeof(det), "ring=%ld key=%ld child_ring=%ld child_search=%ld child_join=%ld parent_after=%ld", o[0],
+             o[1], o[2], o[3], o[4], o[5]);
+    report_case("keyring_session_inherited_at_fork", ok, det);
+}
+
+/* kselftest openat2/rename_attack_test, condensed. A child swaps root/a/c and
+ * root/b with RENAME_EXCHANGE in a loop while we open paths under root/a with
+ * RESOLVE_BENEATH / RESOLVE_IN_ROOT. (1) "c" alone must always resolve: the
+ * exchange is atomic to lookups, so a/c always exists. (2)
+ * "c/../../c/../.." x18 must never leave a: Linux fails a ".." step with
+ * EAGAIN when a rename ran during the lookup (handle_dots, rename_lock);
+ * ENOENT or an fd other than a counts as an escape, as in the kselftest. */
+struct ra_open_how { uint64_t flags, mode, resolve; };
+static long ra_openat2(int dfd, const char *p, uint64_t resolve) {
+    struct ra_open_how how = { 0x200000 /* O_PATH */, 0, resolve };
+    long r = syscall(437 /* __NR_openat2 */, dfd, p, &how, sizeof(how));
+    return r < 0 ? -errno : r;
+}
+
+static int ra_same(int a, int b) {
+    struct stat sa, sb;
+    return fstat(a, &sa) == 0 && fstat(b, &sb) == 0 && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+static void case_openat2_rename_attack(void) {
+    enum { ROUNDS_C = 100000, ROUNDS_ATTACK = 200000 };
+    char dir[] = "/tmp/ra.XXXXXX";
+    if (!mkdtemp(dir)) { report_case("openat2_rename_attack", 0, "mkdtemp failed"); return; }
+    int dfd = open(dir, O_PATH | O_DIRECTORY);
+    mkdirat(dfd, "a", 0755);
+    mkdirat(dfd, "b", 0755);
+    mkdirat(dfd, "a/c", 0755);
+    int afd = openat(dfd, "a", O_PATH | O_DIRECTORY);
+    pid_t kid = fork();
+    if (kid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        for (;;) syscall(__NR_renameat2, dfd, "a/c", dfd, "b", 2 /* RENAME_EXCHANGE */);
+    }
+    const char *victim =
+        "c/../../c/../../c/../../c/../../c/../../c/../../c/../../c/../../c/../../c/../../c/../../c/../../"
+        "c/../../c/../../c/../../c/../../c/../../c/../..";
+    int c_enoent = 0, c_other = 0, c_retry = 0;
+    for (int i = 0; i < ROUNDS_C; i++) {
+        long fd = ra_openat2(afd, "c", 0x08 /* RESOLVE_BENEATH */);
+        if (fd >= 0) close((int)fd);
+        else if (fd == -ENOENT) c_enoent++;
+        /* EXDEV: Linux complete_walk() refuses a result that a racing rename
+         * moved outside the root; EAGAIN: retry. Neither is an escape. */
+        else if (fd == -EAGAIN || fd == -EXDEV) c_retry++;
+        else c_other++;
+    }
+    int esc[2] = { 0, 0 }, eagain[2] = { 0, 0 }, exdev[2] = { 0, 0 }, ok[2] = { 0, 0 }, other[2] = { 0, 0 };
+    for (int m = 0; m < 2; m++) {
+        uint64_t res = m == 0 ? 0x08 : 0x10;
+        for (int i = 0; i < ROUNDS_ATTACK; i++) {
+            long fd = ra_openat2(afd, victim, res);
+            if (fd >= 0) {
+                if (ra_same((int)fd, afd)) ok[m]++; else esc[m]++;
+                close((int)fd);
+            } else if (fd == -EAGAIN) eagain[m]++;
+            else if (fd == -EXDEV) exdev[m]++;
+            else if (fd == -ENOENT) esc[m]++;
+            else other[m]++;
+        }
+    }
+    kill(kid, SIGKILL);
+    waitpid(kid, NULL, 0);
+    char det[300];
+    snprintf(det, sizeof(det),
+             "c_alone: enoent=%d exdev_or_eagain=%d other=%d/%d; BENEATH: escapes=%d eagain=%d exdev=%d ok=%d other=%d; "
+             "IN_ROOT: escapes=%d eagain=%d exdev=%d ok=%d other=%d",
+             c_enoent, c_retry, c_other, ROUNDS_C, esc[0], eagain[0], exdev[0], ok[0], other[0], esc[1], eagain[1], exdev[1],
+             ok[1], other[1]);
+    report_case("openat2_rename_attack", c_enoent == 0 && c_other == 0 && esc[0] == 0 && esc[1] == 0 && other[0] == 0 &&
+                other[1] == 0, det);
 }
 
 static uint16_t csum16(const void *data, size_t len, uint32_t sum) {
@@ -1219,6 +1656,8 @@ static void loopback_up(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "--keyring-exec-child") == 0)
+        return keyring_exec_child(argv[2][0] == '1', argv[3][0] == '1');
     const char *only = argc > 1 ? argv[1] : NULL;
     setvbuf(stdout, NULL, _IONBF, 0);
     loopback_up();
@@ -1227,6 +1666,10 @@ int main(int argc, char **argv) {
         run_case("xt_udp_loopback_no_raw_socket", case_xt_udp_loopback_no_raw_socket);
         if (saved == 0) ipt_restore();
         run_case("xt_unsolicited_ack_not_established", case_xt_unsolicited_ack_not_established);
+        if (saved == 0) ipt_restore();
+        run_case("xt_policy_match", case_xt_policy_match);
+        if (saved == 0) ipt_restore();
+        run_case("xt_policy_ipsec_loopback", case_xt_policy_ipsec_loopback);
         if (saved == 0) ipt_restore();
     }
     /* before any file bind mount: HAS_NONDIR_MOUNTS turns the unlink fast
@@ -1244,6 +1687,12 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "seccomp")) run_case("seccomp_actions_and_flags", case_seccomp_actions_and_flags);
     if (!only || strstr(only, "unixhup")) run_case("unix_shutdown_pollhup", case_unix_shutdown_pollhup);
     if (!only || strstr(only, "errno")) run_case("errno_table", case_errno_table);
+    if (!only || strstr(only, "openat2")) run_case("openat2_rename_attack", case_openat2_rename_attack);
+    if (!only || strstr(only, "keyring")) {
+        run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
+        run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);
+        run_case("keyring_join_session_parallel", case_keyring_join_session_parallel);
+    }
     printf("RM_DONE fail=%d\n", g_fail);
     return g_fail ? 1 : 0;
 }

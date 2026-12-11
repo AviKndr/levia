@@ -33,6 +33,8 @@ WX_RE = re.compile(r"kernel W\^X\+PXN verified: rwx=0 text_rx=1 ro_pxn=1 data_px
 EXPECTED_CASES = [
     "xt_udp_loopback_no_raw_socket",
     "xt_unsolicited_ack_not_established",
+    "xt_policy_match",
+    "xt_policy_ipsec_loopback",
     "tcp_ingress_filter_before_copy",
     "mountpoint_ebusy_is_namespace_local",
     "sticky_unlink_needs_cap_fowner",
@@ -46,6 +48,10 @@ EXPECTED_CASES = [
     "seccomp_actions_and_flags",
     "unix_shutdown_pollhup",
     "errno_table",
+    "openat2_rename_attack",
+    "keyring_session_inherited_at_fork",
+    "keyring_systemd_exec_flow",
+    "keyring_join_session_parallel",
 ]
 
 

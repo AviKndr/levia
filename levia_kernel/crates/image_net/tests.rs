@@ -1586,11 +1586,84 @@ fn a62_xtables_refuses_partly_implemented_matches() {
     ct[146..148].copy_from_slice(&0x0001u16.to_le_bytes());
     let (e, he, uf) = xt_one_rule_table(b"conntrack", 3, &ct, XT_VERDICT_ACCEPT as u32, XT_VERDICT_DROP as u32);
     assert!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e).is_ok());
-    for name in [&b"rpfilter"[..], &b"policy"[..]] {
-        let (e, he, uf) = xt_one_rule_table(name, 0, &[0u8; 312], XT_VERDICT_DROP as u32, XT_VERDICT_ACCEPT as u32);
-        assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(eopnotsupp), "{}", String::from_utf8_lossy(name));
-    }
+    let (e, he, uf) = xt_one_rule_table(b"rpfilter", 0, &[0u8; 312], XT_VERDICT_DROP as u32, XT_VERDICT_ACCEPT as u32);
+    assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(eopnotsupp), "rpfilter");
+    // `policy` is evaluated (a7_xtables_policy_match_sec_path_and_bundle);
+    // only the forms needing per-state data are refused there.
     assert!(!xt_match_supported_rev(false, "owner", 0));
     assert!(xt_match_supported_rev(false, "owner", 1));
     assert!(!xt_match_supported_rev(false, "multiport", 0));
+}
+
+/// One rule `-m policy <data> -j DROP` entered only from `hook`, then the
+/// ACCEPT policies and the ERROR entry (Linux rejects `--dir in` reachable
+/// from OUTPUT/POSTROUTING and `--dir out` from PREROUTING/INPUT).
+fn xt_policy_table(hook: usize, flags: u16, plen: u16, elem0_match: u8) -> (Vec<u8>, [u32; 5], [u32; 5]) {
+    use crate::xtables::*;
+    let msz = 344usize; // 32-byte header + 308-byte xt_policy_info, 8-aligned
+    let e0 = 112 + msz + 40;
+    let mut entries = vec![0u8; e0 + 152 + 176];
+    entries[88..90].copy_from_slice(&((112 + msz) as u16).to_le_bytes());
+    entries[90..92].copy_from_slice(&(e0 as u16).to_le_bytes());
+    entries[112..114].copy_from_slice(&(msz as u16).to_le_bytes());
+    entries[114..120].copy_from_slice(b"policy");
+    let d = 112 + 32;
+    entries[d + 74] = elem0_match;
+    entries[d + 304..d + 306].copy_from_slice(&flags.to_le_bytes());
+    entries[d + 306..d + 308].copy_from_slice(&plen.to_le_bytes());
+    let tp = 112 + msz;
+    entries[tp..tp + 2].copy_from_slice(&(XT_STD_TARGET_LEN as u16).to_le_bytes());
+    entries[tp + 32..tp + 36].copy_from_slice(&(XT_VERDICT_DROP as u32).to_le_bytes());
+    entries[e0 + 88..e0 + 90].copy_from_slice(&112u16.to_le_bytes());
+    entries[e0 + 90..e0 + 92].copy_from_slice(&152u16.to_le_bytes());
+    entries[e0 + 112..e0 + 114].copy_from_slice(&(XT_STD_TARGET_LEN as u16).to_le_bytes());
+    entries[e0 + 112 + 32..e0 + 112 + 36].copy_from_slice(&(XT_VERDICT_ACCEPT as u32).to_le_bytes());
+    let er = e0 + 152;
+    entries[er + 88..er + 90].copy_from_slice(&112u16.to_le_bytes());
+    entries[er + 90..er + 92].copy_from_slice(&176u16.to_le_bytes());
+    entries[er + 112..er + 114].copy_from_slice(&(XT_ERR_TARGET_LEN as u16).to_le_bytes());
+    entries[er + 112 + 2..er + 112 + 7].copy_from_slice(b"ERROR");
+    let e0 = e0 as u32;
+    let mut he = [e0; 5];
+    he[hook] = 0;
+    (entries, he, [e0; 5])
+}
+
+#[test]
+fn a7_xtables_policy_match_sec_path_and_bundle() {
+    use crate::xtables::*;
+    let verdict = |flags: u16, hook: usize, sec_path: bool, bundle: bool| {
+        let (mut entries, he, uf) = xt_policy_table(hook, flags, if (flags & XT_POLICY_MATCH_NONE) != 0 { 0 } else { 1 }, 0);
+        assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &entries), Ok(true), "flags {flags:#x} loads");
+        let mut m = XtPktMeta::empty_v4();
+        m.proto = 17;
+        m.xfrm_sec_path = sec_path;
+        m.xfrm_bundle = bundle;
+        eval_xt_table(false, hook, 0x0e, &he, &uf, &mut entries, &mut m, &NoBpfHook)
+    };
+    // --pol ipsec --dir in: only a decapsulated packet (sec path) matches.
+    assert_eq!(verdict(XT_POLICY_MATCH_IN, 1, false, false), XtVerdict::Accept);
+    assert_eq!(verdict(XT_POLICY_MATCH_IN, 1, true, false), XtVerdict::Drop);
+    assert_eq!(verdict(XT_POLICY_MATCH_IN, 1, false, true), XtVerdict::Accept);
+    // --pol ipsec --dir out: only a packet an xfrm bundle will transform.
+    assert_eq!(verdict(XT_POLICY_MATCH_OUT, 3, false, false), XtVerdict::Accept);
+    assert_eq!(verdict(XT_POLICY_MATCH_OUT, 3, false, true), XtVerdict::Drop);
+    assert_eq!(verdict(XT_POLICY_MATCH_OUT, 3, true, false), XtVerdict::Accept);
+    // --pol none inverts.
+    assert_eq!(verdict(XT_POLICY_MATCH_IN | XT_POLICY_MATCH_NONE, 1, false, false), XtVerdict::Drop);
+    assert_eq!(verdict(XT_POLICY_MATCH_IN | XT_POLICY_MATCH_NONE, 1, true, false), XtVerdict::Accept);
+    assert_eq!(verdict(XT_POLICY_MATCH_OUT | XT_POLICY_MATCH_NONE, 3, false, true), XtVerdict::Accept);
+
+    // Linux policy_mt_check: a direction is required, at most 4 elements.
+    let (e, he, uf) = xt_policy_table(1, 0, 1, 0);
+    assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(vfs::errno::EINVAL));
+    let (e, he, uf) = xt_policy_table(1, XT_POLICY_MATCH_IN, 5, 0);
+    assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(vfs::errno::EINVAL));
+    // Per-state criteria and --strict need the states themselves: refused.
+    let (e, he, uf) = xt_policy_table(1, XT_POLICY_MATCH_IN, 1, 0x04 /* proto */);
+    assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(vfs::errno::EOPNOTSUPP));
+    let (e, he, uf) = xt_policy_table(1, XT_POLICY_MATCH_IN | XT_POLICY_MATCH_STRICT, 1, 0);
+    assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(vfs::errno::EOPNOTSUPP));
+    // rpfilter has no reverse-route lookup behind it: still refused.
+    assert_eq!(xt_match_data_supported("rpfilter", 0, &[0u8; 8]), Err(vfs::errno::EOPNOTSUPP));
 }

@@ -162,7 +162,11 @@ def phase_checks(phase: str) -> list[tuple[str, str]]:
     n1 = [
         ("virt_detect", "systemd-detect-virt; stat -L /proc/1/ns/pid"),
         ("systemd_running", "st=$(systemctl is-system-running --wait); echo \"$st\"; [ \"$st\" = running ] || { systemctl --failed --no-pager; exit 1; }"),
-        ("failed_units", "systemctl --failed --no-pager"),
+        # The journal of each failed unit says why it failed (e.g. the errno
+        # behind an exit status like 237/KEYRING).
+        ("failed_units", "systemctl --failed --no-pager; "
+         "for u in $(systemctl --failed --plain --no-legend | awk '{print $1}'); do "
+         "echo \"--- journal $u\"; journalctl -b -u \"$u\" --no-pager -o short-monotonic | tail -n 25; done"),
         ("dbus_status", "systemctl is-active dbus-broker.service && systemctl status dbus-broker.service --no-pager"),
         ("proc_sub_test", "bash -c 'cat <(echo AVOS_PROC_SUB_OK)'"),
         ("modprobe_sysctl", "cat /proc/sys/kernel/modprobe"),
