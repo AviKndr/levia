@@ -8,6 +8,70 @@
 
 ---
 
+## Status (checked 2026-12-10, branch `remediation/complete-plan`)
+
+Evidence is in committed files:
+- `docs/results/2026-12-10/b81.md`: every suite on the final image b81, SHA-256 `221db66c…`.
+- `docs/results/2026-12-10/probes-before-after.md`: probes for the batch 9–11 fixes, before and after each fix and on stock 7.3.
+- `docs/diff-suites-triage.md` and `docs/results/2026-12-10/diff-suites-report-b81.json`: the remaining ABI differences, grouped by root cause.
+- `benchmarks/`: benchmark results.
+- `tools/test_remediation.c`: the regression probes.
+
+Commit messages `30f6398`, `cda2eb5`, `1b51fde` and `7ee4239` give the per-batch evidence. Raw logs stay in the git-ignored `.build/results/remediation/`.
+
+| Phase / checkpoint | Status | Evidence on b81 |
+| :--- | :--- | :--- |
+| A0–A1 (M1) | ✅ Done | M1 20/20; remediation probes 21/21 + W^X audit |
+| A2–A3 (M2) | ✅ Done, except the eBPF soundness proof (A8) | M2 9/9 |
+| A4–A5 (M3) | ✅ Done | M3 7/7 |
+| A6 (M4a) | ✅ Done; SELinux still boots permissive | M4a 7/7; Android `selinux_binary_policy_enforcing_denial` passes after `enforce=1` |
+| A7.1 diff-suites | ⚠️ Gate done; regressions remain | `--strict` is the default. 333 stock-pass/Levia-fail cases (540 at the audit, 416 at batch 1, 336 at b79), 0 new, 0 panics, 0 untriaged |
+| A7.2 verify-phase rc | ✅ Done | Every n1 check needs rc 0 and the expected output; NixOS n1 14/14; 10/10 boots on b80 |
+| A7.3 console scanner | ✅ Done | `tools/console_health.py` is called by every QEMU harness: the M1–M4/remediation verifiers, Track B/C, verify-phase, debug-smoke, m12a/b, m5, diff-suites, LTP, the Android VM runner and the bench scripts. No b81 run tripped it |
+| A7.4 lockdep, debug-smoke | ✅ Done | Track C 6/6; no lockdep/WARN/BUG lines in Track B/C; debug-smoke clean |
+| A7.5 suites | ⚠️ Mostly done | KUnit 24/24, kexec reboot and quotactl run in m12b; Android 17 79/79 on both targets, 3 runs. Track B 6/8 (open items below). LTP: pending |
+| A7.6 CI | ⚠️ Written, never run on GitHub | `.github/workflows/ci.yml`, `tools/ci-local.sh`; each step was run on its own here (Verus, bhost 19/19, check-* gates, QEMU suites) |
+| A8.1 reporting, MMIO | ✅ Done | Verus `--no-cache` CLEAN: 18 crates, 0 assume/admit. Ratchets: `cfg(not(verus_keep_ghost))` 588/588, no `ensures` 7152/7153, no `decreases` 216/218. Unsafe: 2,871 lines in 43 blocks; 2,421 asm lines. Virtio/MSI-X offsets bounded by the BAR (`bar_range_ok`, `notify_in_bounds`) |
+| A8.1 `arch_sched_op` split | ❌ Open | Still one 1,384-line `unsafe` block at `image/src/sched.rs:807` |
+| A8.2 proofs | ⚠️ Partly done | `perm::has` decides through the named contract `cred_grants_cap`; `cow_*_step` results are used and proved; `validate_user_pstate` has a real `ensures`. Open items below |
+| A8.3 image host tests | ⚠️ Partly done | Logic moved out of `image/` into 9 `image_*` crates with host tests, plus `host_sim` (bhost 19/19); `//levia_kernel/image` itself has no host tests |
+| A9.1 benchmarks | Pending | Protocol done: interleaved, 5 runs per tier, 2% margin + Mann-Whitney, ties never wins, futex return codes checked. Fast paths removed: ext4 trunc+rewrite and the io_uring NOP/READ paths. Results: pending |
+| A9.2 docs, provenance | ⚠️ Docs done; provenance needs the owner | README tree numbers generated and checked by `tools/check-doc-claims.py`. `NOTICE`; `docs/PROVENANCE.md` lists two owner decisions |
+
+### Open items
+
+ABI and suites:
+- **333 diff-suite regressions in 52 binaries.** `docs/diff-suites-triage.md` gives each one's cause.
+  - The largest group is seccomp_bpf (63 cases): `user_notification_signal` hangs, and the 61 cases after it never run.
+  - Others: ptrace `PTRACE_GET_SYSCALL_INFO` and `PEEKSIGINFO`, `clone3` `set_tid` with `CLONE_NEWPID`, `CLONE_NEWTIME`, `pidfd` `PIDFD_SELF_*`, `F_GETFL` dropping `O_TMPFILE`, posix timers, adjtimex validation.
+- **Track B `b0_memd_access`:** the NixOS test image predates the memd peer-credential fix; its `avos-memd` has no `SO_PEERCRED` check. Rebuild it with `levia_os/build-image.sh` (needs the colima nix builder).
+- **Track B `b3_snapshot_resume`:** CRIU stops in kerndat because `/proc/<pid>/map_files` is not implemented.
+- **LTP baseline:** pending.
+- **CI** has never run on GitHub; the branch is not pushed.
+
+Proofs and unsafe (A8):
+- The eBPF checker-to-interpreter soundness proof is not done. `theorem_helper_call_typesafe` still restates its precondition.
+- The `DrmGem` model is used only by proof functions; no exec code is tied to it.
+- No contract yet on `ns_capable`, `do_setxattr`, the rename ancestor check, mprotect `may_write`, io_uring `override_creds`, or `drm_mmap` ownership.
+- `arch_sched_op` has not been split into smaller unsafe primitives. The `cfg(not(verus_keep_ghost))` count is held at 588, not reduced.
+
+Behaviour that differs from Linux:
+- **SELinux** boots permissive: there is no `enforcing=` parser and no AVC cache.
+- **Credentials** are per process, not per thread.
+- **Keyrings** are simplified:
+  - Thread keyrings are per process.
+  - Keyrings and keys are never freed.
+- **Scoped `openat2`** has no final `path_is_under` check (`complete_walk`). A file found inside the scope can be returned after a rename has moved it out.
+- **KILL_PRIV** has no `S_NOSEC` cache, so writes pay one attribute lookup.
+- **uname** reports `7.2.3-verus-rust`.
+- **xtables** has gaps, listed in README Known gaps.
+
+Environment:
+- **Android on QEMU virt:** the Bluetooth HAL crash-loops because there is no controller. The pre-batch-1 Levia image does the same. The harness counts these crashes separately.
+- **Cromite** `am start` timed out once in 5 runs on b79, and in none of 3 runs on b81.
+
+---
+
 ## Audit Baseline & Scope Summary
 
 - **Audited commit:** `ff535c5` (code at `980f951`).

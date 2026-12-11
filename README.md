@@ -19,7 +19,7 @@ a close-cousin of Linux, but targeted at modern ARMv8.4+ systems, modern power/e
   - **Core & Arch**: SMP bring-up, 4-level AArch64 MMU/VMA/CoW/mremap/memfd/userfaultfd/hugepages/THP, GICv2/v3/v2m, PL011 UART, PL031 RTC, PSCI, PCIe ECAM + MSI, and VirtIO (`blk`, `net`, `gpu` + virgl, `snd`, `input`, `rng`, `fs`, `console`, `balloon`)
   - **Storage & Integrity**: verified `ext4` + `jbd2` journaling, `overlayfs`, `EROFS` (flat & LZ4), `fs-verity`, `dm-verity`, `composefs`, and `zram`
   - **Security & Networking**: Sans-IO IPv4/IPv6/TCP/UDP/Unix/Netlink/Packet/Raw/vsock/XFRM stack, `seccomp` (`SECCOMP_RET_USER_NOTIF`), Landlock, namespaces/cgroups, and eBPF verifier + AArch64 JIT (`BPF_CGROUP_INET_{EGRESS,INGRESS}`, BTF, ringbuf)
-  - **Power, Scheduling & Checkpoint/Restore**: event-driven 0-wakeup `cgroup.freeze`, PSI (`/proc/pressure/{cpu,memory,io}` + `EPOLLPRI`), `cpu.uclamp.{min,max}`, `CLOCK_BOOTTIME_ALARM` + `EPOLLWAKEUP` + `/sys/power/wakeup_count` + `s2idle`, pure-Rust 5-symbol vDSO, and CRIU checkpoint/restore support
+  - **Power, Scheduling & Checkpoint/Restore**: event-driven 0-wakeup `cgroup.freeze`, PSI (`/proc/pressure/{cpu,memory,io}` + `EPOLLPRI`), `cpu.uclamp.{min,max}`, `CLOCK_BOOTTIME_ALARM` + `EPOLLWAKEUP` + `/sys/power/wakeup_count` + `s2idle`, pure-Rust 5-symbol vDSO, and the CRIU kernel primitives (`PR_SET_MM_MAP`, `clone3` `set_tid`); the `criu` binary itself does not yet run (see [Known gaps](#known-gaps))
 - **Power- & Lifecycle-First Distro (`levia_os/`)**: Declarative NixOS + Home Manager + Niri + Dux paired with three Rust system daemons:
   - **`avos-lifecycled`** — 5-tier cgroup placement, standby bucket decay, Tier-2 leases, zero-wakeup freeze, and Wayland clipboard guard
   - **`avos-dozed`** — Light/Deep Doze state machine, maintenance windows, eBPF cgroup socket gating, UnifiedPush wakes, and `wakeup_count` / `s2idle` suspend
@@ -149,7 +149,7 @@ python3 levia_os/verify-phase.py --phase n4 --rust
 # Track B lifecycle/doze/memory/storage validation
 python3 tools/verify_track_b.py --kernel rust
 
-# Track C D6 kernel primitive validation (PSI, uclamp, alarms, eBPF, EROFS/verity, CRIU)
+# Track C D6 kernel primitive validation (PSI, uclamp, alarms, eBPF, EROFS/verity, CRIU primitives)
 python3 tools/verify_track_c_d6.py --kernel rust
 
 # Additional smoke, parallel LTP, soak, and benchmark suites
@@ -179,14 +179,14 @@ Measured from the tree by `tools/check-doc-claims.py`; CI fails when this table 
 | Measure | Value |
 |---|---|
 | Rust source files under `levia_kernel/` | 267 (248 non-test) |
-| Lines in them | 393,197 |
+| Lines in them | 393,684 |
 | Subsystem crate directories (`levia_kernel/crates/`) | 16 |
 | Bazel `rust_library` / `rust_test` targets | 20 / 19 |
 | Crates the Verus gate covers | 18 |
-| `exec` functions in `verus!` | 10,634 |
-| …of which have no `ensures` | 7,153 (ratchet: may only fall) |
-| `ensures` clauses | 4,068 |
-| `proof` / `spec` functions | 411 / 1,150 |
+| `exec` functions in `verus!` | 10,642 |
+| …of which have no `ensures` | 7,152 (ratchet: may only fall) |
+| `ensures` clauses | 4,077 |
+| `proof` / `spec` functions | 411 / 1,151 |
 | Named contracts (`verus/contracts.policy`) | 78 |
 | `#[verifier::external_body]` (audited TCB) | 14 |
 | Loops/recursion exempt from `decreases` | 216 |
@@ -205,6 +205,10 @@ Measured shortfalls, not roadmap items; [PLAN.md](PLAN.md) has the full list wit
 - **ABI parity is incomplete.** The differential suites still find cases that pass on stock Linux 7.3 and fail on Levia; [`docs/diff-suites-triage.md`](docs/diff-suites-triage.md) groups them by root cause.
 - **SELinux boots permissive.** The kernel starts with `enforce = 0`, has no `enforcing=` command-line parser, and has no AVC cache; the Android images pass `androidboot.selinux=permissive`. Policy is enforced only after something writes `1` to `/sys/fs/selinux/enforce`.
 - **Credentials are per process, not per thread.** `setuid` and friends change every thread's credentials at once (Linux changes only the caller's; glibc's `setxid` broadcast hides the difference for most programs).
+- **CRIU does not run.** `criu` stops in its kernel-feature probe because `/proc/<pid>/map_files/` is not implemented; the checkpoint/restore primitives it needs (`PR_SET_MM_MAP`, `clone3` `set_tid`) are tested on their own by Track C.
+- **iptables covers the extensions Android netd and common host firewalls load, not all of them.** `rpfilter`, `quota2`, the `IDLETIMER`, `CT` and `MASQUERADE` targets, and `-m policy` with per-state criteria or `--strict` are refused when the table is loaded (never accepted and ignored). Loading does not check which hooks reach a rule (Linux rejects `-m policy --dir out` reachable from INPUT) and does not reject jump loops; instead a packet that walks more than 1024 rules in one hook is dropped.
+- **Keyrings are simplified.** Thread keyrings and session/process bindings are per process (a new thread does not get its own thread keyring), and keyrings and keys are never freed: an unlinked keyring or one whose last holder exited stays allocated until reboot.
+- **Scoped `openat2` lacks Linux's final check.** `RESOLVE_BENEATH`/`RESOLVE_IN_ROOT` refuse `..` with `EAGAIN` while a rename or mount change could move the walk out of scope, but Levia does not repeat Linux's defence-in-depth `complete_walk` `path_is_under` test on the result. A lookup that races a rename can therefore return a file that was inside the scope when it was found and has since moved out, where Linux returns `EXDEV`.
 - **Writes by a non-root owner to a file with no suid/sgid/caps bits** pay one attribute lookup per write to decide whether to clear them (Linux caches that answer in `S_NOSEC`).
 - **Benchmark numbers** come from `tools/bench_full_matrix.py` (5 interleaved runs per tier, scored with a noise margin by `tools/check-bench-victory.py`); see `benchmarks/` for dated summaries with the commit and flags each was measured at.
 
