@@ -42,6 +42,9 @@ spec = importlib.util.spec_from_file_location(
 vp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vp)
 
+sys.path.insert(0, os.path.join(REPO, "tools"))
+import console_health  # noqa: E402
+
 GUEST_D6 = r'''#!/usr/bin/env python3
 import ctypes
 import hashlib
@@ -56,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
 results = {}
@@ -67,8 +71,9 @@ def check(name, fn):
         results[name] = {"pass": True, "elapsed_s": round(time.monotonic() - t0, 3), **info}
         print(f"PASS {name}: {json.dumps(info)}", flush=True)
     except Exception as e:
-        results[name] = {"pass": False, "elapsed_s": round(time.monotonic() - t0, 3), "error": str(e)}
-        print(f"FAIL {name}: {e}", flush=True)
+        tb = traceback.format_exc()
+        results[name] = {"pass": False, "elapsed_s": round(time.monotonic() - t0, 3), "error": str(e), "traceback": tb}
+        print(f"FAIL {name}: {e}\n{tb}", flush=True)
 
 def t_psi():
     lines = {}
@@ -333,14 +338,20 @@ def run_one(kind):
         "-device", "virtio-gpu-pci", "-display", "none",
         "-serial", "stdio",
     ]
-    con = vp.QemuConsole(cmd, f"/tmp/verify_track_c_d6_{kind}.log")
+    logp = f"/tmp/verify_track_c_d6_{kind}.log"
+    con = vp.QemuConsole(cmd, logp)
+    rc = 1
     try:
         con.wait_prompt(timeout=150.0)
         rc, out = upload_and_run(con, GUEST_D6, "/tmp/tc_d6.py", timeout=180.0)
         print(f"=== Track C D6 ({kind}) rc={rc} ===\n{out}", flush=True)
-        return rc
     finally:
         con.close()
+        findings = console_health.scan_file(logp)
+        if findings:
+            print(console_health.format_findings(findings, label=logp), file=sys.stderr, flush=True)
+            rc = 1
+    return rc
 
 def main():
     ap = argparse.ArgumentParser()

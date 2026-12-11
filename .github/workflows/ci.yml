@@ -1,0 +1,119 @@
+name: Levia CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  static-and-host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Bazelisk
+        run: |
+          curl -fsSL -o /usr/local/bin/bazel \
+            https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
+          chmod +x /usr/local/bin/bazel
+
+      - name: Run static gates
+        run: |
+          python3 tools/check-unsafe-budget.py
+          python3 tools/check-crate-graph.py
+          python3 tools/check-abi.py
+          python3 tools/check-no-c-in-image.py
+
+      - name: Run kernel host unit tests (bhost)
+        run: ./tools/bhost //levia_kernel/crates/...
+
+      - name: Run levia_os daemon tests
+        run: (cd levia_os/daemons && cargo test)
+
+  verus-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Verus 0.2026.11.22.1ce6a59
+        run: |
+          VERUS_TAG="0.2026.11.22.1ce6a59"
+          mkdir -p "$HOME/.local/verus"
+          curl -fsSL -o /tmp/verus.zip \
+            "https://github.com/verus-lang/verus/releases/download/release/${VERUS_TAG}/verus-${VERUS_TAG}-x86-linux.zip"
+          unzip -q /tmp/verus.zip -d "$HOME/.local/verus"
+          echo "VERUS_BIN=$HOME/.local/verus/verus-x86-linux/verus" >> "$GITHUB_ENV"
+
+      - name: Verify all 18 crates with Verus (--no-cache)
+        run: python3 tools/check-verus.py --no-cache --contract-report
+
+  kernel-build-and-qemu-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Bazelisk, QEMU aarch64, and cross-compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-arm gcc-aarch64-linux-gnu cpio gzip
+          curl -fsSL -o /usr/local/bin/bazel \
+            https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
+          chmod +x /usr/local/bin/bazel
+
+      - name: Build Levia kernel image
+        run: ./tools/bimg --nostamp
+
+      - name: Check strict no-C-in-image gate
+        run: python3 tools/check-no-c-in-image.py --strict
+
+      - name: Boot QEMU TCG KUnit 24/24 + M1 security smoke
+        run: |
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+          mkdir -p "$WORK/initrd/bin" "$WORK/initrd/dev" "$WORK/initrd/proc" "$WORK/initrd/sys" "$WORK/initrd/tmp"
+          aarch64-linux-gnu-gcc -static -O2 -pthread -Wall -Wextra \
+            tools/test_m1_security.c -o "$WORK/initrd/bin/test_m1_security"
+          cat > "$WORK/ci_init.c" <<'EOS'
+          #include <linux/reboot.h>
+          #include <sys/mount.h>
+          #include <sys/stat.h>
+          #include <sys/wait.h>
+          #include <unistd.h>
+          #include <sys/reboot.h>
+          int main(void) {
+              mkdir("/proc", 0555); mount("proc", "/proc", "proc", 0, "");
+              mkdir("/sys", 0555); mount("sysfs", "/sys", "sysfs", 0, "");
+              mkdir("/dev", 0755); mount("devtmpfs", "/dev", "devtmpfs", 0, "");
+              mkdir("/tmp", 01777); mount("tmpfs", "/tmp", "tmpfs", 0, "");
+              mkdir("/sys/fs/selinux", 0755); mount("selinuxfs", "/sys/fs/selinux", "selinuxfs", 0, "");
+              mkdir("/sys/kernel/security", 0755); mount("securityfs", "/sys/kernel/security", "securityfs", 0, "");
+              pid_t pid = fork();
+              if (pid == 0) {
+                  char *const argv[] = { "/bin/test_m1_security", NULL };
+                  char *const envp[] = { "PATH=/bin:/sbin", NULL };
+                  execve("/bin/test_m1_security", argv, envp);
+                  _exit(127);
+              }
+              if (pid > 0) { int st = 0; waitpid(pid, &st, 0); }
+              sync();
+              reboot(LINUX_REBOOT_CMD_POWER_OFF);
+              return 0;
+          }
+          EOS
+          aarch64-linux-gnu-gcc -static -O2 "$WORK/ci_init.c" -o "$WORK/initrd/init"
+          (cd "$WORK/initrd" && find . | cpio -o -H newc --quiet | gzip -1) > "$WORK/ci-initrd.cpio.gz"
+          timeout 240 qemu-system-aarch64 -M virt,accel=tcg -cpu max,pauth-impdef=on -smp 2 -m 2048 \
+            -kernel bazel-bin/levia_kernel/image/Image -initrd "$WORK/ci-initrd.cpio.gz" \
+            -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1 loglevel=7 kunit=1" \
+            -nographic -no-reboot > "$WORK/ci-qemu.log" 2>&1 || true
+          python3 tools/console_health.py "$WORK/ci-qemu.log"
+          grep -a -q "AVOS_KUNIT_RESULT: total=24 passed=24 failed=0" "$WORK/ci-qemu.log"
+          PASSED=$(grep -acE "^M1_CASE .+ PASS " "$WORK/ci-qemu.log" || echo 0)
+          [ "$PASSED" -ge 15 ]

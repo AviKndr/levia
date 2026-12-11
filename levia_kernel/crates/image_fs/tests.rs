@@ -778,3 +778,67 @@ fn m3_overlayfs_verity_require_and_redirect_enforced() {
     assert_eq!(&buf[..n], b"verified-payload");
     let _ = (Loc { mnt: 0, ino: 0 }, S_IFREG);
 }
+
+#[test]
+fn erofs_compacted_legacy_non_big_pcluster_lz4() {
+    use vfs::FileSystem;
+    // Matches `mkfs.erofs -zlz4` (advise=0x0001 COMPACTED_2B, no BIG_PCLUSTER):
+    // startblk at end of pack is (first_blk - 1), so HEAD pre-increments to read blk 1.
+    let bsz = 4096usize;
+    let mut img = vec![0u8; 3 * bsz];
+    img[1024..1028].copy_from_slice(&(crate::erofs::EROFS_SUPER_MAGIC as u32).to_le_bytes());
+    img[1024 + 12] = 12;
+    img[1024 + 14..1024 + 16].copy_from_slice(&36u16.to_le_bytes());
+    img[1024 + 36..1024 + 40].copy_from_slice(&3u32.to_le_bytes());
+    img[1024 + 80..1024 + 84].copy_from_slice(&1u32.to_le_bytes()); // ZERO_PADDING
+
+    // Root dir at nid 36 (off 1152), data at blk 1 (2 dirents -> first nameoff = 24)
+    let r_off = 36 * 32;
+    img[r_off..r_off + 2].copy_from_slice(&0u16.to_le_bytes());
+    img[r_off + 4..r_off + 6].copy_from_slice(&((vfs::S_IFDIR | 0o755) as u16).to_le_bytes());
+    img[r_off + 6..r_off + 8].copy_from_slice(&2u16.to_le_bytes());
+    img[r_off + 8..r_off + 12].copy_from_slice(&28u32.to_le_bytes());
+    img[r_off + 16..r_off + 20].copy_from_slice(&1u32.to_le_bytes());
+    let d0 = bsz;
+    img[d0..d0 + 8].copy_from_slice(&36u64.to_le_bytes());
+    img[d0 + 8..d0 + 10].copy_from_slice(&24u16.to_le_bytes());
+    img[d0 + 10] = 2;
+    img[d0 + 12..d0 + 20].copy_from_slice(&40u64.to_le_bytes());
+    img[d0 + 20..d0 + 22].copy_from_slice(&25u16.to_le_bytes());
+    img[d0 + 22] = 1;
+    img[d0 + 24] = b'.';
+    img[d0 + 25..d0 + 28].copy_from_slice(b"leg");
+
+    // Compressed file inode at nid 40 (off 1280): FLAT_COMPRESSION (3), size = 4096 (1 lcluster)
+    let f_off = 40 * 32;
+    let fmt: u16 = 3 << 1;
+    img[f_off..f_off + 2].copy_from_slice(&fmt.to_le_bytes());
+    img[f_off + 4..f_off + 6].copy_from_slice(&((vfs::S_IFREG | 0o644) as u16).to_le_bytes());
+    img[f_off + 6..f_off + 8].copy_from_slice(&1u16.to_le_bytes());
+    img[f_off + 8..f_off + 12].copy_from_slice(&4096u32.to_le_bytes());
+    let moff = f_off + 32;
+    img[moff + 4..moff + 6].copy_from_slice(&0x0001u16.to_le_bytes()); // COMPACTED_2B only
+    // Pack 0 (lcn 0): HEAD1(1)<<12 | 0, startblk = 1 (pre-incremented to blk 2)
+    let p0 = moff + 8;
+    img[p0..p0 + 2].copy_from_slice(&(1u16 << 12).to_le_bytes());
+    img[p0 + 4..p0 + 8].copy_from_slice(&1u32.to_le_bytes());
+
+    let mut lz4 = vec![0u8; 8];
+    lz4.push(0x1f);
+    lz4.push(b'L');
+    lz4.extend_from_slice(&1u16.to_le_bytes());
+    let mut rem_m = 4095usize - 19;
+    while rem_m >= 255 {
+        lz4.push(255);
+        rem_m -= 255;
+    }
+    lz4.push(rem_m as u8);
+    img[2 * bsz..2 * bsz + lz4.len()].copy_from_slice(&lz4);
+
+    let fs = crate::erofs::ErofsFs::mount(alloc::sync::Arc::new(MemErofsReader { data: img })).unwrap();
+    let ino = fs.lookup(fs.root(), "leg").unwrap();
+    let mut out = vec![0u8; 4096];
+    let n = fs.read(ino, 0, &mut out).unwrap();
+    assert_eq!(n, 4096);
+    assert!(out.iter().all(|&c| c == b'L'));
+}

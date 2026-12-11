@@ -231,6 +231,10 @@ pub exec static EXT4_NESTED_CLASS: LockClass ensures true {
     LockClass::new("ext4_sb_nested")
 }
 
+pub exec static EXT4_DM_CLASS: LockClass ensures true {
+    LockClass::new("ext4_sb_dm")
+}
+
 pub exec static EXT4_OPEN_REFS_CLASS: LockClass ensures true {
     LockClass::new("ext4_open_refs")
 }
@@ -524,6 +528,18 @@ impl<D: Disk + Send> Ext4Fs<D> {
         Ext4Fs {
             sb_id: alloc_sb_id(),
             fs: Mutex::new_inv(&EXT4_NESTED_CLASS, (fs, Ext4MetaCache::new())),
+            open_refs: SpinLock::new(&EXT4_OPEN_REFS_CLASS, Ext4OpenRefs::new()),
+            mount_refs: AtomicUsizeCell::new(0),
+        }
+    }
+
+    pub fn new_dm(fs: Ext4<D>) -> Self
+        requires
+            fs.wf(),
+    {
+        Ext4Fs {
+            sb_id: alloc_sb_id(),
+            fs: Mutex::new_inv(&EXT4_DM_CLASS, (fs, Ext4MetaCache::new())),
             open_refs: SpinLock::new(&EXT4_OPEN_REFS_CLASS, Ext4OpenRefs::new()),
             mount_refs: AtomicUsizeCell::new(0),
         }

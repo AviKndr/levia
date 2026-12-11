@@ -103,9 +103,8 @@ run_one() {
         tail -n 40 "$log" >&2
         exit 1
     fi
-    if [[ "$kind" = "rust" ]] && grep -qE "avos-rust: PANIC|Kernel panic|Oops:|BUG:|WARNING:|lockdep" "$log"; then
-        echo "KERNEL ERROR detected in rust sustained run:" >&2
-        grep -E "avos-rust: PANIC|Kernel panic|Oops:|BUG:|WARNING:|lockdep" "$log" | head -n 10 >&2
+    if ! python3 "$(cd "$(dirname "$0")" && pwd)/console_health.py" "$log"; then
+        echo "KERNEL ERROR detected in ${kind} sustained run" >&2
         exit 1
     fi
 }

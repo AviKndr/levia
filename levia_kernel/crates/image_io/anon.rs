@@ -399,7 +399,7 @@ pub fn epoll_ctl_apply(events: u32) -> (w: EpollWatchState)
 }
 
 pub open spec fn spec_epoll_edge_mask() -> u16 {
-    POLLIN | POLLPRI | POLLERR | POLLHUP | POLLRDHUP
+    POLLIN | POLLOUT | POLLPRI | POLLERR | POLLHUP | POLLRDHUP
 }
 
 pub fn epoll_eval_watch(
@@ -432,7 +432,7 @@ pub fn epoll_eval_watch(
         return (None, EpollWatchState { events: w.events, last: cleared_last, last_gen: w.last_gen, disabled: w.disabled });
     }
     if (w.events & EPOLLET) != 0 {
-        let edge_bits: u16 = POLLIN | POLLPRI | POLLERR | POLLHUP | POLLRDHUP;
+        let edge_bits: u16 = POLLIN | POLLOUT | POLLPRI | POLLERR | POLLHUP | POLLRDHUP;
         let gen_edge = cur_gen != 0 && cur_gen != w.last_gen && ((now & edge_bits) != 0);
         if (now & !w.last) == 0 && !gen_edge {
             return (None, EpollWatchState { events: w.events, last: cleared_last, last_gen: w.last_gen, disabled: w.disabled });

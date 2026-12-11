@@ -39,6 +39,9 @@ spec = importlib.util.spec_from_file_location(
 vp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vp)
 
+sys.path.insert(0, os.path.join(REPO, "tools"))
+import console_health  # noqa: E402
+
 
 GUEST_HEADLESS_TEST = r'''#!/usr/bin/env python3
 import ctypes
@@ -741,6 +744,7 @@ def run_one(kind, graphics):
 
     logp = f"/tmp/verify_track_b_{kind}_{'gui' if graphics else 'headless'}.log"
     con = vp.QemuConsole(cmd, logp)
+    rc = 1
     try:
         con.wait_prompt(timeout=150.0)
         if graphics:
@@ -748,9 +752,13 @@ def run_one(kind, graphics):
         else:
             rc, out = upload_and_run(con, GUEST_HEADLESS_TEST, "/tmp/tb_headless.py", timeout=180.0)
         print(f"=== Track B ({kind}, graphics={graphics}) rc={rc} ===\n{out}", flush=True)
-        return rc
     finally:
         con.close()
+        findings = console_health.scan_file(logp)
+        if findings:
+            print(console_health.format_findings(findings, label=logp), file=sys.stderr, flush=True)
+            rc = 1
+    return rc
 
 
 def main():

@@ -14,23 +14,21 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KTREE="$(cd "$HERE/.." && pwd)"
-if [ -n "${VM_DIR:-}" ]; then
-  VM="$VM_DIR"
-elif [ -d "$KTREE/../vm" ]; then
-  VM="$KTREE/../vm"
-elif [ -d "$KTREE/../../vm" ]; then
-  VM="$KTREE/../../vm"
-else
-  echo "m12b-smoke: ERROR: cannot locate vm directory" >&2
+VM="${VM_DIR:-${LEVIA_OUT_DIR:-$KTREE/.build/vm}}"
+if [ ! -f "$VM/test-initramfs.cpio.gz" ]; then
+  echo "m12b-smoke: ERROR: missing $VM/test-initramfs.cpio.gz (set VM_DIR or LEVIA_OUT_DIR)" >&2
   exit 1
 fi
 
-CC_MUSL="${CC_MUSL:-$KTREE/avos/tools/aarch64-linux-musl-gcc}"
-SYSROOT_INC="${SYSROOT_INC:-$VM/sysroot/usr/include}"
 TIMEOUT_S="${TIMEOUT:-180}"
 ACCEL="${ACCEL:-hvf}"
 CPU=host
 [ "$ACCEL" = "tcg" ] && CPU=max,pauth-impdef=on
+
+MKE2FS="${MKE2FS:-$(command -v mke2fs || echo /opt/homebrew/opt/e2fsprogs/sbin/mke2fs)}"
+if [ ! -x "$MKE2FS" ] && [ -x /opt/homebrew/bin/mke2fs ]; then
+  MKE2FS=/opt/homebrew/bin/mke2fs
+fi
 
 OUT="${OUT_DIR:-$(mktemp -d /tmp/avos_m12b_smoke.XXXXXX)}"
 if [ -z "${OUT_DIR:-}" ]; then
@@ -360,7 +358,7 @@ static int test_fs_net_tail(void) {
     struct dirent *de;
     while ((de = readdir(pd)) != NULL) {
         if (strncmp(de->d_name, "pmsg-ramoops-", 13) == 0) {
-            char ppath[256], pbuf[128] = {0};
+            char ppath[512], pbuf[128] = {0};
             snprintf(ppath, sizeof(ppath), "/sys/fs/pstore/%s", de->d_name);
             if (read_file_str(ppath, pbuf, sizeof(pbuf)) > 0 && strcmp(pbuf, msg) == 0) {
                 found_pmsg = 1;
@@ -605,7 +603,7 @@ int main(void) {
     if (kfd < 0) { perror("open /boot/Image"); return 1; }
     int ifd = open("/boot/initrd2.cpio.gz", O_RDONLY);
     if (ifd < 0) { perror("open /boot/initrd2.cpio.gz"); close(kfd); return 1; }
-    const char *cmd = "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init2 panic=-1 loglevel=7 avos_kexec_stage=2";
+    const char *cmd = "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1 loglevel=7 avos_kexec_stage=2";
     long rc = syscall(__NR_kexec_file_load, kfd, ifd, (unsigned long)(strlen(cmd) + 1), cmd, 0UL);
     close(ifd);
     close(kfd);
@@ -622,13 +620,8 @@ int main(void) {
 }
 EOF
 
-if [ ! -x "$CC_MUSL" ]; then
-  echo "m12b-smoke: ERROR: missing $CC_MUSL" >&2
-  exit 1
-fi
-
-"$CC_MUSL" -O2 -Wall -Werror -static -idirafter "$SYSROOT_INC" -o "$OUT/m12b_smoke" "$OUT/m12b_smoke.c"
-"$CC_MUSL" -O2 -Wall -Werror -static -idirafter "$SYSROOT_INC" -o "$OUT/m12b_kexec" "$OUT/m12b_kexec.c"
+"$HERE/aarch64-cc.sh" -O2 -Wall -Werror -o "$OUT/m12b_smoke" "$OUT/m12b_smoke.c"
+"$HERE/aarch64-cc.sh" -O2 -Wall -Werror -o "$OUT/m12b_kexec" "$OUT/m12b_kexec.c"
 
 if [ "${COMPILE_ONLY:-0}" = "1" ]; then
   echo "M12B_SMOKE_COMPILE_ONLY_OK aarch64=$OUT/m12b_smoke kexec=$OUT/m12b_kexec"
@@ -641,53 +634,53 @@ if [ ! -f "$IMG" ]; then
   echo "m12b-smoke: ERROR: kernel Image not found at $IMG" >&2
   exit 1
 fi
+if [ ! -x "$MKE2FS" ]; then
+  echo "m12b-smoke: ERROR: mke2fs not found (set MKE2FS or install e2fsprogs)" >&2
+  exit 1
+fi
+
+QDISK="$OUT/qdisk.ext4"
+rm -f "$QDISK"
+"$MKE2FS" -q -t ext4 -O ^orphan_file "$QDISK" 16M
 
 check_no_qemu() {
-  if pgrep -ax qemu-system-aarch64 >/dev/null 2>&1; then
-    echo "m12b-smoke: ERROR: stray qemu process running" >&2
-    pgrep -ax qemu-system-aarch64 >&2
+  if [ "${LEVIA_SKIP_QEMU_GUARD:-0}" != "1" ] && pgrep -f "qemu-system-aarch64.*${KTREE}" >/dev/null 2>&1; then
+    echo "m12b-smoke: ERROR: stray levia qemu process running" >&2
+    pgrep -fa "qemu-system-aarch64.*${KTREE}" >&2
     exit 1
   fi
 }
 
 check_clean_log() {
   local log="$1"
-  if grep -a -qE "avos-rust: PANIC|Kernel panic|Oops:|Internal error:|Unable to handle kernel|WARNING:|lockdep:" "$log"; then
-    echo "FAIL - panic/oops/warning in $log" >&2
-    grep -a -n -E "avos-rust: PANIC|Kernel panic|Oops:|Internal error:|Unable to handle kernel|WARNING:|lockdep:" "$log" >&2
+  if ! python3 "$HERE/console_health.py" "$log"; then
+    echo "FAIL - console health check failed in $log" >&2
     exit 1
   fi
 }
 
 # ---- Boot 1: HVF feature + KUnit 24/24 ----
-WORK1="$OUT/initrd1"
+WORK1="$OUT/ovl1"
+rm -rf "$WORK1"
 mkdir -p "$WORK1/bin"
-(cd "$WORK1" && cpio -id --quiet < "$VM/initramfs.cpio" 2>/dev/null || true)
 cp "$OUT/m12b_smoke" "$WORK1/bin/m12b_smoke"
-cat > "$WORK1/m12b_smoke.sh" <<'EOF'
+cat > "$WORK1/autorun.sh" <<'EOF'
 #!/bin/sh
-/bin/busybox --install -s /bin 2>/dev/null || true
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys 2>/dev/null || true
-mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mkdir -p /dev/shm /dev/pts /tmp /sys/kernel/debug /sys/fs/pstore /sys/fs/cgroup /mnt/virtiofs /mnt/qdisk /mnt/cgv1
-mount -t tmpfs tmpfs /tmp 2>/dev/null || true
 mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || true
 mount -t virtiofs avos_test /mnt/virtiofs 2>/dev/null || true
 mount -t ext4 /dev/vda /mnt/qdisk 2>/dev/null || true
 mount -t cgroup -o memory,blkio,devices,freezer,cpuacct,perf_event none /mnt/cgv1 2>/dev/null || true
-mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null || true
 
 /bin/m12b_smoke
 RC=$?
 umount /mnt/qdisk 2>/dev/null || true
-sync
-poweroff -f
 exit $RC
 EOF
-chmod +x "$WORK1/m12b_smoke.sh"
-(cd "$WORK1" && find . | cpio -o -H newc --quiet | gzip -1) > "$OUT/m12b_boot1.cpio.gz"
+chmod +x "$WORK1/autorun.sh"
+(cd "$WORK1" && find bin autorun.sh | cpio -o -H newc --quiet | gzip -1) > "$OUT/ovl1.cpio.gz"
+cat "$VM/test-initramfs.cpio.gz" "$OUT/ovl1.cpio.gz" > "$OUT/m12b_boot1.cpio.gz"
 
 check_no_qemu
 LOG1="${LOG1_OUT:-$OUT/m12b_boot1.log}"
@@ -695,8 +688,8 @@ rc1=0
 timeout "$TIMEOUT_S" qemu-system-aarch64 \
   -M "virt,accel=$ACCEL" -cpu "$CPU" -smp 4 -m 2048 \
   -kernel "$IMG" -initrd "$OUT/m12b_boot1.cpio.gz" \
-  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/m12b_smoke.sh panic=-1 loglevel=7 kunit=1" \
-  -drive "file=$VM/disk.ext4,format=raw,if=none,id=d0" -device virtio-blk-pci,drive=d0 \
+  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1 loglevel=7 kunit=1" \
+  -drive "file=$QDISK,format=raw,if=none,id=d0" -device virtio-blk-pci,drive=d0 \
   -device virtio-rng-pci -nographic -no-reboot -snapshot </dev/null > "$LOG1" 2>&1 || rc1=$?
 echo "BOOT1_QEMU_EXIT=$rc1 (log=$LOG1)"
 [ "$rc1" -eq 0 ] || { tail -n 60 "$LOG1" >&2; exit 1; }
@@ -718,42 +711,38 @@ done
 echo "M12B_PASS: kunit_24"
 
 # ---- Boot 2: HVF live kexec reboot ----
-WORK2_STAGE2="$OUT/initrd2_stage2"
-mkdir -p "$WORK2_STAGE2/bin"
-(cd "$WORK2_STAGE2" && cpio -id --quiet < "$VM/initramfs.cpio" 2>/dev/null || true)
-cat > "$WORK2_STAGE2/init2" <<'EOF'
+WORK2_STAGE2="$OUT/ovl2_stage2"
+rm -rf "$WORK2_STAGE2"
+mkdir -p "$WORK2_STAGE2"
+cat > "$WORK2_STAGE2/autorun.sh" <<'EOF'
 #!/bin/sh
-/bin/busybox --install -s /bin 2>/dev/null || true
-mount -t proc proc /proc
 if grep -q "avos_kexec_stage=2" /proc/cmdline; then
   echo "M12B_KEXEC_REBOOT_PASS"
+  exit 0
 else
   echo "M12B_FAIL: kexec stage2 missing avos_kexec_stage=2"
+  exit 1
 fi
-sync
-poweroff -f
 EOF
-chmod +x "$WORK2_STAGE2/init2"
+chmod +x "$WORK2_STAGE2/autorun.sh"
+(cd "$WORK2_STAGE2" && find autorun.sh | cpio -o -H newc --quiet | gzip -1) > "$OUT/ovl2_stage2.cpio.gz"
 
-WORK2="$OUT/initrd2"
+WORK2="$OUT/ovl2_stage1"
+rm -rf "$WORK2"
 mkdir -p "$WORK2/bin" "$WORK2/boot"
-(cd "$WORK2" && cpio -id --quiet < "$VM/initramfs.cpio" 2>/dev/null || true)
-(cd "$WORK2_STAGE2" && find . | cpio -o -H newc --quiet | gzip -1) > "$WORK2/boot/initrd2.cpio.gz"
-rm -f "$WORK2/boot/Image"
+cat "$VM/test-initramfs.cpio.gz" "$OUT/ovl2_stage2.cpio.gz" > "$WORK2/boot/initrd2.cpio.gz"
 cp "$IMG" "$WORK2/boot/Image"
 chmod +w "$WORK2/boot/Image"
 cp "$OUT/m12b_kexec" "$WORK2/bin/m12b_kexec"
-cat > "$WORK2/m12b_kexec_stage1.sh" <<'EOF'
+cat > "$WORK2/autorun.sh" <<'EOF'
 #!/bin/sh
-/bin/busybox --install -s /bin 2>/dev/null || true
-mount -t proc proc /proc
 /bin/m12b_kexec
-# Should not return on success:
 echo "M12B_FAIL: m12b_kexec returned"
-poweroff -f
+exit 1
 EOF
-chmod +x "$WORK2/m12b_kexec_stage1.sh"
-(cd "$WORK2" && find . | cpio -o -H newc --quiet | gzip -1) > "$OUT/m12b_boot2.cpio.gz"
+chmod +x "$WORK2/autorun.sh"
+(cd "$WORK2" && find bin boot autorun.sh | cpio -o -H newc --quiet | gzip -1) > "$OUT/ovl2_stage1.cpio.gz"
+cat "$VM/test-initramfs.cpio.gz" "$OUT/ovl2_stage1.cpio.gz" > "$OUT/m12b_boot2.cpio.gz"
 
 check_no_qemu
 LOG2="${LOG2_OUT:-$OUT/m12b_boot2.log}"
@@ -761,12 +750,12 @@ rc2=0
 timeout "$TIMEOUT_S" qemu-system-aarch64 \
   -M "virt,accel=$ACCEL" -cpu "$CPU" -smp 4 -m 2048 \
   -kernel "$IMG" -initrd "$OUT/m12b_boot2.cpio.gz" \
-  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/m12b_kexec_stage1.sh panic=-1 loglevel=7" \
+  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1 loglevel=7" \
   -device virtio-rng-pci -nographic -no-reboot -snapshot </dev/null > "$LOG2" 2>&1 || rc2=$?
 echo "BOOT2_QEMU_EXIT=$rc2 (log=$LOG2)"
 [ "$rc2" -eq 0 ] || { tail -n 60 "$LOG2" >&2; exit 1; }
 check_clean_log "$LOG2"
-banners="$(grep -ac "Linux version 7.2.3" "$LOG2" || echo 0)"
+banners="$(grep -ac "Linux version " "$LOG2" || echo 0)"
 [ "$banners" -ge 2 ] || { echo "FAIL - kexec expected >=2 boot banners, got $banners" >&2; exit 1; }
 grep -a -q "M12B_KEXEC_REBOOT_PASS" "$LOG2" || { echo "FAIL - missing M12B_KEXEC_REBOOT_PASS" >&2; exit 1; }
 echo "M12B_PASS: kexec_reboot banners=$banners"
@@ -778,8 +767,8 @@ rc3=0
 timeout "$TIMEOUT_S" qemu-system-aarch64 \
   -M "virt,accel=tcg" -cpu max,pauth-impdef=on -smp 2 -m 1024 \
   -kernel "$IMG" -initrd "$OUT/m12b_boot1.cpio.gz" \
-  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/m12b_smoke.sh panic=-1 loglevel=7 kunit=1" \
-  -drive "file=$VM/disk.ext4,format=raw,if=none,id=d0" -device virtio-blk-pci,drive=d0 \
+  -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1 loglevel=7 kunit=1" \
+  -drive "file=$QDISK,format=raw,if=none,id=d0" -device virtio-blk-pci,drive=d0 \
   -device virtio-rng-pci -nographic -no-reboot -snapshot </dev/null > "$LOG3" 2>&1 || rc3=$?
 echo "BOOT3_QEMU_EXIT=$rc3 (log=$LOG3)"
 [ "$rc3" -eq 0 ] || { tail -n 60 "$LOG3" >&2; exit 1; }

@@ -156,6 +156,8 @@ pub const POLLOUT: u16 = 4;
 pub const POLLERR: u16 = 8;
 pub const POLLHUP: u16 = 16;
 pub const POLLNVAL: u16 = 32;
+pub const POLLRDNORM: u16 = 0x0040;
+pub const POLLWRNORM: u16 = 0x0100;
 
 // Wait, clone, rlimit, cred, misc ABI constants
 pub const WNOHANG_FLAG: u32 = 1;
@@ -674,6 +676,7 @@ pub const fn validate_openat2_how(flags: u64, mode: u64, resolve: u64) -> (res: 
     ensures
         res.is_ok() <==> (
             (resolve & !RESOLVE_VALID_MASK) == 0u64
+            && !((resolve & RESOLVE_BENEATH_FLAG) != 0u64 && (resolve & RESOLVE_IN_ROOT_FLAG) != 0u64)
             && (flags & !OPENAT2_VALID_FLAGS_MASK) == 0u64
             && ((flags & (ABI_O_PATH as u64)) == 0u64 || (flags & !OPENAT2_OPATH_VALID_MASK) == 0u64)
             && (mode & !0o7777u64) == 0u64
@@ -682,6 +685,9 @@ pub const fn validate_openat2_how(flags: u64, mode: u64, resolve: u64) -> (res: 
         res.is_err() ==> res.unwrap_err() == EINVAL,
 {
     if (resolve & !RESOLVE_VALID_MASK) != 0 {
+        return Err(EINVAL);
+    }
+    if (resolve & RESOLVE_BENEATH_FLAG) != 0 && (resolve & RESOLVE_IN_ROOT_FLAG) != 0 {
         return Err(EINVAL);
     }
     if (flags & !OPENAT2_VALID_FLAGS_MASK) != 0 {
@@ -1766,7 +1772,10 @@ pub const fn poll_mask_revents(raw: u16, want: u16) -> (masked: u16)
         ((raw & POLLNVAL) != 0u16) ==> ((masked & POLLNVAL) != 0u16),
         (want == 0u16 && (raw & (POLLERR | POLLHUP | POLLNVAL)) == 0u16) ==> masked == 0u16,
 {
-    let masked = raw & (want | POLLERR | POLLHUP | POLLNVAL);
+    let expanded: u16 = raw
+        | (if (raw & POLLIN) != 0 { POLLRDNORM } else { 0u16 })
+        | (if (raw & POLLOUT) != 0 { POLLWRNORM } else { 0u16 });
+    let masked = expanded & (want | POLLERR | POLLHUP | POLLNVAL);
     proof {
         assert(
             ((masked & !(want | 8u16 | 16u16 | 32u16)) == 0u16)
@@ -1775,7 +1784,13 @@ pub const fn poll_mask_revents(raw: u16, want: u16) -> (masked: u16)
                 && (((raw & 32u16) != 0u16) ==> ((masked & 32u16) != 0u16))
                 && ((want == 0u16 && (raw & (8u16 | 16u16 | 32u16)) == 0u16) ==> masked == 0u16)
         ) by (bit_vector)
-            requires masked == (raw & (want | 8u16 | 16u16 | 32u16));
+            requires
+                expanded == (
+                    raw
+                        | (if (raw & 1u16) != 0u16 { 0x0040u16 } else { 0u16 })
+                        | (if (raw & 4u16) != 0u16 { 0x0100u16 } else { 0u16 })
+                ),
+                masked == (expanded & (want | 8u16 | 16u16 | 32u16));
     }
     masked
 }
@@ -2364,6 +2379,7 @@ pub fn cred_setuid(prev: &crate::perm::Cred, u: u32, secbits: u64) -> (res: Resu
         res.is_ok() ==> ({
             let (nc, clear_amb) = res.unwrap();
             spec_cred_cap_wf(nc)
+                && u != NOCHANGE_ID
                 && nc.euid == u
                 && nc.fsuid == u
                 && (spec_cred_has(*prev, crate::perm::CAP_SETUID) ==> (nc.uid == u && nc.suid == u))
@@ -2378,8 +2394,14 @@ pub fn cred_setuid(prev: &crate::perm::Cred, u: u32, secbits: u64) -> (res: Resu
                     ==> (clear_amb && ((secbits & SECBIT_KEEP_CAPS) == 0u64 ==> (nc.cap_prm == 0u64 && nc.cap_eff == 0u64))))
                 && (((secbits & SECBIT_NO_SETUID_FIXUP) == 0u64 && prev.euid == 0u32 && nc.euid != 0u32 && nc.fsuid != 0u32) ==> nc.cap_eff == 0u64)
         }),
-        res.is_err() ==> (!spec_cred_has(*prev, crate::perm::CAP_SETUID) && u != prev.uid && u != prev.suid && match res { Err(e) => e == EPERM, Ok(_) => false }),
+        res.is_err() ==> (
+            (u == NOCHANGE_ID && match res { Err(e) => e == EINVAL, Ok(_) => false })
+            || (u != NOCHANGE_ID && !spec_cred_has(*prev, crate::perm::CAP_SETUID) && u != prev.uid && u != prev.suid && match res { Err(e) => e == EPERM, Ok(_) => false })
+        ),
 {
+    if u == NOCHANGE_ID {
+        return Err(EINVAL);
+    }
     let mut c = *prev;
     if prev.has(crate::perm::CAP_SETUID) {
         c.uid = u;
@@ -2512,6 +2534,7 @@ pub fn cred_setgid(prev: &crate::perm::Cred, g: u32) -> (res: Result<crate::perm
         res.is_ok() ==> ({
             let nc = res.unwrap();
             spec_cred_cap_wf(nc)
+                && g != NOCHANGE_ID
                 && nc.egid == g
                 && nc.fsgid == g
                 && nc.cap_eff == prev.cap_eff
@@ -2523,8 +2546,14 @@ pub fn cred_setgid(prev: &crate::perm::Cred, g: u32) -> (res: Result<crate::perm
                     && nc.sgid == prev.sgid
                 ))
         }),
-        res.is_err() ==> (!spec_cred_has(*prev, crate::perm::CAP_SETGID) && g != prev.gid && g != prev.sgid && match res { Err(e) => e == EPERM, Ok(_) => false }),
+        res.is_err() ==> (
+            (g == NOCHANGE_ID && match res { Err(e) => e == EINVAL, Ok(_) => false })
+            || (g != NOCHANGE_ID && !spec_cred_has(*prev, crate::perm::CAP_SETGID) && g != prev.gid && g != prev.sgid && match res { Err(e) => e == EPERM, Ok(_) => false })
+        ),
 {
+    if g == NOCHANGE_ID {
+        return Err(EINVAL);
+    }
     let mut c = *prev;
     if prev.has(crate::perm::CAP_SETGID) {
         c.gid = g;

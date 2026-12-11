@@ -439,9 +439,8 @@ if [ "$rc" -ne 0 ]; then
   tail -n 40 "$LOGF" >&2
   exit 1
 fi
-if grep -a -qE "avos-rust: PANIC|Kernel panic|Oops:|Internal error:|Unable to handle kernel" "$LOGF"; then
-  echo "FAIL - panic/oops during debug-smoke" >&2
-  grep -a -n -E "avos-rust: PANIC|Kernel panic|Oops:|Internal error:|Unable to handle kernel" "$LOGF" >&2
+if ! python3 "$(cd "$(dirname "$0")" && pwd)/console_health.py" "$LOGF"; then
+  echo "FAIL - console health check failed during debug-smoke" >&2
   exit 1
 fi
 for tag in \

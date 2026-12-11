@@ -10,10 +10,8 @@ import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VM_OUT = os.environ.get("LEVIA_OUT_DIR", os.path.join(REPO_ROOT, ".build", "vm"))
-DANGER_RE = re.compile(
-    r"Kernel panic|Oops:|Internal error:|Unable to handle kernel|BUG:|avos-rust: PANIC|Unhandled|"
-    r"CircularDependency|possible circular locking|possible recursive locking|RecursiveLocking|SleepingInAtomic|BadUnlock"
-)
+sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+from console_health import format_findings, scan_text  # noqa: E402
 CASE_RE = re.compile(r"^M4_CASE\s+(\S+)\s+(PASS|FAIL)\s+detail=(.*)$")
 
 EXPECTED_CASES = [
@@ -124,9 +122,10 @@ def main():
         print(f"FAIL: QEMU timed out after {args.timeout}s\n--- STDOUT ---\n{out_s}\n--- STDERR ---\n{err_s}")
         sys.exit(124)
 
-    if DANGER_RE.search(out):
+    findings = scan_text(out)
+    if findings:
         print(out)
-        sys.exit("FAIL: Kernel panic / lockdep / fatal error detected")
+        sys.exit(f"FAIL: {format_findings(findings, label='verify_m4_enforcement')}")
 
     results = {}
     for line in out.splitlines():

@@ -33,6 +33,9 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from console_health import format_findings, scan_file, scan_text  # noqa: E402
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VM_OUT = os.environ.get("LEVIA_OUT_DIR", os.path.join(REPO_ROOT, ".build", "vm"))
 TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
@@ -263,11 +266,18 @@ def run_qemu_once(
     try:
         p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_s)
         dt = time.monotonic() - t0
-        return p.returncode, p.stdout + "\n" + p.stderr, dt
+        out = p.stdout + "\n" + p.stderr
+        findings = scan_text(out)
+        if findings:
+            raise RuntimeError(f"bench_full_matrix({kernel_id}): {format_findings(findings)}")
+        return p.returncode, out, dt
     except subprocess.TimeoutExpired as exc:
         dt = time.monotonic() - t0
         out = (exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")) + "\n" + \
               (exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+        findings = scan_text(out)
+        if findings:
+            raise RuntimeError(f"bench_full_matrix({kernel_id} timeout): {format_findings(findings)}")
         return -99, out, dt
 
 
@@ -481,6 +491,7 @@ def run_tier1(bins: dict[str, str], kernels: list[str], runs_core: int, runs_sub
 class QemuPTY:
     def __init__(self, cmd: list[str], log_path: str):
         self.master_fd, slave_fd = pty.openpty()
+        self.log_path = log_path
         self.log_f = open(log_path, "w", encoding="utf-8", errors="replace")
         self.buf = ""
         self.prompt = "__MX_PROMPT__# "
@@ -590,6 +601,9 @@ class QemuPTY:
             except OSError:
                 pass
             self.log_f.close()
+        findings = scan_file(self.log_path)
+        if findings:
+            raise RuntimeError(f"bench_full_matrix({self.log_path}): {format_findings(findings)}")
 
 
 def build_android_distro_initrd(kernel_id: str, out_path: str, try_systemd: bool = True) -> None:

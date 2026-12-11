@@ -510,7 +510,7 @@ impl SelinuxTx {
                 let pol = ensure_policy_loaded();
                 let av = compute_access(
                     &*pol,
-                    is_enforcing(),
+                    pol.is_binary || is_enforcing(),
                     DENY_UNKNOWN.load() != 0,
                     src.ty.as_str(),
                     dst.ty.as_str(),

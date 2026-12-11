@@ -609,6 +609,7 @@ pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
     let Some(verified_insns) = sc.filters.pop() else {
         return Err(EINVAL);
     };
+    let mut existing_keys: Vec<u64> = Vec::new();
     {
         let g = p.seccomp_filters.lock_irqsave();
         let existing: &Vec<Shared<Vec<SockFilter>>> = &**g;
@@ -621,9 +622,41 @@ pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
         {
             let f: &Vec<SockFilter> = &*existing[ei];
             total_insns = total_insns.saturating_add(f.len().saturating_add(SECCOMP_FILTER_PENALTY));
+            if (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0 {
+                existing_keys.push(Shared::id(&existing[ei]));
+            }
             ei += 1;
         }
         let _ = check_filter_chain_budget(total_insns, verified_insns.len())?;
+    }
+    if (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0 && !existing_keys.is_empty() {
+        let extras_g = FILTER_EXTRAS.lock_irqsave();
+        let extras = &*extras_g;
+        let mut ei: usize = 0;
+        while ei < extras.len()
+            invariant
+                0 <= ei <= extras@.len(),
+            decreases extras@.len() - ei,
+        {
+            let k = extras[ei].0;
+            if (extras[ei].1.flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0
+                && extras[ei].1.owner.strong_count() > 0
+                && extras[ei].1.listener.strong_count() > 0
+            {
+                let mut ki: usize = 0;
+                while ki < existing_keys.len()
+                    invariant
+                        0 <= ki <= existing_keys@.len(),
+                    decreases existing_keys@.len() - ki,
+                {
+                    if existing_keys[ki] == k {
+                        return Err(EBUSY);
+                    }
+                    ki += 1;
+                }
+            }
+            ei += 1;
+        }
     }
     let shared_filter = Shared::new(verified_insns);
     let filter_bm = compute_filter_allow_bitmap(&*shared_filter);

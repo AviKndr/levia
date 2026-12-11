@@ -1148,7 +1148,7 @@ exec static KSTACK_CACHE: crate::percpu::PerCpu<SpinLock<KstackMag, KstackMagInv
     );
 exec static KSTACK_CACHE_COUNT: AtomicUsizeCell = AtomicUsizeCell::new(0);
 
-fn drain_kstack_caches() {
+pub fn drain_kstack_caches() {
     let mut kc: usize = 0;
     while kc < crate::percpu::MAX_CPUS
         invariant

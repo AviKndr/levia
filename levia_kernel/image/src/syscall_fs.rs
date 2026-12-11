@@ -8279,7 +8279,7 @@ fn apply_fscreate_xattr(v: &Arc<Vfs>, l: Loc) {
     }
 }
 
-fn check_xattr_inode_perm(v: &Arc<Vfs>, l: Loc, name: &str, attr: &vfs::Attr) -> Result<(), i32> {
+fn check_xattr_inode_perm(v: &Arc<Vfs>, l: Loc, name: &str, attr: &vfs::Attr, is_remove: bool) -> Result<(), i32> {
     if v.is_ro(l) {
         return Err(EROFS);
     }
@@ -8305,7 +8305,7 @@ fn check_xattr_inode_perm(v: &Arc<Vfs>, l: Loc, name: &str, attr: &vfs::Attr) ->
         if vfs::is_lnk(attr.mode) {
             return Err(EOPNOTSUPP);
         }
-        if vfs::vops::str_eq(name, "system.posix_acl_default") && !vfs::is_dir(attr.mode) {
+        if !is_remove && vfs::vops::str_eq(name, "system.posix_acl_default") && !vfs::is_dir(attr.mode) {
             return Err(EACCES);
         }
         let cred = crate::perm::current();
@@ -8335,7 +8335,7 @@ pub(crate) fn do_setxattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String>
     if size > 65536 { return Err(E2BIG); }
     let name = read_xattr_name(name_ptr)?;
     let attr = v.stat(l)?;
-    check_xattr_inode_perm(&v, l, &name, &attr)?;
+    check_xattr_inode_perm(&v, l, &name, &attr, false)?;
     let mut val = vfs::vops::vec_zeroed(size);
     if size > 0 {
         match copy_from_user(&mut val, val_ptr) {
@@ -8529,7 +8529,7 @@ pub(crate) fn do_listxattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String
 pub(crate) fn do_removexattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String>), name_ptr: u64) -> R {
     let name = read_xattr_name(name_ptr)?;
     let attr = v.stat(l)?;
-    check_xattr_inode_perm(&v, l, &name, &attr)?;
+    check_xattr_inode_perm(&v, l, &name, &attr, true)?;
     match v.fs(l).fs_ctl(l.ino, vfs::FsOp::RemoveXattr(&name)) {
         Ok(_) => return Ok(0),
         Err(e) => {

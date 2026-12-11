@@ -1700,6 +1700,34 @@ impl Vfs {
         }
     }
 
+    fn split_abs_path_parts(s: &str) -> Vec<String> {
+        let bytes = s.as_bytes();
+        let mut out: Vec<String> = Vec::new();
+        let mut pos: usize = 0;
+        let mut start: usize = 0;
+        while pos < bytes.len()
+            invariant
+                0 <= start <= pos <= bytes@.len(),
+            decreases bytes@.len() - pos,
+        {
+            if bytes[pos] == b'/' {
+                if pos > start {
+                    if let Some(comp) = vops::str_subslice(s, start, pos) {
+                        out.push(String::from(comp));
+                    }
+                }
+                start = pos + 1;
+            }
+            pos += 1;
+        }
+        if pos > start {
+            if let Some(comp) = vops::str_subslice(s, start, pos) {
+                out.push(String::from(comp));
+            }
+        }
+        out
+    }
+
     #[verifier::exec_allows_no_decreases_clause]
     fn walk_tracked_ex(
         &self,
@@ -1738,8 +1766,22 @@ impl Vfs {
         if resolve & RESOLVE_NO_XDEV != 0 && cur.mnt != scope.mnt {
             return Err(EXDEV);
         }
-        let mut cur_parts: Option<Vec<String>> = if !want_path || (resolve & RESOLVE_IN_ROOT != 0) {
+        let mut cur_parts: Option<Vec<String>> = if !want_path {
             None
+        } else if resolve & RESOLVE_IN_ROOT != 0 {
+            if path_abs {
+                match self.path_of(scope) {
+                    Ok(p) => Some(Self::split_abs_path_parts(p.as_str())),
+                    Err(_) => None,
+                }
+            } else if base_parts.is_some() {
+                base_parts
+            } else {
+                match self.path_of(cur) {
+                    Ok(p) => Some(Self::split_abs_path_parts(p.as_str())),
+                    Err(_) => None,
+                }
+            }
         } else if path_abs {
             Some(Vec::new())
         } else if base_parts.is_some() {
@@ -1747,7 +1789,10 @@ impl Vfs {
         } else if cur == root {
             Some(Vec::new())
         } else {
-            None
+            match self.path_of(cur) {
+                Ok(p) => Some(Self::split_abs_path_parts(p.as_str())),
+                Err(_) => None,
+            }
         };
         let mut last_parent: Option<(Loc, String)> = None;
         let mut magic_path: Option<String> = None;
@@ -1861,16 +1906,26 @@ impl Vfs {
                 if resolve & RESOLVE_NO_XDEV != 0 && cur.mnt != scope.mnt {
                     return Err(EXDEV);
                 }
-                cur_parts = if !want_path || (resolve & RESOLVE_IN_ROOT != 0) {
+                cur_parts = if !want_path {
                     None
                 } else if target_abs {
-                    Some(Vec::new())
+                    if resolve & RESOLVE_IN_ROOT != 0 {
+                        match self.path_of(scope) {
+                            Ok(p) => Some(Self::split_abs_path_parts(p.as_str())),
+                            Err(_) => None,
+                        }
+                    } else {
+                        Some(Vec::new())
+                    }
                 } else if cur_parts.is_some() {
                     cur_parts
                 } else if cur == root {
                     Some(Vec::new())
                 } else {
-                    None
+                    match self.path_of(cur) {
+                        Ok(p) => Some(Self::split_abs_path_parts(p.as_str())),
+                        Err(_) => None,
+                    }
                 };
                 last_parent = None;
                 magic_path = None;

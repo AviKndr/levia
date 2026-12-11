@@ -10,10 +10,8 @@ import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VM_OUT = os.environ.get("LEVIA_OUT_DIR", os.path.join(REPO_ROOT, ".build", "vm"))
-DANGER_RE = re.compile(
-    r"Kernel panic|Oops:|Internal error:|Unable to handle kernel|BUG:|avos-rust: PANIC|"
-    r"CircularDependency|possible circular locking|RecursiveLocking|SleepingInAtomic|BadUnlock"
-)
+sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+from console_health import DANGER_RE, format_findings, scan_text  # noqa: E402
 CASE_RE = re.compile(r"^OBS_CASE\s+(\S+)\s+(PASS|FAIL)\s+detail=(.*)$")
 
 EXPECTED_CASES = [
@@ -155,9 +153,9 @@ def main():
     with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
         log_txt = lf.read()
 
-    danger = DANGER_RE.findall(log_txt)
+    danger = scan_text(log_txt)
     if danger:
-        print(f"FAIL: dangerous kernel messages detected: {danger}")
+        print(f"FAIL: {format_findings(danger, label='verify_phase2')}")
         sys.exit(1)
     if rc != 0 or "__OBS_DONE__" not in log_txt or "OBS_PROBE_DONE" not in log_txt:
         print(f"FAIL: guest did not complete cleanly (rc={rc})")

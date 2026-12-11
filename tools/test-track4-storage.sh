@@ -481,7 +481,12 @@ timeout "$TIMEOUT_S" qemu-system-aarch64 \
   -nographic -no-reboot -snapshot </dev/null > "$LOGF" 2>&1 || rc=$?
 
 tr -d '\r' < "$LOGF" | grep -E "T4_PASS|T5_PASS|T6_PASS|TRACK4_|T4_FAIL" || true
-if [ "$rc" -ne 0 ] || ! grep -q "TRACK4_STORAGE_PASS" "$LOGF" || grep -qE "PANIC|Oops:|BUG:|T4_FAIL" "$LOGF"; then
+if ! python3 "$(cd "$(dirname "$0")" && pwd)/console_health.py" "$LOGF"; then
+  echo "FAIL - test-track4-storage hit kernel console danger" >&2
+  tail -n 60 "$LOGF" >&2
+  exit 1
+fi
+if [ "$rc" -ne 0 ] || ! grep -q "TRACK4_STORAGE_PASS" "$LOGF" || grep -q "T4_FAIL" "$LOGF"; then
   echo "FAIL - test-track4-storage failed (rc=$rc):" >&2
   tail -n 60 "$LOGF" >&2
   exit 1
