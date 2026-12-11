@@ -526,6 +526,25 @@ def run_tier1(bins: dict[str, str], kernels: list[str], runs_core: int, runs_sub
 
 # -------- Tier 2 & Tier 3 (Distro + Real Apps) --------
 
+def rc_marker_pattern(marker: str, rc: str = r"-?\d+") -> str:
+    """Regex for the `<marker>:<rc>` line printed after a guest command.
+
+    Kernel console messages share the serial line, so a printk can follow the
+    exit code without a newline (stock 7.3 printed `binder: ... unknown
+    command` right after `__MX_RC_...:0`). The code therefore ends at the
+    first non-digit, not at a newline.
+    """
+    return rf"(?:^|\n){re.escape(marker)}:({rc})(?!\d)"
+
+
+def parse_rc_marker(text: str, marker: str) -> tuple[int, str]:
+    """Exit code and output of a guest command, given the console text."""
+    m = re.search(rc_marker_pattern(marker), text)
+    if not m:
+        return -1, text
+    return int(m.group(1)), text[:m.start()].strip()
+
+
 class QemuPTY:
     def __init__(self, cmd: list[str], log_path: str):
         self.master_fd, slave_fd = pty.openpty()
@@ -598,7 +617,7 @@ class QemuPTY:
                 marker = f"__MX_INIT_{int(time.time()*1000)}__"
                 self.buf = ""
                 self.send_slow(f"{setup}; printf '\\n%s:0\\n' '{marker}'\n".encode())
-                self.wait_for(rf"{marker}:0\n.*{re.escape(self.prompt)}", timeout=25.0)
+                self.wait_for(rc_marker_pattern(marker, "0") + rf".*{re.escape(self.prompt)}", timeout=25.0)
                 return boot_s
             if not nudged and ("Reached target Graphical Interface" in cleaned or "Reached target Multi-User System" in cleaned):
                 os.write(self.master_fd, b"\n")
@@ -611,11 +630,8 @@ class QemuPTY:
         c = cmd.strip().rstrip(";")
         payload = f"{{ {c}; }}; _mx_rc=$?; printf '\\n%s:%s\\n' '{marker}' \"$_mx_rc\"\n".encode()
         self.send_slow(payload)
-        text = self.wait_for(rf"(?:^|\n){marker}:(-?\d+)\n.*{re.escape(self.prompt)}", timeout=timeout)
-        m = re.search(rf"(?:^|\n){marker}:(-?\d+)\n", text)
-        rc = int(m.group(1)) if m else -1
-        body = text[:m.start()].strip() if m else text
-        return rc, body
+        text = self.wait_for(rc_marker_pattern(marker) + rf".*{re.escape(self.prompt)}", timeout=timeout)
+        return parse_rc_marker(text, marker)
 
     def close(self) -> None:
         try:
