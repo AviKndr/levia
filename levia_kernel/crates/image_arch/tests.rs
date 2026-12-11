@@ -3,7 +3,8 @@
 
 use super::*;
 
-// Linker symbols only needed when rust_test links the full crate on macOS; unused by tests.
+// Kernel linker symbols the crate references, defined so rust_test can link it on
+// the host; unused by tests.
 #[no_mangle]
 static boot_l0: [u8; 4096] = [0; 4096];
 #[no_mangle]
@@ -16,6 +17,9 @@ static __text_start: u8 = 0;
 static __sysroot_text_start: u8 = 0;
 #[no_mangle]
 static __rodata_start: u8 = 0;
+// On Linux, glibc's Scrt1.o already defines __data_start; a second definition is a
+// duplicate-symbol link error (CI run 48897958460, ubuntu-24.04-arm).
+#[cfg(not(target_os = "linux"))]
 #[no_mangle]
 static __data_start: u8 = 0;
 #[no_mangle]
