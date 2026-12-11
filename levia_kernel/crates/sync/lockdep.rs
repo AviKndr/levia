@@ -1226,6 +1226,10 @@ impl DepGraph {
     }
 }
 
+// Own Z3 instance: alone this needs rlimit 2-3 on macOS and Linux x86_64, but
+// after the rest of the module's queries in a shared instance it exceeded the
+// default 10 on Linux x86_64 (CI run 48888980102).
+#[verifier::spinoff_prover]
 proof fn lemma_abs_cycle_iff_reaches(
     valid: spec_fn(u32) -> bool,
     edge0: spec_fn(u32, u32) -> bool,
