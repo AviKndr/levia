@@ -247,6 +247,9 @@ def main() -> int:
         lw = t2_l.get("distro_bench_workload_ns", {})
         ow = t2_o.get("distro_bench_workload_ns", {})
         for wk in lw:
+            # Skip the per-run arrays and the run count _aggregate_runs adds.
+            if wk == "n_runs" or wk.endswith("_runs"):
+                continue
             if wk in ow:
                 rec("T2.workload", wk, opp, lw.get(wk), ow.get(wk), higher=False, apples_to_apples=apples, note=note,
                     l_runs=runs_of(lw, wk), o_runs=runs_of(ow, wk))
@@ -290,6 +293,9 @@ def main() -> int:
         if not t4a_o:
             continue
         for wname, lw in t4a_l.items():
+            # _aggregate_runs also stores the run count ("n_runs") here.
+            if not isinstance(lw, dict):
+                continue
             ow = t4a_o.get(wname, {})
             for wk in ("ops_s", "mean_ns", "p50", "p95", "p99", "early_p99", "late_p99"):
                 if wk in lw and wk in ow:

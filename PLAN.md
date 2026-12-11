@@ -14,7 +14,7 @@ Evidence is in committed files:
 - `docs/results/2026-12-10/b81.md`: every suite on the final image b81, SHA-256 `221db66c…`.
 - `docs/results/2026-12-10/probes-before-after.md`: probes for the batch 9–11 fixes, before and after each fix and on stock 7.3.
 - `docs/diff-suites-triage.md` and `docs/results/2026-12-10/diff-suites-report-b81.json`: the remaining ABI differences, grouped by root cause.
-- `benchmarks/`: benchmark results.
+- `benchmarks/2026-12-11-b81/`: benchmark results on b81.
 - `tools/test_remediation.c`: the regression probes.
 
 Commit messages `30f6398`, `cda2eb5`, `1b51fde` and `7ee4239` give the per-batch evidence. Raw logs stay in the git-ignored `.build/results/remediation/`.
@@ -35,7 +35,7 @@ Commit messages `30f6398`, `cda2eb5`, `1b51fde` and `7ee4239` give the per-batch
 | A8.1 `arch_sched_op` split | ❌ Open | Still one 1,384-line `unsafe` block at `image/src/sched.rs:807` |
 | A8.2 proofs | ⚠️ Partly done | `perm::has` decides through the named contract `cred_grants_cap`. `cow_*_step` results are used and proved. The syscall Named Exit Theorem contracts (`require_user_range`, `require_cap`, `syscall.rs:3163`) are called by exec code (52 and 16 references). `validate_user_pstate` has a real `ensures`. Open items below |
 | A8.3 image host tests | ⚠️ Partly done | Logic moved out of `image/` into 9 `image_*` crates with host tests, plus `host_sim` (bhost 19/19); `//levia_kernel/image` itself has no host tests |
-| A9.1 benchmarks | Pending | Protocol done: interleaved, 5 runs per tier, 2% margin + Mann-Whitney, ties never count as wins. Futex and binder return codes are checked; the binder ref-ack command numbers were wrong on every kernel until `a036f86`. Fast paths removed: ext4 trunc+rewrite and the io_uring NOP/READ paths. One judgement call kept (see open items). Results: pending |
+| A9.1 benchmarks | ✅ Done | `benchmarks/2026-12-11-b81/`: 319 like-for-like comparisons with stock 7.3 and Android GKI, 287 WIN, 23 TIE, 9 LOSS; every comparison is listed, and the 43 Android fallback-root comparisons are reported separately. Protocol: interleaved, 5 runs per tier, 2% margin + Mann-Whitney, ties never count as wins. Futex and binder return codes are checked; the binder ref-ack command numbers were wrong on every kernel until `a036f86`. Fast paths removed: ext4 trunc+rewrite and io_uring NOP/READ. One judgement call kept (see open items) |
 | A9.2 docs, provenance | ⚠️ Docs done; provenance needs the owner | README tree numbers generated and checked by `tools/check-doc-claims.py`. `NOTICE`; `docs/PROVENANCE.md` lists two owner decisions |
 
 ### Open items
@@ -47,6 +47,11 @@ ABI and suites:
 - **Track B `b0_memd_access`:** the NixOS test image predates the memd peer-credential fix; its `avos-memd` has no `SO_PEERCRED` check. Rebuild it with `levia_os/build-image.sh` (needs the colima nix builder).
 - **Track B `b3_snapshot_resume`:** CRIU stops in kerndat because `/proc/<pid>/map_files` is not implemented.
 - **LTP baseline:** pending.
+- **9 benchmark losses:**
+  - `stat()` on tmpfs: 3.0× slower than stock.
+  - `smp4_futex_uncontended` and `smp4_pipe_pingpong`: 1.6–2.2× slower than both Linux kernels.
+  - The ext4 sustained mix's p95/p99 tail latency: 2–10% higher.
+  - The Tier 1 binder gap (2.7 µs vs about 27 µs on Linux) is not explained.
 - **CI** has never run on GitHub; the branch is not pushed.
 - **A9.1.4 judgement call:** at syscall entry, a 1-byte `read`/`write` on an uncontended pipe skips the generic dispatch (`syscall.rs`, the `nr == 63 || nr == 64` block). Its comment names `pipe_pingpong`.
   - It is the only kernel code still named after a benchmark.
