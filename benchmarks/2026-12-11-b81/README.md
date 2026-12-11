@@ -17,7 +17,7 @@ All three kernels run in one session, interleaved per run (Levia, stock, Android
 
 **319 like-for-like comparisons: 287 WIN, 23 TIE, 9 LOSS.** All have 5 runs per side.
 
-Not counted: 43 Android comparisons from Tiers 2, 3 and 4b. Android's userspace cannot run systemd on this NixOS image (`switch_root: not found`), so those tiers ran with a minimal fallback root (`fallback_nixos_root`). Its boot time, memory and idle-wakeup numbers measure a smaller userspace, not the kernel. They are still printed in `victory.txt`, and `--strict-all-android` would count their losses.
+Not counted: 43 Android comparisons from Tiers 2, 3 and 4b. The harness's Android distro initramfs has no `switch_root` (`/autorun.sh: exec: switch_root: not found`), so systemd never started and those tiers ran with a minimal fallback root (`fallback_nixos_root`). This is a harness gap, not an Android limitation. Its boot time, memory and idle-wakeup numbers measure a smaller userspace, not the kernel. They are still printed in `victory.txt`, and `--strict-all-android` would count their losses.
 
 | Tier | WIN | TIE | LOSS |
 |---|---|---|---|
@@ -80,6 +80,6 @@ Units follow each benchmark: ns per operation in Tiers 1 and 2, ns latency perce
 
 - These are QEMU guests on one laptop, not hardware. Timings come from inside the guest.
 - Runs before `a036f86` sent the wrong binder ref-count acks on every kernel (see that commit). Their binder numbers are not comparable with these.
-- Tier 1 `bench_binder`: Levia 2.7 µs median vs about 27 µs for both Linux kernels. On the NixOS distro (Tier 3 App C), the gap is small: Levia 2.8 µs vs stock 3.2–4.0 µs. The cause of the large Tier 1 difference on Linux has not been investigated.
-- Levia keeps one shortcut named after a benchmark: 1-byte pipe `read`/`write` skip the generic syscall dispatch. PLAN.md, open items, explains why it was kept. `smp4_pipe_pingpong` is a LOSS to both Linux kernels anyway.
+- Cross-task wakeups on an otherwise idle machine are 10–20× faster on Levia: Tier 1 `bench_binder` (2.7 µs vs about 27 µs on both Linux kernels, 6 of the WINs) and `ctx_switch_pipe` (1.2 µs vs 26 µs). Both kernels block: Levia's binder waits through `schedule()`, and its idle loop executes WFI, so this is not a spin-wait artifact. On the busy NixOS distro (Tier 3 App C), the binder gap is small: Levia 2.8 µs vs stock 3.2–4.0 µs. The cause of the idle-machine gap has not been established.
+- Levia answers seven syscalls at syscall entry, before the generic dispatch: `getpid`, 1-byte pipe `read`/`write`, `pread64`/`pwrite64`, `FUTEX_WAKE` and zero-timeout `epoll_pwait`. The `getpid` (+45%), `futex_wake_empty` (+48%) and pread WINs partly measure that shortcut. PLAN.md, open items, explains why they were kept. `smp4_pipe_pingpong` is a LOSS to both Linux kernels anyway.
 - The largest loss is Tier 2 `stat_tmp` (`stat()` on a tmpfs path): 3.0× slower than stock 7.3.

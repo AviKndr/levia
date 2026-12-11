@@ -25,18 +25,28 @@ Commit messages `30f6398`, `cda2eb5`, `1b51fde` and `7ee4239` give the per-batch
 | A2–A3 (M2) | ✅ Done, except the eBPF soundness proof (A8) | M2 9/9 |
 | A4–A5 (M3) | ✅ Done | M3 7/7 |
 | A6 (M4a) | ✅ Done; SELinux still boots permissive | M4a 7/7; Android `selinux_binary_policy_enforcing_denial` passes after `enforce=1` |
-| A7.1 diff-suites | ⚠️ Gate done; regressions remain | `--strict` is the default. 333 stock-pass/Levia-fail cases (540 at the audit, 416 at batch 1, 336 at b79), 0 new, 0 panics, 0 untriaged |
+| A7.1 diff-suites | ⚠️ Gate done; regressions remain | `--strict` is the default. 333 stock-pass/Levia-fail cases (540 at the audit, 416 at batch 1, 336 at b79), 0 new, 0 panics. Each binary has a root-cause entry, but 69 cases in 4 binaries are symptoms only ("not yet analysed"): seccomp_bpf 63, posix_timers 3, chroot 2, clone3 1 |
 | A7.2 verify-phase rc | ✅ Done | Every n1 check needs rc 0 and the expected output; NixOS n1 14/14; 10/10 boots on b80 |
 | A7.3 console scanner | ✅ Done | `tools/console_health.py` is called by every QEMU harness: the M1–M4/remediation verifiers, Track B/C, verify-phase, debug-smoke, m12a/b, m5, diff-suites, LTP, the Android VM runner and the bench scripts. No b81 run tripped it |
 | A7.4 lockdep, debug-smoke | ✅ Done | Lockdep is on in every boot: `sync::lockdep::ENABLED` starts true and turns off only after a class overflow, which it reports. The selftest `lockdep_inverted_pair` checks that it reports. No lockdep/WARN/BUG lines in the b81 Track B/C, n1 or debug-smoke logs; debug-smoke clean |
 | A7.5 suites | ⚠️ Mostly done | m12b gates KUnit 24/24 and a live kexec reboot. Its boot 1 must print `M12B_PASS: fs_net_tail`, which includes quotactl on/set/get/getnext and EDQUOT enforcement. Android 17: 79/79 on both targets, 3 runs, including the binary-policy enforcing denial. Track B 6/8 (open items below). LTP on b81 vs stock 7.3 (`docs/results/2026-12-10/ltp-b81.md`): socket list 0 regressions; syscalls 1,052 vs 1,061 pass, 15 regressions |
-| A7.6 CI | ⚠️ Passes locally, never run on GitHub | `.github/workflows/ci.yml` and `tools/ci-local.sh`. `tools/ci-local.sh --skip-build --fast-verus` on b81 printed `CI_LOCAL_ALL_PASS`: static gates, `tools/test_bench_console.py`, bhost, the daemons' `cargo test`, Verus, strict no-C, debug-smoke, m12b and M1–M4. Its `--full` suites (Track B/C, n1, diff-suites, LTP, Android) were run one by one with the results above |
+| A7.6 CI | ⚠️ Never run on GitHub; the full gate would fail | `.github/workflows/ci.yml` runs the static gates, the two harness unit tests, bhost, the daemons' `cargo test`, Verus `--no-cache`, the image build, and a TCG boot with KUnit and M1 smoke. Each step passed locally (`tools/ci-local.sh --skip-build --fast-verus`: `CI_LOCAL_ALL_PASS` on b81), but the workflow itself, with its Ubuntu toolchain setup, has never run. `ci-local.sh --full` would fail: Track B exits 1, and strict diff-suites exits 1 on its 333 regressions |
 | A8.1 reporting, MMIO | ✅ Done | Verus `--no-cache` CLEAN: 18 crates, 0 assume/admit. Ratchets: `cfg(not(verus_keep_ghost))` 588/588, no `ensures` 7152/7153, no `decreases` 216/218. Unsafe: 2,871 lines in 43 blocks; 2,421 asm lines. Virtio/MSI-X offsets bounded by the BAR (`bar_range_ok`, `notify_in_bounds`) |
 | A8.1 `arch_sched_op` split | ❌ Open | Still one 1,384-line `unsafe` block at `image/src/sched.rs:807` |
 | A8.2 proofs | ⚠️ Partly done | `perm::has` decides through the named contract `cred_grants_cap`. `cow_*_step` results are used and proved. The syscall Named Exit Theorem contracts (`require_user_range`, `require_cap`, `syscall.rs:3163`) are called by exec code (52 and 16 references). `validate_user_pstate` has a real `ensures`. Open items below |
 | A8.3 image host tests | ⚠️ Partly done | Logic moved out of `image/` into 9 `image_*` crates with host tests, plus `host_sim` (bhost 19/19); `//levia_kernel/image` itself has no host tests |
-| A9.1 benchmarks | ✅ Done | `benchmarks/2026-12-11-b81/`: 319 like-for-like comparisons with stock 7.3 and Android GKI, 287 WIN, 23 TIE, 9 LOSS; every comparison is listed, and the 43 Android fallback-root comparisons are reported separately. Protocol: interleaved, 5 runs per tier, 2% margin + Mann-Whitney, ties never count as wins. Futex and binder return codes are checked; the binder ref-ack command numbers were wrong on every kernel until `a036f86`. Fast paths removed: ext4 trunc+rewrite and io_uring NOP/READ. One judgement call kept (see open items) |
+| A9.1 benchmarks | ⚠️ Done, with one open review | `benchmarks/2026-12-11-b81/`: 319 like-for-like comparisons with stock 7.3 and Android GKI, 287 WIN, 23 TIE, 9 LOSS; every comparison is listed, and the 43 Android fallback-root comparisons are reported separately. Protocol: interleaved, 5 runs per tier, 2% margin + Mann-Whitney, ties never count as wins. Futex and binder return codes are checked; the binder ref-ack command numbers were wrong on every kernel until `a036f86`. Fast paths removed: ext4 trunc+rewrite and io_uring NOP/READ. Seven syscall-entry shortcuts remain (open items) |
 | A9.2 docs, provenance | ⚠️ Docs done; provenance needs the owner | README tree numbers generated and checked by `tools/check-doc-claims.py`. `NOTICE`; `docs/PROVENANCE.md` lists two owner decisions |
+
+### Milestone exit gates
+
+| Checkpoint | Met? | Why |
+| :--- | :--- | :--- |
+| M1 | ✅ Yes | M1 20/20 and the remediation probes on b81 |
+| M2 | ✅ Yes | M2 9/9; W^X/PXN audit in the remediation suite; no panics or power-offs in any b81 run |
+| M3 | ✅ Yes | M3 7/7 |
+| M4 | ❌ No | Strict `diff-suites.py` fails (333 regressions), and CI has never passed on GitHub. The other M4 items are met: binary policydb denials, iptables filtering, cgroup device BPF, 0 lockdep lines in Track B/C, debug-smoke clean |
+| M5 | ❌ No | No eBPF checker-to-interpreter soundness proof, and `DrmGem` is not tied to code. The other M5 items are met: Verus `--no-cache` CLEAN with the unverified-code report, 5-run interleaved benchmarks committed, README/PLAN reconciled, the provenance checklist written (two owner decisions open) |
 
 ### Open items
 
@@ -58,18 +68,24 @@ ABI and suites:
   - `sigaltstack02`: invalid flags are accepted.
   - `delete_module02`: `__NR_delete_module` is missing.
   - Details are in `docs/results/2026-12-10/ltp-b81.md`.
-- **9 benchmark losses:**
-  - `stat()` on tmpfs: 3.0× slower than stock.
-  - `smp4_futex_uncontended` and `smp4_pipe_pingpong`: 1.6–2.2× slower than both Linux kernels.
-  - The ext4 sustained mix's p95/p99 tail latency: 2–10% higher.
-  - The Tier 1 binder gap (2.7 µs vs about 27 µs on Linux) is not explained.
+- **Benchmarks:**
+  - 9 losses:
+    - `stat()` on tmpfs: 3.0× slower than stock.
+    - `smp4_futex_uncontended` and `smp4_pipe_pingpong`: 1.6–2.2× slower.
+    - The ext4 sustained mix's p95/p99: 2–10% higher.
+  - On an otherwise idle machine, cross-task wakeups are 10–20× faster on Levia than on both Linux kernels: Tier 1 binder (6 of the WINs) and `ctx_switch_pipe`. Both kernels block (Levia's binder waits through `schedule()`, and its idle loop executes WFI), but the cause of the gap is not established.
+  - Android's distro tiers ran on a fallback root because the harness's Android initramfs has no `switch_root` (`/autorun.sh: exec: switch_root: not found`). That is a harness gap, and those 43 comparisons are not scored.
 - **CI** has never run on GitHub; the branch is not pushed.
-- **A9.1.4 judgement call:** at syscall entry, a 1-byte `read`/`write` on an uncontended pipe skips the generic dispatch (`syscall.rs`, the `nr == 63 || nr == 64` block). Its comment names `pipe_pingpong`.
-  - It is the only kernel code still named after a benchmark.
-  - It calls the same `current_pipe_{read,write}_1byte` helpers `sys_read`/`sys_write` use, and it does the rchar/wchar/syscr/syscw and cgroup I/O accounting.
-  - It is off under ptrace, seccomp and the syscall histogram.
-  - It skips only `current_syscall_enter`/`_exit`, so `/proc/<pid>/syscall` never shows it.
-  - It was kept because 1-byte pipe I/O is a common real pattern (self-pipe wakeups, make's jobserver). The owner may still want it removed.
+- **A9.1.4 review: seven syscall-entry shortcuts.** `syscall::dispatch` answers seven calls before the generic path, skipping `current_syscall_enter`/`_exit` (the `/proc/<pid>/syscall` bookkeeping):
+  - `getpid`
+  - a 1-byte `read`/`write` on an uncontended pipe
+  - `pread64`/`pwrite64`
+  - `FUTEX_WAKE`/`FUTEX_WAKE_BITSET`
+  - `epoll_pwait` with a zero timeout and no sigmask
+  - Each one calls the same function as the normal path and is off under ptrace, seccomp and the syscall histogram.
+  - Only the pipe shortcut is named after a benchmark (`pipe_pingpong`). I found no behaviour it changes.
+  - Tier 1 measures several of these calls: `getpid` +45%, `futex_wake_empty` +48%, the pread rows. Their WINs partly measure skipping the generic dispatch.
+  - They were kept as general shortcuts; the owner may want them removed.
 - **chroot:** `/proc/self/mounts` and `mountinfo` are not shown relative to the caller's root.
 
 Proofs and unsafe (A8):

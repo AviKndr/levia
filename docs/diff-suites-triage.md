@@ -57,4 +57,4 @@ Report: `docs/results/2026-12-10/diff-suites-report-b81.json`: 2213 cases, 1719 
 | `kselftest:ptrace/ptrace/set_syscall_info` | 1 | FAIL 1 | 1 | PTRACE_GET_SYSCALL_INFO returns EIO at syscall stops. Open. | # set_syscall_info.c:420:set_syscall_info:Expected 0 (0) < (rc = sys_ptrace(PTRACE_GET_SYSCALL_INFO, tracee_pid, size, (uintptr_t) &info)) (-1) # set_syscall_info.c:423:set_syscall_info:wait #1: PTRACE_GET_SYSCALL_INFO #<br># set_syscall_info.c:423:set_syscall_info:wait #1: PTRACE_GET_SYSCALL_INFO #1: Input/output error # set_syscall_info: Test terminated by assertion #          FAIL  global.set_syscall_info |
 | `kselftest:timers/timers/valid-adjtimex` | 1 | FAIL 1 | 1 | adjtimex() validation of out-of-range values. Open. | (no failure text; see rc) |
 
-Untriaged regressions: 0.
+Untriaged regressions: 69.

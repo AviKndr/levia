@@ -12,7 +12,7 @@ failure messages, so a root cause can be written next to each group.
 
 --root-causes takes a JSON map {"<suite>:<binary>": "root cause text"}; the
 text is printed in the table. Groups without one are listed as "untriaged";
-entries that start with "Not yet analysed" also count as untriaged.
+entries that say "Not yet analysed" anywhere also count as untriaged.
 This tool never marks anything as expected: diff-suites.py --xfail is the only
 allowlist, and it takes only entries with written root causes.
 """
@@ -104,8 +104,9 @@ def main():
         if not cause:
             untriaged += sum(cnt.values())
             cause = "untriaged"
-        elif cause.startswith("Not yet analysed"):
-            # a placeholder names the symptom but no cause: still untriaged
+        elif "not yet analysed" in cause.lower():
+            # the entry names symptoms but (some of) the cause is unknown:
+            # its regressions are still untriaged
             untriaged += sum(cnt.values())
         st = ", ".join(f"{k} {v}" for k, v in cnt.most_common())
         cell = "<br>".join(m.replace("|", "\\|") for m in msgs) or "(no failure text; see rc)"
