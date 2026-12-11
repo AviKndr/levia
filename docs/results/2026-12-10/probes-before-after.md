@@ -41,7 +41,7 @@ between `add_key` and `KEYCTL_SETPERM`. NixOS boots then failed with
 | `keyring_join_session_parallel`: 24 processes in one session JOIN, add_key, SETPERM | FAIL on b78 and b79: 142/144 failed (code 163 = SETPERM EACCES, the boot error) | PASS: 0/144 | PASS |
 | `keyring_session_inherited_at_fork`: the child keeps the parent's session keyring across `setsid()` | FAIL on b79: child got a different keyring and could not find the key | PASS | PASS |
 | `keyring_systemd_exec_flow`: exec'd executors that call `setsid()` (control) | PASS | PASS | PASS |
-| NixOS n1 boots (`verify-phase.py --phase n1`) | 4 of 9 failed (b26: 2/5, b78: 2/4) | 10/10 passed (b80) | — |
+| NixOS n1 boots (`verify-phase.py --phase n1`) | 4 of 9 failed (b26: 2/5, b78: 2/4) | 10/10 passed on b80, 10/10 on b81 | — |
 
 ## Batch 11: openat2 RESOLVE_BENEATH / RESOLVE_IN_ROOT under rename
 
