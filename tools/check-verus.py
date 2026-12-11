@@ -18,7 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 POLICY = os.path.join(ROOT, "levia_kernel/verus/verus-crates.policy")
 TCB_MANIFEST = os.path.join(ROOT, "levia_kernel/verus/tcb-manifest.policy")
 CONTRACTS_POLICY = os.path.join(ROOT, "levia_kernel/verus/contracts.policy")
-DEFAULT_VERUS = "/Users/avikndr/.local/verus/verus-arm64-macos/verus"
+DEFAULT_VERUS = os.path.expanduser("~/.local/verus/verus-arm64-macos/verus")
 DEFAULT_CACHE_DIR = os.path.expanduser("~/.cache/levia-verus/v2")
 CACHE_SCHEMA_VERSION = "v2"
 EXTERNAL_BODY_MAX = 14
@@ -770,10 +770,6 @@ def main():
                     help="Run only the source audit and ratchets (counts, contracts.policy floors, named contracts); no Verus/Z3. Not a verification result.")
     args = ap.parse_args()
 
-    verus = find_verus()
-    if not verus:
-        print("FAIL - verus binary not found (install at ~/.local/verus/verus-arm64-macos/verus or set VERUS_BIN)")
-        return 1
     if not os.path.exists(POLICY):
         print(f"FAIL - missing {POLICY}")
         return 1
@@ -798,6 +794,12 @@ def main():
             print(f"  VIOLATION: {v}")
         print("STATIC " + ("FAIL" if violations else "CLEAN") + " (source audit only; Verus was not run)")
         return 1 if violations else 0
+
+    # Only verification needs the binary; --static-only above runs without one.
+    verus = find_verus()
+    if not verus:
+        print("FAIL - verus binary not found (install at ~/.local/verus/verus-arm64-macos/verus or set VERUS_BIN)")
+        return 1
     specs = [parse_entry_spec(rk, e) for e in entries]
     targeted = bool(args.crate or args.verify_module or args.verify_only_module or args.verify_function)
     target_cname = None

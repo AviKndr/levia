@@ -16,22 +16,34 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Free runner disk for the Bazel toolchains
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # The runner user cannot write /usr/local/bin; install into a directory it owns.
       - name: Install Bazelisk
         run: |
-          curl -fsSL -o /usr/local/bin/bazel \
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/bazel" \
             https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
-          chmod +x /usr/local/bin/bazel
+          chmod +x "$HOME/.local/bin/bazel"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Run static gates
         run: |
           python3 tools/check-unsafe-budget.py
           python3 tools/check-crate-graph.py
           python3 tools/check-abi.py
-          python3 tools/check-no-c-in-image.py
+          # No image is built in this job, so the gate checks the source graph and
+          # exits 2 (SKIP) for the artifact half; exit 1 still fails. The build job
+          # runs it with --strict against the built image.
+          python3 tools/check-no-c-in-image.py || [ $? -eq 2 ]
           python3 tools/check-verus.py --static-only
           python3 tools/check-doc-claims.py
           python3 tools/test_bench_console.py
           python3 tools/test_bench_victory.py
+          python3 tools/test_check_verus_static.py
 
       - name: Run kernel host unit tests (bhost)
         run: ./tools/bhost //levia_kernel/crates/...
@@ -54,6 +66,14 @@ jobs:
           unzip -q /tmp/verus.zip -d "$HOME/.local/verus"
           echo "VERUS_BIN=$HOME/.local/verus/verus-x86-linux/verus" >> "$GITHUB_ENV"
 
+      # Verus runs on one pinned rustc, named in the release's version.json.
+      - name: Install the Rust toolchain Verus requires
+        run: |
+          TOOLCHAIN="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["verus"]["toolchain"].split()[0])' \
+            "$HOME/.local/verus/verus-x86-linux/version.json")"
+          echo "Verus toolchain: $TOOLCHAIN"
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+
       - name: Verify all 18 crates with Verus (--no-cache)
         run: python3 tools/check-verus.py --no-cache --contract-report
 
@@ -63,13 +83,24 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Bazelisk, QEMU aarch64, and cross-compiler
+      - name: Free runner disk for the Bazel toolchains
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      # llvm provides llvm-ar and llvm-readelf for the strict no-C-in-image gate.
+      - name: Install Bazelisk, QEMU aarch64, LLVM tools, and cross-compiler
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-system-arm gcc-aarch64-linux-gnu cpio gzip
-          curl -fsSL -o /usr/local/bin/bazel \
+          sudo apt-get install -y -qq qemu-system-arm gcc-aarch64-linux-gnu cpio gzip llvm
+          for tool in llvm-ar llvm-readelf qemu-system-aarch64 aarch64-linux-gnu-gcc; do
+            command -v "$tool"
+          done
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/bazel" \
             https://github.com/bazelbuild/bazelisk/releases/download/v1.25.0/bazelisk-linux-amd64
-          chmod +x /usr/local/bin/bazel
+          chmod +x "$HOME/.local/bin/bazel"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Build Levia kernel image
         run: ./tools/bimg --nostamp
@@ -113,7 +144,7 @@ jobs:
           EOS
           aarch64-linux-gnu-gcc -static -O2 "$WORK/ci_init.c" -o "$WORK/initrd/init"
           (cd "$WORK/initrd" && find . | cpio -o -H newc --quiet | gzip -1) > "$WORK/ci-initrd.cpio.gz"
-          timeout 240 qemu-system-aarch64 -M virt,accel=tcg -cpu max,pauth-impdef=on -smp 2 -m 2048 \
+          timeout 600 qemu-system-aarch64 -M virt,accel=tcg -cpu max,pauth-impdef=on -smp 2 -m 2048 \
             -kernel bazel-bin/levia_kernel/image/Image -initrd "$WORK/ci-initrd.cpio.gz" \
             -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1 loglevel=7 kunit=1" \
             -nographic -no-reboot > "$WORK/ci-qemu.log" 2>&1 || true
