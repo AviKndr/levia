@@ -179,7 +179,7 @@ jobs:
       - name: Check strict no-C-in-image gate
         run: python3 tools/check-no-c-in-image.py --strict
 
-      - name: Boot QEMU TCG KUnit 24/24 + M1 security smoke
+      - name: Boot QEMU TCG KUnit 24/24 + M1 security 20/20
         run: |
           WORK="$(mktemp -d)"
           trap 'rm -rf "$WORK"' EXIT
@@ -200,6 +200,13 @@ jobs:
               mkdir("/tmp", 01777); mount("tmpfs", "/tmp", "tmpfs", 0, "");
               mkdir("/sys/fs/selinux", 0755); mount("selinuxfs", "/sys/fs/selinux", "selinuxfs", 0, "");
               mkdir("/sys/kernel/security", 0755); mount("securityfs", "/sys/kernel/security", "securityfs", 0, "");
+              /* The rest of what tools/verify_m1_security.py mounts: without tracefs and
+                 cgroup2, a1_tracefs_debugfs_devtmpfs_perms and a1_cgroup_migration_and_clone3
+                 fail on any kernel. */
+              mkdir("/sys/kernel/tracing", 0755); mount("tracefs", "/sys/kernel/tracing", "tracefs", 0, "");
+              mkdir("/sys/kernel/debug", 0755); mount("debugfs", "/sys/kernel/debug", "debugfs", 0, "");
+              mkdir("/sys/fs/cgroup", 0755); mount("none", "/sys/fs/cgroup", "cgroup2", 0, "");
+              mkdir("/dev/binderfs", 0755); mount("binder", "/dev/binderfs", "binder", 0, "");
               pid_t pid = fork();
               if (pid == 0) {
                   char *const argv[] = { "/bin/test_m1_security", NULL };
@@ -222,7 +229,10 @@ jobs:
           # Record in the run log what the gates below check; these lines never fail.
           grep -a "AVOS_KUNIT_RESULT" "$WORK/ci-qemu.log" || echo "no AVOS_KUNIT_RESULT line"
           echo "M1_CASE PASS lines: $(grep -acE '^M1_CASE .+ PASS ' "$WORK/ci-qemu.log" || true)"
+          grep -aE '^M1_CASE .+ FAIL ' "$WORK/ci-qemu.log" || true
           python3 tools/console_health.py "$WORK/ci-qemu.log"
           grep -a -q "AVOS_KUNIT_RESULT: total=24 passed=24 failed=0" "$WORK/ci-qemu.log"
-          PASSED=$(grep -acE "^M1_CASE .+ PASS " "$WORK/ci-qemu.log" || echo 0)
-          [ "$PASSED" -ge 15 ]
+          # All 20 M1 cases must pass, as in tools/verify_m1_security.py.
+          PASSED=$(grep -acE "^M1_CASE .+ PASS " "$WORK/ci-qemu.log" || true)
+          [ "$PASSED" -ge 20 ]
+          if grep -aqE "^M1_CASE .+ FAIL " "$WORK/ci-qemu.log"; then exit 1; fi
