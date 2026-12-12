@@ -139,10 +139,11 @@ jobs:
           chmod +x "$HOME/.local/bin/bazel"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      # Two runs died while compiling image_lib, the whole kernel in one crate at
-      # -Copt-level=3 (48897958460: runner lost after ~45 min; 48899704859:
-      # shutdown signal ~3 min in). Memory is suspected, not measured: show
-      # RAM and swap, then add a second swap file rather than replace one.
+      # image_lib, the whole kernel in one crate at -Copt-level=3, needs more memory
+      # than the runner has. In run 48905632751 RAM plus swap in use peaked at about
+      # 22.5 GiB (one rustc at 14.5 GiB resident); the runner has 15.6 GiB of RAM and
+      # a 3 GiB swap file. Two runs without this step died while compiling image_lib
+      # (48897958460, 48899704859). Add a second swap file rather than replace one.
       - name: Show memory and add swap
         run: |
           free -h
@@ -154,7 +155,8 @@ jobs:
           free -h
           swapon --show
 
-      # Samples memory, swap and the largest process every 15 s during the build.
+      # Samples memory, swap and the largest process every 15 s during the build, so
+      # the log shows how close the peak comes to RAM plus swap.
       - name: Build Levia kernel image
         run: |
           (
@@ -217,6 +219,9 @@ jobs:
             -kernel bazel-bin/levia_kernel/image/Image -initrd "$WORK/ci-initrd.cpio.gz" \
             -append "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init panic=-1 loglevel=7 kunit=1" \
             -nographic -no-reboot > "$WORK/ci-qemu.log" 2>&1 || true
+          # Record in the run log what the gates below check; these lines never fail.
+          grep -a "AVOS_KUNIT_RESULT" "$WORK/ci-qemu.log" || echo "no AVOS_KUNIT_RESULT line"
+          echo "M1_CASE PASS lines: $(grep -acE '^M1_CASE .+ PASS ' "$WORK/ci-qemu.log" || true)"
           python3 tools/console_health.py "$WORK/ci-qemu.log"
           grep -a -q "AVOS_KUNIT_RESULT: total=24 passed=24 failed=0" "$WORK/ci-qemu.log"
           PASSED=$(grep -acE "^M1_CASE .+ PASS " "$WORK/ci-qemu.log" || echo 0)
