@@ -39,6 +39,7 @@ pub const PTRACE_SEIZE: i64 = 0x4206;
 pub const PTRACE_INTERRUPT: i64 = 0x4207;
 pub const PTRACE_LISTEN: i64 = 0x4208;
 pub const PTRACE_GETSIGMASK: i64 = 0x420a;
+pub const PTRACE_SECCOMP_GET_METADATA: i64 = 0x420d;
 pub const PTRACE_SETSIGMASK: i64 = 0x420b;
 
 pub const PTRACE_O_TRACESYSGOOD: u32 = 1 << 0;
@@ -70,9 +71,14 @@ pub const PTRACE_NOTIFY_PREPARE_ERET: u32 = 0x101;
 pub const DBG_SPSR_SS: u64 = 1u64 << 21;
 pub const MDSCR_EL1_SS: u64 = 1u64 << 0;
 
+/// PTRACE_GETEVENTMSG at a syscall-entry and a syscall-exit stop (ptrace_report_syscall()).
+pub const PTRACE_EVENTMSG_SYSCALL_ENTRY: u64 = 1;
+pub const PTRACE_EVENTMSG_SYSCALL_EXIT: u64 = 2;
 pub const NT_PRSTATUS: u64 = 1;
 pub const NT_PRFPREG: u64 = 2;
 pub const NT_ARM_TLS: u64 = 0x401;
+/// The syscall number a tracer may change at a syscall stop (arm64 `regs->syscallno`).
+pub const NT_ARM_SYSTEM_CALL: u64 = 0x404;
 #[allow(dead_code)]
 pub const USER_PT_REGS_X_COUNT: usize = 31;
 pub const USER_PT_REGS_SP_OFF: usize = 248;
@@ -83,6 +89,8 @@ pub const USER_PT_REGS_SIZE: usize = 272;
 pub const USER_PT_REGS_WORDS: usize = 34;
 pub const USER_FPSIMD_SIZE: usize = 528;
 pub const USER_TLS_SIZE: usize = 8;
+/// NT_ARM_SYSTEM_CALL is one `int`.
+pub const USER_SYSCALL_SIZE: usize = 4;
 
 pub const PTRACE_MAX_SIG: u64 = 64;
 pub const PTRACE_SIGMASK_BYTES: u64 = 8;
@@ -142,11 +150,13 @@ pub const fn regset_copy_len(iov_len: u64, max_len: usize) -> (len: usize)
 
 pub const fn validate_regset_request(addr: u64, iov_len: u64) -> (res: Result<usize, i32>)
     ensures
-        res.is_ok() <==> (addr == NT_PRSTATUS || addr == NT_PRFPREG || addr == NT_ARM_TLS),
+        res.is_ok() <==> (addr == NT_PRSTATUS || addr == NT_PRFPREG || addr == NT_ARM_TLS
+            || (addr == NT_ARM_SYSTEM_CALL && iov_len % (USER_SYSCALL_SIZE as u64) == 0u64)),
         res.is_ok() ==> (
             (addr == NT_PRSTATUS ==> res.unwrap() <= USER_PT_REGS_SIZE)
             && (addr == NT_PRFPREG ==> res.unwrap() <= USER_FPSIMD_SIZE)
             && (addr == NT_ARM_TLS ==> res.unwrap() <= USER_TLS_SIZE)
+            && (addr == NT_ARM_SYSTEM_CALL ==> res.unwrap() <= USER_SYSCALL_SIZE)
             && (res.unwrap() as u64) <= iov_len
         ),
         res.is_err() ==> res.unwrap_err() == EINVAL,
@@ -157,6 +167,13 @@ pub const fn validate_regset_request(addr: u64, iov_len: u64) -> (res: Result<us
         Ok(regset_copy_len(iov_len, USER_FPSIMD_SIZE))
     } else if addr == NT_ARM_TLS {
         Ok(regset_copy_len(iov_len, USER_TLS_SIZE))
+    } else if addr == NT_ARM_SYSTEM_CALL {
+        // ptrace_regset(): the length must be a whole number of 4-byte entries.
+        if iov_len % (USER_SYSCALL_SIZE as u64) != 0 {
+            Err(EINVAL)
+        } else {
+            Ok(regset_copy_len(iov_len, USER_SYSCALL_SIZE))
+        }
     } else {
         Err(EINVAL)
     }

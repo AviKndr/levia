@@ -221,6 +221,10 @@ pub const PR_GET_KEEPCAPS: u32 = 7;
 pub const PR_SET_KEEPCAPS: u32 = 8;
 pub const PR_SET_NAME: u32 = 15;
 pub const PR_GET_NAME: u32 = 16;
+pub const PR_TIMER_CREATE_RESTORE_IDS: u32 = 77;
+const PR_TIMER_CREATE_RESTORE_IDS_OFF: u64 = 0;
+const PR_TIMER_CREATE_RESTORE_IDS_ON: u64 = 1;
+const PR_TIMER_CREATE_RESTORE_IDS_GET: u64 = 2;
 pub const PR_GET_SECCOMP: u32 = 21;
 pub const PR_SET_SECCOMP: u32 = 22;
 pub const PR_CAPBSET_READ: u32 = 23;
@@ -4553,15 +4557,50 @@ fn sys_timer_create(clock: u32, sev: u64, out: u64) -> R {
             _ => return Err(EINVAL),
         }
     }
+    // do_timer_create(): in PR_TIMER_CREATE_RESTORE_IDS mode the caller names the ID.
+    let req_id: Option<i32> = if p.timer_restore_ids.load() {
+        let r: i32 = match read_val(out) {
+            Ok(x) => x,
+            Err(err) => return Err(efault(err)),
+        };
+        if r < 0 { return Err(EINVAL); }
+        Some(r)
+    } else {
+        None
+    };
     let mut ts = p.timers.lock_irqsave();
-    let mut id: i32 = 0;
-    while id < 1024 && ts.contains_key(&id)
-        invariant 0 <= id <= 1024i32,
-        decreases 1024i32 - id,
-    {
-        id += 1;
-    }
-    if id >= 1024 { return Err(EAGAIN); }
+    // Levia keeps its bound of 1024 live timers per process (Linux has none).
+    if ts.len() >= 1024 { return Err(EAGAIN); }
+    let id: i32 = match req_id {
+        Some(r) => {
+            if ts.contains_key(&r) { return Err(EBUSY); }
+            // posix_timer_add(): move the counter past the requested ID.
+            p.timer_next_id.store((r as u32).wrapping_add(1));
+            r
+        }
+        None => {
+            // posix_timer_add(): the next counter value, masked to 0..INT_MAX, that is free.
+            // Fewer than 1024 IDs are in use, so 1025 tries find one.
+            let mut found: Option<i32> = None;
+            let mut tries: u32 = 0;
+            while tries < 1025 && found.is_none()
+                invariant 0 <= tries <= 1025,
+                decreases 1025 - tries,
+            {
+                let n = p.timer_next_id.load();
+                p.timer_next_id.store(n.wrapping_add(1));
+                let cand = (n & 0x7fff_ffff) as i32;
+                if !ts.contains_key(&cand) {
+                    found = Some(cand);
+                }
+                tries += 1;
+            }
+            match found {
+                Some(c) => c,
+                None => return Err(EAGAIN),
+            }
+        }
+    };
     ts.insert(id, signal::PTimer {
         clock,
         signo,
@@ -7103,22 +7142,41 @@ pub fn dispatch(regs: &mut PtRegs) {
         }
     }
     let nr = if (sflags & sched::SFLAG_PTRACED) != 0 {
+        // As arm64 el0_svc_common(): a user-issued syscall(-1) returns -ENOSYS even
+        // if the tracer skips it without setting x0.
+        if regs.syscallno == -1 {
+            regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
+        }
+        let sc_before = regs.syscallno;
         crate::ptrace::ptrace_syscall_enter(regs);
-        let new_nr = regs.user_regs.regs[8] as usize;
-        regs.syscallno = new_nr as i32;
-        new_nr
+        // syscall_trace_enter() returns regs->syscallno: a tracer changes the syscall
+        // with NT_ARM_SYSTEM_CALL, not x8. -1 skips it with x0 as the result; another
+        // number runs as invoke_syscall()'s unsigned scno (ENOSYS when out of range).
+        if regs.syscallno == -1 {
+            crate::ptrace::ptrace_syscall_exit(regs);
+            return;
+        }
+        if regs.syscallno != sc_before { regs.syscallno as u32 as usize } else { nr }
     } else {
         nr
     };
+    let sc_before_seccomp = regs.syscallno;
     if (sflags & sched::SFLAG_SECCOMP) != 0
         && !sched::current_seccomp_fast_allow(nr)
-        && !crate::seccomp::check_syscall(regs, nr)
+        && !crate::seccomp::check_syscall(regs, nr, false)
     {
         if (sched::current_syscall_fast_flags() & sched::SFLAG_PTRACED) != 0 {
             crate::ptrace::ptrace_syscall_exit(regs);
         }
         return;
     }
+    // A SECCOMP_RET_TRACE tracer may have changed the syscall; check_syscall() skipped
+    // a negative one and re-ran the filters on the new one, as __seccomp_filter() does.
+    let nr = if regs.syscallno != sc_before_seccomp && regs.syscallno >= 0 {
+        regs.syscallno as usize
+    } else {
+        nr
+    };
     if is_rt_sigreturn_nr(nr) {
         // rt_sigreturn: the frame it restores is the result
         signal::sigreturn(regs);
@@ -8390,6 +8448,23 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
         None => return Err(EINVAL),
     };
     match opt {
+        PR_TIMER_CREATE_RESTORE_IDS => {
+            // posixtimer_create_prctl(), for CRIU.
+            if arg3 != 0 || arg4 != 0 || arg5 != 0 {
+                return Err(EINVAL);
+            }
+            if arg == PR_TIMER_CREATE_RESTORE_IDS_OFF {
+                p.timer_restore_ids.store(false);
+                Ok(0)
+            } else if arg == PR_TIMER_CREATE_RESTORE_IDS_ON {
+                p.timer_restore_ids.store(true);
+                Ok(0)
+            } else if arg == PR_TIMER_CREATE_RESTORE_IDS_GET {
+                Ok(if p.timer_restore_ids.load() { 1 } else { 0 })
+            } else {
+                Err(EINVAL)
+            }
+        }
         PR_SET_NAME => {
             let t = match current_thread() {
                 Some(x) => x,

@@ -2589,6 +2589,12 @@ pub struct Process {
     pub sigq: SpinLock<Vec<(u32, crate::signal::Info)>>,
     /// POSIX timers (timer_create): id -> timer.
     pub timers: SpinLock<BTreeMap<i32, crate::signal::PTimer>>,
+    /// signal_struct.next_posix_timer_id: timer_create() takes IDs from this counter
+    /// (masked to 0..INT_MAX, skipping IDs in use). Read and written under `timers`.
+    pub timer_next_id: AtomicU32Cell,
+    /// signal_struct.timer_create_restore_ids (PR_TIMER_CREATE_RESTORE_IDS): timer_create()
+    /// creates the timer with the ID the caller passes in *created_timer_id.
+    pub timer_restore_ids: AtomicBoolCell,
     /// The namespaces it lives in (struct nsproxy, and cred->user_ns).
     pub ns: SpinLock<crate::nsproxy::NsProxy>,
     pub landlock: SpinLock<Vec<Arc<crate::landlock::LandlockLayer>>>,
@@ -3064,7 +3070,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         ns_is_init_pid: AtomicBoolCell::new(ns_is_init_pid),
         ns_is_all_init: AtomicBoolCell::new(ns_is_all_init),
         posix_lock_bloom: AtomicU64Cell::new(0),
-        has_chroot: AtomicBoolCell::new(false), umask: AtomicU32Cell::new(fs_umask), itimers: SpinLock::new(&P_ITIMER, [(0, 0, 0); 3]), oom_score_adj: AtomicI32Cell::new(0), prctl: SpinLock::new(&P_PRCTL, BTreeMap::new()), sigq: SpinLock::new(&P_SIGQ, Vec::new()), timers: SpinLock::new(&P_TIMERS, BTreeMap::new()),
+        has_chroot: AtomicBoolCell::new(false), umask: AtomicU32Cell::new(fs_umask), itimers: SpinLock::new(&P_ITIMER, [(0, 0, 0); 3]), oom_score_adj: AtomicI32Cell::new(0), prctl: SpinLock::new(&P_PRCTL, BTreeMap::new()), sigq: SpinLock::new(&P_SIGQ, Vec::new()), timers: SpinLock::new(&P_TIMERS, BTreeMap::new()), timer_next_id: AtomicU32Cell::new(0), timer_restore_ids: AtomicBoolCell::new(false),
         ns: SpinLock::new(&P_NS, ns),
         landlock: SpinLock::new(&P_LANDLOCK, Vec::new()),
         selinux: SpinLock::new(&P_SELINUX, crate::selinux::ProcSecAttr::new()),
@@ -4270,6 +4276,7 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             }
             if ign_chld || nocldwait {
                 vec_remove_proc_by_pid(&mut *parent.children.lock_irqsave(), p.pid);
+                crate::seccomp::release_filters(&*p);
                 PROCS.lock_irqsave().remove(&p.pid);
                 pns.unregister_host_id(p.pid);
             }
@@ -4377,6 +4384,7 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                 let z_st_raw = z.stime_ns.load();
                 let z_st = if z_st_raw < z_ut { z_st_raw } else { z_ut };
                 let z_ru = proc_child_rusage(&z);
+                crate::seccomp::release_filters(&*z);
                 PROCS.lock_irqsave().remove(&z.pid);
                 z.ns.lock_irqsave().pid.clone().unregister_host_id(z.pid);
                 me.cutime_ns.fetch_add(z_ut.saturating_add(z.cutime_ns.load()));
@@ -4528,6 +4536,7 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                     let z_ru = proc_child_rusage(&z);
                     if !nowait {
                         vec_remove_proc_by_pid(&mut *me.children.lock_irqsave(), z.pid);
+                        crate::seccomp::release_filters(&*z);
                         PROCS.lock_irqsave().remove(&z.pid);
                         z.ns.lock_irqsave().pid.clone().unregister_host_id(z.pid);
                         me.cutime_ns.fetch_add(z_ut.saturating_add(z.cutime_ns.load()));

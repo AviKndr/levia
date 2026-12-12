@@ -460,6 +460,31 @@ pub fn pending_for_current() -> bool {
     }
 }
 
+/// Whether `deliverable` holds a signal whose action in `acts` is the default and kills.
+/// Linux's complete_signal() turns such a signal into SIGKILL for the group when it is
+/// queued to an untraced process, so fatal_signal_pending() and TASK_KILLABLE waits see
+/// it; Levia keeps the original signal, so a killable wait asks this.
+pub fn default_fatal_in(deliverable: u64, acts: &[uapi::Sigaction; 65]) -> (yes: bool)
+    ensures
+        deliverable == 0u64 ==> !yes,
+{
+    if deliverable == 0 {
+        return false;
+    }
+    let mut sig: u32 = 1;
+    while sig <= 64
+        invariant
+            1 <= sig <= 65,
+        decreases 65 - sig,
+    {
+        if (deliverable & bit(sig)) != 0 && acts[sig as usize].sa_handler == SIG_DFL && kills_by_default(sig) {
+            return true;
+        }
+        sig += 1;
+    }
+    false
+}
+
 /// Fatal signal (SIGKILL) pending or process already exiting.
 pub fn fatal_pending_for_current() -> bool {
     match current_thread() {

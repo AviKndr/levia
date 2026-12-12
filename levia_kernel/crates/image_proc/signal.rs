@@ -1383,6 +1383,33 @@ pub const fn deliverable_nonzero(own: u64, shared: u64, blocked: u64) -> (yes: b
     yes
 }
 
+/// The pending signals `blocked` does not hold back (SIGKILL and SIGSTOP never are).
+pub const fn deliverable_bits(own: u64, shared: u64, blocked: u64) -> (m: u64)
+    ensures
+        m == (own | shared) & !spec_sanitize_mask(blocked),
+        (m != 0u64) <==> (spec_deliverable_mask(own, blocked) != 0u64 || spec_deliverable_mask(shared, blocked) != 0u64),
+{
+    let eff = sanitize_sigmask(blocked);
+    let m = (own | shared) & !eff;
+    proof {
+        assert((((own | shared) & !eff) != 0u64) <==> ((own & !eff) != 0u64 || (shared & !eff) != 0u64)) by (bit_vector);
+    }
+    m
+}
+
+/// Whether the default action of `sig` ends the process (Term or Core): every signal
+/// that `default_action` does not class as Ignore, Stop or Cont.
+pub const fn kills_by_default(sig: u32) -> (yes: bool)
+    ensures
+        yes <==> (spec_valid_sig(sig)
+            && !(sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT
+                || sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU)),
+{
+    1 <= sig && sig <= 64
+        && !(sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT
+            || sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU)
+}
+
 pub const fn has_exit_work(deliverable: bool, stopped: bool, ptrace_stopped: bool) -> (yes: bool)
     ensures yes <==> (deliverable || stopped || ptrace_stopped),
 {

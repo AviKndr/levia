@@ -77,7 +77,11 @@ fn read_sock_fprog_insns(uargs: u64) -> (res: Result<Vec<SockFilter>, i32>)
     Ok(decode_sock_filters(raw.as_slice(), ninsns))
 }
 
-fn handle_get_action_avail(flags: u32, uargs: u64) -> Result<i64, i32> {
+fn handle_get_action_avail(flags: u32, uargs: u64) -> (res: Result<i64, i32>)
+    ensures
+        flags != 0u32 ==> res == Err::<i64, i32>(EINVAL),
+        res.is_ok() ==> res.unwrap() == 0i64,
+{
     if flags != 0 {
         return Err(EINVAL);
     }
@@ -89,7 +93,12 @@ fn handle_get_action_avail(flags: u32, uargs: u64) -> Result<i64, i32> {
     }
 }
 
-fn handle_get_notif_sizes(flags: u32, uargs: u64) -> Result<i64, i32> {
+fn handle_get_notif_sizes(flags: u32, uargs: u64) -> (res: Result<i64, i32>)
+    ensures
+        flags != 0u32 ==> res == Err::<i64, i32>(EINVAL),
+        (flags == 0u32 && uargs == 0u64) ==> res == Err::<i64, i32>(EFAULT),
+        res.is_ok() ==> res.unwrap() == 0i64,
+{
     if flags != 0 {
         return Err(EINVAL);
     }
@@ -126,6 +135,9 @@ struct PendingNotif {
 struct SeccompNotifInner {
     flags: AtomicU64Cell,
     closed: AtomicBoolCell,
+    /// The filter this listener serves. Linux's filter->users: once no task's filter
+    /// chain holds it, poll() reports POLLHUP and NOTIF_RECV returns ENOENT.
+    filter: WeakShared<Vec<SockFilter>>,
     queue: SpinLock<Vec<Shared<PendingNotif>>>,
     recv_wq: WaitQueue,
 }
@@ -297,7 +309,8 @@ impl AnonFile for SeccompNotifListener {
         if self.inner.closed.load() {
             return POLLHUP | POLLERR;
         }
-        self.inner.ready_mask()
+        let m = self.inner.ready_mask();
+        if self.inner.filter.strong_count() > 0 { m } else { m | POLLHUP }
     }
 
     #[verifier::exec_allows_no_decreases_clause]
@@ -336,6 +349,9 @@ impl AnonFile for SeccompNotifListener {
                         }
                         return Ok(0);
                     }
+                    if st.filter.strong_count() == 0 {
+                        return Err(ENOENT);
+                    }
                     if crate::signal::pending_for_current() {
                         return Err(ERESTARTSYS);
                     }
@@ -343,6 +359,7 @@ impl AnonFile for SeccompNotifListener {
                         st.closed.load()
                             || crate::signal::pending_for_current()
                             || st.has_init_notif()
+                            || st.filter.strong_count() == 0
                     });
                 }
             }
@@ -372,73 +389,120 @@ impl AnonFile for SeccompNotifListener {
                 let id = read_u64_user(arg)?;
                 if st.has_active_notif(id) { Ok(0) } else { Err(ENOENT) }
             }
-            SECCOMP_IOCTL_NOTIF_ADDFD => {
-                if arg == 0 { return Err(EFAULT); }
-                let mut buf = [0u8; 24];
-                if copy_from_user(&mut buf, arg).is_err() {
-                    return Err(EFAULT);
-                }
-                let addfd = decode_notif_addfd_bytes(&buf);
-                validate_notif_addfd(&addfd)?;
-                let Some(me) = current_process() else { return Err(ESRCH) };
-                let src_file = {
-                    let ft_arc = me.files.lock_irqsave().clone();
-                    #[verifier::truncate]
-                    let srcfd_i32 = addfd.srcfd as i32;
-                    ft_arc.get_fd(srcfd_i32)?
-                };
-                let Some(n) = st.find_notif(addfd.id) else {
-                    return Err(ENOENT);
-                };
-                let cur_state = n.state.load();
-                if cur_state != NOTIF_INIT && cur_state != NOTIF_SENT {
-                    return Err(ENOENT);
-                }
-                if n.target_pid == 0 {
-                    return Err(ESRCH);
-                }
-                let Some(target) = crate::process::find_process(n.target_pid) else {
-                    return Err(ESRCH);
-                };
-                let fd_entry = Fd {
-                    file: src_file,
-                    cloexec: (addfd.newfd_flags & SECCOMP_O_CLOEXEC) != 0,
-                };
-                let target_files = target.files.lock_irqsave().clone();
-                let new_fd = if (addfd.flags & SECCOMP_ADDFD_FLAG_SETFD) != 0 {
-                    let prev = target_files.set(addfd.newfd as usize, fd_entry);
-                    vfs::vops::drop_val(prev);
-                    #[verifier::truncate]
-                    let newfd_i32 = addfd.newfd as i32;
-                    newfd_i32
-                } else {
-                    target_files.alloc_for_proc(&target, 0, fd_entry)?
-                };
-                if (addfd.flags & SECCOMP_ADDFD_FLAG_SEND) != 0 {
-                    {
-                        let mut rg = n.resp.lock_irqsave();
-                        *rg = SeccompNotifResp {
-                            id: addfd.id,
-                            val: new_fd as i64,
-                            error: 0,
-                            flags: 0,
-                        };
-                    }
-                    n.state.store(NOTIF_REPLIED);
-                    n.done_wq.wake_all();
-                }
-                Ok(new_fd as i64)
-            }
             SECCOMP_IOCTL_NOTIF_SET_FLAGS => {
-                let fl = read_u64_user(arg)?;
-                validate_notif_set_flags(fl)?;
-                st.flags.store(fl);
+                // seccomp_notify_set_flags(): the flags are the ioctl argument itself.
+                validate_notif_set_flags(arg)?;
+                st.flags.store(arg);
                 Ok(0)
             }
-            _ => Err(ENOTTY),
+            // Extensible-argument ioctls match with the size and direction masked out
+            // (EA_IOCTL()); anything else is EINVAL, as seccomp_notify_ioctl() answers.
+            _ => {
+                if (cmd & !(IOC_INOUT_BITS | IOC_SIZE_BITS)) == (SECCOMP_IOCTL_NOTIF_ADDFD & !(IOC_INOUT_BITS | IOC_SIZE_BITS)) {
+                    self.addfd(((cmd & IOC_SIZE_BITS) >> 16) as usize, arg)
+                } else {
+                    Err(EINVAL)
+                }
+            }
         }
     }
 }
+
+const IOC_INOUT_BITS: u32 = 0xC000_0000;
+const IOC_SIZE_BITS: u32 = 0x3FFF_0000;
+/// SECCOMP_NOTIFY_ADDFD_SIZE_VER0, the size of struct seccomp_notif_addfd.
+const ADDFD_SIZE_VER0: usize = 24;
+
+impl SeccompNotifListener {
+    /// seccomp_notify_addfd() for an ioctl whose size field is `size`.
+    #[verifier::exec_allows_no_decreases_clause]
+    fn addfd(&self, size: usize, arg: u64) -> (res: Result<i64, i32>)
+        ensures
+            (size < ADDFD_SIZE_VER0 || size >= 4096) ==> res == Err::<i64, i32>(EINVAL),
+    {
+        let st = &*self.inner;
+        if size < ADDFD_SIZE_VER0 || size >= 4096 {
+            return Err(EINVAL);
+        }
+        // copy_struct_from_user(): bytes past the struct this kernel knows must be zero.
+        let raw = copy_user_bytes(arg, size)?;
+        let mut buf = [0u8; 24];
+        let mut bi: usize = 0;
+        while bi < size
+            invariant
+                0 <= bi <= size,
+                size == raw@.len(),
+                ADDFD_SIZE_VER0 <= size,
+            decreases size - bi,
+        {
+            if bi < 24 {
+                buf[bi] = raw[bi];
+            } else if raw[bi] != 0u8 {
+                return Err(E2BIG);
+            }
+            bi += 1;
+        }
+        let addfd = decode_notif_addfd_bytes(&buf);
+        validate_notif_addfd(&addfd)?;
+        let Some(me) = current_process() else { return Err(ESRCH) };
+        let src_file = {
+            let ft_arc = me.files.lock_irqsave().clone();
+            #[verifier::truncate]
+            let srcfd_i32 = addfd.srcfd as i32;
+            ft_arc.get_fd(srcfd_i32)?
+        };
+        let Some(n) = st.find_notif(addfd.id) else {
+            return Err(ENOENT);
+        };
+        let cur_state = n.state.load();
+        if cur_state == NOTIF_CANCELLED {
+            return Err(ENOENT);
+        }
+        // No fd injection before the notification is received or after its reply.
+        if cur_state != NOTIF_SENT {
+            return Err(EINPROGRESS);
+        }
+        if n.target_pid == 0 {
+            return Err(ESRCH);
+        }
+        let Some(target) = crate::process::find_process(n.target_pid) else {
+            return Err(ESRCH);
+        };
+        let fd_entry = Fd {
+            file: src_file,
+            cloexec: (addfd.newfd_flags & SECCOMP_O_CLOEXEC) != 0,
+        };
+        let target_files = target.files.lock_irqsave().clone();
+        let new_fd = if (addfd.flags & SECCOMP_ADDFD_FLAG_SETFD) != 0 {
+            // replace_fd(), run by the target: an fd at or past its RLIMIT_NOFILE is EBADF.
+            if (addfd.newfd as u64) >= target.rlimit_nofile.load_relaxed() {
+                return Err(EBADF);
+            }
+            let prev = target_files.set(addfd.newfd as usize, fd_entry);
+            vfs::vops::drop_val(prev);
+            #[verifier::truncate]
+            let newfd_i32 = addfd.newfd as i32;
+            newfd_i32
+        } else {
+            target_files.alloc_for_proc(&target, 0, fd_entry)?
+        };
+        if (addfd.flags & SECCOMP_ADDFD_FLAG_SEND) != 0 {
+            {
+                let mut rg = n.resp.lock_irqsave();
+                *rg = SeccompNotifResp {
+                    id: addfd.id,
+                    val: new_fd as i64,
+                    error: 0,
+                    flags: 0,
+                };
+            }
+            n.state.store(NOTIF_REPLIED);
+            n.done_wq.wake_all();
+        }
+        Ok(new_fd as i64)
+    }
+}
+
 
 struct FilterExtra {
     owner: WeakShared<Vec<SockFilter>>,
@@ -716,6 +780,7 @@ pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
         let inner = Shared::new(SeccompNotifInner {
             flags: AtomicU64Cell::new(0),
             closed: AtomicBoolCell::new(false),
+            filter: Shared::downgrade(&shared_filter),
             queue: SpinLock::new(&NOTIF_CLASS, Vec::new()),
             recv_wq: WaitQueue::new(),
         });
@@ -822,8 +887,89 @@ pub fn sys_seccomp(op: u32, flags: u32, uargs: u64) -> Result<i64, i32> {
 
 /// Evaluate seccomp policy before dispatching `nr`. Returns `true` to run the syscall,
 /// `false` if seccomp already set `x0` / queued a trap signal; never returns on KILL.
+/// seccomp_filter_release(), which release_task() runs when a process is reaped: it no
+/// longer uses its filters. Listeners whose filter no process uses any more are woken,
+/// so poll() reports POLLHUP and a blocked NOTIF_RECV returns ENOENT
+/// (__seccomp_filter_orphan()).
+pub fn release_filters(p: &crate::process::Process) {
+    if p.seccomp_mode.load() != 2 {
+        return;
+    }
+    let old = {
+        let mut g = p.seccomp_filters.lock_irqsave();
+        let o = (*g).clone();
+        *g = alloc::sync::Arc::new(Vec::new());
+        o
+    };
+    vfs::vops::drop_val(old);
+    let mut orphaned: Vec<Shared<SeccompNotifInner>> = Vec::new();
+    {
+        let g = FILTER_EXTRAS.lock_irqsave();
+        let extras: &Vec<(u64, FilterExtra)> = &*g;
+        let mut i: usize = 0;
+        while i < extras.len()
+            invariant
+                0 <= i <= extras@.len(),
+            decreases extras@.len() - i,
+        {
+            if extras[i].1.owner.strong_count() == 0 {
+                if let Some(l) = extras[i].1.listener.upgrade() {
+                    orphaned.push(l);
+                }
+            }
+            i += 1;
+        }
+    }
+    let mut j: usize = 0;
+    while j < orphaned.len()
+        invariant
+            0 <= j <= orphaned@.len(),
+        decreases orphaned@.len() - j,
+    {
+        orphaned[j].recv_wq.wake_all();
+        j += 1;
+    }
+    if orphaned.len() > 0 {
+        global_poll_hub().notify();
+    }
+}
+
+/// get_nth_filter() + seccomp_get_metadata(): the flags of `p`'s filter number `off`,
+/// counting from the first one installed. Only SECCOMP_FILTER_FLAG_LOG is reported.
+pub fn filter_log_flag_nth(p: &crate::process::Process, off: u64) -> (res: Result<u32, i32>)
+    ensures
+        res.is_ok() ==> (res.unwrap() == 0u32 || res.unwrap() == SECCOMP_FILTER_FLAG_LOG),
+        res.is_err() ==> (res.unwrap_err() == EINVAL || res.unwrap_err() == ENOENT),
+{
+    if p.seccomp_mode.load() != 2 {
+        return Err(EINVAL);
+    }
+    let chain = p.seccomp_filters.lock_irqsave().clone();
+    let v: &Vec<Shared<Vec<SockFilter>>> = &*chain;
+    if off >= v.len() as u64 {
+        return Err(ENOENT);
+    }
+    let key = Shared::id(&v[off as usize]);
+    let g = FILTER_EXTRAS.lock_irqsave();
+    let extras: &Vec<(u64, FilterExtra)> = &*g;
+    let mut i: usize = 0;
+    while i < extras.len()
+        invariant
+            0 <= i <= extras@.len(),
+        decreases extras@.len() - i,
+    {
+        if extras[i].0 == key {
+            return Ok(if (extras[i].1.flags & SECCOMP_FILTER_FLAG_LOG) != 0 { SECCOMP_FILTER_FLAG_LOG } else { 0u32 });
+        }
+        i += 1;
+    }
+    Ok(0u32)
+}
+
+/// `recheck_after_trace`: the second pass __seccomp_filter() makes after a
+/// SECCOMP_RET_TRACE stop, on the syscall the tracer left; RET_TRACE then allows.
 #[verifier::exec_allows_no_decreases_clause]
-pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize) -> bool {
+pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize, recheck_after_trace: bool) -> bool {
     let (mode, filters_opt) = crate::sched::current_seccomp_snapshot();
     if mode == 0 {
         return true;
@@ -978,6 +1124,10 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize) -> bool {
                 regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
                 return false;
             }
+            let Some(cur_th) = crate::process::current_thread() else {
+                regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
+                return false;
+            };
             let id = NOTIF_SEQ.fetch_add(1);
             let sdata = SeccompData {
                 nr: nr_i32,
@@ -1007,25 +1157,61 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize) -> bool {
             global_poll_hub().notify();
 
             let killable = (fflags & SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV) != 0;
+            let mut interrupted = false;
             loop {
                 let st = entry.state.load();
                 if st == NOTIF_REPLIED || st == NOTIF_CANCELLED {
                     break;
                 }
-                let killed = (p.pending.load() & kill_mask) != 0;
-                if killed || (!killable && crate::signal::pending_for_current()) {
-                    entry.state.store(NOTIF_CANCELLED);
-                    break;
+                // should_sleep_killable(): WAIT_KILLABLE_RECV applies once the supervisor
+                // has received the notification; before that any signal interrupts.
+                let killable_now = killable && st == NOTIF_SENT;
+                let mut killed = (p.pending.load() & kill_mask) != 0
+                    || crate::signal::fatal_pending_for_current();
+                if !killed && killable_now && cur_th.ptracer_pid.load() == 0 {
+                    let dl = crate::signal::deliverable_bits(cur_th.pending.load(), p.pending.load(), cur_th.sigmask.load());
+                    if dl != 0 {
+                        let h = p.sighand.lock_irqsave().clone();
+                        let acts_g = h.lock_irqsave();
+                        killed = crate::signal::default_fatal_in(dl, &*acts_g);
+                    }
                 }
-                entry.done_wq.wait_until_interruptible(|| {
-                    let s = entry.state.load();
-                    let k = (p.pending.load() & kill_mask) != 0;
-                    s == NOTIF_REPLIED || s == NOTIF_CANCELLED || k || (!killable && crate::signal::pending_for_current())
-                });
+                if killed || (!killable_now && crate::signal::pending_for_current()) {
+                    // A reply that raced in wins.
+                    if entry.state.compare_exchange(st, NOTIF_CANCELLED).is_ok() {
+                        interrupted = true;
+                        break;
+                    }
+                    continue;
+                }
+                if killable_now {
+                    // TASK_KILLABLE: wake for the reply, a fatal signal, or a signal not
+                    // yet looked at (the loop top decides whether it kills).
+                    let th_ref = &cur_th;
+                    let seen = crate::signal::deliverable_bits(th_ref.pending.load(), p.pending.load(), th_ref.sigmask.load());
+                    let _ = entry.done_wq.wait_until_deadline(|| {
+                        entry.state.load() != NOTIF_SENT
+                            || (p.pending.load() & kill_mask) != 0
+                            || crate::signal::fatal_pending_for_current()
+                            || (crate::signal::deliverable_bits(th_ref.pending.load(), p.pending.load(), th_ref.sigmask.load()) & !seen) != 0
+                    }, None, false);
+                } else {
+                    entry.done_wq.wait_until_interruptible(|| {
+                        let s = entry.state.load();
+                        s == NOTIF_REPLIED || s == NOTIF_CANCELLED
+                            || (p.pending.load() & kill_mask) != 0
+                            || crate::signal::pending_for_current()
+                    });
+                }
             }
             listener.remove_notif(id);
             if entry.state.load() != NOTIF_REPLIED {
-                regs.user_regs.regs[0] = (-(EINTR as i64)) as u64;
+                // Interrupted: -ERESTARTSYS, as wait_for_completion_interruptible() gives
+                // Linux, so an SA_RESTART handler restarts the syscall and it posts a new
+                // notification. Cancelled by the listener closing: -ENOSYS, the reply
+                // seccomp_notify_detach() gives every pending notification.
+                let err = if interrupted { ERESTARTSYS } else { ENOSYS };
+                regs.user_regs.regs[0] = (-(err as i64)) as u64;
                 return false;
             }
             let resp = *entry.resp.lock_irqsave();
@@ -1037,9 +1223,21 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize) -> bool {
             } else {
                 resp.val as u64
             };
+            // A listener may reply with an ERESTART* error. With no signal pending, Linux
+            // returns it to user space unchanged: exit_to_user_mode_loop() handles restarts
+            // only for a pending signal. exit_to_user_mode() here restarts every ERESTART*
+            // result, so forget the syscall as arm64 do_signal()'s forget_syscall() does.
+            if resp.error != 0 && crate::signal::is_restart_errno(resp.error as i64)
+                && !crate::signal::pending_for_current()
+            {
+                regs.syscallno = -1;
+            }
             false
         }
         SECCOMP_RET_TRACE => {
+            if recheck_after_trace {
+                return true;
+            }
             let Some(p) = current_process() else {
                 regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
                 return false;
@@ -1054,12 +1252,19 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize) -> bool {
             }
             let msg = seccomp_trace_msg_from_ret(best);
             crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_SECCOMP, msg, Some(regs));
+            // __seccomp_filter(): a fatal signal, or the tracer setting the syscall to -1
+            // with NT_ARM_SYSTEM_CALL, skips it (x0 is the result the tracer left).
             if (p.pending.load() & kill_mask) != 0
-                || (regs.user_regs.regs[8] as i64) == -1
+                || crate::signal::fatal_pending_for_current()
+                || regs.syscallno < 0
             {
+                regs.syscallno = -1;
                 return false;
             }
-            true
+            // Recheck the syscall, which the tracer may have changed.
+            let new_nr = regs.syscallno as usize;
+            vfs::vops::drop_val(filters_arc);
+            check_syscall(regs, new_nr, true)
         }
         SECCOMP_RET_KILL_THREAD => {
             vfs::vops::drop_val(filters_arc);

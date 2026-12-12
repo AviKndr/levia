@@ -200,3 +200,31 @@ fn m3_rlimit_nproc_enforcement_and_priv_bypass() {
     assert!(check_rlimit_nproc(100, 10, true));
     assert!(check_rlimit_nproc(100, u64::MAX, false));
 }
+
+#[test]
+fn ptrace_nt_arm_system_call_regset() {
+    // ptrace_regset(): one 4-byte int; the length must be a multiple of 4.
+    assert_eq!(ptrace::validate_regset_request(ptrace::NT_ARM_SYSTEM_CALL, 4), Ok(4));
+    assert_eq!(ptrace::validate_regset_request(ptrace::NT_ARM_SYSTEM_CALL, 8), Ok(4));
+    assert_eq!(ptrace::validate_regset_request(ptrace::NT_ARM_SYSTEM_CALL, 0), Ok(0));
+    assert_eq!(ptrace::validate_regset_request(ptrace::NT_ARM_SYSTEM_CALL, 2), Err(EINVAL));
+    assert_eq!(ptrace::validate_regset_request(0x405, 4), Err(EINVAL));
+    assert_eq!(ptrace::PTRACE_EVENTMSG_SYSCALL_ENTRY, 1);
+    assert_eq!(ptrace::PTRACE_EVENTMSG_SYSCALL_EXIT, 2);
+}
+
+#[test]
+fn signal_kills_by_default_and_deliverable_bits() {
+    for sig in 1..=64u32 {
+        let expect = matches!(signal::default_action(sig), signal::Default::Term | signal::Default::Core);
+        assert_eq!(signal::kills_by_default(sig), expect, "sig {sig}");
+    }
+    assert!(!signal::kills_by_default(0));
+    assert!(!signal::kills_by_default(65));
+    let usr1 = signal::bit(signal::SIGUSR1);
+    let kill = signal::bit(signal::SIGKILL);
+    assert_eq!(signal::deliverable_bits(usr1, 0, usr1), 0);
+    assert_eq!(signal::deliverable_bits(0, usr1, 0), usr1);
+    // SIGKILL cannot be blocked.
+    assert_eq!(signal::deliverable_bits(kill, 0, u64::MAX), kill);
+}
