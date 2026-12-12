@@ -1616,7 +1616,12 @@ impl ProcFs {
             }
             None => false,
         };
-        if running { 'R' } else { 'S' }
+        let killable = match idx {
+            Some(i) => ths[i].killable_wait.load(),
+            None => false,
+        };
+        // task_state_index(): TASK_KILLABLE includes TASK_UNINTERRUPTIBLE, so 'D'.
+        if running { 'R' } else if killable { 'D' } else { 'S' }
     }
 
     fn cpu_ns(p: &Process) -> u64 { p.cpu_ns() }
@@ -1787,6 +1792,7 @@ impl ProcFs {
                     'Z' => "Z (zombie)",
                     'T' => "T (stopped)",
                     't' => "t (tracing stop)",
+                    'D' => "D (disk sleep)",
                     _ => "S (sleeping)",
                 };
                 let files = p.files.lock_irqsave().clone();
@@ -1869,6 +1875,8 @@ impl ProcFs {
                 let ns_labels: [&str; 4] = ["\nNStgid:", "\nNSpid:", "\nNSpgid:", "\nNSsid:"];
                 let mut nk: usize = 0;
                 while nk < 4usize
+                    invariant
+                        inner <= ns_chain@.len(),
                     decreases 4usize - nk,
                 {
                     s.push_str(ns_labels[nk]);
@@ -1876,6 +1884,7 @@ impl ProcFs {
                     while ci > inner
                         invariant
                             inner <= ci <= ns_chain@.len(),
+                            nk < 4usize,
                         decreases ci,
                     {
                         ci -= 1;

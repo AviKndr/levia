@@ -1647,7 +1647,10 @@ pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: 
             if FSVERITY_ACTIVE.load_relaxed() && is_fsverity_enabled(fs.sb_id(), loc.ino) { return Err(EACCES); }
             let _pos_guard = if at.is_none() && !skip_pos_lock { Some(f.pos_lock.lock()) } else { None };
             let f_flags = f.flags.load_relaxed();
-            let _append_guard = if !noappend && f_flags & O_APPEND != 0 {
+            let local_fs = vfs::vops::str_eq(fs_name, "tmpfs") || vfs::vops::str_eq(fs_name, "rootfs")
+                || vfs::vops::str_eq(fs_name, "shmem") || vfs::vops::str_eq(fs_name, "memfd")
+                || vfs::vops::str_eq(fs_name, "ext4");
+            let _append_guard = if local_fs && !noappend && f_flags & O_APPEND != 0 {
                 Some(match (loc.ino ^ (fs.sb_id() as u64)) & 3u64 {
                     0u64 => APPEND_LOCK_0.lock(),
                     1u64 => APPEND_LOCK_1.lock(),
@@ -3610,7 +3613,7 @@ pub(crate) fn sys_lseek(fd: i32, off: i64, whence: u32) -> R {
             }
             if sa.mode & vfs::S_IFMT == vfs::S_IFREG && vfs::vops::str_eq(fs.name(), "proc") {
                 if let Some(ref pp) = f.path {
-                    let pb = pp.as_bytes();
+                    let pb = pp.as_str().as_bytes();
                     if pb.len() > 6 && vfs::vops::str_starts_with(pp, "/proc/") {
                         // a file directly in /proc, not under a pid or a subdirectory
                         let mut top = pb[6] < b'0' || pb[6] > b'9';
@@ -3859,6 +3862,7 @@ fn vpid_in_use(vpid: i32) -> (yes: bool)
     while i < pids.len()
         invariant
             0 <= i <= pids@.len(),
+            vpid > 0i32,
         decreases pids@.len() - i,
     {
         if let Some(p) = tbl.get(&pids[i]) {
@@ -5296,10 +5300,12 @@ pub(crate) fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> R
 }
 
 pub(crate) fn do_renameat2_path(v: &Arc<Vfs>, ob: Loc, o: &str, nb: Loc, n: &str, flags: u32) -> R {
-    // do_renameat2(): after filename_parentat() of both names, a last component
-    // that is ".", ".." or the root itself (resolve_parent's EEXIST) is EBUSY.
+    // do_renameat2(): after filename_parentat() of both names, an old last
+    // component that is ".", ".." or the root itself (resolve_parent's EEXIST) is
+    // EBUSY; such a new one is EEXIST with RENAME_NOREPLACE, else EBUSY.
     {
-        let mut odd_last = false;
+        let mut odd_old = false;
+        let mut odd_new = false;
         let mut first_err: Option<i32> = None;
         let rename_names = [(ob, o), (nb, n)];
         let mut ri: usize = 0;
@@ -5310,12 +5316,12 @@ pub(crate) fn do_renameat2_path(v: &Arc<Vfs>, ob: Loc, o: &str, nb: Loc, n: &str
             match v.resolve_parent(rb, rp) {
                 Ok((_, nm)) => {
                     if vfs::vops::str_eq(&nm, ".") || vfs::vops::str_eq(&nm, "..") {
-                        odd_last = true;
+                        if ri == 0 { odd_old = true; } else { odd_new = true; }
                     }
                 }
                 Err(e) => {
                     if e == EEXIST {
-                        odd_last = true;
+                        if ri == 0 { odd_old = true; } else { odd_new = true; }
                     } else if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -5323,11 +5329,14 @@ pub(crate) fn do_renameat2_path(v: &Arc<Vfs>, ob: Loc, o: &str, nb: Loc, n: &str
             }
             ri += 1;
         }
-        if odd_last {
+        if odd_old || odd_new {
             if let Some(e) = first_err {
                 return Err(e);
             }
-            return Err(EBUSY);
+            if odd_old || flags & 1 == 0 {
+                return Err(EBUSY);
+            }
+            return Err(EEXIST);
         }
     }
     let opar_cmp = match v.resolve_parent(ob, o) {

@@ -267,8 +267,12 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
         crate::signal::SIGTRAP | (event << 8)
     };
 
-    // ptrace_do_notify(): the stop's siginfo carries its exit code as si_code.
-    let si = crate::signal::info(crate::signal::SIGTRAP, stop_sig as i32);
+    // ptrace_do_notify(): the stop's siginfo carries its exit code as si_code,
+    // and the tracee's own pid and uid (task_pid_vnr(current), current_uid()).
+    let mut si = crate::signal::info(crate::signal::SIGTRAP, stop_sig as i32);
+    let self_vtid = p.ns.lock_irqsave().pid.vpid_of(th.tid);
+    ptrace_put_u32_le(&mut si, 16, self_vtid);
+    ptrace_put_u32_le(&mut si, 20, crate::nsproxy::uid_to_ns(crate::perm::current_uid()));
     *th.ptrace_siginfo.lock_irqsave() = si;
     th.ptrace_stop_sig.store(stop_sig);
     th.ptrace_stop_reported.store(false);

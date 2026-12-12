@@ -256,6 +256,10 @@ fn new_sock(ty: u32) -> Shared<Unix> {
             wr_lim: usize::MAX,
         }),
     });
+    // sock_init_data(): sk_sndbuf starts at net.core.wmem_default itself (only
+    // setsockopt doubles), so doubling it with SO_SNDBUF frees room.
+    let wm_def = s.common.ns.sysctl.wmem_default.load();
+    s.common.sndbuf.store(if wm_def < 4608 { 4608u32 } else { wm_def as u32 });
     let mut all = ALL_UNIX.lock_irqsave();
     let mut old = vfs::vops::mem_replace(&mut *all, Vec::new());
     let mut rev = Vec::new();

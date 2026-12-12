@@ -179,17 +179,17 @@ Measured from the tree by `tools/check-doc-claims.py`; CI fails when this table 
 | Measure | Value |
 |---|---|
 | Rust source files under `levia_kernel/` | 267 (248 non-test) |
-| Lines in them | 393,692 |
+| Lines in them | 395,082 |
 | Subsystem crate directories (`levia_kernel/crates/`) | 16 |
 | Bazel `rust_library` / `rust_test` targets | 20 / 19 |
 | Crates the Verus gate covers | 18 |
-| `exec` functions in `verus!` | 10,642 |
+| `exec` functions in `verus!` | 10,656 |
 | …of which have no `ensures` | 7,152 (ratchet: may only fall) |
-| `ensures` clauses | 4,077 |
+| `ensures` clauses | 4,092 |
 | `proof` / `spec` functions | 411 / 1,151 |
 | Named contracts (`verus/contracts.policy`) | 78 |
 | `#[verifier::external_body]` (audited TCB) | 14 |
-| Loops/recursion exempt from `decreases` | 216 |
+| Loops/recursion exempt from `decreases` | 217 |
 | `cfg(not(verus_keep_ghost))` sites (code Verus never checks) | 588 (ratchet: may only fall) |
 | `unsafe` blocks / `unsafe fn` / `unsafe impl` | 43 / 24 / 9 |
 | Lines inside `unsafe` blocks | 2,871 |

@@ -2520,6 +2520,9 @@ pub struct Thread {
     pub wchar: AtomicU64Cell,
     pub syscr: AtomicU64Cell,
     pub syscw: AtomicU64Cell,
+    /// True while the thread sleeps TASK_KILLABLE (a seccomp notification the
+    /// supervisor has received under WAIT_KILLABLE_RECV): /proc shows it as 'D'.
+    pub killable_wait: AtomicBoolCell,
 }
 
 pub struct Process {
@@ -3181,6 +3184,7 @@ fn new_thread(tid: u32, p: Arc<Process>, sigmask: u64) -> Arc<Thread> {
         wchar: AtomicU64Cell::new(0),
         syscr: AtomicU64Cell::new(0),
         syscw: AtomicU64Cell::new(0),
+        killable_wait: AtomicBoolCell::new(false),
     })
 }
 

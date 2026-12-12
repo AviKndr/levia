@@ -1638,7 +1638,7 @@ pub const fn fcntl_validate_setsig(arg: u64) -> (res: Result<u32, i32>)
 pub const fn fcntl_encode_setown(arg: u64) -> (out: Result<(u32, i32), i32>)
     ensures
         ((arg as i32) == i32::MIN) ==> out == Err::<(u32, i32), i32>(EINVAL),
-        ((arg as i32) < 0i32 && (arg as i32) != i32::MIN) ==> out == Ok::<(u32, i32), i32>((2u32, -(arg as i32))),
+        ((arg as i32) < 0i32 && (arg as i32) != i32::MIN) ==> out == Ok::<(u32, i32), i32>((2u32, (-(arg as i32)) as i32)),
         ((arg as i32) >= 0i32) ==> out == Ok::<(u32, i32), i32>((1u32, arg as i32)),
 {
     #[verifier::truncate]
@@ -4725,7 +4725,7 @@ fn sys_timer_settime(id: i32, flags: u32, new: u64, old: u64) -> R {
         None => return Err(EINVAL),
     };
     let now = signal::clock_now_for(&p, clock, ctid);
-    let (at, gen, clock) = {
+    let (at, gen, clock, signo) = {
         let mut ts = p.timers.lock_irqsave();
         let t = match ts.get_mut(&id) {
             Some(x) => x,
@@ -4736,8 +4736,18 @@ fn sys_timer_settime(id: i32, flags: u32, new: u64, old: u64) -> R {
         t.overrun = 0;
         t.queued = false;
         t.expiry = if value == 0 { 0 } else if flags & 1 != 0 { if value == 0 { 1 } else { value } } else { now.saturating_add(value) };
-        (t.expiry, t.gen, t.clock)
+        (t.expiry, t.gen, t.clock, t.signo)
     };
+    // __posixtimer_deliver_signal(): a signal queued before the re-arm is dropped.
+    purge_timer_sigq(&p.sigq, &p.pending, signo, id);
+    let ths = p.threads.lock_irqsave().clone();
+    let mut thi: usize = 0;
+    while thi < ths.len()
+        decreases ths.len() - thi,
+    {
+        purge_timer_sigq(&ths[thi].sigq, &ths[thi].pending, signo, id);
+        thi += 1;
+    }
     if at != 0 { signal::timer_arm(&p, id, at, gen, clock); }
     Ok(0)
 }
@@ -4754,6 +4764,41 @@ fn sys_rt_sigaction(sig: u32, act: u64, old: u64, size: usize) -> R {
         None
     };
     let o = signal::set_action(sig, new)?;
+    if let Some(n) = new {
+        let now_ignored = n.sa_handler == signal::SIG_IGN
+            || (n.sa_handler == signal::SIG_DFL && signal::is_default_ignore(sig));
+        if o.sa_handler == signal::SIG_IGN && !now_ignored {
+            // do_sigaction() -> posixtimer_sig_unignore(): a process-directed timer
+            // whose signal was ignored while waiting to be delivered queues it again.
+            if let Some(p) = current_process() {
+                let mut requeue: Vec<(i32, u64)> = Vec::new();
+                {
+                    let ts = p.timers.lock_irqsave();
+                    let ids = vfs::vops::btree_keys(&*ts);
+                    let mut k: usize = 0;
+                    while k < ids.len()
+                        decreases ids.len() - k,
+                    {
+                        if let Some(tm) = ts.get(&ids[k]) {
+                            if tm.signo == sig && tm.queued && tm.notify == 0 {
+                                requeue.push((ids[k], tm.value));
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+                let mut r: usize = 0;
+                while r < requeue.len()
+                    decreases requeue.len() - r,
+                {
+                    let (tmr, val) = requeue[r];
+                    purge_timer_sigq(&p.sigq, &p.pending, sig, tmr);
+                    signal::send_process_info(&p, sig, signal::timer_info(sig, tmr, val));
+                    r += 1;
+                }
+            }
+        }
+    }
     if old != 0 {
         match write_val(old, &o) {
             Ok(_) => {}
@@ -7027,7 +7072,7 @@ fn apply_gid_cred(op: GidCredOp<'_>) -> R {
     Ok(0)
 }
 
-fn purge_timer_sigq(
+pub(crate) fn purge_timer_sigq(
     q: &sync::spin::SpinLock<Vec<(u32, signal::Info)>>,
     pend: &AtomicU64Cell,
     signo: u32,

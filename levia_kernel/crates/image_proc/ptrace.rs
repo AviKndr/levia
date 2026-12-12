@@ -51,17 +51,22 @@ pub const PTRACE_SYSCALL_INFO_SIZE: usize = 88;
 /// AUDIT_ARCH_AARCH64, syscall_get_arch() on arm64.
 pub const AUDIT_ARCH_AARCH64_PTRACE: u32 = 0xC000_00B7;
 
+/// The stop code of a syscall stop under PTRACE_O_TRACESYSGOOD: SIGTRAP | 0x80.
+pub const PTRACE_SYSGOOD_STOP_CODE: u32 = 0x85;
+/// The stop code of a seccomp stop: SIGTRAP | (PTRACE_EVENT_SECCOMP << 8).
+pub const PTRACE_SECCOMP_STOP_CODE: u32 = 0x705;
+
 /// ptrace_get_syscall_info_op(): the kind of syscall stop, from the stop's si_code
 /// (its exit code) and ptrace_message. Syscall stops count only with PTRACE_O_TRACESYSGOOD.
 pub const fn syscall_info_op(stop_code: u32, event_msg: u64) -> (op: u8)
     ensures
-        (stop_code == (5u32 | 0x80u32) && event_msg == PTRACE_EVENTMSG_SYSCALL_ENTRY) ==> op == PTRACE_SYSCALL_INFO_ENTRY,
-        (stop_code == (5u32 | 0x80u32) && event_msg == PTRACE_EVENTMSG_SYSCALL_EXIT) ==> op == PTRACE_SYSCALL_INFO_EXIT,
-        stop_code == (5u32 | (PTRACE_EVENT_SECCOMP << 8u32)) ==> op == PTRACE_SYSCALL_INFO_SECCOMP,
-        (stop_code != (5u32 | 0x80u32) && stop_code != (5u32 | (PTRACE_EVENT_SECCOMP << 8u32))) ==> op == PTRACE_SYSCALL_INFO_NONE,
+        (stop_code == PTRACE_SYSGOOD_STOP_CODE && event_msg == PTRACE_EVENTMSG_SYSCALL_ENTRY) ==> op == PTRACE_SYSCALL_INFO_ENTRY,
+        (stop_code == PTRACE_SYSGOOD_STOP_CODE && event_msg == PTRACE_EVENTMSG_SYSCALL_EXIT) ==> op == PTRACE_SYSCALL_INFO_EXIT,
+        stop_code == PTRACE_SECCOMP_STOP_CODE ==> op == PTRACE_SYSCALL_INFO_SECCOMP,
+        (stop_code != PTRACE_SYSGOOD_STOP_CODE && stop_code != PTRACE_SECCOMP_STOP_CODE) ==> op == PTRACE_SYSCALL_INFO_NONE,
         op <= 3u8,
 {
-    if stop_code == (5u32 | 0x80u32) {
+    if stop_code == PTRACE_SYSGOOD_STOP_CODE {
         if event_msg == PTRACE_EVENTMSG_SYSCALL_ENTRY {
             PTRACE_SYSCALL_INFO_ENTRY
         } else if event_msg == PTRACE_EVENTMSG_SYSCALL_EXIT {
@@ -69,7 +74,7 @@ pub const fn syscall_info_op(stop_code: u32, event_msg: u64) -> (op: u8)
         } else {
             PTRACE_SYSCALL_INFO_NONE
         }
-    } else if stop_code == (5u32 | (PTRACE_EVENT_SECCOMP << 8u32)) {
+    } else if stop_code == PTRACE_SECCOMP_STOP_CODE {
         PTRACE_SYSCALL_INFO_SECCOMP
     } else {
         PTRACE_SYSCALL_INFO_NONE

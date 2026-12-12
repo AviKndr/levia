@@ -161,24 +161,30 @@ fn dequeue(q: &SpinLock<Vec<(u32, Info)>>, pending: &AtomicU64Cell, sig: u32) ->
             let rearm = {
                 let mut ts = p.timers.lock_irqsave();
                 if let Some(tm) = ts.get_mut(&id) {
-                    tm.last_overrun = tm.overrun;
+                    // posixtimer_rearm() forwards the timer before the overrun is
+                    // reported, so the periods missed while queued count here.
+                    let mut total = tm.overrun;
                     tm.overrun = 0;
                     tm.queued = false;
-                    out = patch_timer_si_overrun(out, tm.last_overrun);
-                    if tm.expiry != 0 && tm.interval > 0 {
+                    let rearm_at = if tm.expiry != 0 && tm.interval > 0 {
                         let now = match now_opt {
                             Some(n) => n,
                             None => clock_now_for(&p, tm.clock, tm.creator_tid),
                         };
                         if now >= tm.expiry {
+                            // tm.expiry itself passed unsignalled: hrtimer_forward()
+                            // counts it with the later periods.
                             let (missed, next_exp) = timer_next_expiry_step(tm.expiry, tm.interval, now);
-                            tm.overrun = timer_clamp_overrun_add(tm.overrun, missed, 0);
+                            total = timer_clamp_overrun_add(total, missed, 1);
                             tm.expiry = next_exp;
                         }
                         Some((tm.expiry, tm.gen, tm.clock))
                     } else {
                         None
-                    }
+                    };
+                    tm.last_overrun = total;
+                    out = patch_timer_si_overrun(out, total);
+                    rearm_at
                 } else {
                     None
                 }
@@ -475,6 +481,7 @@ pub fn default_fatal_in(deliverable: u64, acts: &[uapi::Sigaction; 65]) -> (yes:
     while sig <= 64
         invariant
             1 <= sig <= 65,
+            deliverable != 0u64,
         decreases 65 - sig,
     {
         if (deliverable & bit(sig)) != 0 && acts[sig as usize].sa_handler == SIG_DFL && kills_by_default(sig) {

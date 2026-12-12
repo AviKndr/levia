@@ -433,6 +433,7 @@ impl SeccompNotifListener {
                 0 <= bi <= size,
                 size == raw@.len(),
                 ADDFD_SIZE_VER0 <= size,
+                size < 4096,
             decreases size - bi,
         {
             if bi < 24 {
@@ -1189,12 +1190,14 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize, recheck_after_trace: bo
                     // yet looked at (the loop top decides whether it kills).
                     let th_ref = &cur_th;
                     let seen = crate::signal::deliverable_bits(th_ref.pending.load(), p.pending.load(), th_ref.sigmask.load());
+                    th_ref.killable_wait.store(true);
                     let _ = entry.done_wq.wait_until_deadline(|| {
                         entry.state.load() != NOTIF_SENT
                             || (p.pending.load() & kill_mask) != 0
                             || crate::signal::fatal_pending_for_current()
                             || (crate::signal::deliverable_bits(th_ref.pending.load(), p.pending.load(), th_ref.sigmask.load()) & !seen) != 0
                     }, None, false);
+                    th_ref.killable_wait.store(false);
                 } else {
                     entry.done_wq.wait_until_interruptible(|| {
                         let s = entry.state.load();
