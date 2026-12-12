@@ -30,14 +30,20 @@ OUT_DIR = os.environ.get(
 )
 _STOCK_73 = os.path.join(OUT_DIR, "stock-linux-7.3-arm64.Image")
 STOCK_KERNEL = _STOCK_73 if os.path.isfile(_STOCK_73) else os.path.join(OUT_DIR, "stock-linux-6.18-arm64.Image")
-RUST_KERNEL = os.path.join(REPO, "bazel-bin/levia_kernel/image/Image")
-DISK_IMG = os.path.join(OUT_DIR, "avos-nixos-desktop.ext4")
+# LEVIA_KERNEL_IMAGE tests another image (e.g. a saved build) without touching bazel-bin.
+RUST_KERNEL = os.environ.get("LEVIA_KERNEL_IMAGE") or os.path.join(REPO, "bazel-bin/levia_kernel/image/Image")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from vm_images import nixos_test_image  # noqa: E402
+DISK_IMG = nixos_test_image(OUT_DIR, "desktop")
 
 spec = importlib.util.spec_from_file_location(
     "vp", os.path.join(REPO, "levia_os/verify-phase.py")
 )
 vp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vp)
+
+sys.path.insert(0, os.path.join(REPO, "tools"))
+import console_health  # noqa: E402
 
 
 GUEST_HEADLESS_TEST = r'''#!/usr/bin/env python3
@@ -445,27 +451,36 @@ for i in range(1, 200):
 """
     criu_ok = False
     criu_ms = -1
-    if shutil.which("criu"):
-        cp = subprocess.Popen(["setsid", "python3", "-c", c_script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.25)
-        c_ck = req_sock("/run/avos/memd.sock", f"checkpoint_criu criu_py {cp.pid}")
-        if c_ck.get("ok"):
-            cp.wait()
-            n0 = len(open(criu_log).read().splitlines())
-            c_rs = req_sock("/run/avos/memd.sock", "restore_criu criu_py")
-            if c_rs.get("ok"):
-                criu_ms = c_rs["restore_ms"]
-                time.sleep(0.25)
-                n1 = len(open(criu_log).read().splitlines())
-                criu_ok = n1 > n0
-            try:
-                subprocess.run(["pkill", "-f", "criu_ticks.log"], stderr=subprocess.DEVNULL)
-            except Exception:
-                pass
+    criu_err = None
+    assert shutil.which("criu"), "criu is not installed in the test image (desktop.nix ships it); the CRIU half of B3 cannot run"
+    cp = subprocess.Popen(["setsid", "python3", "-c", c_script], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.25)
+    c_ck = req_sock("/run/avos/memd.sock", f"checkpoint_criu criu_py {cp.pid}")
+    if c_ck.get("ok"):
+        cp.wait()
+        n0 = len(open(criu_log).read().splitlines())
+        c_rs = req_sock("/run/avos/memd.sock", "restore_criu criu_py")
+        if c_rs.get("ok"):
+            criu_ms = c_rs["restore_ms"]
+            time.sleep(0.25)
+            n1 = len(open(criu_log).read().splitlines())
+            criu_ok = n1 > n0
+            if not criu_ok:
+                criu_err = f"restored CRIU process did not advance ({n0} -> {n1} lines)"
         else:
-            cp.kill(); cp.wait()
-            criu_ms = c_ck.get("err", "failed")
+            criu_err = f"restore_criu: {c_rs}"
+        try:
+            subprocess.run(["pkill", "-f", "criu_ticks.log"], stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+    else:
+        cp.kill(); cp.wait()
+        criu_ms = c_ck.get("err", "failed")
+        criu_err = f"checkpoint_criu: {c_ck}"
 
+    # The CRIU dump/restore half is part of the B3 gate: a failed or skipped
+    # CRIU round trip fails the check instead of being reported as criu_ok=false.
+    assert criu_ok, criu_err or "CRIU round trip failed"
     return {
         "native_reclaimed_kb": ck["rss_reclaimed_kb"],
         "native_restore_ms": native_ms,
@@ -474,6 +489,43 @@ for i in range(1, 200):
         "criu_ok": criu_ok,
         "criu_restore_ms": criu_ms,
     }
+
+_MEMD_UNPRIV = """
+import json, socket
+out = {}
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(10.0)
+    s.connect("/run/avos/memd.sock")
+    s.sendall(b"status\\n")
+    buf = b""
+    while not buf.endswith(b"\\n"):
+        ch = s.recv(4096)
+        if not ch:
+            break
+        buf += ch
+    out["reply"] = buf.decode(errors="replace").strip()
+except OSError as e:
+    out["errno"] = e.errno
+print(json.dumps(out))
+"""
+
+def test_b0_memd_access():
+    # A0/A1 memd hardening: a non-root client gets nothing from the control
+    # socket, and snapshot ids that could escape SNAP_DIR are rejected.
+    r = subprocess.run(["su", "-", "avos", "-c", "python3 -"], input=_MEMD_UNPRIV,
+                       capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, f"unpriv client failed to run: rc={r.returncode} {r.stderr}"
+    un = json.loads(r.stdout.strip().splitlines()[-1])
+    refused = un.get("errno") in (1, 13) or "permission denied" in un.get("reply", "")
+    assert refused, f"non-root client was served by memd: {un}"
+    rejected = {}
+    for cmd in ("restore ../../etc/shadow", "restore a/b", "restore " + "x" * 65,
+                "checkpoint ../escape 1", "restore_criu ../x", "checkpoint_criu ..%2f 1"):
+        resp = req_sock("/run/avos/memd.sock", cmd)
+        assert not resp.get("ok") and "snapshot id" in resp.get("err", ""), f"{cmd!r} not rejected: {resp}"
+        rejected[cmd.split()[0] + ":" + cmd.split()[1][:12]] = resp.get("err")
+    return {"unpriv": un, "rejected": rejected}
 
 # 6. B4: Upstream EROFS + fs-verity + dm-verity + composefs Oracle
 def test_b4_erofs_verity_composefs_oracle():
@@ -590,6 +642,7 @@ def test_b4_erofs_verity_composefs_oracle():
     }
 
 check("services", test_services)
+check("b0_memd_access", test_b0_memd_access)
 check("b1_tiers_buckets", test_b1_tiers_buckets)
 check("b2_light_doze_netgate", test_b2_light_doze_netgate)
 check("b2_deep_doze_suspend", test_b2_deep_doze_suspend)
@@ -741,6 +794,7 @@ def run_one(kind, graphics):
 
     logp = f"/tmp/verify_track_b_{kind}_{'gui' if graphics else 'headless'}.log"
     con = vp.QemuConsole(cmd, logp)
+    rc = 1
     try:
         con.wait_prompt(timeout=150.0)
         if graphics:
@@ -748,9 +802,13 @@ def run_one(kind, graphics):
         else:
             rc, out = upload_and_run(con, GUEST_HEADLESS_TEST, "/tmp/tb_headless.py", timeout=180.0)
         print(f"=== Track B ({kind}, graphics={graphics}) rc={rc} ===\n{out}", flush=True)
-        return rc
     finally:
         con.close()
+        findings = console_health.scan_file(logp)
+        if findings:
+            print(console_health.format_findings(findings, label=logp), file=sys.stderr, flush=True)
+            rc = 1
+    return rc
 
 
 def main():

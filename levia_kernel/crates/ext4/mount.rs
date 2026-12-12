@@ -136,7 +136,6 @@ impl<D: Disk> Ext4<D> {
             blk_pool: alloc::vec::Vec::new(),
             last_dirty_ino: 0,
             last_datasync_ino: 0,
-            trunc_reuse: None,
             prealloc: None,
             ino_rover: 0usize,
             blk_rover: 0u64,

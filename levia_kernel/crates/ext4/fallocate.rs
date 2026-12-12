@@ -307,21 +307,6 @@ impl<D: Disk> Ext4<D> {
             return Err(Error::FileTooBig);
         }
         let shrinking = size < ind.size();
-        let mut reuse_cand: Option<(u32, u64, u64, u64)> = None;
-        if size == 0u64
-            && self.journal.is_some()
-            && self.opts.defer_commit
-            && self.opts.data_mode != JournalDataMode::Journal
-            && !self.is_datasync_meta_dirty(ino)
-            && ind.size() > 0u64
-            && ind.size() <= (self.bs as u64)
-        {
-            if let Ok(ExtentLookup::Mapped(p0, 1u32)) = self.map_extent(&ind, 0u32) {
-                if matches!(self.map_extent(&ind, 1u32), Ok(ExtentLookup::Hole)) {
-                    reuse_cand = Some((ino, p0, ind.size(), ind.blocks512()));
-                }
-            }
-        }
         let mut orphan_added = false;
         if shrinking && self.active_txn.is_none() {
             match self.orphan_link(ino, true) {
@@ -377,13 +362,6 @@ impl<D: Disk> Ext4<D> {
             match self.orphan_link(ino, false) {
                 Ok(()) => {}
                 Err(e) => return Err(e),
-            }
-        }
-        if reuse_cand.is_some() {
-            self.trunc_reuse = reuse_cand;
-        } else if let Some((r_ino, _, _, _)) = self.trunc_reuse {
-            if r_ino == ino {
-                self.trunc_reuse = None;
             }
         }
         Ok(())

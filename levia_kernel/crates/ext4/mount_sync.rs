@@ -187,7 +187,6 @@ impl<D: Disk> Ext4<D> {
             self.gdt_committed = slice_to_vec(self.gdt.as_slice());
             self.bm_committed = None;
         }
-        self.trunc_reuse = None;
         if self.sb_dirty {
             let (now_sec, _) = self.now_ns();
             set32(self.sb.as_mut_slice(), SB_WTIME, now_sec as u32);
@@ -264,7 +263,6 @@ impl<D: Disk> Ext4<D> {
             self.sb_other_dirty = false;
             self.sb_dirty = false;
         }
-        self.trunc_reuse = None;
         Ok(())
     }
 

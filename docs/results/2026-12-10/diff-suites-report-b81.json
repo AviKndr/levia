@@ -1,0 +1,3723 @@
+{
+  "binaries": 129,
+  "total_cases": 2213,
+  "parity_pass": 1719,
+  "stock_only_pass": [
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.AmbientClearedOnTransitionEvenWithKeepCaps",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.ClearAll",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.ClearedOnFilePriv",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.ClearedOnTransitionToNonRoot",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.ClearedWhenInheritableDropped",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.SecurebitsKeepCapsTransition",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.SecurebitsNoKeepCapsTransition",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.SecurebitsNoSetuidFixupDropRoot",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.SecurebitsNoSetuidFixupEffectiveUID",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFilePermissionDenied/0",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFilePermissionDenied/1",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFilePermissionDenied/2",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFilePermissionDenied/3",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFilePermissionDenied/4",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFilePermissionDenied/5",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceeds/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceeds/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceeds/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceeds/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceeds/4",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceeds/5",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/0",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/1",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/2",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/3",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/4",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/5",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownTest.ChownRemovesSecurityCapability",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownTest.FchownPipeFileFails",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownTest.FchownPipeFileSucceeds",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownTest.FchownatEmptyPath",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownTest.FchownatWithOpath",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownTest.FchownatWithOpathEmtpyPath",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownTest.SetGroupIdBitDeniedWithoutCapFsetIdOrRelevantGroup",
+      "SKIP"
+    ],
+    [
+      "gvisor:chroot::ChrootTest.CreatesNewRoot",
+      "FAIL"
+    ],
+    [
+      "gvisor:chroot::ChrootTest.ProcMountsMountinfoNoEscape",
+      "FAIL"
+    ],
+    [
+      "gvisor:dup::RlimitTest.DupLimitedByNROpenSysctl",
+      "FAIL"
+    ],
+    [
+      "gvisor:epoll::EpollTest.ExclusiveAddInvalidBitsEINVAL",
+      "FAIL"
+    ],
+    [
+      "gvisor:epoll::EpollTest.ExclusiveInterestModEINVAL",
+      "FAIL"
+    ],
+    [
+      "gvisor:fallocate::AllocateTest.FallocateKeepSize",
+      "FAIL"
+    ],
+    [
+      "gvisor:fallocate::AllocateTest.FallocateOtherFDs",
+      "FAIL"
+    ],
+    [
+      "gvisor:fallocate::AllocateTest.FallocatePipe",
+      "FAIL"
+    ],
+    [
+      "gvisor:fallocate::AllocateTest.FallocateRlimit",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlSignalTest.SetSigCustom",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlSignalTest.SetSigDupNewRegistered",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlSignalTest.SetSigDupOldRegistered",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlSignalTest.SetSigDupThenCloseNew",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlSignalTest.SetSigDupThenCloseOld",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlSignalTest.SetSigWithSigioStillGetsSiginfo",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.BadFcntlsWithOpath",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.GetAllFlags",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.GetOpathFlag",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetFileStatusFlagWithOpath",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetFlags",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetOwnExInvalidPgrp",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetOwnExInvalidPid",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetOwnExInvalidTid",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetOwnInvalidPgrp",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetOwnInvalidPid",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetOwnOverflow",
+      "FAIL"
+    ],
+    [
+      "gvisor:fork::CloneTest.Clone3ClearSighand",
+      "FAIL"
+    ],
+    [
+      "gvisor:getdents::GetdentsTest/0.PartialBuffer",
+      "FAIL"
+    ],
+    [
+      "gvisor:getdents::GetdentsTest/0.TooLargeSize",
+      "FAIL"
+    ],
+    [
+      "gvisor:link::LinkTest.CannotLinkWithSlash",
+      "FAIL"
+    ],
+    [
+      "gvisor:link::LinkTest.LinkAtWithEmptyPathNeedsCapDacReadSearch",
+      "FAIL"
+    ],
+    [
+      "gvisor:lseek::LseekTest.ProcFile",
+      "FAIL"
+    ],
+    [
+      "gvisor:lseek::LseekTest.ProcStatTwice",
+      "FAIL"
+    ],
+    [
+      "gvisor:lseek::LseekTest.SeekCurrentDir",
+      "FAIL"
+    ],
+    [
+      "gvisor:memfd::MemfdTest.DuplicateFDsShareContent",
+      "FAIL"
+    ],
+    [
+      "gvisor:memfd::MemfdTest.Mmap",
+      "FAIL"
+    ],
+    [
+      "gvisor:memfd::MemfdTest.SealWriteWithOutstandingWritbleMapping",
+      "FAIL"
+    ],
+    [
+      "gvisor:memfd::MemfdTest.TmpfsFilesHaveSealSeal",
+      "FAIL"
+    ],
+    [
+      "gvisor:mlock::MapLockedTest.RlimitMemlockInsufficient",
+      "FAIL"
+    ],
+    [
+      "gvisor:mlock::MapLockedTest.RlimitMemlockZero",
+      "FAIL"
+    ],
+    [
+      "gvisor:mlock::MlockTest.ProtNone",
+      "FAIL"
+    ],
+    [
+      "gvisor:mlock::MremapLockedTest.RlimitMemlockInsufficient",
+      "FAIL"
+    ],
+    [
+      "gvisor:mlock::MremapLockedTest.RlimitMemlockZero",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapFileTest.MapFirstNegativePage",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapFileTest.MapLastNegativePage",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapFileTest.MapLastPositivePage",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapFileTest.MapSecondToLastNegativePage",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapFileTest.MmapFileWithOpath",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapTest.ExceedLimitData",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapTest.ExceedLimitDataPrlimit",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapTest.ExceedLimitDataPrlimitPID",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapTest.MapDirectory",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapTest.MprotectProtNone",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapTest.PrivateAndShared",
+      "FAIL"
+    ],
+    [
+      "gvisor:mremap::MremapDeathTest.SharedAnon",
+      "FAIL"
+    ],
+    [
+      "gvisor:mremap::MremapTest.MustMove_CopyOntoSource",
+      "FAIL"
+    ],
+    [
+      "gvisor:mremap::PrivateShared/MremapParamTest.InPlace_ShrinkingAcrossVMAs/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:mremap::PrivateShared/MremapParamTest.InPlace_ShrinkingAcrossVMAs/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:open::OpenTest.AppendConcurrentWrite",
+      "FAIL"
+    ],
+    [
+      "gvisor:open::OpenTest.CanTruncateReadOnly",
+      "FAIL"
+    ],
+    [
+      "gvisor:open::OpenTest.DirectoryDirectFails",
+      "FAIL"
+    ],
+    [
+      "gvisor:open::OpenTest.OpenWithStrangeFlags",
+      "FAIL"
+    ],
+    [
+      "gvisor:open_create::CreateTest.CreateInDeletedDirFails",
+      "FAIL"
+    ],
+    [
+      "gvisor:open_create::CreateTest.CreateInDeletedTmpfsDirFails",
+      "FAIL"
+    ],
+    [
+      "gvisor:pipe::Pipes/PipeTest.Flags/namedblocking",
+      "FAIL"
+    ],
+    [
+      "gvisor:pipe::Pipes/PipeTest.Flags/namednonblocking",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.AnythingToRoot",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.FailsWithDots",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.PathEndingWithDots",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.RootToAnything",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.SysfsDirectoryToSelf",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.SysfsFileToSelf",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.SysfsPathEndingWithDots",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::Renameat2Test.ExchangeWithOwnAncestorIsEinvalBeforePermissionChecks",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::Renameat2Test.MissingNameIntoUnsearchableDirectoryIsEacces",
+      "FAIL"
+    ],
+    [
+      "gvisor:rlimits::RlimitTest.ParseProcPidLimits",
+      "FAIL"
+    ],
+    [
+      "gvisor:seccomp::SeccompTest.FilterRechecksAfterTraceStop",
+      "FAIL"
+    ],
+    [
+      "gvisor:select::SelectTest.NullFds",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidAddr/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidAddr/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidAddr/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidAddr/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidNic/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidNic/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidNic/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidNic/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddr/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddr/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddr/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddr/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddrGetReqn/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddrGetReqn/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddrGetReqn/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddrGetReqn/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/10",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/11",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/4",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/5",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/6",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/7",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/8",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/9",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/10",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/11",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/4",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/5",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/6",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/7",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/8",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/9",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/10",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/11",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/4",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/5",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/6",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/7",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/8",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/9",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/10",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/11",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/4",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/5",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/6",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/7",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/8",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/9",
+      "FAIL"
+    ],
+    [
+      "gvisor:stat::All/StatxMountRootTest.SetOnMountRoot/BindMount",
+      "FAIL"
+    ],
+    [
+      "gvisor:stat::StatTest.StatxMountRootBindMountFile",
+      "FAIL"
+    ],
+    [
+      "gvisor:stat::StatTest.StatxMountRootBindMountSourceAndUnmount",
+      "FAIL"
+    ],
+    [
+      "gvisor:stat::StatTest.TruncateClearsSetuidWithOpenFD",
+      "FAIL"
+    ],
+    [
+      "gvisor:symlink::AbsAndRelTarget/ParamSymlinkTest.CreatLinkCreatesTarget/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:symlink::AbsAndRelTarget/ParamSymlinkTest.CreatLinkCreatesTarget/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:symlink::AbsAndRelTarget/ParamSymlinkTest.OpenLinkCreatesTarget/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:symlink::AbsAndRelTarget/ParamSymlinkTest.OpenLinkCreatesTarget/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:symlink::SymlinkTest.FollowUpdatesATime",
+      "FAIL"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setfsgid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsgidUnprivileged",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setfsuid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidFilePermissions",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidFilesystemCapabilities",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidNewFileOwner",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidNoSetuidFixup",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidProcEntriesOwner",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidResetsParentDeathSignal",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidUnprivileged",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setgid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetgidNotFromThreadGroupLeader",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetgidResetsFsgid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setgroups",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setregid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setresgid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setresuid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetresuidNoopKeepsFilesystemIDs",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setreuid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetuidResetsFsuid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setuid_prlimit",
+      "SKIP"
+    ],
+    [
+      "gvisor:unlink::UnlinkTest.ChdirProcSelfFdParentDeleted",
+      "FAIL"
+    ],
+    [
+      "gvisor:wait::WaitTest.WaitidRusage",
+      "FAIL"
+    ],
+    [
+      "gvisor:write::WriteTest.PartialWriteSIGBUS",
+      "FAIL"
+    ],
+    [
+      "gvisor:write::WriteTest.PartialWriteSIGSEGV",
+      "FAIL"
+    ],
+    [
+      "gvisor:xattr::XattrTest.UnknownPrefixRequiresReadPermission",
+      "FAIL"
+    ],
+    [
+      "gvisor:xattr::XattrTest.WriteRemovesSecurityCapability",
+      "FAIL"
+    ],
+    [
+      "gvisor:xattr::XattrTest.XattrWriteOnly",
+      "FAIL"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3::New time NS",
+      "FAIL"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_clear_sighand::Cleared signal handlers for child process",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::PIDs in all namespaces as expected",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::check leak on invalid TID -1 with 2 TIDs and flags 0x0",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::check leak on invalid specific TID with 2 TIDs and flags 0x0",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::create PID 1 in new NS with 2 TIDs and flags 0x20000000",
+      "FAIL"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::create PID 2 in child NS with 1 TIDs and flags 0x0",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::duplicate PID 1 with 1 TIDs and flags 0x0",
+      "FAIL"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::duplicate PID 1 with 1 TIDs and flags 0x20000000",
+      "FAIL"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::duplicate child TID with 1 TIDs and flags 0x20000000",
+      "FAIL"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::fail due to invalid TID at level 1 with 3 TIDs and flags 0x20000000",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::fail due to too few active PID NSs with 4 TIDs and flags 0x20000000",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::verify that we have 3 PID NSs with 3 TIDs and flags 0x20000000",
+      "MISSING"
+    ],
+    [
+      "kselftest:core/core/close_range_test::global.fcntl_created",
+      "FAIL"
+    ],
+    [
+      "kselftest:core/core/unshare_test::global.unshare_EMFILE",
+      "FAIL"
+    ],
+    [
+      "kselftest:openat2/openat2/openat2_test::openat2 with valid how.mode and O_TMPFILE succeeds",
+      "FAIL"
+    ],
+    [
+      "kselftest:openat2/openat2/resolve_test::[in_root] O_CREAT of tricky symlink outside root gives path 'newfile3'",
+      "FAIL"
+    ],
+    [
+      "kselftest:openat2/openat2/resolve_test::[no_magiclinks] normal path to magic-link with O_NOFOLLOW gives path '/proc/2538/exe'",
+      "MISSING"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_bind_mount::pidfd_bind_mount.bind_mount",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_bind_mount::pidfd_bind_mount.bind_mount_reopen",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_bind_mount::pidfd_bind_mount.reopen",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_fdinfo_test::pidfd check for NSpid in fdinfo test: Passed",
+      "MISSING"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.decode_purely_based_on_file_handle",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.file_handle_child_pidns",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.file_handle_same_pidns",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.invalid_name_to_handle_at_flags",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.open_by_handle_at_valid_flags",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.pid_has_been_reaped",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.pid_has_exited",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.valid_name_to_handle_at_flags",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.sigkill_exit",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.sigkill_reaped",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.success_exit",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.success_reaped",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.success_reaped_poll",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.thread_group",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setattr_test::pidfs_setattr.no_chmod",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setattr_test::pidfs_setattr.no_chown",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setattr_test::pidfs_setattr.no_exec",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.invalid_flags",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.no_foul_play",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.nsfd_incremental_setns",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.pidfd_derived_nsfd_incremental_setns",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.pidfd_exited_child",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.pidfd_incremental_setns",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.pidfd_one_shot_setns",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_test::pidfd_send_signal send SIGUSR1 test: Sent signal",
+      "MISSING"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_test::pidfd_send_signal signal exited process test: Failed to send signal as expected",
+      "MISSING"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_xattr_test::pidfs_xattr.set_get_list_xattr_multiple",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_xattr_test::pidfs_xattr.set_get_list_xattr_persistent",
+      "FAIL"
+    ],
+    [
+      "kselftest:ptrace/ptrace/get_syscall_info::global.get_syscall_info",
+      "FAIL"
+    ],
+    [
+      "kselftest:ptrace/ptrace/peeksiginfo::__exit__",
+      "FAIL"
+    ],
+    [
+      "kselftest:ptrace/ptrace/set_syscall_info::global.set_syscall_info",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::O_SUSPEND_SECCOMP.seize",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::O_SUSPEND_SECCOMP.setoptions",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_poke.getpid_runs_normally",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_poke.read_has_side_effects",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.kill_after",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.kill_immediate",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.negative_ENOSYS",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.skip_after",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.syscall_allowed",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.syscall_errno",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.syscall_faked",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.syscall_redirected",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.kill_after",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.kill_immediate",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.negative_ENOSYS",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.skip_after",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.syscall_allowed",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.syscall_errno",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.syscall_faked",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.syscall_redirected",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRAP.dfl",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRAP.handler",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRAP.ign",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.siblings_fail_prctl",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_sibling_want_nnp",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_not_under_filter",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_with_ancestor",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_with_no_filter",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_with_one_divergence",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_with_one_divergence_no_tid_in_err",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.get_metadata",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.seccomp_get_notif_sizes",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.syscall_restart",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.tsync_vs_dead_thread_leader",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_ioctl_notification_filter_empty",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_addfd",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_addfd_rlimit",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_addfd_send_interrupted",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_child_pid_ns",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_closed_listener",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_continue",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_fault_recv",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_fifo",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_filter_empty",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_filter_empty_threaded",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_sibling_pid_ns",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_signal",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_sync",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_wait_killable",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_wait_killable_after_reply",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_wait_killable_fatal",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_wait_killable_pre_notification",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.allow_ok",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.errno_is_third",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.errno_is_third_in_any_order",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.kill_is_highest",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.kill_is_highest_in_any_order",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.log_is_fifth",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.log_is_fifth_in_any_order",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.trace_is_fourth",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.trace_is_fourth_in_any_order",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.trap_is_second",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.trap_is_second_in_any_order",
+      "MISSING"
+    ],
+    [
+      "kselftest:timers/timers/posix_timers::check timer create exact",
+      "MISSING"
+    ],
+    [
+      "kselftest:timers/timers/posix_timers::check_rearm",
+      "FAIL"
+    ],
+    [
+      "kselftest:timers/timers/posix_timers::check_sig_ign SIGEV_SIGNAL",
+      "FAIL"
+    ],
+    [
+      "kselftest:timers/timers/valid-adjtimex::__exit__",
+      "FAIL"
+    ]
+  ],
+  "unexpected_regressions": [
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.AmbientClearedOnTransitionEvenWithKeepCaps",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.ClearAll",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.ClearedOnFilePriv",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.ClearedOnTransitionToNonRoot",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.ClearedWhenInheritableDropped",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.SecurebitsKeepCapsTransition",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.SecurebitsNoKeepCapsTransition",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.SecurebitsNoSetuidFixupDropRoot",
+      "FAIL"
+    ],
+    [
+      "gvisor:capabilities::AmbientCapabilitiesTest.SecurebitsNoSetuidFixupEffectiveUID",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFilePermissionDenied/0",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFilePermissionDenied/1",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFilePermissionDenied/2",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFilePermissionDenied/3",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFilePermissionDenied/4",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFilePermissionDenied/5",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceeds/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceeds/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceeds/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceeds/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceeds/4",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceeds/5",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/0",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/1",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/2",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/3",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/4",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownKinds/ChownParamTest.ChownFileSucceedsAsRoot/5",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownTest.ChownRemovesSecurityCapability",
+      "SKIP"
+    ],
+    [
+      "gvisor:chown::ChownTest.FchownPipeFileFails",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownTest.FchownPipeFileSucceeds",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownTest.FchownatEmptyPath",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownTest.FchownatWithOpath",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownTest.FchownatWithOpathEmtpyPath",
+      "FAIL"
+    ],
+    [
+      "gvisor:chown::ChownTest.SetGroupIdBitDeniedWithoutCapFsetIdOrRelevantGroup",
+      "SKIP"
+    ],
+    [
+      "gvisor:chroot::ChrootTest.CreatesNewRoot",
+      "FAIL"
+    ],
+    [
+      "gvisor:chroot::ChrootTest.ProcMountsMountinfoNoEscape",
+      "FAIL"
+    ],
+    [
+      "gvisor:dup::RlimitTest.DupLimitedByNROpenSysctl",
+      "FAIL"
+    ],
+    [
+      "gvisor:epoll::EpollTest.ExclusiveAddInvalidBitsEINVAL",
+      "FAIL"
+    ],
+    [
+      "gvisor:epoll::EpollTest.ExclusiveInterestModEINVAL",
+      "FAIL"
+    ],
+    [
+      "gvisor:fallocate::AllocateTest.FallocateKeepSize",
+      "FAIL"
+    ],
+    [
+      "gvisor:fallocate::AllocateTest.FallocateOtherFDs",
+      "FAIL"
+    ],
+    [
+      "gvisor:fallocate::AllocateTest.FallocatePipe",
+      "FAIL"
+    ],
+    [
+      "gvisor:fallocate::AllocateTest.FallocateRlimit",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlSignalTest.SetSigCustom",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlSignalTest.SetSigDupNewRegistered",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlSignalTest.SetSigDupOldRegistered",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlSignalTest.SetSigDupThenCloseNew",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlSignalTest.SetSigDupThenCloseOld",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlSignalTest.SetSigWithSigioStillGetsSiginfo",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.BadFcntlsWithOpath",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.GetAllFlags",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.GetOpathFlag",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetFileStatusFlagWithOpath",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetFlags",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetOwnExInvalidPgrp",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetOwnExInvalidPid",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetOwnExInvalidTid",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetOwnInvalidPgrp",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetOwnInvalidPid",
+      "FAIL"
+    ],
+    [
+      "gvisor:fcntl::FcntlTest.SetOwnOverflow",
+      "FAIL"
+    ],
+    [
+      "gvisor:fork::CloneTest.Clone3ClearSighand",
+      "FAIL"
+    ],
+    [
+      "gvisor:getdents::GetdentsTest/0.PartialBuffer",
+      "FAIL"
+    ],
+    [
+      "gvisor:getdents::GetdentsTest/0.TooLargeSize",
+      "FAIL"
+    ],
+    [
+      "gvisor:link::LinkTest.CannotLinkWithSlash",
+      "FAIL"
+    ],
+    [
+      "gvisor:link::LinkTest.LinkAtWithEmptyPathNeedsCapDacReadSearch",
+      "FAIL"
+    ],
+    [
+      "gvisor:lseek::LseekTest.ProcFile",
+      "FAIL"
+    ],
+    [
+      "gvisor:lseek::LseekTest.ProcStatTwice",
+      "FAIL"
+    ],
+    [
+      "gvisor:lseek::LseekTest.SeekCurrentDir",
+      "FAIL"
+    ],
+    [
+      "gvisor:memfd::MemfdTest.DuplicateFDsShareContent",
+      "FAIL"
+    ],
+    [
+      "gvisor:memfd::MemfdTest.Mmap",
+      "FAIL"
+    ],
+    [
+      "gvisor:memfd::MemfdTest.SealWriteWithOutstandingWritbleMapping",
+      "FAIL"
+    ],
+    [
+      "gvisor:memfd::MemfdTest.TmpfsFilesHaveSealSeal",
+      "FAIL"
+    ],
+    [
+      "gvisor:mlock::MapLockedTest.RlimitMemlockInsufficient",
+      "FAIL"
+    ],
+    [
+      "gvisor:mlock::MapLockedTest.RlimitMemlockZero",
+      "FAIL"
+    ],
+    [
+      "gvisor:mlock::MlockTest.ProtNone",
+      "FAIL"
+    ],
+    [
+      "gvisor:mlock::MremapLockedTest.RlimitMemlockInsufficient",
+      "FAIL"
+    ],
+    [
+      "gvisor:mlock::MremapLockedTest.RlimitMemlockZero",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapFileTest.MapFirstNegativePage",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapFileTest.MapLastNegativePage",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapFileTest.MapLastPositivePage",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapFileTest.MapSecondToLastNegativePage",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapFileTest.MmapFileWithOpath",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapTest.ExceedLimitData",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapTest.ExceedLimitDataPrlimit",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapTest.ExceedLimitDataPrlimitPID",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapTest.MapDirectory",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapTest.MprotectProtNone",
+      "FAIL"
+    ],
+    [
+      "gvisor:mmap::MMapTest.PrivateAndShared",
+      "FAIL"
+    ],
+    [
+      "gvisor:mremap::MremapDeathTest.SharedAnon",
+      "FAIL"
+    ],
+    [
+      "gvisor:mremap::MremapTest.MustMove_CopyOntoSource",
+      "FAIL"
+    ],
+    [
+      "gvisor:mremap::PrivateShared/MremapParamTest.InPlace_ShrinkingAcrossVMAs/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:mremap::PrivateShared/MremapParamTest.InPlace_ShrinkingAcrossVMAs/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:open::OpenTest.AppendConcurrentWrite",
+      "FAIL"
+    ],
+    [
+      "gvisor:open::OpenTest.CanTruncateReadOnly",
+      "FAIL"
+    ],
+    [
+      "gvisor:open::OpenTest.DirectoryDirectFails",
+      "FAIL"
+    ],
+    [
+      "gvisor:open::OpenTest.OpenWithStrangeFlags",
+      "FAIL"
+    ],
+    [
+      "gvisor:open_create::CreateTest.CreateInDeletedDirFails",
+      "FAIL"
+    ],
+    [
+      "gvisor:open_create::CreateTest.CreateInDeletedTmpfsDirFails",
+      "FAIL"
+    ],
+    [
+      "gvisor:pipe::Pipes/PipeTest.Flags/namedblocking",
+      "FAIL"
+    ],
+    [
+      "gvisor:pipe::Pipes/PipeTest.Flags/namednonblocking",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.AnythingToRoot",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.FailsWithDots",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.PathEndingWithDots",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.RootToAnything",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.SysfsDirectoryToSelf",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.SysfsFileToSelf",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::RenameTest.SysfsPathEndingWithDots",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::Renameat2Test.ExchangeWithOwnAncestorIsEinvalBeforePermissionChecks",
+      "FAIL"
+    ],
+    [
+      "gvisor:rename::Renameat2Test.MissingNameIntoUnsearchableDirectoryIsEacces",
+      "FAIL"
+    ],
+    [
+      "gvisor:rlimits::RlimitTest.ParseProcPidLimits",
+      "FAIL"
+    ],
+    [
+      "gvisor:seccomp::SeccompTest.FilterRechecksAfterTraceStop",
+      "FAIL"
+    ],
+    [
+      "gvisor:select::SelectTest.NullFds",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidAddr/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidAddr/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidAddr/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidAddr/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidNic/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidNic/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidNic/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfInvalidNic/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddr/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddr/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddr/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddr/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddrGetReqn/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddrGetReqn/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddrGetReqn/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_ipv4_udp_unbound::IPv4Sockets/IPv4DatagramBasedUnboundSocketTest.IpMulticastIfSetReqAddrGetReqn/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/10",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/11",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/4",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/5",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/6",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/7",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/8",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.IncreasedSocketSendBufUnblocksWrites/9",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/10",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/11",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/4",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/5",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/6",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/7",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/8",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.ReadOneSideClosedWithUnreadData/9",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/10",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/11",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/4",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/5",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/6",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/7",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/8",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.SendBufferOverflow/9",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/10",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/11",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/2",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/3",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/4",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/5",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/6",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/7",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/8",
+      "FAIL"
+    ],
+    [
+      "gvisor:socket_unix_stream::AllUnixDomainSockets/StreamUnixSocketPairTest.Sendto/9",
+      "FAIL"
+    ],
+    [
+      "gvisor:stat::All/StatxMountRootTest.SetOnMountRoot/BindMount",
+      "FAIL"
+    ],
+    [
+      "gvisor:stat::StatTest.StatxMountRootBindMountFile",
+      "FAIL"
+    ],
+    [
+      "gvisor:stat::StatTest.StatxMountRootBindMountSourceAndUnmount",
+      "FAIL"
+    ],
+    [
+      "gvisor:stat::StatTest.TruncateClearsSetuidWithOpenFD",
+      "FAIL"
+    ],
+    [
+      "gvisor:symlink::AbsAndRelTarget/ParamSymlinkTest.CreatLinkCreatesTarget/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:symlink::AbsAndRelTarget/ParamSymlinkTest.CreatLinkCreatesTarget/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:symlink::AbsAndRelTarget/ParamSymlinkTest.OpenLinkCreatesTarget/0",
+      "FAIL"
+    ],
+    [
+      "gvisor:symlink::AbsAndRelTarget/ParamSymlinkTest.OpenLinkCreatesTarget/1",
+      "FAIL"
+    ],
+    [
+      "gvisor:symlink::SymlinkTest.FollowUpdatesATime",
+      "FAIL"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setfsgid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsgidUnprivileged",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setfsuid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidFilePermissions",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidFilesystemCapabilities",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidNewFileOwner",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidNoSetuidFixup",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidProcEntriesOwner",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidResetsParentDeathSignal",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetfsuidUnprivileged",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setgid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetgidNotFromThreadGroupLeader",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetgidResetsFsgid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setgroups",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setregid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setresgid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setresuid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetresuidNoopKeepsFilesystemIDs",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setreuid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.SetuidResetsFsuid",
+      "SKIP"
+    ],
+    [
+      "gvisor:uidgid::UidGidRootTest.Setuid_prlimit",
+      "SKIP"
+    ],
+    [
+      "gvisor:unlink::UnlinkTest.ChdirProcSelfFdParentDeleted",
+      "FAIL"
+    ],
+    [
+      "gvisor:wait::WaitTest.WaitidRusage",
+      "FAIL"
+    ],
+    [
+      "gvisor:write::WriteTest.PartialWriteSIGBUS",
+      "FAIL"
+    ],
+    [
+      "gvisor:write::WriteTest.PartialWriteSIGSEGV",
+      "FAIL"
+    ],
+    [
+      "gvisor:xattr::XattrTest.UnknownPrefixRequiresReadPermission",
+      "FAIL"
+    ],
+    [
+      "gvisor:xattr::XattrTest.WriteRemovesSecurityCapability",
+      "FAIL"
+    ],
+    [
+      "gvisor:xattr::XattrTest.XattrWriteOnly",
+      "FAIL"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3::New time NS",
+      "FAIL"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_clear_sighand::Cleared signal handlers for child process",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::PIDs in all namespaces as expected",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::check leak on invalid TID -1 with 2 TIDs and flags 0x0",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::check leak on invalid specific TID with 2 TIDs and flags 0x0",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::create PID 1 in new NS with 2 TIDs and flags 0x20000000",
+      "FAIL"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::create PID 2 in child NS with 1 TIDs and flags 0x0",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::duplicate PID 1 with 1 TIDs and flags 0x0",
+      "FAIL"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::duplicate PID 1 with 1 TIDs and flags 0x20000000",
+      "FAIL"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::duplicate child TID with 1 TIDs and flags 0x20000000",
+      "FAIL"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::fail due to invalid TID at level 1 with 3 TIDs and flags 0x20000000",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::fail due to too few active PID NSs with 4 TIDs and flags 0x20000000",
+      "MISSING"
+    ],
+    [
+      "kselftest:clone3/clone3/clone3_set_tid::verify that we have 3 PID NSs with 3 TIDs and flags 0x20000000",
+      "MISSING"
+    ],
+    [
+      "kselftest:core/core/close_range_test::global.fcntl_created",
+      "FAIL"
+    ],
+    [
+      "kselftest:core/core/unshare_test::global.unshare_EMFILE",
+      "FAIL"
+    ],
+    [
+      "kselftest:openat2/openat2/openat2_test::openat2 with valid how.mode and O_TMPFILE succeeds",
+      "FAIL"
+    ],
+    [
+      "kselftest:openat2/openat2/resolve_test::[in_root] O_CREAT of tricky symlink outside root gives path 'newfile3'",
+      "FAIL"
+    ],
+    [
+      "kselftest:openat2/openat2/resolve_test::[no_magiclinks] normal path to magic-link with O_NOFOLLOW gives path '/proc/2538/exe'",
+      "MISSING"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_bind_mount::pidfd_bind_mount.bind_mount",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_bind_mount::pidfd_bind_mount.bind_mount_reopen",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_bind_mount::pidfd_bind_mount.reopen",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_fdinfo_test::pidfd check for NSpid in fdinfo test: Passed",
+      "MISSING"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.decode_purely_based_on_file_handle",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.file_handle_child_pidns",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.file_handle_same_pidns",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.invalid_name_to_handle_at_flags",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.open_by_handle_at_valid_flags",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.pid_has_been_reaped",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.pid_has_exited",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_file_handle_test::file_handle.valid_name_to_handle_at_flags",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.sigkill_exit",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.sigkill_reaped",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.success_exit",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.success_reaped",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.success_reaped_poll",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.thread_group",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setattr_test::pidfs_setattr.no_chmod",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setattr_test::pidfs_setattr.no_chown",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setattr_test::pidfs_setattr.no_exec",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.invalid_flags",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.no_foul_play",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.nsfd_incremental_setns",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.pidfd_derived_nsfd_incremental_setns",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.pidfd_exited_child",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.pidfd_incremental_setns",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_setns_test::current_nsset.pidfd_one_shot_setns",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_test::pidfd_send_signal send SIGUSR1 test: Sent signal",
+      "MISSING"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_test::pidfd_send_signal signal exited process test: Failed to send signal as expected",
+      "MISSING"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_xattr_test::pidfs_xattr.set_get_list_xattr_multiple",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_xattr_test::pidfs_xattr.set_get_list_xattr_persistent",
+      "FAIL"
+    ],
+    [
+      "kselftest:ptrace/ptrace/get_syscall_info::global.get_syscall_info",
+      "FAIL"
+    ],
+    [
+      "kselftest:ptrace/ptrace/peeksiginfo::__exit__",
+      "FAIL"
+    ],
+    [
+      "kselftest:ptrace/ptrace/set_syscall_info::global.set_syscall_info",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::O_SUSPEND_SECCOMP.seize",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::O_SUSPEND_SECCOMP.setoptions",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_poke.getpid_runs_normally",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_poke.read_has_side_effects",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.kill_after",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.kill_immediate",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.negative_ENOSYS",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.skip_after",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.syscall_allowed",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.syscall_errno",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.syscall_faked",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.ptrace.syscall_redirected",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.kill_after",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.kill_immediate",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.negative_ENOSYS",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.skip_after",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.syscall_allowed",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.syscall_errno",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.syscall_faked",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRACE_syscall.seccomp.syscall_redirected",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRAP.dfl",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRAP.handler",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TRAP.ign",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.siblings_fail_prctl",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_sibling_want_nnp",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_not_under_filter",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_with_ancestor",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_with_no_filter",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_with_one_divergence",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_with_one_divergence_no_tid_in_err",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.get_metadata",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.seccomp_get_notif_sizes",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.syscall_restart",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.tsync_vs_dead_thread_leader",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_ioctl_notification_filter_empty",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_addfd",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_addfd_rlimit",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_addfd_send_interrupted",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_child_pid_ns",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_closed_listener",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_continue",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_fault_recv",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_fifo",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_filter_empty",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_filter_empty_threaded",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_sibling_pid_ns",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_signal",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_sync",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_wait_killable",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_wait_killable_after_reply",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_wait_killable_fatal",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_wait_killable_pre_notification",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.allow_ok",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.errno_is_third",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.errno_is_third_in_any_order",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.kill_is_highest",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.kill_is_highest_in_any_order",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.log_is_fifth",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.log_is_fifth_in_any_order",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.trace_is_fourth",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.trace_is_fourth_in_any_order",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.trap_is_second",
+      "MISSING"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::precedence.trap_is_second_in_any_order",
+      "MISSING"
+    ],
+    [
+      "kselftest:timers/timers/posix_timers::check timer create exact",
+      "MISSING"
+    ],
+    [
+      "kselftest:timers/timers/posix_timers::check_rearm",
+      "FAIL"
+    ],
+    [
+      "kselftest:timers/timers/posix_timers::check_sig_ign SIGEV_SIGNAL",
+      "FAIL"
+    ],
+    [
+      "kselftest:timers/timers/valid-adjtimex::__exit__",
+      "FAIL"
+    ]
+  ],
+  "documented_xfails": 0,
+  "levia_only_pass": [
+    [
+      "gvisor:stat::All/StatxMountRootTest.ClearBelowMountRoot/Overlay",
+      "FAIL"
+    ],
+    [
+      "gvisor:stat::All/StatxMountRootTest.EmptyPathFd/Overlay",
+      "FAIL"
+    ],
+    [
+      "gvisor:stat::All/StatxMountRootTest.SetOnMountRoot/Overlay",
+      "FAIL"
+    ],
+    [
+      "kselftest:openat2/openat2/resolve_test::[no_magiclinks] normal path to magic-link with O_NOFOLLOW gives path '/proc/2439/exe'",
+      "MISSING"
+    ],
+    [
+      "kselftest:timers/timers/nanosleep::CLOCK_BOOTTIME",
+      "MISSING"
+    ],
+    [
+      "kselftest:timers/timers/nanosleep::CLOCK_BOOTTIME_ALARM",
+      "MISSING"
+    ],
+    [
+      "kselftest:timers/timers/nanosleep::CLOCK_MONOTONIC",
+      "MISSING"
+    ],
+    [
+      "kselftest:timers/timers/nanosleep::CLOCK_REALTIME",
+      "FAIL"
+    ],
+    [
+      "kselftest:timers/timers/nanosleep::CLOCK_REALTIME_ALARM",
+      "MISSING"
+    ]
+  ],
+  "both_skip": 59,
+  "both_fail": 93,
+  "panics": [],
+  "stock_binaries": {
+    "gvisor:affinity": {
+      "rc": 1,
+      "cases": 15
+    },
+    "gvisor:bind": {
+      "rc": 0,
+      "cases": 96
+    },
+    "gvisor:capabilities": {
+      "rc": 1,
+      "cases": 15
+    },
+    "gvisor:chmod": {
+      "rc": 0,
+      "cases": 19
+    },
+    "gvisor:chroot": {
+      "rc": 0,
+      "cases": 12
+    },
+    "gvisor:clock_gettime": {
+      "rc": 124,
+      "cases": 8
+    },
+    "gvisor:close_range": {
+      "rc": 0,
+      "cases": 14
+    },
+    "gvisor:creat": {
+      "rc": 0,
+      "cases": 3
+    },
+    "gvisor:epoll": {
+      "rc": 0,
+      "cases": 36
+    },
+    "gvisor:exit": {
+      "rc": 0,
+      "cases": 6
+    },
+    "gvisor:fallocate": {
+      "rc": 0,
+      "cases": 11
+    },
+    "gvisor:flock": {
+      "rc": 124,
+      "cases": 24
+    },
+    "gvisor:getdents": {
+      "rc": 1,
+      "cases": 24
+    },
+    "gvisor:itimer": {
+      "rc": 124,
+      "cases": 1
+    },
+    "gvisor:link": {
+      "rc": 0,
+      "cases": 25
+    },
+    "gvisor:membarrier": {
+      "rc": 124,
+      "cases": 3
+    },
+    "gvisor:mincore": {
+      "rc": 0,
+      "cases": 5
+    },
+    "gvisor:mlock": {
+      "rc": 0,
+      "cases": 20
+    },
+    "gvisor:mremap": {
+      "rc": 0,
+      "cases": 34
+    },
+    "gvisor:open": {
+      "rc": 0,
+      "cases": 42
+    },
+    "gvisor:pipe": {
+      "rc": 124,
+      "cases": 56
+    },
+    "gvisor:pread64": {
+      "rc": 0,
+      "cases": 12
+    },
+    "gvisor:read": {
+      "rc": 0,
+      "cases": 8
+    },
+    "gvisor:rlimits": {
+      "rc": 0,
+      "cases": 8
+    },
+    "gvisor:seccomp": {
+      "rc": 0,
+      "cases": 28
+    },
+    "gvisor:sigaction": {
+      "rc": 0,
+      "cases": 7
+    },
+    "gvisor:sigprocmask": {
+      "rc": 0,
+      "cases": 8
+    },
+    "gvisor:socket_unix_dgram": {
+      "rc": 1,
+      "cases": 2
+    },
+    "gvisor:socket_unix_seqpacket": {
+      "rc": 1,
+      "cases": 2
+    },
+    "gvisor:stat": {
+      "rc": 1,
+      "cases": 60
+    },
+    "gvisor:symlink": {
+      "rc": 0,
+      "cases": 33
+    },
+    "gvisor:truncate": {
+      "rc": 0,
+      "cases": 11
+    },
+    "gvisor:uname": {
+      "rc": 0,
+      "cases": 4
+    },
+    "gvisor:vfork": {
+      "rc": 124,
+      "cases": 1
+    },
+    "gvisor:write": {
+      "rc": 0,
+      "cases": 36
+    },
+    "kselftest:clone3/clone3/clone3": {
+      "rc": 0,
+      "cases": 19
+    },
+    "kselftest:clone3/clone3/clone3_clear_sighand": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:core/core/close_range_test": {
+      "rc": 0,
+      "cases": 9
+    },
+    "kselftest:ipc/ipc/msgque": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:mincore/mincore/mincore_selftest": {
+      "rc": 1,
+      "cases": 5
+    },
+    "kselftest:openat2/openat2/rename_attack_test": {
+      "rc": 0,
+      "cases": 2
+    },
+    "kselftest:pidfd/pidfd/pidfd_bind_mount": {
+      "rc": 0,
+      "cases": 3
+    },
+    "kselftest:pidfd/pidfd/pidfd_fdinfo_test": {
+      "rc": 0,
+      "cases": 2
+    },
+    "kselftest:pidfd/pidfd/pidfd_getfd_test": {
+      "rc": 0,
+      "cases": 5
+    },
+    "kselftest:pidfd/pidfd/pidfd_open_test": {
+      "rc": 0,
+      "cases": 4
+    },
+    "kselftest:pidfd/pidfd/pidfd_setattr_test": {
+      "rc": 0,
+      "cases": 3
+    },
+    "kselftest:pidfd/pidfd/pidfd_test": {
+      "rc": 0,
+      "cases": 6
+    },
+    "kselftest:pidfd/pidfd/pidfd_xattr_test": {
+      "rc": 0,
+      "cases": 2
+    },
+    "kselftest:ptrace/ptrace/get_syscall_info": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:ptrace/ptrace/set_syscall_info": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:rlimits/rlimits/rlimits-per-userns": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:seccomp/seccomp/seccomp_bpf": {
+      "rc": 0,
+      "cases": 112
+    },
+    "kselftest:splice/splice/splice_read": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/change_skew": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/freq-step": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/leap-a-day": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/mqueue-lat": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:timers/timers/nsleep-lat": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-2038": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-timer-lat": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/skew_consistency": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:timers/timers/valid-adjtimex": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:access": {
+      "rc": 0,
+      "cases": 19
+    },
+    "gvisor:alarm": {
+      "rc": 124,
+      "cases": 1
+    },
+    "gvisor:brk": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:chdir": {
+      "rc": 0,
+      "cases": 4
+    },
+    "gvisor:chown": {
+      "rc": 0,
+      "cases": 29
+    },
+    "gvisor:clock_getres": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:clock_nanosleep": {
+      "rc": 0,
+      "cases": 14
+    },
+    "gvisor:copy_file_range": {
+      "rc": 0,
+      "cases": 25
+    },
+    "gvisor:dup": {
+      "rc": 0,
+      "cases": 11
+    },
+    "gvisor:eventfd": {
+      "rc": 0,
+      "cases": 12
+    },
+    "gvisor:fadvise64": {
+      "rc": 0,
+      "cases": 4
+    },
+    "gvisor:fcntl": {
+      "rc": 124,
+      "cases": 93
+    },
+    "gvisor:fork": {
+      "rc": 0,
+      "cases": 24
+    },
+    "gvisor:getrusage": {
+      "rc": 0,
+      "cases": 5
+    },
+    "gvisor:kill": {
+      "rc": 0,
+      "cases": 14
+    },
+    "gvisor:lseek": {
+      "rc": 0,
+      "cases": 15
+    },
+    "gvisor:memfd": {
+      "rc": 0,
+      "cases": 21
+    },
+    "gvisor:mkdir": {
+      "rc": 0,
+      "cases": 7
+    },
+    "gvisor:mmap": {
+      "rc": 0,
+      "cases": 118
+    },
+    "gvisor:munmap": {
+      "rc": 0,
+      "cases": 3
+    },
+    "gvisor:open_create": {
+      "rc": 0,
+      "cases": 16
+    },
+    "gvisor:poll": {
+      "rc": 0,
+      "cases": 25
+    },
+    "gvisor:pwrite64": {
+      "rc": 0,
+      "cases": 11
+    },
+    "gvisor:rename": {
+      "rc": 0,
+      "cases": 48
+    },
+    "gvisor:sched_yield": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:select": {
+      "rc": 0,
+      "cases": 9
+    },
+    "gvisor:signalfd": {
+      "rc": 0,
+      "cases": 19
+    },
+    "gvisor:socket_ipv4_udp_unbound": {
+      "rc": 1,
+      "cases": 99
+    },
+    "gvisor:socket_unix_pair": {
+      "rc": 1,
+      "cases": 4
+    },
+    "gvisor:socket_unix_stream": {
+      "rc": 0,
+      "cases": 216
+    },
+    "gvisor:statfs": {
+      "rc": 0,
+      "cases": 10
+    },
+    "gvisor:timerfd": {
+      "rc": 124,
+      "cases": 11
+    },
+    "gvisor:uidgid": {
+      "rc": 0,
+      "cases": 26
+    },
+    "gvisor:unlink": {
+      "rc": 0,
+      "cases": 23
+    },
+    "gvisor:wait": {
+      "rc": 124,
+      "cases": 13
+    },
+    "gvisor:xattr": {
+      "rc": 0,
+      "cases": 49
+    },
+    "kselftest:clone3/clone3/clone3_cap_checkpoint_restore": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:clone3/clone3/clone3_set_tid": {
+      "rc": 0,
+      "cases": 28
+    },
+    "kselftest:core/core/unshare_test": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:kcmp/kcmp/kcmp_test": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:openat2/openat2/openat2_test": {
+      "rc": 0,
+      "cases": 116
+    },
+    "kselftest:openat2/openat2/resolve_test": {
+      "rc": 0,
+      "cases": 88
+    },
+    "kselftest:pidfd/pidfd/pidfd_exec_helper": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:pidfd/pidfd/pidfd_file_handle_test": {
+      "rc": 0,
+      "cases": 11
+    },
+    "kselftest:pidfd/pidfd/pidfd_info_test": {
+      "rc": 124,
+      "cases": 7
+    },
+    "kselftest:pidfd/pidfd/pidfd_poll_test": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:pidfd/pidfd/pidfd_setns_test": {
+      "rc": 0,
+      "cases": 8
+    },
+    "kselftest:pidfd/pidfd/pidfd_wait": {
+      "rc": 0,
+      "cases": 3
+    },
+    "kselftest:ptrace/ptrace/get_set_sud": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:ptrace/ptrace/peeksiginfo": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:ptrace/ptrace/vmaccess": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:seccomp/seccomp/seccomp_benchmark": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:splice/splice/default_file_splice_read": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:sync/sync/sync_test": {
+      "rc": 4,
+      "cases": 1
+    },
+    "kselftest:timers/timers/alarmtimer-suspend": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/clocksource-switch": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/inconsistency-check": {
+      "rc": 124,
+      "cases": 2
+    },
+    "kselftest:timers/timers/nanosleep": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/posix_timers": {
+      "rc": 124,
+      "cases": 11
+    },
+    "kselftest:timers/timers/rtcpie": {
+      "rc": 255,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-tai": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-tz": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:tmpfs/tmpfs/bug-link-o-tmpfile": {
+      "rc": 0,
+      "cases": 1
+    }
+  },
+  "levia_binaries": {
+    "gvisor:affinity": {
+      "rc": 1,
+      "cases": 15
+    },
+    "gvisor:bind": {
+      "rc": 0,
+      "cases": 96
+    },
+    "gvisor:capabilities": {
+      "rc": 1,
+      "cases": 15
+    },
+    "gvisor:chmod": {
+      "rc": 0,
+      "cases": 19
+    },
+    "gvisor:chroot": {
+      "rc": 1,
+      "cases": 13
+    },
+    "gvisor:clock_gettime": {
+      "rc": 124,
+      "cases": 8
+    },
+    "gvisor:close_range": {
+      "rc": 0,
+      "cases": 14
+    },
+    "gvisor:creat": {
+      "rc": 0,
+      "cases": 3
+    },
+    "gvisor:epoll": {
+      "rc": 1,
+      "cases": 37
+    },
+    "gvisor:exit": {
+      "rc": 0,
+      "cases": 6
+    },
+    "gvisor:fallocate": {
+      "rc": 1,
+      "cases": 12
+    },
+    "gvisor:flock": {
+      "rc": 124,
+      "cases": 24
+    },
+    "gvisor:getdents": {
+      "rc": 1,
+      "cases": 24
+    },
+    "gvisor:itimer": {
+      "rc": 124,
+      "cases": 1
+    },
+    "gvisor:link": {
+      "rc": 1,
+      "cases": 25
+    },
+    "gvisor:membarrier": {
+      "rc": 124,
+      "cases": 3
+    },
+    "gvisor:mincore": {
+      "rc": 0,
+      "cases": 5
+    },
+    "gvisor:mlock": {
+      "rc": 1,
+      "cases": 21
+    },
+    "gvisor:mremap": {
+      "rc": 1,
+      "cases": 35
+    },
+    "gvisor:open": {
+      "rc": 1,
+      "cases": 43
+    },
+    "gvisor:pipe": {
+      "rc": 124,
+      "cases": 56
+    },
+    "gvisor:pread64": {
+      "rc": 0,
+      "cases": 12
+    },
+    "gvisor:read": {
+      "rc": 0,
+      "cases": 8
+    },
+    "gvisor:rlimits": {
+      "rc": 1,
+      "cases": 8
+    },
+    "gvisor:seccomp": {
+      "rc": 1,
+      "cases": 29
+    },
+    "gvisor:sigaction": {
+      "rc": 0,
+      "cases": 7
+    },
+    "gvisor:sigprocmask": {
+      "rc": 0,
+      "cases": 8
+    },
+    "gvisor:socket_unix_dgram": {
+      "rc": 1,
+      "cases": 2
+    },
+    "gvisor:socket_unix_seqpacket": {
+      "rc": 1,
+      "cases": 2
+    },
+    "gvisor:stat": {
+      "rc": 1,
+      "cases": 60
+    },
+    "gvisor:symlink": {
+      "rc": 1,
+      "cases": 34
+    },
+    "gvisor:truncate": {
+      "rc": 0,
+      "cases": 11
+    },
+    "gvisor:uname": {
+      "rc": 0,
+      "cases": 4
+    },
+    "gvisor:vfork": {
+      "rc": 124,
+      "cases": 1
+    },
+    "gvisor:write": {
+      "rc": 1,
+      "cases": 37
+    },
+    "kselftest:clone3/clone3/clone3": {
+      "rc": 1,
+      "cases": 19
+    },
+    "kselftest:clone3/clone3/clone3_clear_sighand": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:core/core/close_range_test": {
+      "rc": 1,
+      "cases": 9
+    },
+    "kselftest:ipc/ipc/msgque": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:mincore/mincore/mincore_selftest": {
+      "rc": 1,
+      "cases": 5
+    },
+    "kselftest:openat2/openat2/rename_attack_test": {
+      "rc": 0,
+      "cases": 2
+    },
+    "kselftest:pidfd/pidfd/pidfd_bind_mount": {
+      "rc": 1,
+      "cases": 3
+    },
+    "kselftest:pidfd/pidfd/pidfd_fdinfo_test": {
+      "rc": 0,
+      "cases": 2
+    },
+    "kselftest:pidfd/pidfd/pidfd_getfd_test": {
+      "rc": 0,
+      "cases": 5
+    },
+    "kselftest:pidfd/pidfd/pidfd_open_test": {
+      "rc": 0,
+      "cases": 4
+    },
+    "kselftest:pidfd/pidfd/pidfd_setattr_test": {
+      "rc": 1,
+      "cases": 3
+    },
+    "kselftest:pidfd/pidfd/pidfd_test": {
+      "rc": 1,
+      "cases": 3
+    },
+    "kselftest:pidfd/pidfd/pidfd_xattr_test": {
+      "rc": 1,
+      "cases": 2
+    },
+    "kselftest:ptrace/ptrace/get_syscall_info": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:ptrace/ptrace/set_syscall_info": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:rlimits/rlimits/rlimits-per-userns": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:seccomp/seccomp/seccomp_bpf": {
+      "rc": 124,
+      "cases": 39
+    },
+    "kselftest:splice/splice/splice_read": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/adjtick": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/change_skew": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/freq-step": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/leap-a-day": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/mqueue-lat": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:timers/timers/nsleep-lat": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-2038": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-timer-lat": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/skew_consistency": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:timers/timers/valid-adjtimex": {
+      "rc": 1,
+      "cases": 1
+    },
+    "gvisor:access": {
+      "rc": 0,
+      "cases": 19
+    },
+    "gvisor:alarm": {
+      "rc": 124,
+      "cases": 1
+    },
+    "gvisor:brk": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:chdir": {
+      "rc": 0,
+      "cases": 4
+    },
+    "gvisor:chown": {
+      "rc": 1,
+      "cases": 31
+    },
+    "gvisor:clock_getres": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:clock_nanosleep": {
+      "rc": 0,
+      "cases": 14
+    },
+    "gvisor:copy_file_range": {
+      "rc": 0,
+      "cases": 25
+    },
+    "gvisor:dup": {
+      "rc": 1,
+      "cases": 12
+    },
+    "gvisor:eventfd": {
+      "rc": 0,
+      "cases": 12
+    },
+    "gvisor:fadvise64": {
+      "rc": 0,
+      "cases": 4
+    },
+    "gvisor:fcntl": {
+      "rc": 124,
+      "cases": 93
+    },
+    "gvisor:fork": {
+      "rc": 1,
+      "cases": 25
+    },
+    "gvisor:getrusage": {
+      "rc": 0,
+      "cases": 5
+    },
+    "gvisor:kill": {
+      "rc": 0,
+      "cases": 14
+    },
+    "gvisor:lseek": {
+      "rc": 1,
+      "cases": 16
+    },
+    "gvisor:memfd": {
+      "rc": 1,
+      "cases": 22
+    },
+    "gvisor:mkdir": {
+      "rc": 0,
+      "cases": 7
+    },
+    "gvisor:mmap": {
+      "rc": 1,
+      "cases": 119
+    },
+    "gvisor:munmap": {
+      "rc": 0,
+      "cases": 3
+    },
+    "gvisor:open_create": {
+      "rc": 1,
+      "cases": 17
+    },
+    "gvisor:poll": {
+      "rc": 0,
+      "cases": 25
+    },
+    "gvisor:pwrite64": {
+      "rc": 0,
+      "cases": 11
+    },
+    "gvisor:rename": {
+      "rc": 1,
+      "cases": 49
+    },
+    "gvisor:sched_yield": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:select": {
+      "rc": 1,
+      "cases": 10
+    },
+    "gvisor:signalfd": {
+      "rc": 0,
+      "cases": 19
+    },
+    "gvisor:socket_ipv4_udp_unbound": {
+      "rc": 1,
+      "cases": 99
+    },
+    "gvisor:socket_unix_pair": {
+      "rc": 1,
+      "cases": 4
+    },
+    "gvisor:socket_unix_stream": {
+      "rc": 1,
+      "cases": 217
+    },
+    "gvisor:statfs": {
+      "rc": 0,
+      "cases": 10
+    },
+    "gvisor:timerfd": {
+      "rc": 124,
+      "cases": 11
+    },
+    "gvisor:uidgid": {
+      "rc": 0,
+      "cases": 27
+    },
+    "gvisor:unlink": {
+      "rc": 1,
+      "cases": 24
+    },
+    "gvisor:wait": {
+      "rc": 124,
+      "cases": 13
+    },
+    "gvisor:xattr": {
+      "rc": 1,
+      "cases": 50
+    },
+    "kselftest:clone3/clone3/clone3_cap_checkpoint_restore": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:clone3/clone3/clone3_set_tid": {
+      "rc": 1,
+      "cases": 21
+    },
+    "kselftest:core/core/unshare_test": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:kcmp/kcmp/kcmp_test": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:openat2/openat2/openat2_test": {
+      "rc": 1,
+      "cases": 116
+    },
+    "kselftest:openat2/openat2/resolve_test": {
+      "rc": 1,
+      "cases": 88
+    },
+    "kselftest:pidfd/pidfd/pidfd_exec_helper": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:pidfd/pidfd/pidfd_file_handle_test": {
+      "rc": 1,
+      "cases": 11
+    },
+    "kselftest:pidfd/pidfd/pidfd_info_test": {
+      "rc": 124,
+      "cases": 6
+    },
+    "kselftest:pidfd/pidfd/pidfd_poll_test": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:pidfd/pidfd/pidfd_setns_test": {
+      "rc": 1,
+      "cases": 8
+    },
+    "kselftest:pidfd/pidfd/pidfd_wait": {
+      "rc": 0,
+      "cases": 3
+    },
+    "kselftest:ptrace/ptrace/get_set_sud": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:ptrace/ptrace/peeksiginfo": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:ptrace/ptrace/vmaccess": {
+      "rc": 1,
+      "cases": 2
+    },
+    "kselftest:seccomp/seccomp/seccomp_benchmark": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:splice/splice/default_file_splice_read": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:sync/sync/sync_test": {
+      "rc": 4,
+      "cases": 1
+    },
+    "kselftest:timers/timers/alarmtimer-suspend": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/clocksource-switch": {
+      "rc": 255,
+      "cases": 1
+    },
+    "kselftest:timers/timers/inconsistency-check": {
+      "rc": 124,
+      "cases": 2
+    },
+    "kselftest:timers/timers/nanosleep": {
+      "rc": 124,
+      "cases": 11
+    },
+    "kselftest:timers/timers/posix_timers": {
+      "rc": 124,
+      "cases": 11
+    },
+    "kselftest:timers/timers/rtcpie": {
+      "rc": 25,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-tai": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-tz": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:tmpfs/tmpfs/bug-link-o-tmpfile": {
+      "rc": 0,
+      "cases": 1
+    }
+  }
+}

@@ -51,15 +51,19 @@ pub fn current_egid() -> u32 {
 }
 
 /// capable(): the caller's effective set has `cap` (in init userns) and Landlock ABI v12 allows it.
-pub fn has(cap: u32) -> bool {
+pub fn has(cap: u32) -> (r: bool)
+    ensures
+        r ==> cap < 64u32,
+{
     if cap >= 64u32 {
         return false;
     }
-    if crate::sched::current_cred_userns_fast() != 0u32 {
+    let userns = crate::sched::current_cred_userns_fast();
+    if userns != 0u32 {
         return false;
     }
     let cap_eff = crate::sched::current_cred_cap_eff_fast();
-    ((cap_eff >> (cap as u64)) & 1u64) != 0u64
+    image_sec::perm::cred_grants_cap(userns, cap_eff, cap)
         && crate::landlock::landlock_may_capability(cap).is_ok()
 }
 
@@ -125,7 +129,10 @@ pub fn cred_for_inode(a: &Attr) -> Cred {
 
 /// capable_wrt_inode_uidgid(): `cap` in caller's effective set (and Landlock v12),
 /// either in init userns or in a child userns where both `a.uid` and `a.gid` map.
-pub fn capable_wrt_inode(a: &Attr, cap: u32) -> bool {
+pub fn capable_wrt_inode(a: &Attr, cap: u32) -> (r: bool)
+    ensures
+        r ==> cap < 64u32,
+{
     if cap >= 64 || crate::landlock::landlock_may_capability(cap).is_err() {
         return false;
     }
@@ -469,6 +476,17 @@ pub fn set_securebits_current(next: u32) -> Result<u32, i32> {
     Ok(nv)
 }
 
+/// commit_creds(): a change of euid, egid, fsuid or fsgid makes the process
+/// non-dumpable (fs.suid_dumpable = 0), as Linux kernel/cred.c does; ptrace
+/// and /proc/<pid> access by the new uid then need CAP_SYS_PTRACE.
+pub fn reset_dumpable_on_cred_change(p: &crate::process::Process, old: &Cred, new: &Cred) {
+    if old.euid != new.euid || old.egid != new.egid || old.fsuid != new.fsuid || old.fsgid != new.fsgid {
+        // PR_GET_DUMPABLE is stored inverted (1 => SUID_DUMP_DISABLE).
+        let mut pr = p.prctl.lock_irqsave();
+        (&mut *pr).insert(3, 1u64);
+    }
+}
+
 /// setfsuid/setfsgid: return the old value; change only if permitted.
 pub fn setfsuid(u: u32) -> u32 {
     let Some(p) = current_process() else { return 0 };
@@ -481,8 +499,9 @@ pub fn setfsuid(u: u32) -> u32 {
     };
     let uns = crate::nsproxy::current().user;
     let has_cap = crate::nsproxy::ns_capable(&uns, CAP_SETUID);
-    let old_ns = {
+    let (old_ns, before, after) = {
         let mut g = p.cred.lock_irqsave();
+        let before = *g;
         let c = &mut *g;
         normalize_cred_caps(c);
         let old = c.fsuid;
@@ -507,8 +526,9 @@ pub fn setfsuid(u: u32) -> u32 {
             }
         }
         p.sync_cred_mirrors(c);
-        old_ns
+        (old_ns, before, *c)
     };
+    reset_dumpable_on_cred_change(&p, &before, &after);
     old_ns
 }
 
@@ -516,8 +536,9 @@ pub fn setfsgid(x: u32) -> u32 {
     let Some(p) = current_process() else { return 0 };
     let uns = crate::nsproxy::current().user;
     let has_cap = crate::nsproxy::ns_capable(&uns, CAP_SETGID);
-    let old_ns = {
+    let (old_ns, before, after) = {
         let mut g = p.cred.lock_irqsave();
+        let before = *g;
         let old = g.fsgid;
         let old_ns = if uns.id == 0 { old } else { uns.from_host(old, true) };
         if x != NOCHANGE {
@@ -527,8 +548,9 @@ pub fn setfsgid(x: u32) -> u32 {
             }
         }
         p.sync_cred_mirrors(&*g);
-        old_ns
+        (old_ns, before, *g)
     };
+    reset_dumpable_on_cred_change(&p, &before, &after);
     old_ns
 }
 

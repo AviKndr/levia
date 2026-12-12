@@ -297,44 +297,6 @@ impl<D: Disk> Ext4<D> {
         self.last_datasync_ino = 0;
     }
 
-    #[verifier::spinoff_prover]
-    pub(crate) fn clear_datasync_meta_dirty_ino(&mut self, ino: u32)
-        requires old(self).wf(),
-        ensures
-            final(self).wf(),
-            final(self).spec_same_layout(old(self)),
-    {
-        self.datasync_meta_dirty.remove(&ino);
-        if self.last_datasync_ino == ino {
-            self.last_datasync_ino = 0;
-        }
-        proof {
-            assert(self.datasync_meta_dirty.wf());
-            assert(forall|b: u64| self.dirty_data@.contains_key(b) ==>
-                (*#[trigger] self.dirty_data@[b])@.len() == self.bs
-                && b >= self.first_data_block
-                && b < self.blocks_count) by {
-                assert forall|b: u64| self.dirty_data@.contains_key(b) implies
-                    (*#[trigger] self.dirty_data@[b])@.len() == self.bs
-                    && b >= self.first_data_block
-                    && b < self.blocks_count by {
-                    assert(old(self).dirty_data@.contains_key(b));
-                    assert(old(self).dirty_data@[b] == self.dirty_data@[b]);
-                };
-            };
-            assert(spec_dirty_cache_wf(
-                &self.dirty_data,
-                &self.datasync_meta_dirty,
-                &self.dirty_bb_csum,
-                &self.dirty_ib_csum,
-                &self.dirty_gd_csum,
-                self.bs,
-                self.first_data_block,
-                self.blocks_count,
-            ));
-        }
-    }
-
     pub(crate) fn is_datasync_meta_dirty(&self, ino: u32) -> (dirty: bool)
         requires self.wf(),
     {

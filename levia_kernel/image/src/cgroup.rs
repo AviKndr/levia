@@ -1093,24 +1093,6 @@ exec static IO_THROTTLE_WQ_CLASS: LockClass = LockClass::new("cgroup_io_throttle
 exec static IO_THROTTLE_WQ: crate::sched::WaitQueue = crate::sched::WaitQueue::with_class(&IO_THROTTLE_WQ_CLASS);
 pub exec static CPU_WEIGHT_CUSTOM: AtomicBoolCell = AtomicBoolCell::new(false);
 pub exec static IO_MAX_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
-exec static CG_CPU_WEIGHTS: [AtomicU64Cell; 64] = [
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-    AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-];
 exec static MEM_LIMIT_COUNT: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static PIDS_LIMIT_COUNT: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static V1_PIDS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
@@ -1937,33 +1919,53 @@ fn init_state_cold(slot: &mut Option<State>) {
     });
 }
 
-fn set_cg_cpu_weight_fast(cg: u64, w: u32) {
+fn set_cg_cpu_weight_fast(w: u32) {
     if w != 100 {
         CPU_WEIGHT_CUSTOM.store(true);
     }
-    if cg >= 256u64 {
-        return;
+}
+
+/// `cpu.weight` of the v2 cgroup `cg` in `st` (100 when unknown).
+fn v2_weight_of(st: &State, cg: u64) -> u32 {
+    match st.v2.nodes.get(&cg) {
+        Some(n) => if n.cpu_weight_val == 0 { 100 } else { n.cpu_weight_val },
+        None => 100,
     }
-    let idx = cg as usize;
-    let wi = idx / 4usize;
-    let shift = ((idx % 4usize) * 16usize) as u64;
-    let lane_mask = !(0xffffu64 << shift);
-    let val16 = (w & 0xffffu32) as u64;
-    let cur = CG_CPU_WEIGHTS[wi].load_relaxed();
-    CG_CPU_WEIGHTS[wi].store((cur & lane_mask) | (val16 << shift));
+}
+
+/// Refresh the per-process weight mirror of every process in v2 cgroup `cg`.
+/// Caller holds `CG_STATE` (as `read_control` does around `find_process`).
+fn sync_cpu_weight_of_cg(st: &State, cg: u64, w: u32) {
+    let pid_ents = vfs::vops::btree_entries(&st.v2.pid_to_cg);
+    let mut i: usize = 0;
+    while i < pid_ents.len()
+        invariant 0 <= i <= pid_ents@.len(),
+        decreases pid_ents@.len() - i,
+    {
+        let (p, c) = pid_ents[i];
+        if c == cg {
+            if let Some(pr) = crate::process::find_process(p) {
+                pr.cg_cpu_weight.store_relaxed(w);
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Set `pid`'s weight mirror for its new v2 cgroup `cg`; caller holds `CG_STATE`.
+fn sync_cpu_weight_of_pid(st: &State, pid: u32, cg: u64) {
+    if let Some(pr) = crate::process::find_process(pid) {
+        pr.cg_cpu_weight.store_relaxed(v2_weight_of(st, cg));
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
-pub fn cpu_weight_of_raw(raw_cg: u64) -> u32 {
-    if !CPU_WEIGHT_CUSTOM.load_relaxed() || raw_cg >= 256u64 {
+pub fn cpu_weight_of_proc(p: &crate::process::Process) -> u32 {
+    if !CPU_WEIGHT_CUSTOM.load_relaxed() {
         return 100;
     }
-    let idx = raw_cg as usize;
-    let wi = idx / 4usize;
-    let shift = ((idx % 4usize) * 16usize) as u64;
-    #[verifier::truncate]
-    let w16 = ((CG_CPU_WEIGHTS[wi].load_relaxed() >> shift) & 0xffffu64) as u32;
-    if w16 == 0 { 100 } else { w16 }
+    let w = p.cg_cpu_weight.load_relaxed();
+    if w == 0 { 100 } else { w }
 }
 
 fn ensure_state(slot: &mut Option<State>) {
@@ -2219,6 +2221,7 @@ pub fn on_fork(parent_pid: u32, child_pid: u32) {
             hi += 1;
         }
         let frz = FROZEN_COUNT.load_relaxed() > 0 && state_is_pid_frozen(st, child_pid);
+        sync_cpu_weight_of_pid(st, child_pid, dst);
         (frz, dst)
     };
     if child_frozen || dst_cg != 0 {
@@ -2344,6 +2347,7 @@ pub fn move_pid(pid: u32, cg: u64) {
             st.v2.collect_ancestors(cg, &mut peak_ancs);
             hier_refresh_peaks(&mut st.v2, &peak_ancs);
             freeze_upd = Some((pid, state_is_pid_frozen(st, pid)));
+            sync_cpu_weight_of_pid(st, pid, cg);
         }
     }
     if let Some(p) = crate::process::find_process(pid) {
@@ -5129,6 +5133,7 @@ impl FileSystem for CgroupFs {
                         }
                         if hid == 0 {
                             uclamp_move_pid = Some((cg, pid));
+                            sync_cpu_weight_of_pid(st, pid, cg);
                         }
                     }
                 }
@@ -5306,7 +5311,8 @@ impl FileSystem for CgroupFs {
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.cpu_weight_val = w;
                     if hid == 0 {
-                        set_cg_cpu_weight_fast(cg, w);
+                        set_cg_cpu_weight_fast(w);
+                        sync_cpu_weight_of_cg(st, cg, w);
                     }
                 }
                 19 => {
@@ -5387,7 +5393,8 @@ impl FileSystem for CgroupFs {
                     let h = if hid == 0 { &mut st.v2 } else { st.v1_hiers.get_mut(&hid).ok_or(ENOENT)? };
                     h.nodes.get_mut(&cg).ok_or(ENOENT)?.cpu_weight_val = w;
                     if hid == 0 {
-                        set_cg_cpu_weight_fast(cg, w);
+                        set_cg_cpu_weight_fast(w);
+                        sync_cpu_weight_of_cg(st, cg, w);
                     }
                 }
                 43 => {

@@ -545,7 +545,7 @@ static int run_uffd_kill_test(int use_el1) {
     return WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL ? 0 : -EIO;
 }
 
-static void test_a52_uffd_sigkill_and_rlimit_nproc_and_drm(void) {
+static void test_a52_uffd_sigkill_and_rlimit_nproc(void) {
     int ok = 1;
     char detail[256] = "ok";
 
@@ -591,28 +591,110 @@ static void test_a52_uffd_sigkill_and_rlimit_nproc_and_drm(void) {
         }
     }
 
-    if (ok) {
-        int dfd = open("/dev/dri/card0", O_RDWR);
-        if (dfd >= 0) {
-            struct drm_create_dumb_k cd = { .height = 64, .width = 64, .bpp = 32 };
-            if (ioctl(dfd, 0xC02064B2UL, &cd) == 0) {
-                struct drm_map_dumb_k md = { .handle = cd.handle };
-                if (ioctl(dfd, 0xC01064B3UL, &md) == 0) {
-                    void *p = mmap(NULL, cd.size, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, (off_t)md.offset);
-                    if (p != MAP_FAILED) munmap(p, cd.size);
-                }
-                struct drm_fb_cmd_k fb = { .width = 64, .height = 64, .pitch = cd.pitch, .bpp = 32, .depth = 24, .handle = cd.handle };
-                if (ioctl(dfd, 0xC01C64AEUL, &fb) == 0) {
-                    ioctl(dfd, 0xC01C64ADUL, &fb);
-                    ioctl(dfd, 0xC00464AFUL, &fb.fb_id);
-                }
-                uint32_t h = cd.handle;
-                ioctl(dfd, 0xC00464B4UL, &h);
-            }
-            close(dfd);
-        }
+    report_case("a52_uffd_sigkill_and_rlimit_nproc", ok, detail);
+}
+
+#define K_DRM_CREATE_DUMB 0xC02064B2UL
+#define K_DRM_MAP_DUMB 0xC01064B3UL
+#define K_DRM_DESTROY_DUMB 0xC00464B4UL
+#define K_DRM_ADDFB 0xC01C64AEUL
+#define K_DRM_RMFB 0xC00464AFUL
+
+/* GEM (PLAN A1.1 "DRM GEM client scoping" and A5.2.3 "mmap_index lock order"):
+ *  1. a second open file of card0 may not mmap another client's dumb-buffer
+ *     offset (Linux drm_gem_mmap_obj -> drm_vma_node_is_allowed: EACCES);
+ *  2. the owner can map and write it;
+ *  3. destroying the handle while a framebuffer and a mapping still hold the
+ *     object, then RMFB, munmap and close, from two processes at once, must
+ *     not hang (the run is under alarm()). Requires a virtio-gpu device. */
+static int gem_cycle(int iters, char *why, size_t wsz) {
+    for (int i = 0; i < iters; i++) {
+        int dfd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+        if (dfd < 0) { snprintf(why, wsz, "open card0:%d", errno); return 0; }
+        struct drm_create_dumb_k cd = { .height = 64, .width = 64, .bpp = 32 };
+        if (ioctl(dfd, K_DRM_CREATE_DUMB, &cd) != 0) { snprintf(why, wsz, "CREATE_DUMB:%d", errno); close(dfd); return 0; }
+        struct drm_map_dumb_k md = { .handle = cd.handle };
+        if (ioctl(dfd, K_DRM_MAP_DUMB, &md) != 0) { snprintf(why, wsz, "MAP_DUMB:%d", errno); close(dfd); return 0; }
+        void *p = mmap(NULL, cd.size, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, (off_t)md.offset);
+        if (p == MAP_FAILED) { snprintf(why, wsz, "owner mmap:%d", errno); close(dfd); return 0; }
+        memset(p, 0x5a, cd.size);
+        struct drm_fb_cmd_k fb = { .width = 64, .height = 64, .pitch = cd.pitch, .bpp = 32, .depth = 24, .handle = cd.handle };
+        if (ioctl(dfd, K_DRM_ADDFB, &fb) != 0) { snprintf(why, wsz, "ADDFB:%d", errno); munmap(p, cd.size); close(dfd); return 0; }
+        uint32_t h = cd.handle;
+        if (ioctl(dfd, K_DRM_DESTROY_DUMB, &h) != 0) { snprintf(why, wsz, "DESTROY_DUMB:%d", errno); munmap(p, cd.size); close(dfd); return 0; }
+        if (((volatile uint8_t *)p)[cd.size - 1] != 0x5a) { snprintf(why, wsz, "mapping lost data after DESTROY"); munmap(p, cd.size); close(dfd); return 0; }
+        uint32_t fid = fb.fb_id;
+        if (ioctl(dfd, K_DRM_RMFB, &fid) != 0) { snprintf(why, wsz, "RMFB:%d", errno); munmap(p, cd.size); close(dfd); return 0; }
+        munmap(p, cd.size);
+        close(dfd);
     }
-    report_case("a52_uffd_sigkill_and_rlimit_nproc_and_drm", ok, detail);
+    return 1;
+}
+
+static void test_a52_drm_gem_scoping_and_lock_order(void) {
+    char detail[256] = "ok";
+    int ok = 1;
+    int a = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (a < 0) {
+        snprintf(detail, sizeof(detail), "open /dev/dri/card0:%d (needs -device virtio-gpu-pci)", errno);
+        report_case("a52_drm_gem_scoping_and_lock_order", 0, detail);
+        return;
+    }
+    int b = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    struct drm_create_dumb_k cd = { .height = 64, .width = 64, .bpp = 32 };
+    struct drm_map_dumb_k md = { 0 };
+    if (b < 0 || ioctl(a, K_DRM_CREATE_DUMB, &cd) != 0) {
+        ok = 0;
+        snprintf(detail, sizeof(detail), "setup b=%d create:%d", b, errno);
+    } else {
+        md.handle = cd.handle;
+        if (ioctl(a, K_DRM_MAP_DUMB, &md) != 0) {
+            ok = 0;
+            snprintf(detail, sizeof(detail), "MAP_DUMB:%d", errno);
+        } else {
+            errno = 0;
+            void *stolen = mmap(NULL, cd.size, PROT_READ, MAP_SHARED, b, (off_t)md.offset);
+            int e = errno;
+            if (stolen != MAP_FAILED) {
+                munmap(stolen, cd.size);
+                ok = 0;
+                snprintf(detail, sizeof(detail), "client B mapped client A's GEM object at offset %#llx",
+                         (unsigned long long)md.offset);
+            } else if (e != EACCES) {
+                ok = 0;
+                snprintf(detail, sizeof(detail), "cross-client mmap errno %d, want EACCES", e);
+            }
+        }
+        uint32_t h = cd.handle;
+        ioctl(a, K_DRM_DESTROY_DUMB, &h);
+    }
+    if (b >= 0) close(b);
+    close(a);
+
+    if (ok) {
+        pid_t kids[2];
+        for (int k = 0; k < 2; k++) {
+            kids[k] = fork();
+            if (kids[k] == 0) {
+                alarm(30);
+                char why[128] = "";
+                int r = gem_cycle(100, why, sizeof(why));
+                if (!r) fprintf(stderr, "gem_cycle: %s\n", why);
+                _exit(r ? 0 : 1);
+            }
+        }
+        for (int k = 0; k < 2; k++) {
+            int st = 0;
+            waitpid(kids[k], &st, 0);
+            if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+                ok = 0;
+                snprintf(detail, sizeof(detail), "GEM destroy/RMFB/munmap cycle %d: %s", k,
+                         WIFSIGNALED(st) ? (WTERMSIG(st) == SIGALRM ? "hung (alarm)" : "killed") : "failed");
+            }
+        }
+        if (ok) snprintf(detail, sizeof(detail), "cross-client mmap EACCES; 2x100 destroy-while-mapped cycles clean");
+    }
+    report_case("a52_drm_gem_scoping_and_lock_order", ok, detail);
 }
 
 int main(void) {
@@ -621,6 +703,7 @@ int main(void) {
     test_a4_ext4_efbig_and_loop_blkroset();
     test_a51_sysctl_redirects_and_reuseport_euid();
     test_a51_unix_scm_rights_deep_chain_and_bridge_loop();
-    test_a52_uffd_sigkill_and_rlimit_nproc_and_drm();
+    test_a52_uffd_sigkill_and_rlimit_nproc();
+    test_a52_drm_gem_scoping_and_lock_order();
     return g_fail ? 1 : 0;
 }

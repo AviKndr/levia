@@ -87,11 +87,11 @@ pub fn ktap_timestamp(ns: u64) -> (res: (u64, u64))
     (ns / 1_000_000_000, (ns / 1_000) % 1_000_000)
 }
 
-pub fn try_fault_armed_matches(armed: u64, tid: u64, pc: u64, probe_pc: u64) -> (caught: bool)
+pub fn try_fault_armed_matches(armed: u64, tid: u64, pc: u64, probe_pc: u64, fixup_pc: u64) -> (caught: bool)
     ensures
-        caught <==> (armed != u64::MAX && armed == tid && pc == probe_pc),
+        caught <==> (armed != u64::MAX && armed == tid && probe_pc <= pc && pc < fixup_pc),
 {
-    armed != u64::MAX && armed == tid && pc == probe_pc
+    armed != u64::MAX && armed == tid && probe_pc <= pc && pc < fixup_pc
 }
 
 #[allow(dead_code)]
@@ -434,7 +434,7 @@ pub fn handle_fault(regs: &mut PtRegs, _far: u64, _esr: u64) -> (caught: bool) {
         &mut [],
         &[],
     );
-    if try_fault_armed_matches(armed, tid, regs.user_regs.pc, probe) {
+    if try_fault_armed_matches(armed, tid, regs.user_regs.pc, probe, fixup) {
         KUNIT_FAULT_CAUGHT.store(true);
         regs.user_regs.pc = fixup;
         return true;

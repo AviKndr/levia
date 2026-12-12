@@ -8,15 +8,13 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import time
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DISTROS_DIR = os.path.join(REPO_ROOT, ".build", "android17", "distros")
-
-DANGER_RE = re.compile(
-    r"Kernel panic|Oops:|Internal error:|Unable to handle kernel|BUG:|avos-rust: PANIC|"
-    r"CircularDependency|possible circular locking|possible recursive locking|RecursiveLocking|SleepingInAtomic|BadUnlock"
-)
+sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+from console_health import DANGER_RE  # noqa: E402
 
 
 def free_tcp_port() -> int:

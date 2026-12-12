@@ -1020,7 +1020,7 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
             fs.set_cache_max_blocks(ext4_cache_max_blocks(ro, true));
             fs.set_env(env);
             Ok(vfs::FsHandle::new(Arc::new(WrapperFs {
-                inner: vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new_nested(fs))),
+                inner: vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new_dm(fs))),
                 _guard: Some(guard),
                 is_hugetlb: false,
             })))
@@ -3648,6 +3648,7 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
             if !validate_drop_caches(x) { return Err(vfs::errno::EINVAL); }
             if (x & 1) != 0 {
                 let _ = crate::usermm::page_cache_reclaim(usize::MAX);
+                let _ = crate::dm::shrink_caches(usize::MAX);
             }
             if (x & 2) != 0 {
                 let _ = shrink_mounted_fs_caches(usize::MAX);
@@ -3709,6 +3710,8 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
              });
     proc_.rw("sys/fs/leases-enable", || fmt_u64_nl(crate::locks::LEASES_ENABLE.load() as u64),
              move |b: &[u8]| write_u32_sysctl(&crate::locks::LEASES_ENABLE, 1, b));
+    proc_.rw("sys/fs/protected_hardlinks", || fmt_u64_nl(crate::syscall_fs::PROTECTED_HARDLINKS.load() as u64),
+             move |b: &[u8]| write_u32_sysctl(&crate::syscall_fs::PROTECTED_HARDLINKS, 1, b));
     proc_.rw("sys/fs/inotify/max_user_instances", || fmt_u64_nl(INOTIFY_INST.load() as u64),
              move |b: &[u8]| write_u32_sysctl(&INOTIFY_INST, i32::MAX as u32, b));
     proc_.rw("sys/fs/inotify/max_user_watches", || fmt_u64_nl(INOTIFY_WATCH.load() as u64),

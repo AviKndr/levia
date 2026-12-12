@@ -550,27 +550,58 @@ class BenchServer:
         self.httpd.server_close()
 
 
-def check_bad_crash_lines(crash_txt: str) -> tuple[int, list[str]]:
-    bt_log_pids = set()
-    for l in crash_txt.splitlines():
-        m = re.search(r"pid:\s*\d+,\s*tid:\s*\d+,\s*name:\s*\S+\s*>>>\s*([^\s<]+)", l)
-        if m and ("bluetooth" in m.group(1).lower() or "android.hardwar" in m.group(1).lower()):
-            parts = l.split()
-            if len(parts) >= 3:
-                bt_log_pids.add(parts[2])
-    bad = []
-    for l in crash_txt.splitlines():
-        ls = l.strip()
+# The QEMU virt machine has no Bluetooth controller, so the Bluetooth HAL and
+# com.android.bluetooth crash-loop on every kernel, stock Linux included. Only
+# crashes of those processes are excluded, and they are counted and reported
+# (excluded_bt_crash_lines), never dropped silently. Crashes of any other
+# android.hardware.* HAL count: a kernel bug can crash a HAL.
+_BT_PROC_RE = re.compile(r"(^|[/.@_-])(bluetooth|droid\.bluetooth)([/.@_-]|$)|com\.android\.bluetooth", re.I)
+_CRASH_MARKERS = ("FATAL EXCEPTION", "Fatal signal", "backtrace:")
+
+
+def check_bad_crash_lines(crash_txt: str) -> tuple[int, list[str], int]:
+    """Return (bad crash lines, sample, excluded Bluetooth crash lines).
+
+    Lines are grouped by the logging pid (logcat threadtime column 3). A
+    tombstone group is attributed to the process named after ">>>"; a Java crash
+    to the "Process:" line that follows "FATAL EXCEPTION"; a libc "Fatal signal"
+    line to the "(name)" it reports."""
+    lines = [l.strip() for l in crash_txt.splitlines()]
+    bt_pids: set[str] = set()
+    # crashed pid -> executable, from the tombstone header crash_dump logs:
+    # "pid: 313, ppid: 1, tid: 1008, name: android.hardwar  >>> /vendor/bin/hw/... <<<".
+    # The libc "Fatal signal ... pid 313 (android.hardwar)" line carries only
+    # the 15-byte comm, which cannot tell one android.hardware.* HAL from another.
+    crashed_exe: dict[str, str] = {}
+    for i, ls in enumerate(lines):
+        parts = ls.split()
+        pid = parts[2] if len(parts) >= 3 else None
+        m = re.search(r">>>\s*([^\s<]+)", ls)
+        if m and pid and _BT_PROC_RE.search(m.group(1)):
+            bt_pids.add(pid)
+        m2 = re.search(r"\bpid:\s*(\d+),(?:\s*ppid:\s*\d+,)?\s*tid:\s*\d+,\s*name:.*?>>>\s*([^\s<]+)", ls)
+        if m2:
+            crashed_exe[m2.group(1)] = m2.group(2)
+        m = re.search(r"Process:\s*([^\s,]+)", ls)
+        if m and pid and _BT_PROC_RE.search(m.group(1)):
+            bt_pids.add(pid)
+    bad: list[str] = []
+    excluded = 0
+    for ls in lines:
         if not ls or ls.startswith("---------"):
             continue
-        if any(k in ls for k in ("bluetooth", "android.hardwar", "droid.bluetooth")):
+        if not any(k in ls for k in _CRASH_MARKERS):
             continue
         parts = ls.split()
-        if len(parts) >= 3 and parts[2] in bt_log_pids:
-            continue
-        if "FATAL EXCEPTION" in ls or "Fatal signal" in ls or "backtrace:" in ls:
-            bad.append(ls)
-    return len(bad), bad[:10]
+        pid = parts[2] if len(parts) >= 3 else None
+        fs = re.search(r"pid (\d+) \(([^)]+)\)", ls)
+        exe = crashed_exe.get(fs.group(1)) if fs else None
+        is_bt = (pid in bt_pids) or bool(fs and _BT_PROC_RE.search(fs.group(2))) or bool(exe and _BT_PROC_RE.search(exe))
+        if is_bt:
+            excluded += 1
+        else:
+            bad.append(f"{ls} [exe={exe}]" if exe else ls)
+    return len(bad), bad[:10], excluded
 
 
 def med(vals: list[float | int]) -> float | None:
@@ -921,13 +952,13 @@ def benchmark_distro(distro: str, boot_runs: int, ui_trials: int, binder_bin: st
         final_mem = parse_meminfo(safe_adb(vm, ["shell", "cat /proc/meminfo"], timeout=10.0).stdout)
         cpuinfo_top = safe_adb(vm, ["shell", "dumpsys cpuinfo | head -n 12"], timeout=15.0).stdout.splitlines()
         crash_txt = safe_adb(vm, ["shell", "logcat -b crash -d -t 1500"], timeout=15.0).stdout
-        bad_n, bad_lines = check_bad_crash_lines(crash_txt)
+        bad_n, bad_lines, bt_excluded = check_bad_crash_lines(crash_txt)
         tombstone_sample = ""
         if bad_n > 0:
             shown = 0
             for cl in crash_txt.splitlines():
                 cls = cl.strip()
-                if cls and not any(k in cls.lower() for k in ("bluetooth", "android.hardwar")):
+                if cls and "bluetooth" not in cls.lower():
                     if any(tok in cls for tok in (" F ", "Abort message:", "FORTIFY", "Fatal", "FATAL", "Cmdline:", "pid:", "Cause:", "backtrace:", "#00 ", "#01 ", "#02 ", "#03 ", "#04 ")):
                         print(f"  [{distro}] CRASH_CTX: {cls}")
                         shown += 1
@@ -952,10 +983,11 @@ def benchmark_distro(distro: str, boot_runs: int, ui_trials: int, binder_bin: st
             "dumpsys_cpuinfo_top12": cpuinfo_top,
             "bad_crash_lines": bad_n,
             "bad_crash_sample": bad_lines,
+            "excluded_bt_crash_lines": bt_excluded,
             "tombstone_sample": tombstone_sample,
             "has_kernel_danger": danger,
         }
-        print(f"  [{distro}] Sustained: danger={danger} bad_crash={bad_n} final_MemAvail={final_mem.get('MemAvailable')} kB")
+        print(f"  [{distro}] Sustained: danger={danger} bad_crash={bad_n} excluded_bt_crash={bt_excluded} final_MemAvail={final_mem.get('MemAvailable')} kB")
 
         return {
             "distro": distro,

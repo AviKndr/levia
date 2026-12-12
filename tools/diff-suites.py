@@ -2,7 +2,7 @@
 """Differential HVF QEMU runner for upstream gVisor syscall tests and arm64 kselftests.
 
 Executes identical compiled binaries from suites-arm64.ext4 side-by-side on:
-  - stock-linux-6.18-arm64.Image (differential oracle)
+  - stock-linux-7.3-arm64.Image (differential oracle; 6.18 if 7.3 is absent)
   - bazel-bin/levia_kernel/image/Image (levia_kernel)
 """
 import argparse
@@ -17,7 +17,8 @@ import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VM_OUT = os.environ.get("LEVIA_OUT_DIR", os.path.join(REPO_ROOT, ".build", "vm"))
-DANGER_RE = re.compile(r"Kernel panic|Oops:|Internal error:|Unable to handle kernel|BUG:|avos-rust: PANIC")
+sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+from console_health import DANGER_RE, format_findings, scan_text  # noqa: E402
 BEGIN_RE = re.compile(r"^=== SUITE_BEGIN (\S+) ===$")
 END_RE = re.compile(r"^=== SUITE_END (\S+) rc=(-?\d+) ===$")
 GTEST_OK_RE = re.compile(r"^\[\s+OK\s+\]\s+(\S+)")
@@ -89,7 +90,10 @@ def run_shard(kernel_img, initrd, suites_disk, timeout_s, log_path):
             p.wait()
             rc = -99
     txt = open(log_path, encoding="utf-8", errors="replace").read()
-    return rc, bool(DANGER_RE.search(txt)), txt
+    findings = scan_text(txt)
+    if findings:
+        print(format_findings(findings, label=log_path), file=sys.stderr, flush=True)
+    return rc, bool(findings), txt
 
 
 def parse_shard_log(txt):
@@ -163,7 +167,12 @@ def main():
     ap.add_argument("--manifest", default=os.path.join(VM_OUT, "suites-manifest.json"))
     ap.add_argument("--initrd", default=os.path.join(VM_OUT, "test-initramfs.cpio.gz"))
     ap.add_argument("--out-dir", default=os.path.join(VM_OUT, "diff-suites"))
-    ap.add_argument("--strict", action="store_true")
+    ap.add_argument("--strict", dest="strict", action="store_true", default=True,
+                    help="Fail (exit 1) on any unexpected Stock-PASS / Levia-not-PASS regression (default)")
+    ap.add_argument("--no-strict", "--allow-regressions", dest="strict", action="store_false",
+                    help="Report regressions without failing exit code")
+    ap.add_argument("--xfail", default="",
+                    help="Optional JSON allowlist of documented expected regressions")
     args = ap.parse_args()
 
     for p in (args.stock_image, args.rust_image, args.suites_disk, args.manifest, args.initrd):
@@ -248,10 +257,44 @@ def main():
         else:
             both_fail.append((cid, ss, ls))
 
-    reg_by_bin = {}
+    xfail_cases: dict[str, str] = {}
+    xfail_prefixes: dict[str, str] = {}
+    if args.xfail:
+        with open(args.xfail, "r", encoding="utf-8") as xf:
+            xdata = json.load(xf)
+        if isinstance(xdata, dict):
+            if "cases" in xdata or "prefixes" in xdata:
+                xfail_cases = {str(k): str(v) for k, v in xdata.get("cases", {}).items()}
+                xfail_prefixes = {str(k): str(v) for k, v in xdata.get("prefixes", {}).items()}
+            else:
+                xfail_cases = {str(k): str(v) for k, v in xdata.items()}
+
+    def xfail_reason(cid: str) -> str | None:
+        if cid in xfail_cases:
+            return xfail_cases[cid]
+        for pref, rsn in xfail_prefixes.items():
+            if cid.startswith(pref):
+                return rsn
+        return None
+
+    unexpected_regressions = []
+    documented_xfails = []
     for cid, ls in stock_only_pass:
+        rsn = xfail_reason(cid)
+        if rsn is not None:
+            documented_xfails.append((cid, ls, rsn))
+        else:
+            unexpected_regressions.append((cid, ls))
+
+    reg_by_bin = {}
+    for cid, ls in unexpected_regressions:
         bid = cid.split("::", 1)[0]
         reg_by_bin.setdefault(bid, []).append((cid.split("::", 1)[1], ls))
+
+    raw_by_bin = {}
+    for cid, ls in stock_only_pass:
+        bid = cid.split("::", 1)[0]
+        raw_by_bin.setdefault(bid, []).append((cid.split("::", 1)[1], ls))
 
     stock_label = os.path.basename(args.stock_image)
     summary_lines = [
@@ -262,17 +305,24 @@ def main():
         f"- Stock PASS: `{sum(1 for v in stock_cases.values() if v == 'PASS')}`",
         f"- Levia PASS: `{sum(1 for v in levia_cases.values() if v == 'PASS')}`",
         f"- Parity PASS (both PASS): `{parity_pass}`",
-        f"- Regressions (Stock PASS, Levia != PASS): `{len(stock_only_pass)}`",
+        f"- Raw Regressions (Stock PASS, Levia != PASS): `{len(stock_only_pass)}`",
+        f"- Documented XFAILs matched: `{len(documented_xfails)}`",
+        f"- Unexpected Regressions: `{len(unexpected_regressions)}`",
         f"- Levia-only PASS: `{len(levia_only_pass)}`",
         f"- Both SKIP: `{len(both_skip)}`",
         f"- Both FAIL/Other: `{len(both_fail)}`",
-        f"- Kernel panics: `{panics}`",
+        f"- Kernel console dangers: `{panics}`",
         "",
-        "## Regressions by Binary",
+        "## Unexpected Regressions by Binary",
     ]
     for bid in sorted(reg_by_bin):
         items = reg_by_bin[bid]
         summary_lines.append(f"- `{bid}` ({len(items)}): " + ", ".join(f"{c}({st})" for c, st in items[:8]))
+    if documented_xfails:
+        summary_lines += ["", "## Raw Regressions by Binary (All Stock-Only Pass)"]
+        for bid in sorted(raw_by_bin):
+            items = raw_by_bin[bid]
+            summary_lines.append(f"- `{bid}` ({len(items)}): " + ", ".join(f"{c}({st})" for c, st in items[:8]))
     summary_md = "\n".join(summary_lines) + "\n"
 
     sum_path = os.path.join(VM_OUT, "diff-suites-summary.md")
@@ -286,6 +336,8 @@ def main():
                 "total_cases": len(all_case_ids),
                 "parity_pass": parity_pass,
                 "stock_only_pass": stock_only_pass,
+                "unexpected_regressions": unexpected_regressions,
+                "documented_xfails": len(documented_xfails),
                 "levia_only_pass": levia_only_pass,
                 "both_skip": len(both_skip),
                 "both_fail": len(both_fail),
@@ -301,7 +353,7 @@ def main():
     print(f"[diff-suites] Report: {rep_path}")
     if panics:
         return 1
-    if args.strict and stock_only_pass:
+    if args.strict and unexpected_regressions:
         return 1
     return 0
 

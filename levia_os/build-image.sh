@@ -11,8 +11,13 @@ case "$PHASE" in
   base)    ATTR="image-base";    OUT_FILE="avos-nixos-base.ext4" ;;
   niri)    ATTR="image-niri";    OUT_FILE="avos-nixos-niri.ext4" ;;
   desktop) ATTR="image-desktop"; OUT_FILE="avos-nixos-desktop.ext4" ;;
+  # Test-VM variants with serial root autologin (nixos/dev-vm.nix); the QEMU
+  # harnesses (verify-phase.py, verify_track_b/c) need these.
+  base-dev)    ATTR="image-base-dev";    OUT_FILE="avos-nixos-base-dev.ext4" ;;
+  niri-dev)    ATTR="image-niri-dev";    OUT_FILE="avos-nixos-niri-dev.ext4" ;;
+  desktop-dev) ATTR="image-desktop-dev"; OUT_FILE="avos-nixos-desktop-dev.ext4" ;;
   *)
-    echo "Usage: $0 [base|niri|desktop]" >&2
+    echo "Usage: $0 [base|niri|desktop|base-dev|niri-dev|desktop-dev]" >&2
     exit 1
     ;;
 esac

@@ -196,6 +196,10 @@ kill -TERM "$RELAY_PID" 2>/dev/null || true
 wait "$RELAY_PID" 2>/dev/null || true
 
 grep -a -E "LOSSY_|RELAY_STATS" "$OUT/guest_a.log" "$OUT/guest_b.log" "$OUT/relay.log" || true
+if ! python3 "$(cd "$(dirname "$0")" && pwd)/console_health.py" "$OUT/guest_a.log" "$OUT/guest_b.log"; then
+  echo "FAIL - stress-net-lossy hit kernel console danger (logs in $OUT)" >&2
+  exit 1
+fi
 if [ "$rc_a" -ne 0 ] || [ "$rc_b" -ne 0 ] \
    || ! grep -a -q "LOSSY_EXIT role=a rc=0" "$OUT/guest_a.log" \
    || ! grep -a -q "LOSSY_EXIT role=b rc=0" "$OUT/guest_b.log"; then

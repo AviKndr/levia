@@ -165,7 +165,6 @@ pub struct Ext4<D: Disk> {
     pub(crate) blk_pool: Vec<Vec<u8>>,
     pub(crate) last_dirty_ino: u32,
     pub(crate) last_datasync_ino: u32,
-    pub(crate) trunc_reuse: Option<(u32, u64, u64, u64)>,
     pub(crate) prealloc: Option<(u32, u64, u32)>,
     pub(crate) ino_rover: usize,
     pub(crate) blk_rover: u64,

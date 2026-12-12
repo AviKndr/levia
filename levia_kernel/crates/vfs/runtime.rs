@@ -707,6 +707,26 @@ pub fn top_mount_gen() -> u64 {
     TOP_MOUNT_GEN.load()
 }
 pub exec static RENAME_GEN: AtomicU64Cell = AtomicU64Cell::new(1);
+/// Renames running now, from before the filesystem rename until the dcache
+/// has dropped the old names. A rename bumps RENAME_GEN before it leaves this
+/// count, so a scoped lookup that sees 0 here also sees the new generation.
+pub exec static RENAME_IN_FLIGHT: AtomicU64Cell = AtomicU64Cell::new(0);
+/// Bumped by every change of a mount table, under the table's write lock
+/// (`MountTable::ns_mut`). Unlike TOP_MOUNT_GEN it does not move on chmod or
+/// unlink, so scoped lookups are not failed by unrelated activity.
+pub exec static MNT_TOPO_GEN: AtomicU64Cell = AtomicU64Cell::new(1);
+
+/// Whether a ".." step of a RESOLVE_BENEATH / RESOLVE_IN_ROOT lookup can be
+/// trusted: no rename ran or is running and the mount tree did not change
+/// since the lookup started. Linux handle_dots() fails the step with EAGAIN
+/// when rename_lock or mount_lock moved, because a directory moved out of the
+/// scope lets ".." climb above the scope without passing through it.
+pub fn scoped_dotdot_safe(rgen0: u64, rgen_now: u64, renames_in_flight: u64, mgen0: u64, mgen_now: u64) -> (ok: bool)
+    ensures
+        ok == (renames_in_flight == 0u64 && rgen_now == rgen0 && mgen_now == mgen0),
+{
+    renames_in_flight == 0 && rgen_now == rgen0 && mgen_now == mgen0
+}
 
 struct MountTable {
     nss: BTreeMap<u64, NsMounts>,
@@ -723,6 +743,7 @@ impl MountTable {
     }
     fn ns_mut(&mut self, ns_id: u64) -> &mut NsMounts {
         let _ = TOP_MOUNT_GEN.fetch_add(1);
+        let _ = MNT_TOPO_GEN.fetch_add(1);
         if !self.nss.contains_key(&ns_id) {
             self.nss.insert(ns_id, NsMounts { metas: Vec::new(), aux: Vec::new(), root_mnt: 0, top_mounts: Vec::new(), top_mounts_gen: 0, root_fast: None });
         }
@@ -1700,6 +1721,34 @@ impl Vfs {
         }
     }
 
+    fn split_abs_path_parts(s: &str) -> Vec<String> {
+        let bytes = s.as_bytes();
+        let mut out: Vec<String> = Vec::new();
+        let mut pos: usize = 0;
+        let mut start: usize = 0;
+        while pos < bytes.len()
+            invariant
+                0 <= start <= pos <= bytes@.len(),
+            decreases bytes@.len() - pos,
+        {
+            if bytes[pos] == b'/' {
+                if pos > start {
+                    if let Some(comp) = vops::str_subslice(s, start, pos) {
+                        out.push(String::from(comp));
+                    }
+                }
+                start = pos + 1;
+            }
+            pos += 1;
+        }
+        if pos > start {
+            if let Some(comp) = vops::str_subslice(s, start, pos) {
+                out.push(String::from(comp));
+            }
+        }
+        out
+    }
+
     #[verifier::exec_allows_no_decreases_clause]
     fn walk_tracked_ex(
         &self,
@@ -1720,6 +1769,19 @@ impl Vfs {
         if path.is_empty() {
             return Err(ENOENT);
         }
+        let scoped = resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
+        // rename_lock / mount_lock samples (Linux path_init for LOOKUP_IS_SCOPED).
+        // The mount generation is read under the table lock, so no mount change
+        // is half done when it is sampled.
+        let rgen0 = if scoped { RENAME_GEN.load() } else { 0 };
+        let mgen0 = if scoped {
+            let tbl = self.table.read();
+            let g = MNT_TOPO_GEN.load();
+            let _ = tbl.ns(self.ns_id);
+            g
+        } else {
+            0
+        };
         let proot = match perm() {
             Some(p) => p.root(),
             None => None,
@@ -1738,8 +1800,22 @@ impl Vfs {
         if resolve & RESOLVE_NO_XDEV != 0 && cur.mnt != scope.mnt {
             return Err(EXDEV);
         }
-        let mut cur_parts: Option<Vec<String>> = if !want_path || (resolve & RESOLVE_IN_ROOT != 0) {
+        let mut cur_parts: Option<Vec<String>> = if !want_path {
             None
+        } else if resolve & RESOLVE_IN_ROOT != 0 {
+            if path_abs {
+                match self.path_of(scope) {
+                    Ok(p) => Some(Self::split_abs_path_parts(p.as_str())),
+                    Err(_) => None,
+                }
+            } else if base_parts.is_some() {
+                base_parts
+            } else {
+                match self.path_of(cur) {
+                    Ok(p) => Some(Self::split_abs_path_parts(p.as_str())),
+                    Err(_) => None,
+                }
+            }
         } else if path_abs {
             Some(Vec::new())
         } else if base_parts.is_some() {
@@ -1747,7 +1823,10 @@ impl Vfs {
         } else if cur == root {
             Some(Vec::new())
         } else {
-            None
+            match self.path_of(cur) {
+                Ok(p) => Some(Self::split_abs_path_parts(p.as_str())),
+                Err(_) => None,
+            }
         };
         let mut last_parent: Option<(Loc, String)> = None;
         let mut magic_path: Option<String> = None;
@@ -1817,11 +1896,16 @@ impl Vfs {
                 }
             }
             let next = self.lookup_one(cur, part_str)?;
+            if scoped && part_str == ".."
+                && !scoped_dotdot_safe(rgen0, RENAME_GEN.load(), RENAME_IN_FLIGHT.load(), mgen0, MNT_TOPO_GEN.load())
+            {
+                return Err(EAGAIN);
+            }
             if resolve & RESOLVE_NO_XDEV != 0 && next.mnt != scope.mnt {
                 return Err(EXDEV);
             }
             let a = self.fs(next).getattr(next.ino)?;
-            if is_lnk(a.mode) && (!last || cur_follow || cur_must_be_dir || (resolve & RESOLVE_NO_SYMLINKS != 0)) {
+            if is_lnk(a.mode) && (!last || cur_follow || cur_must_be_dir) {
                 if *budget == 0 {
                     return Err(ELOOP);
                 }
@@ -1861,16 +1945,26 @@ impl Vfs {
                 if resolve & RESOLVE_NO_XDEV != 0 && cur.mnt != scope.mnt {
                     return Err(EXDEV);
                 }
-                cur_parts = if !want_path || (resolve & RESOLVE_IN_ROOT != 0) {
+                cur_parts = if !want_path {
                     None
                 } else if target_abs {
-                    Some(Vec::new())
+                    if resolve & RESOLVE_IN_ROOT != 0 {
+                        match self.path_of(scope) {
+                            Ok(p) => Some(Self::split_abs_path_parts(p.as_str())),
+                            Err(_) => None,
+                        }
+                    } else {
+                        Some(Vec::new())
+                    }
                 } else if cur_parts.is_some() {
                     cur_parts
                 } else if cur == root {
                     Some(Vec::new())
                 } else {
-                    None
+                    match self.path_of(cur) {
+                        Ok(p) => Some(Self::split_abs_path_parts(p.as_str())),
+                        Err(_) => None,
+                    }
                 };
                 last_parent = None;
                 magic_path = None;
@@ -4192,8 +4286,14 @@ impl Vfs {
         self.umount_opts(l, true)
     }
 
-    #[verifier::exec_allows_no_decreases_clause]
     fn umount_opts(&self, l: Loc, detach: bool) -> Result<()> {
+        self.umount_ns_opts(self.ns_id, l, detach)
+    }
+
+    /// Unmount `l` in mount namespace `ns_id` (normally `self.ns_id`; another
+    /// namespace only for `detach_foreign_mounts_on`).
+    #[verifier::exec_allows_no_decreases_clause]
+    fn umount_ns_opts(&self, ns_id: u64, l: Loc, detach: bool) -> Result<()> {
         let mut drop_fs: Vec<FsHandle> = Vec::new();
         let mut removed_fs: Vec<(FsHandle, usize)> = Vec::new();
         let mut add_pins: Vec<(FsHandle, Ino)> = Vec::new();
@@ -4203,7 +4303,7 @@ impl Vfs {
             let t = &mut *tbl;
             let dead_fs = t.dead_fs.clone();
             let (direct_fs, direct_fid) = {
-                let m = t.ns(self.ns_id);
+                let m = t.ns(ns_id);
                 mount_check_umount_preconditions(&m.metas, l, detach)?;
                 if l.mnt >= m.aux.len() {
                     return Err(EINVAL);
@@ -4212,11 +4312,11 @@ impl Vfs {
             };
             let set: Vec<(u64, usize)> = if !detach {
                 let mut s = Vec::new();
-                s.push((self.ns_id, l.mnt));
+                s.push((ns_id, l.mnt));
                 s
             } else {
                 let mut all_sub: Vec<(u64, usize)> = Vec::new();
-                all_sub.push((self.ns_id, l.mnt));
+                all_sub.push((ns_id, l.mnt));
                 let mut head: usize = 0;
                 while head < all_sub.len() {
                     let (d_ns, d_mnt) = all_sub[head];
@@ -5259,34 +5359,80 @@ impl Vfs {
         self.own_new(&da, Loc { mnt: d.mnt, ino }, false)
     }
 
+    /// Linux `is_local_mountpoint`: only a mount in the caller's own mount
+    /// namespace makes unlink/rmdir/rename fail with EBUSY. A mount another
+    /// namespace placed on the same inode must not let that namespace (for
+    /// example an unprivileged user namespace with its own bind mounts) block
+    /// removal for everyone; those mounts are detached instead
+    /// (`detach_foreign_mounts_on`).
     fn is_active_mountpoint(&self, fs_id: usize, ino: Ino, ino_gen: u32) -> bool {
         let tbl = self.table.read();
-        let ns_keys = vops::btree_keys(&tbl.nss);
-        let mut ki: usize = 0;
-        while ki < ns_keys.len()
-            invariant 0 <= ki <= ns_keys@.len(),
-            decreases ns_keys@.len() - ki,
-        {
-            if let Some(ns) = tbl.nss.get(&ns_keys[ki]) {
-                let cnt = if ns.metas.len() < ns.aux.len() { ns.metas.len() } else { ns.aux.len() };
-                let mut i: usize = 0;
-                while i < cnt
-                    invariant 0 <= i <= cnt, cnt <= ns.metas@.len(), cnt <= ns.aux@.len(),
-                    decreases cnt - i,
-                {
-                    if ns.metas[i].live {
-                        if let Some((pfid, pino, pgen)) = ns.aux[i].on_key {
-                            if pfid == fs_id && pino == ino && (pgen == 0 || ino_gen == 0 || pgen == ino_gen) {
-                                return true;
-                            }
+        if let Some(ns) = tbl.nss.get(&self.ns_id) {
+            let cnt = if ns.metas.len() < ns.aux.len() { ns.metas.len() } else { ns.aux.len() };
+            let mut i: usize = 0;
+            while i < cnt
+                invariant 0 <= i <= cnt, cnt <= ns.metas@.len(), cnt <= ns.aux@.len(),
+                decreases cnt - i,
+            {
+                if ns.metas[i].live {
+                    if let Some((pfid, pino, pgen)) = ns.aux[i].on_key {
+                        if pfid == fs_id && pino == ino && (pgen == 0 || ino_gen == 0 || pgen == ino_gen) {
+                            return true;
                         }
                     }
-                    i += 1;
                 }
+                i += 1;
             }
-            ki += 1;
         }
         false
+    }
+
+    /// Linux `detach_mounts`: after the inode a mount sits on has been
+    /// unlinked, removed or renamed over, lazily unmount every mount on it
+    /// that lives in another mount namespace (the caller's own namespace had
+    /// none, or `is_active_mountpoint` would have returned EBUSY).
+    fn detach_foreign_mounts_on(&self, fs_id: usize, ino: Ino, ino_gen: u32) {
+        let mut found: Vec<(u64, usize, Ino)> = Vec::new();
+        {
+            let tbl = self.table.read();
+            let ns_keys = vops::btree_keys(&tbl.nss);
+            let mut ki: usize = 0;
+            while ki < ns_keys.len()
+                invariant 0 <= ki <= ns_keys@.len(),
+                decreases ns_keys@.len() - ki,
+            {
+                let nk = ns_keys[ki];
+                if nk != self.ns_id {
+                    if let Some(ns) = tbl.nss.get(&nk) {
+                        let cnt = if ns.metas.len() < ns.aux.len() { ns.metas.len() } else { ns.aux.len() };
+                        let mut i: usize = 0;
+                        while i < cnt
+                            invariant 0 <= i <= cnt, cnt <= ns.metas@.len(), cnt <= ns.aux@.len(),
+                            decreases cnt - i,
+                        {
+                            if ns.metas[i].live {
+                                if let Some((pfid, pino, pgen)) = ns.aux[i].on_key {
+                                    if pfid == fs_id && pino == ino && (pgen == 0 || ino_gen == 0 || pgen == ino_gen) {
+                                        found.push((nk, i, ns.metas[i].root));
+                                    }
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                ki += 1;
+            }
+        }
+        let mut j: usize = 0;
+        while j < found.len()
+            invariant 0 <= j <= found@.len(),
+            decreases found@.len() - j,
+        {
+            let (nk, idx, root) = found[j];
+            let _ = self.umount_ns_opts(nk, Loc { mnt: idx, ino: root }, true);
+            j += 1;
+        }
     }
 
     pub fn unlink(&self, cwd: Loc, path: &str) -> Result<()> {
@@ -5315,6 +5461,7 @@ impl Vfs {
         if self.is_active_mountpoint(fid, l.ino, lgen) { return Err(EBUSY); }
         self.may_delete_with_attr(d, &da, &st)?;
         fs_d.unlink(d.ino, &name)?;
+        self.detach_foreign_mounts_on(fid, l.ino, lgen);
         if d.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
         }
@@ -5336,6 +5483,7 @@ impl Vfs {
         let lgen = FileSystem::inode_gen(&fs_d, l.ino);
         if self.is_active_mountpoint(fid_d, l.ino, lgen) { return Err(EBUSY); }
         fs_d.rmdir(d.ino, &name)?;
+        self.detach_foreign_mounts_on(fid_d, l.ino, lgen);
         if d.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
         }
@@ -5383,9 +5531,11 @@ impl Vfs {
         if is_dir(src_attr.mode) && od.ino != nd.ino {
             Self::check_rename_not_descendant(&fs, fs_root, mnt_root, src.ino, nd.ino)?;
         }
+        let mut dst_gen: u32 = 0;
         let dst_ino = match self.lookup_one(nd, &nn) {
             Ok(dst) => {
-                if dst.mnt != nd.mnt || self.is_active_mountpoint(fsid, dst.ino, FileSystem::inode_gen(&fs, dst.ino)) {
+                dst_gen = FileSystem::inode_gen(&fs, dst.ino);
+                if dst.mnt != nd.mnt || self.is_active_mountpoint(fsid, dst.ino, dst_gen) {
                     return Err(EBUSY);
                 }
                 self.may_delete(nd, dst)?;
@@ -5396,7 +5546,17 @@ impl Vfs {
                 None
             }
         };
-        fs.rename(od.ino, &on, nd.ino, &nn)?;
+        let _ = RENAME_IN_FLIGHT.fetch_add(1);
+        if let Err(e) = fs.rename(od.ino, &on, nd.ino, &nn) {
+            let _ = RENAME_GEN.fetch_add(1);
+            let _ = RENAME_IN_FLIGHT.fetch_sub(1);
+            return Err(e);
+        }
+        if let Some(di) = dst_ino {
+            if di != src.ino {
+                self.detach_foreign_mounts_on(fsid, di, dst_gen);
+            }
+        }
         let _ = RENAME_GEN.fetch_add(1);
         if od.mnt == 0 || nd.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
@@ -5408,6 +5568,8 @@ impl Vfs {
             dc.borrow_mut().invalidate_dir(fsid, di);
         }
         dc.unlock();
+        let _ = RENAME_GEN.fetch_add(1);
+        let _ = RENAME_IN_FLIGHT.fetch_sub(1);
         Ok(())
     }
 
@@ -5443,7 +5605,12 @@ impl Vfs {
                 Self::check_rename_not_descendant(&fs, fs_root, mnt_root, dst.ino, od.ino)?;
             }
         }
-        fs.rename_exchange(od.ino, &on, nd.ino, &nn)?;
+        let _ = RENAME_IN_FLIGHT.fetch_add(1);
+        if let Err(e) = fs.rename_exchange(od.ino, &on, nd.ino, &nn) {
+            let _ = RENAME_GEN.fetch_add(1);
+            let _ = RENAME_IN_FLIGHT.fetch_sub(1);
+            return Err(e);
+        }
         let _ = RENAME_GEN.fetch_add(1);
         if od.mnt == 0 || nd.mnt == 0 {
             let _ = TOP_MOUNT_GEN.fetch_add(1);
@@ -5452,6 +5619,8 @@ impl Vfs {
         dc.borrow_mut().invalidate_entry(fsid, od.ino, on.as_str().as_bytes());
         dc.borrow_mut().invalidate_entry(fsid, nd.ino, nn.as_str().as_bytes());
         dc.unlock();
+        let _ = RENAME_GEN.fetch_add(1);
+        let _ = RENAME_IN_FLIGHT.fetch_sub(1);
         Ok(())
     }
 

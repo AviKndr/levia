@@ -3,7 +3,8 @@
 
 use super::*;
 
-// Linker symbols only needed when rust_test links the full crate on macOS; unused by tests.
+// Kernel linker symbols the crate references, defined so rust_test can link it on
+// the host; unused by tests.
 #[no_mangle]
 static boot_l0: [u8; 4096] = [0; 4096];
 #[no_mangle]
@@ -16,6 +17,9 @@ static __text_start: u8 = 0;
 static __sysroot_text_start: u8 = 0;
 #[no_mangle]
 static __rodata_start: u8 = 0;
+// On Linux, glibc's Scrt1.o already defines __data_start; a second definition is a
+// duplicate-symbol link error (CI run 48897958460, ubuntu-24.04-arm).
+#[cfg(not(target_os = "linux"))]
 #[no_mangle]
 static __data_start: u8 = 0;
 #[no_mangle]
@@ -84,6 +88,28 @@ fn test_pci_bar_and_virtio_ring() {
     let lay = virtio::compute_vq_layout(128);
     assert_eq!(lay.size, 128);
     assert!(lay.total_bytes <= lay.alloc_bytes);
+}
+
+#[test]
+fn test_mmio_offsets_bounded_by_bar() {
+    // MSI-X: 2048-entry table (32 KiB) at offset 0 of a 32 KiB BAR fits; one
+    // byte further does not; a huge offset cannot wrap around.
+    assert!(pci::bar_range_ok(0x8000, 0, 0x8000));
+    assert!(!pci::bar_range_ok(0x8000, 8, 0x8000));
+    assert!(!pci::bar_range_ok(0x4000, 0xffff_fff8, 16));
+    assert!(!pci::bar_range_ok(0x1000, u64::MAX, 2));
+    assert!(pci::bar_range_ok(0x1000, 0x1000, 0));
+    // virtio-pci cap minimum lengths (Linux vp_modern_map_capability).
+    assert_eq!(virtio::cap_min_len(1), 0x38);
+    assert_eq!(virtio::cap_min_len(2), 2);
+    assert_eq!(virtio::cap_min_len(3), 1);
+    assert_eq!(virtio::cap_min_len(4), 0);
+    // notify register: off * mult + 2 must fit in the notify cap.
+    assert!(virtio::notify_in_bounds(3, 4, 14));
+    assert!(!virtio::notify_in_bounds(3, 4, 13));
+    assert!(!virtio::notify_in_bounds(0xffff, u32::MAX, 0x1000));
+    assert!(virtio::notify_in_bounds(0, 0, 2));
+    assert!(!virtio::notify_in_bounds(0, 0, 1));
 }
 
 #[test]

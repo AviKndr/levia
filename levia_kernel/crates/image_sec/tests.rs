@@ -1,6 +1,32 @@
 use crate::{bpf, crypto, keys, landlock, perm, seccomp, selinux};
 
 #[test]
+fn test_cred_grants_cap_matches_cred_has() {
+    let mut c = perm::Cred {
+        uid: 0, euid: 0, suid: 0, fsuid: 0, gid: 0, egid: 0, sgid: 0, fsgid: 0,
+        ngroups: 0, groups: [0u32; perm::NGROUPS_MAX],
+        cap_eff: 0, cap_prm: 0, cap_inh: 0, cap_bnd: 0, userns: 0,
+    };
+    let mut granted = 0;
+    for userns in [0u32, 1, 7] {
+        for cap_eff in [0u64, 1, 1 << 21, 0x1ff_ffff_ffff, u64::MAX] {
+            for cap in [0u32, 1, 21, 40, 63, 64, 65, 1000, u32::MAX] {
+                c.userns = userns;
+                c.cap_eff = cap_eff;
+                let ok = perm::cred_grants_cap(userns, cap_eff, cap);
+                assert_eq!(ok, c.has(cap), "userns={userns} cap_eff={cap_eff:#x} cap={cap}");
+                granted += ok as u32;
+            }
+        }
+    }
+    // only the init user namespace grants; caps >= 64 never do
+    assert!(granted > 0);
+    assert!(!perm::cred_grants_cap(1, u64::MAX, 21));
+    assert!(!perm::cred_grants_cap(0, u64::MAX, 64));
+    assert!(perm::cred_grants_cap(0, 1 << 21, 21));
+}
+
+#[test]
 fn test_perm_dac_and_signal() {
     let user = perm::Cred {
         uid: 1000,
@@ -324,7 +350,19 @@ fn test_audit_seccomp_notif_landlock_and_keyquota() {
     assert!(!seccomp::is_known_action(0x1234_0000));
     assert!(seccomp::validate_filter_flags(seccomp::SECCOMP_FILTER_FLAG_NEW_LISTENER | seccomp::SECCOMP_FILTER_FLAG_LOG).is_ok());
     assert!(seccomp::validate_filter_flags(seccomp::SECCOMP_FILTER_FLAG_NEW_LISTENER | seccomp::SECCOMP_FILTER_FLAG_TSYNC).is_err());
-    assert!(seccomp::validate_filter_flags(seccomp::SECCOMP_FILTER_FLAG_TSYNC_ESRCH).is_err());
+    // Linux accepts TSYNC_ESRCH alone (kselftest detect_seccomp_filter_flags
+    // expects EFAULT, not EINVAL, for it with a NULL program); it rejects
+    // WAIT_KILLABLE_RECV without NEW_LISTENER.
+    assert!(seccomp::validate_filter_flags(seccomp::SECCOMP_FILTER_FLAG_TSYNC_ESRCH).is_ok());
+    assert!(seccomp::validate_filter_flags(seccomp::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV).is_err());
+    assert!(seccomp::validate_filter_flags(
+        seccomp::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV | seccomp::SECCOMP_FILTER_FLAG_NEW_LISTENER).is_ok());
+    assert!(seccomp::validate_filter_flags(0x40).is_err());
+    // SECCOMP_RET_ERRNO data is capped at MAX_ERRNO, not masked to 12 bits.
+    assert_eq!(seccomp::seccomp_errno_from_ret(seccomp::SECCOMP_RET_ERRNO | 4096), 4095);
+    assert_eq!(seccomp::seccomp_errno_from_ret(seccomp::SECCOMP_RET_ERRNO | 0xffff), 4095);
+    assert_eq!(seccomp::seccomp_errno_from_ret(seccomp::SECCOMP_RET_ERRNO | 13), 13);
+    assert_eq!(seccomp::seccomp_errno_from_ret(seccomp::SECCOMP_RET_ERRNO), 0);
 
     let good_resp = seccomp::SeccompNotifResp { id: 7, val: 0, error: 0, flags: seccomp::SECCOMP_USER_NOTIF_FLAG_CONTINUE };
     assert!(seccomp::validate_notif_resp(&good_resp).is_ok());
@@ -1223,6 +1261,25 @@ fn test_selinux_binary_policydb_enforcement_and_fail_closed() {
             SECCLASS_FILE, FILE_PERM_WRITE, 2,
         );
         assert_eq!(wr_deny.allowed, 0);
+
+        // A requested kernel permission the policy does not define (the test
+        // "file" class has only read/write/open: no getattr) is denied under
+        // deny_unknown, not dropped from the request.
+        let unmapped_deny = compute_kernel_access(
+            &pol, true, true, "untrusted_app", "target_file",
+            SECCLASS_FILE, FILE_PERM_READ | FILE_PERM_GETATTR, 5,
+        );
+        assert_eq!(unmapped_deny.allowed, 0);
+        assert!(!kernel_perms_all_mapped(&pol, SECCLASS_FILE, FILE_PERM_GETATTR));
+        assert!(kernel_perms_all_mapped(&pol, SECCLASS_FILE, FILE_PERM_READ | FILE_PERM_OPEN));
+        // With an allow_unknown policy (cfg bit 2) the undefined bit is allowed.
+        let pol_au = parse_policy_load(&build_test_binary_policy(ver, 5)).expect("allow_unknown policy");
+        assert!(!pol_au.bin_deny_unknown);
+        let unmapped_allow = compute_kernel_access(
+            &pol_au, true, false, "untrusted_app", "target_file",
+            SECCLASS_FILE, FILE_PERM_READ | FILE_PERM_GETATTR, 6,
+        );
+        assert_eq!(unmapped_allow.allowed, FILE_PERM_READ | FILE_PERM_GETATTR);
 
         // Unknown types / classes fail closed.
         let unk_deny = compute_kernel_access(

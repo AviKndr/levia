@@ -849,6 +849,9 @@ struct PtyPair {
     pkt_status: AtomicU8Cell,
     master_open: AtomicU32Cell,
     slave_open: AtomicU32Cell,
+    /// Set exactly once by whichever close frees `num` in `PTY_SLOTS`; master
+    /// and last-slave close can both observe zero open counts concurrently.
+    slot_freed: AtomicBoolCell,
     uid: AtomicU32Cell,
     gid: AtomicU32Cell,
     mode: AtomicU32Cell,
@@ -1242,6 +1245,14 @@ impl CharDeviceNode for PtySlave {
         }
         self.0.other_closed.store(false);
         self.0.slave_open.fetch_add(1);
+        // The master may have closed between the check above and the
+        // increment; undo through the normal close path in that case.
+        if self.0.master_open.load() == 0 || self.0.hungup.load() {
+            if self.0.slave_open.fetch_sub(1) == 1 {
+                release_pty_slot_if_unused(&self.0);
+            }
+            return Err(EIO);
+        }
         Ok(Some(vfs::CharDeviceHandle::new(Arc::new(PtySlave(self.0.clone())))))
     }
 }
@@ -1365,7 +1376,7 @@ fn free_pty_slot(num: u32) {
 }
 
 fn release_pty_slot_if_unused(pair: &PtyPair) {
-    if pair.master_open.load() == 0 && pair.slave_open.load() == 0 {
+    if pair.master_open.load() == 0 && pair.slave_open.load() == 0 && !pair.slot_freed.swap(true) {
         free_pty_slot(pair.num);
     }
 }
@@ -1417,6 +1428,7 @@ impl CharDeviceNode for Ptmx {
             pkt_status: AtomicU8Cell::new(0),
             master_open: AtomicU32Cell::new(1),
             slave_open: AtomicU32Cell::new(0),
+            slot_freed: AtomicBoolCell::new(false),
             uid: AtomicU32Cell::new(cred.fsuid),
             gid: AtomicU32Cell::new(pty_gid),
             mode: AtomicU32Cell::new(pty_mode),

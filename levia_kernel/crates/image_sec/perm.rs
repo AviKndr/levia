@@ -302,6 +302,15 @@ pub open spec fn spec_cred_has(c: Cred, cap: u32) -> bool {
     c.userns == 0u32 && cap < 64u32 && (c.cap_eff & (1u64 << (cap as u64))) != 0u64
 }
 
+/// capable() on the two credential fields the lock-free fast path reads
+/// (image `perm::has()`): the rule of `Cred::has()`, field by field.
+pub fn cred_grants_cap(userns: u32, cap_eff: u64, cap: u32) -> (ok: bool)
+    ensures
+        ok == (userns == 0u32 && cap < 64u32 && (cap_eff & (1u64 << (cap as u64))) != 0u64),
+{
+    userns == 0 && cap < 64 && (cap_eff & (1u64 << cap)) != 0
+}
+
 pub open spec fn spec_cred_cap_wf(c: Cred) -> bool {
     spec_cap_subset(c.cap_eff, c.cap_prm)
         && spec_cap_subset(c.cap_prm, CAP_FULL)

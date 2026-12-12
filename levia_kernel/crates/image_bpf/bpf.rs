@@ -274,16 +274,18 @@ fn normalize_scalar(mut b: ScalarBounds) -> (res: Option<ScalarBounds>)
     if b.umin > b.umax || b.smin > b.smax {
         return None;
     }
-    if b.smin >= 0 {
-        let su = b.smin as u64;
-        if su > b.umin {
-            b.umin = su;
+    // Signed bounds say something about unsigned bounds only when the sign
+    // bit is known: all values non-negative (smin >= 0) or all negative
+    // (smax < 0). For a range such as [-1, 5], -1 is u64::MAX unsigned, so
+    // smax must not cap umax (Linux __reg64_deduce_bounds has the same rule).
+    if b.smin >= 0 || b.smax < 0 {
+        let lo = b.smin as u64;
+        let hi = b.smax as u64;
+        if lo > b.umin {
+            b.umin = lo;
         }
-    }
-    if b.smax >= 0 {
-        let su = b.smax as u64;
-        if su < b.umax {
-            b.umax = su;
+        if hi < b.umax {
+            b.umax = hi;
         }
     }
     if b.umax <= (i64::MAX as u64) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sustained multi-window throughput & p50/p95/p99 tail-latency comparison:
-# Lane C (Linux 7.2.3) vs Lane B (Rust kernel) under identical -smp 4 -m 1024.
+# Lane C (stock Linux 7.3; 6.18 if absent) vs Lane B (Rust kernel) under identical -smp 4 -m 1024.
 # Default: 20s per workload x 5 workloads = 100s continuous sustained load per kernel.
 set -euo pipefail
 
@@ -103,9 +103,8 @@ run_one() {
         tail -n 40 "$log" >&2
         exit 1
     fi
-    if [[ "$kind" = "rust" ]] && grep -qE "avos-rust: PANIC|Kernel panic|Oops:|BUG:|WARNING:|lockdep" "$log"; then
-        echo "KERNEL ERROR detected in rust sustained run:" >&2
-        grep -E "avos-rust: PANIC|Kernel panic|Oops:|BUG:|WARNING:|lockdep" "$log" | head -n 10 >&2
+    if ! python3 "$(cd "$(dirname "$0")" && pwd)/console_health.py" "$log"; then
+        echo "KERNEL ERROR detected in ${kind} sustained run" >&2
         exit 1
     fi
 }

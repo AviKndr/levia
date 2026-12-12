@@ -2107,6 +2107,45 @@ fn clone_ns_with_lock_blocks_clearing_locked_mount_flags() {
     assert_eq!(v_locked.modify_mount_flags(sub2, 0x80u64, 0, false), Ok(()));
 }
 
+
+/// A ".." step of a RESOLVE_BENEATH / RESOLVE_IN_ROOT lookup fails with EAGAIN
+/// while a rename runs or after one ran during the lookup (Linux handle_dots,
+/// rename_lock): a directory renamed out of the scope mid-walk would otherwise
+/// let ".." climb above the scope (kselftest openat2/rename_attack_test).
+#[test]
+fn a7_scoped_dotdot_eagain_while_rename_in_flight() {
+    use crate::runtime::{RENAME_GEN, RENAME_IN_FLIGHT};
+    let (v, r) = ns();
+    v.mkdir(r, "/scope", 0o755).unwrap();
+    v.mkdir(r, "/scope/a", 0o755).unwrap();
+    v.mkdir(r, "/scope/b", 0o755).unwrap();
+    let scope = v.resolve(r, "/scope", true).unwrap();
+    let b = v.resolve(r, "/scope/b", true).unwrap();
+    // Other tests rename concurrently: a clean lookup may see EAGAIN, as userspace may.
+    let mut ok = None;
+    for _ in 0..64 {
+        match v.resolve_with_path_ex(scope, scope, "a/../b", true, 0x08) {
+            Err(e) if e == EAGAIN => continue,
+            other => { ok = Some(other); break; }
+        }
+    }
+    assert_eq!(ok.unwrap().unwrap().0, b);
+    let _ = RENAME_IN_FLIGHT.fetch_add(1);
+    let beneath = v.resolve_with_path_ex(scope, scope, "a/../b", true, 0x08);
+    let in_root = v.resolve_with_path_ex(scope, scope, "a/../b", true, 0x10);
+    let unscoped = v.resolve_with_path_ex(scope, scope, "a/../b", true, 0);
+    let no_dotdot = v.resolve_with_path_ex(scope, scope, "b", true, 0x08);
+    let _ = RENAME_IN_FLIGHT.fetch_sub(1);
+    assert_eq!(beneath.map(|x| x.0), Err(EAGAIN));
+    assert_eq!(in_root.map(|x| x.0), Err(EAGAIN));
+    assert_eq!(unscoped.unwrap().0, b);
+    assert_eq!(no_dotdot.unwrap().0, b);
+    // A rename completes the generation bump before it leaves the in-flight count.
+    let g0 = RENAME_GEN.load();
+    v.rename(r, "/scope/a", "/scope/c").unwrap();
+    assert!(RENAME_GEN.load() > g0);
+}
+
 #[test]
 fn m3_vfs_rename_cycle_mountpoint_ebusy_and_openat2_magic_escape() {
     let (v, r) = ns();

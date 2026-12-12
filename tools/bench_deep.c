@@ -106,19 +106,47 @@ static void *noop_thread(void *arg) {
     return NULL;
 }
 
+/* Per-side futex outcome counters. Both kernels must be shown to run the
+ * benchmark in the same regime: a wait that returns 0 really slept and was
+ * woken; EAGAIN means the value had already changed (no sleep); a wake returns
+ * how many waiters it woke. Any other errno fails the benchmark. */
+struct futex_pp_stats {
+    uint64_t wait_slept, wait_eagain, wait_eintr, wake_calls, wake_woke;
+};
+
 struct futex_pp_ctx {
     _Atomic uint32_t turn;
     uint64_t iters;
+    struct futex_pp_stats worker;
+    int worker_err;
 };
+
+static int futex_wait_counted(_Atomic uint32_t *addr, uint32_t val, struct futex_pp_stats *st) {
+    long r = syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, val, NULL, NULL, 0);
+    if (r == 0) { st->wait_slept++; return 0; }
+    if (errno == EAGAIN) { st->wait_eagain++; return 0; }
+    if (errno == EINTR) { st->wait_eintr++; return 0; }
+    return errno;
+}
+
+static int futex_wake_counted(_Atomic uint32_t *addr, struct futex_pp_stats *st) {
+    long r = syscall(SYS_futex, (uint32_t *)addr, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0);
+    if (r < 0) return errno;
+    st->wake_calls++;
+    st->wake_woke += (uint64_t)r;
+    return 0;
+}
 
 static void *futex_pp_worker(void *arg) {
     struct futex_pp_ctx *ctx = (struct futex_pp_ctx *)arg;
     for (uint64_t i = 0; i < ctx->iters; i++) {
         while (atomic_load_explicit(&ctx->turn, memory_order_acquire) != 1) {
-            syscall(SYS_futex, (uint32_t *)&ctx->turn, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 0, NULL, NULL, 0);
+            int e = futex_wait_counted(&ctx->turn, 0, &ctx->worker);
+            if (e) { ctx->worker_err = e; return NULL; }
         }
         atomic_store_explicit(&ctx->turn, 0, memory_order_release);
-        syscall(SYS_futex, (uint32_t *)&ctx->turn, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0);
+        int e = futex_wake_counted(&ctx->turn, &ctx->worker);
+        if (e) { ctx->worker_err = e; return NULL; }
     }
     return NULL;
 }
@@ -193,29 +221,46 @@ int main(void) {
         const uint64_t warmup = 100;
         const uint64_t iters = 3000;
         struct futex_pp_ctx ctx;
+        memset(&ctx, 0, sizeof(ctx));
         atomic_init(&ctx.turn, 0);
         ctx.iters = warmup + iters;
+        struct futex_pp_stats main_st;
+        memset(&main_st, 0, sizeof(main_st));
         pthread_t th;
         if (pthread_create(&th, NULL, futex_pp_worker, &ctx) != 0)
             fail_bench("futex_pingpong");
         for (uint64_t w = 0; w < warmup; w++) {
             atomic_store_explicit(&ctx.turn, 1, memory_order_release);
-            syscall(SYS_futex, (uint32_t *)&ctx.turn, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0);
+            if (futex_wake_counted(&ctx.turn, &main_st)) fail_bench("futex_pingpong");
             while (atomic_load_explicit(&ctx.turn, memory_order_acquire) != 0) {
-                syscall(SYS_futex, (uint32_t *)&ctx.turn, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0);
+                if (futex_wait_counted(&ctx.turn, 1, &main_st)) fail_bench("futex_pingpong");
             }
         }
+        memset(&main_st, 0, sizeof(main_st));
+        struct futex_pp_stats worker_before = ctx.worker;
         uint64_t t0 = now_ns();
         for (uint64_t i = 0; i < iters; i++) {
             atomic_store_explicit(&ctx.turn, 1, memory_order_release);
-            syscall(SYS_futex, (uint32_t *)&ctx.turn, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0);
+            if (futex_wake_counted(&ctx.turn, &main_st)) fail_bench("futex_pingpong");
             while (atomic_load_explicit(&ctx.turn, memory_order_acquire) != 0) {
-                syscall(SYS_futex, (uint32_t *)&ctx.turn, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, 1, NULL, NULL, 0);
+                if (futex_wait_counted(&ctx.turn, 1, &main_st)) fail_bench("futex_pingpong");
             }
         }
         uint64_t t1 = now_ns();
-        if (pthread_join(th, NULL) != 0) fail_bench("futex_pingpong");
+        if (pthread_join(th, NULL) != 0 || ctx.worker_err != 0) fail_bench("futex_pingpong");
         report("futex_pingpong", iters, t0, t1);
+        /* Worker counters include the warmup; subtract the snapshot taken at t0
+         * (racy by at most one iteration, which is noise at 3000). */
+        printf("BENCH_STAT futex_pingpong main_wait_slept=%llu main_wait_eagain=%llu main_wait_eintr=%llu "
+               "main_wake_calls=%llu main_wake_woke=%llu worker_wait_slept=%llu worker_wait_eagain=%llu "
+               "worker_wake_woke=%llu\n",
+               (unsigned long long)main_st.wait_slept, (unsigned long long)main_st.wait_eagain,
+               (unsigned long long)main_st.wait_eintr, (unsigned long long)main_st.wake_calls,
+               (unsigned long long)main_st.wake_woke,
+               (unsigned long long)(ctx.worker.wait_slept - worker_before.wait_slept),
+               (unsigned long long)(ctx.worker.wait_eagain - worker_before.wait_eagain),
+               (unsigned long long)(ctx.worker.wake_woke - worker_before.wake_woke));
+        fflush(stdout);
     }
 
     /* 4. clone_thread_join: pthread_create + pthread_join */

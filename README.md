@@ -1,6 +1,6 @@
 # Levia
 
-Levia (*Leviation*) is a clean-room pure-Rust ARM64 Linux-ABI-compliant (as of Linux 7.2) kernel (`levia_kernel/`) paired with a principled distribution** (`levia_os/`), plus formal verification, policy, testing, and benchmarking harnesses (`tools/`).
+Levia (*Leviation*) is a pure-Rust ARM64 kernel that targets the Linux 7.3 ABI (`levia_kernel/`; not yet fully compatible: see [Known gaps](#known-gaps)) paired with a principled distribution** (`levia_os/`), plus formal verification, policy, testing, and benchmarking harnesses (`tools/`).
 
 Levia combines modern Linux binary & ABI compatibility with Android-inspired kernel and userland primitives for a future facing OS that is structurally
 a close-cousin of Linux, but targeted at modern ARMv8.4+ systems, modern power/energy efficiency/management, formal verification of ABI contracts, written in memory-safe Rust, and designed for easier iterative (AI-driven black-box) performance optimization.
@@ -9,17 +9,17 @@ a close-cousin of Linux, but targeted at modern ARMv8.4+ systems, modern power/e
 
 ## Highlights
 
-- **Zero-C AArch64 Kernel (`levia_kernel/`)**: ~339K lines across `256` Rust source files structured into `16` subsystem library crates, a pure-Rust `vdso`, a Verus ghost-erasure proc-macro (`verus/erase`), and the standalone freestanding `image`. Build-graph, link-map, and archive audits enforce **zero C sources or C objects** inside the kernel image (`tools/check-no-c-in-image.py --strict`).
-- **Verus Formal Verification**: All **18 kernel crates** verify with **0 errors**:
-  - `21,839` verified items (`9,607` `exec` functions, `398` `proof` functions, `1,131` `spec` functions, `4,247` constants)
-  - `3,882` `ensures` clauses, `3,001` `requires` clauses, and `71` named security/ABI/correctness/speed contracts
-  - `0` `assume`/`admit`, `0` `exec` functions outside `verus!`, `0` verification debt, and `14/14` explicitly audited TCB `#[verifier::external_body]` primitives
-- **Strict Unsafe Surface**: `46` unsafe blocks (`25` in the kernel, `21` scoped inside `vdso`), `24` unsafe functions (`17` in the kernel, `7` in `vdso`), and `9` unsafe impls across the entire 18-crate workspace (`11` of `18` crates contain zero unsafe code), ratcheted by `tools/check-unsafe-budget.py`.
-- **Modern Linux AArch64 ABI & Runtime Parity**:
+- **Zero-C AArch64 Kernel (`levia_kernel/`)**: Rust sources structured into `16` subsystem library crates, a pure-Rust `vdso`, a Verus ghost-erasure proc-macro (`verus/erase`), and the standalone freestanding `image` (sizes: [Tree numbers](#tree-numbers)). Build-graph, link-map, and archive audits enforce **zero C sources or C objects** inside the kernel image (`tools/check-no-c-in-image.py --strict`).
+- **Verus Formal Verification**: the 18 kernel crates verify with `0` errors (`tools/check-verus.py --no-cache`). What that covers, measured in [Tree numbers](#tree-numbers):
+  - every `exec` function inside `verus!` is checked for arithmetic overflow, bounds, termination and its callees' preconditions; about two thirds of them have no `ensures`, so nothing is proved about their results. That count is ratcheted and may only fall;
+  - code under `cfg(not(verus_keep_ghost))` is compiled into the kernel but never seen by Verus; those sites are counted and ratcheted too;
+  - `0` `assume`/`admit`; every `#[verifier::external_body]` primitive (the trusted base) is listed in `verus/` and audited; the named security/ABI contracts are listed in `verus/contracts.policy`.
+- **Ratcheted Unsafe Surface**: per-crate ceilings on unsafe blocks, `unsafe fn` and `unsafe impl` (table below; `11` of `18` crates allow none), enforced by `tools/check-unsafe-budget.py`. Block counts understate the surface, so the lines inside unsafe blocks and the `asm!`/`global_asm!` lines are reported too ([Tree numbers](#tree-numbers)).
+- **Linux AArch64 ABI & Runtime Coverage**:
   - **Core & Arch**: SMP bring-up, 4-level AArch64 MMU/VMA/CoW/mremap/memfd/userfaultfd/hugepages/THP, GICv2/v3/v2m, PL011 UART, PL031 RTC, PSCI, PCIe ECAM + MSI, and VirtIO (`blk`, `net`, `gpu` + virgl, `snd`, `input`, `rng`, `fs`, `console`, `balloon`)
   - **Storage & Integrity**: verified `ext4` + `jbd2` journaling, `overlayfs`, `EROFS` (flat & LZ4), `fs-verity`, `dm-verity`, `composefs`, and `zram`
   - **Security & Networking**: Sans-IO IPv4/IPv6/TCP/UDP/Unix/Netlink/Packet/Raw/vsock/XFRM stack, `seccomp` (`SECCOMP_RET_USER_NOTIF`), Landlock, namespaces/cgroups, and eBPF verifier + AArch64 JIT (`BPF_CGROUP_INET_{EGRESS,INGRESS}`, BTF, ringbuf)
-  - **Power, Scheduling & Checkpoint/Restore**: event-driven 0-wakeup `cgroup.freeze`, PSI (`/proc/pressure/{cpu,memory,io}` + `EPOLLPRI`), `cpu.uclamp.{min,max}`, `CLOCK_BOOTTIME_ALARM` + `EPOLLWAKEUP` + `/sys/power/wakeup_count` + `s2idle`, pure-Rust 5-symbol vDSO, and CRIU checkpoint/restore support
+  - **Power, Scheduling & Checkpoint/Restore**: event-driven 0-wakeup `cgroup.freeze`, PSI (`/proc/pressure/{cpu,memory,io}` + `EPOLLPRI`), `cpu.uclamp.{min,max}`, `CLOCK_BOOTTIME_ALARM` + `EPOLLWAKEUP` + `/sys/power/wakeup_count` + `s2idle`, pure-Rust 5-symbol vDSO, and the CRIU kernel primitives (`PR_SET_MM_MAP`, `clone3` `set_tid`); the `criu` binary itself does not yet run (see [Known gaps](#known-gaps))
 - **Power- & Lifecycle-First Distro (`levia_os/`)**: Declarative NixOS + Home Manager + Niri + Dux paired with three Rust system daemons:
   - **`avos-lifecycled`** — 5-tier cgroup placement, standby bucket decay, Tier-2 leases, zero-wakeup freeze, and Wayland clipboard guard
   - **`avos-dozed`** — Light/Deep Doze state machine, maintenance windows, eBPF cgroup socket gating, UnifiedPush wakes, and `wakeup_count` / `s2idle` suspend
@@ -32,7 +32,7 @@ a close-cousin of Linux, but targeted at modern ARMv8.4+ systems, modern power/e
 ```text
 levia/
 ├── LICENSE                 # Apache License, Version 2.0
-├── PLAN.md                 # Post-split roadmap (testing, observability, EAS, Android)
+├── PLAN.md                 # Security/integrity remediation plan (A0-A9) with status markers
 ├── MODULE.bazel            # Hermetic Bazel module definition (LLVM 20.1.0 + Rust 1.90.0)
 ├── BUILD.bazel             # Freestanding aarch64_freestanding toolchain & platform
 ├── .bazelrc                # Build configs (aarch64_freestanding default, host, fast)
@@ -78,7 +78,7 @@ All internal dependencies are strictly acyclic and checked against `levia_kernel
 | `crates/image_proc` | Process/task state, signals, `ptrace`, `nsproxy`, IPC, `mqueue`, `futex` | `0 / 0 / 0` |
 | `crates/image_sec` | DAC/capabilities, `seccomp`, `Landlock`, eBPF security, keyrings | `0 / 0 / 0` |
 | `crates/image_tty` | Device routing, `termios`, and TTY line-discipline cores | `0 / 0 / 0` |
-| `vdso` | Pure-Rust AArch64 userspace `vdso.so` (`LINUX_2.6.39` symbols, `deny(unsafe_op_in_unsafe_fn)`) | `21 / 7 / 0` |
+| `vdso` | Pure-Rust AArch64 userspace `vdso.so` (`LINUX_2.6.39` symbols, `deny(unsafe_op_in_unsafe_fn)`) | `18 / 7 / 0` |
 | `image` | Standalone freestanding kernel image (`exceptions`, syscalls, VirtIO drivers) | `3 / 0 / 0` |
 
 ---
@@ -109,7 +109,7 @@ Outputs land in `bazel-bin/levia_kernel/image/Image` and `bazel-bin/levia_kernel
 ### 2. Run Host Unit Tests
 
 ```sh
-# Runs all 18 host-platform Rust test suites in an isolated --output_base
+# Runs all 19 host-platform Rust test targets in an isolated --output_base
 ./tools/bhost
 ```
 
@@ -124,6 +124,9 @@ python3 tools/check-unsafe-budget.py
 python3 tools/check-crate-graph.py
 python3 tools/check-no-c-in-image.py --strict
 python3 tools/check-abi.py
+
+# README's tree numbers are generated; CI fails if they are stale
+python3 tools/check-doc-claims.py
 ```
 
 ### 4. Build & Boot `levia_os`
@@ -146,7 +149,7 @@ python3 levia_os/verify-phase.py --phase n4 --rust
 # Track B lifecycle/doze/memory/storage validation
 python3 tools/verify_track_b.py --kernel rust
 
-# Track C D6 kernel primitive validation (PSI, uclamp, alarms, eBPF, EROFS/verity, CRIU)
+# Track C D6 kernel primitive validation (PSI, uclamp, alarms, eBPF, EROFS/verity, CRIU primitives)
 python3 tools/verify_track_c_d6.py --kernel rust
 
 # Additional smoke, parallel LTP, soak, and benchmark suites
@@ -154,7 +157,62 @@ python3 tools/verify_track_c_d6.py --kernel rust
 ./tools/m12b-smoke.sh
 ./tools/debug-smoke.sh
 ./tools/ltp-parallel.sh --help
+
+# Differential suites (gVisor syscall tests + kselftests) against stock Linux 7.3,
+# then group and triage the regressions
+python3 tools/diff-suites.py --jobs 2
+python3 tools/triage-diff-suites.py --root-causes docs/diff-suites-root-causes.json --out docs/diff-suites-triage.md
+
+# Remediation regression probes (also runnable on the stock kernel as an oracle)
+python3 tools/verify_remediation.py
+python3 tools/verify_remediation.py --oracle --kernel .build/vm/stock-linux-7.3-arm64.Image
 ```
+
+---
+
+## Tree Numbers
+
+Measured from the tree by `tools/check-doc-claims.py`; CI fails when this table is stale.
+
+<!-- tree-stats:begin -->
+<!-- generated by tools/check-doc-claims.py --write; CI fails if stale -->
+| Measure | Value |
+|---|---|
+| Rust source files under `levia_kernel/` | 267 (248 non-test) |
+| Lines in them | 393,692 |
+| Subsystem crate directories (`levia_kernel/crates/`) | 16 |
+| Bazel `rust_library` / `rust_test` targets | 20 / 19 |
+| Crates the Verus gate covers | 18 |
+| `exec` functions in `verus!` | 10,642 |
+| …of which have no `ensures` | 7,152 (ratchet: may only fall) |
+| `ensures` clauses | 4,077 |
+| `proof` / `spec` functions | 411 / 1,151 |
+| Named contracts (`verus/contracts.policy`) | 78 |
+| `#[verifier::external_body]` (audited TCB) | 14 |
+| Loops/recursion exempt from `decreases` | 216 |
+| `cfg(not(verus_keep_ghost))` sites (code Verus never checks) | 588 (ratchet: may only fall) |
+| `unsafe` blocks / `unsafe fn` / `unsafe impl` | 43 / 24 / 9 |
+| Lines inside `unsafe` blocks | 2,871 |
+| `asm!` / `global_asm!` lines | 2,421 |
+<!-- tree-stats:end -->
+
+---
+
+## Known Gaps
+
+Measured shortfalls, not roadmap items; [PLAN.md](PLAN.md) has the full list with evidence.
+
+- **ABI parity is incomplete.** The differential suites still find cases that pass on stock Linux 7.3 and fail on Levia; [`docs/diff-suites-triage.md`](docs/diff-suites-triage.md) groups them by root cause.
+- **SELinux boots permissive.** The kernel starts with `enforce = 0`, has no `enforcing=` command-line parser, and has no AVC cache; the Android images pass `androidboot.selinux=permissive`. Policy is enforced only after something writes `1` to `/sys/fs/selinux/enforce`.
+- **Credentials are per process, not per thread.** `setuid` and friends change every thread's credentials at once (Linux changes only the caller's; glibc's `setxid` broadcast hides the difference for most programs).
+- **CRIU does not run.** `criu` stops in its kernel-feature probe because `/proc/<pid>/map_files/` is not implemented; the checkpoint/restore primitives it needs (`PR_SET_MM_MAP`, `clone3` `set_tid`) are tested on their own by Track C.
+- **iptables covers the extensions Android netd and common host firewalls load, not all of them.** `rpfilter`, `quota2`, the `IDLETIMER`, `CT` and `MASQUERADE` targets, and `-m policy` with per-state criteria or `--strict` are refused when the table is loaded (never accepted and ignored). Loading does not check which hooks reach a rule (Linux rejects `-m policy --dir out` reachable from INPUT) and does not reject jump loops; instead a packet that walks more than 1024 rules in one hook is dropped.
+- **Keyrings are simplified.** Thread keyrings and session/process bindings are per process (a new thread does not get its own thread keyring), and keyrings and keys are never freed: an unlinked keyring or one whose last holder exited stays allocated until reboot.
+- **Scoped `openat2` lacks Linux's final check.** `RESOLVE_BENEATH`/`RESOLVE_IN_ROOT` refuse `..` with `EAGAIN` while a rename or mount change could move the walk out of scope, but Levia does not repeat Linux's defence-in-depth `complete_walk` `path_is_under` test on the result. A lookup that races a rename can therefore return a file that was inside the scope when it was found and has since moved out, where Linux returns `EXDEV`.
+- **MTE tag checking has never run.** The HVF test machine (Apple M1) has no MTE, and the TCG `-cpu max` boot does not enable `virt,mte=on`. Only the tagged-address ABI (`PR_SET_TAGGED_ADDR_CTRL`) is tested.
+- **uclamp/EAS placement is untested on asymmetric CPUs.** QEMU's CPUs all have the same capacity, so `cpu.uclamp.*` is checked as an interface (Track C), but capacity-aware placement has only host tests.
+- **Writes by a non-root owner to a file with no suid/sgid/caps bits** pay one attribute lookup per write to decide whether to clear them (Linux caches that answer in `S_NOSEC`).
+- **Benchmark numbers** come from `tools/bench_full_matrix.py` (5 interleaved runs per tier, scored with a noise margin by `tools/check-bench-victory.py`); see `benchmarks/` for dated summaries with the commit and flags each was measured at. On QEMU/HVF, the latest run ([`benchmarks/2026-12-11-b81/`](benchmarks/2026-12-11-b81/README.md)) had 319 like-for-like comparisons with stock 7.3 and Android GKI: 287 WIN, 23 TIE, 9 LOSS. Its caveats list where a win partly measures a syscall-entry shortcut or an unexplained wakeup gap.
 
 ---
 

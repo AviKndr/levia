@@ -817,17 +817,25 @@ pub fn membarrier_ipi(cpu_mask: u64) {
         decreases MAX_CPUS - c3,
     {
         if ((target_mask >> c3) & 1u64) != 0 {
-            let mut spins: u32 = 0;
+            // Wait until the target acks or goes offline, as Linux
+            // smp_call_function_many(wait=1) does: returning early would let
+            // sys_membarrier report a barrier that never happened. Re-send the
+            // IPI periodically in case the first one was coalesced or lost.
+            // The u64 bound only satisfies the termination proof: it is never
+            // reached in practice (2^64 spins).
+            let mut spins: u64 = 0;
             while MEMBARRIER_ACK[c3].load() != seq
                 && is_cpu_online_mask(ONLINE.load(), c3)
-                && spins < 10_000_000u32
+                && spins < u64::MAX
                 invariant
                     0 <= c3 < MAX_CPUS,
-                    0 <= spins <= 10_000_000u32,
-                decreases 10_000_000u32 - spins,
+                decreases u64::MAX - spins,
             {
                 crate::sysreg::spin_loop_hint();
                 spins += 1;
+                if spins & 0xf_ffffu64 == 0 {
+                    crate::gic::send_ipi(c3, crate::gic::IPI_CALL_FUNC);
+                }
             }
         }
         c3 += 1;

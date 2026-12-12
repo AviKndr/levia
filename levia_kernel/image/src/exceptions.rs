@@ -259,7 +259,9 @@ pub fn compute_arm64_hwcaps(ids: &Arm64IdRegs) -> (caps: (u64, u64)) {
     }
     if nibble(ids.pfr0, 48) >= 1 { c1 |= 1u64 << 24; } // HWCAP_DIT
 
-    if nibble(ids.pfr1, 0) >= 1 { c2 |= 1u64 << 17; } // HWCAP2_BTI
+    // HWCAP2_BTI (bit 17) is not advertised: user-space BTI is not enforced
+    // (SCTLR_EL1.BT0 is clear and PROT_BTI user pages get no GP bit), and
+    // Linux advertises the hwcap only where it enforces it.
     if nibble(ids.pfr1, 4) >= 2 { c1 |= 1u64 << 28; } // HWCAP_SSBS
 
     let aes = nibble(ids.isar0, 4);

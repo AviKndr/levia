@@ -2612,6 +2612,10 @@ pub struct Process {
     pub cg_frozen: AtomicBoolCell,
     /// Lock-free mirror of raw cgroup v2 node id (`0` = root).
     pub cg_v2_raw: AtomicU64Cell,
+    /// `cpu.weight` of the cgroup v2 node in `cg_v2_raw` (0 = default 100).
+    /// Written only with `cgroup::CG_STATE` held, read lock-free by the
+    /// scheduler; unlike a table indexed by cgroup id it has no id limit.
+    pub cg_cpu_weight: AtomicU32Cell,
     /// Number of threads currently parked inside `cgroup::park_if_frozen()`.
     pub cg_parked_threads: AtomicU32Cell,
     /// Cgroup v2 `cpu.max` throttle deadline (monotonic ns, 0 if unthrottled).
@@ -3084,6 +3088,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         ioprio: AtomicU16Cell::new(0),
         cg_frozen: AtomicBoolCell::new(false),
         cg_v2_raw: AtomicU64Cell::new(0),
+        cg_cpu_weight: AtomicU32Cell::new(0),
         cg_parked_threads: AtomicU32Cell::new(0),
         cg_cpu_throttle_until: AtomicU64Cell::new(0),
         cg_mem_high_over: AtomicU64Cell::new(0),
@@ -3358,6 +3363,11 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     if flags & (crate::nsproxy::CLONE_NEWNS | CLONE_FS) == (crate::nsproxy::CLONE_NEWNS | CLONE_FS) { return Err(EINVAL); }
     if flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0 { return Err(EINVAL); }
     if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 { return Err(EINVAL); }
+    // copy_process(): an init (SIGNAL_UNKILLABLE) may not make siblings; they would never be reaped
+    if flags & CLONE_PARENT != 0 {
+        let my_pns = p.ns.lock_irqsave().pid.clone();
+        if p.pid == 1 || my_pns.is_ns_init(p.pid) { return Err(EINVAL); }
+    }
     crate::nsproxy::check_clone(flags)?;
     // copy_namespaces(): the child's namespaces and credentials, before anything is made
     let parent_pns = p.ns.lock_irqsave().pid.clone();
@@ -3567,6 +3577,12 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     let cur_comm = me.comm.lock_irqsave().clone();
     let t = new_thread(tid, proc_.clone(), me.sigmask.load());
     *t.comm.lock_irqsave() = cur_comm;
+    crate::keys::on_clone(p.pid, proc_.pid, tid, new_proc);
+    if (flags & (CLONE_VM | CLONE_VFORK)) != CLONE_VM && me.has_altstack.load() {
+        let ss = *me.altstack.lock_irqsave();
+        *t.altstack.lock_irqsave() = ss;
+        t.has_altstack.store(true);
+    }
     if !new_proc {
         t.nice.store(me.nice.load());
         if (flags & CLONE_FILES) == 0 {
@@ -3711,6 +3727,7 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
             }
             proc_.ns.lock_irqsave().pid.clone().unregister_host_id(tid);
             crate::cgroup::on_thread_exit(tid);
+            crate::keys::drop_task_bindings(proc_.pid, tid, new_proc, new_proc);
             if new_proc {
                 let parent_pid = *proc_.parent.lock_irqsave();
                 if parent_pid != 0 {
@@ -3982,12 +3999,14 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             pns.unregister_host_id(t.tid);
         }
         crate::cgroup::on_thread_exit(t.tid);
+        crate::keys::drop_task_bindings(p.pid, t.tid, false, false);
     } else {
         crate::tty::disassociate_ctty(&p);
         crate::ipc::exit(p.pid);
         crate::binder::on_process_exit(p.pid);
         crate::numa_mm::on_process_exit(p.pid);
         crate::cgroup::on_exit(p.pid);
+        crate::keys::drop_task_bindings(p.pid, t.tid, true, true);
         if pns.is_ns_init(p.pid) {
             let victim_pids = pns.mark_init_dead();
             let mut vi: usize = 0;
@@ -4476,6 +4495,23 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
             pmi += 1;
         }
         if matching.is_empty() && matching_pt.is_empty() { return Err(ECHILD); }
+        // Linux wait_consider_task(): a reapable zombie only satisfies
+        // WEXITED; without it the zombie leaves notask_error (ECHILD) set, so
+        // when every candidate is a zombie nothing can ever be reported.
+        if options & WEXITED == 0 && matching_pt.is_empty() {
+            let mut all_zombie = true;
+            let mut azi: usize = 0;
+            while azi < matching.len()
+                invariant 0 <= azi <= matching@.len(),
+                decreases matching@.len() - azi,
+            {
+                if !matching[azi].zombie.load() {
+                    all_zombie = false;
+                }
+                azi += 1;
+            }
+            if all_zombie { return Err(ECHILD); }
+        }
         if options & WEXITED != 0 {
             let mut zi: usize = 0;
             while zi < matching.len()
@@ -4599,7 +4635,36 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                 }
                 hit
             };
-            let pt_hit = if ch_hit {
+            // Without WEXITED, children that have all become zombies can never
+            // be reported: wake so the rescan above returns ECHILD.
+            let zombie_hit = if ch_hit || options & WEXITED != 0 {
+                false
+            } else {
+                let all_z = {
+                    let ch = me.children.lock_irqsave();
+                    let chr = ch.borrow();
+                    let mut any_match = false;
+                    let mut any_live = false;
+                    let mut q: usize = 0;
+                    while q < chr.len()
+                        invariant
+                            0 <= q <= chr@.len(),
+                        decreases chr@.len() - q,
+                    {
+                        let k = &chr[q];
+                        if wait_pid_matches(pid, k.pid, k.pgid.load(), me_pgid) {
+                            any_match = true;
+                            if !k.zombie.load() {
+                                any_live = true;
+                            }
+                        }
+                        q += 1;
+                    }
+                    any_match && !any_live
+                };
+                all_z && me.ptraced.lock_irqsave().borrow().is_empty()
+            };
+            let pt_hit = if ch_hit || zombie_hit {
                 false
             } else {
                 let pt_snap: Vec<u32> = me.ptraced.lock_irqsave().clone();
@@ -4625,7 +4690,7 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                 }
                 hit
             };
-            ch_hit || pt_hit || crate::signal::pending_for_current()
+            ch_hit || zombie_hit || pt_hit || crate::signal::pending_for_current()
         });
     }
 }

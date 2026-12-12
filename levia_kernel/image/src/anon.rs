@@ -890,7 +890,8 @@ impl AnonFile for EventFd {
         Ok(8)
     }
     fn write(&self, buf: &[u8], nb: bool) -> R {
-        if buf.len() < 8 { return Err(EINVAL); }
+        // eventfd_write(): count != sizeof(u64) is EINVAL.
+        if buf.len() != 8 { return Err(EINVAL); }
         let v = vfs::vops::u64_from_le([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
         self.write_u64(v, nb)
     }
@@ -1964,15 +1965,17 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
     const ADD: u32 = 1;
     const DEL: u32 = 2;
     const MOD: u32 = 3;
+    // Linux epoll_ctl(): the event is copied first (EFAULT), then both fds
+    // are looked up (EBADF, O_PATH included), then the target must be
+    // pollable (EPERM), and only then is a non-epoll epfd EINVAL.
+    let (events, data) = if op != DEL {
+        let e: [u32; 4] = match read_val(ev) { Ok(v) => v, Err(_) => return Err(EFAULT) };
+        (e[0], e[2] as u64 | (e[3] as u64) << 32)
+    } else { (0, 0) };
     let ef = crate::syscall::file(epfd)?;
-    let ep_anon = match &ef.kind {
-        Kind::Anon(a) => match a.as_epoll() {
-            Some(e) => e,
-            None => return Err(EINVAL),
-        },
-        _ => return Err(EINVAL),
-    };
-    let ep = &ep_anon.core;
+    if ef.is_path() {
+        return Err(EBADF);
+    }
     let target = crate::syscall::file(fd)?;
     if target.is_path() {
         return Err(EBADF);
@@ -1999,10 +2002,14 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
         _ => {}
     }
     if Shared::ptr_eq(&ef, &target) { return Err(EINVAL); }
-    let (events, data) = if op != DEL {
-        let e: [u32; 4] = match read_val(ev) { Ok(v) => v, Err(_) => return Err(EFAULT) };
-        (e[0], e[2] as u64 | (e[3] as u64) << 32)
-    } else { (0, 0) };
+    let ep_anon = match &ef.kind {
+        Kind::Anon(a) => match a.as_epoll() {
+            Some(e) => e,
+            None => return Err(EINVAL),
+        },
+        _ => return Err(EINVAL),
+    };
+    let ep = &ep_anon.core;
     epoll_ctl_validate_exclusive(op, events)?;
 
     let mut target_ep_weak: Option<WeakShared<EpollCore>> = None;

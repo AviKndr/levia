@@ -33,14 +33,20 @@ OUT_DIR = os.environ.get(
 )
 _STOCK_73 = os.path.join(OUT_DIR, "stock-linux-7.3-arm64.Image")
 STOCK_KERNEL = _STOCK_73 if os.path.isfile(_STOCK_73) else os.path.join(OUT_DIR, "stock-linux-6.18-arm64.Image")
-RUST_KERNEL = os.path.join(REPO, "bazel-bin/levia_kernel/image/Image")
-DISK_IMG = os.path.join(OUT_DIR, "avos-nixos-desktop.ext4")
+# LEVIA_KERNEL_IMAGE tests another image (e.g. a saved build) without touching bazel-bin.
+RUST_KERNEL = os.environ.get("LEVIA_KERNEL_IMAGE") or os.path.join(REPO, "bazel-bin/levia_kernel/image/Image")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from vm_images import nixos_test_image  # noqa: E402
+DISK_IMG = nixos_test_image(OUT_DIR, "desktop")
 
 spec = importlib.util.spec_from_file_location(
     "vp", os.path.join(REPO, "levia_os/verify-phase.py")
 )
 vp = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vp)
+
+sys.path.insert(0, os.path.join(REPO, "tools"))
+import console_health  # noqa: E402
 
 GUEST_D6 = r'''#!/usr/bin/env python3
 import ctypes
@@ -56,6 +62,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
 results = {}
@@ -67,8 +74,9 @@ def check(name, fn):
         results[name] = {"pass": True, "elapsed_s": round(time.monotonic() - t0, 3), **info}
         print(f"PASS {name}: {json.dumps(info)}", flush=True)
     except Exception as e:
-        results[name] = {"pass": False, "elapsed_s": round(time.monotonic() - t0, 3), "error": str(e)}
-        print(f"FAIL {name}: {e}", flush=True)
+        tb = traceback.format_exc()
+        results[name] = {"pass": False, "elapsed_s": round(time.monotonic() - t0, 3), "error": str(e), "traceback": tb}
+        print(f"FAIL {name}: {e}\n{tb}", flush=True)
 
 def t_psi():
     lines = {}
@@ -162,16 +170,21 @@ def t_alarm_epollwakeup_pl031():
     dt = round(time.monotonic() - t0, 3)
     return {"unpriv_eperm": True, "abort_errno": s2_err, "wake_dt_s": dt}
 
-def t_bpf_cgroup_skb():
-    # BPF_MAP_CREATE(0) HASH(1), key=4, val=4, max=8
-    attr = bytearray(64)
-    struct.pack_into("<IIII", attr, 0, 1, 4, 4, 8)
-    mfd = libc.syscall(280, 0, bytes(attr), 64)
-    assert mfd >= 0, f"BPF_MAP_CREATE errno={ctypes.get_errno()}"
-    os.close(mfd)
-    # Test tier-3 eBPF egress/ingress gate using af_inet UDP socket moved to tier-3
-    r = subprocess.run(
-        ["python3", "-c", """
+def _dozed(cmd):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(15.0)
+    s.connect("/run/avos/dozed.sock")
+    s.sendall((cmd.strip() + "\n").encode())
+    buf = b""
+    while not buf.endswith(b"\n"):
+        ch = s.recv(4096)
+        if not ch:
+            break
+        buf += ch
+    s.close()
+    return json.loads(buf.decode(errors="replace").strip())
+
+_GATE_CHILD = """
 import os, socket, json
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.settimeout(0.5)
@@ -179,16 +192,44 @@ s.sendto(b'BEFORE', ('127.0.0.1', 9))
 open('/sys/fs/cgroup/avos.slice/tier-3/cgroup.procs', 'w').write(str(os.getpid()))
 err = 0
 try:
-    s.sendto(b'BLOCKED', ('127.0.0.1', 9))
+    s.sendto(b'GATED', ('127.0.0.1', 9))
 except OSError as e:
     err = e.errno
-print(json.dumps({'blocked_errno': err}))
-"""],
-        capture_output=True, text=True, check=True,
-    )
-    info = json.loads(r.stdout.strip())
-    # If dozed BPF gate is active, blocked_errno == 1 (EPERM) during doze or 0 outside doze
-    return {"map_create_ok": True, **info}
+print(json.dumps({'errno': err}))
+"""
+
+def _gate_send_errno():
+    r = subprocess.run(["python3", "-c", _GATE_CHILD], capture_output=True, text=True, check=True)
+    return json.loads(r.stdout.strip())["errno"]
+
+def t_bpf_cgroup_skb():
+    # BPF_MAP_CREATE(0) HASH(1), key=4, val=4, max=8
+    attr = bytearray(64)
+    struct.pack_into("<IIII", attr, 0, 1, 4, 4, 8)
+    mfd = libc.syscall(280, 0, bytes(attr), 64)
+    assert mfd >= 0, f"BPF_MAP_CREATE errno={ctypes.get_errno()}"
+    os.close(mfd)
+    # avos-dozed attaches its cgroup/skb gate program to tier-3 for INGRESS and
+    # EGRESS. Drive the gate both ways and require the matching verdict, so the
+    # check fails if the program is not attached, not run, or ignored.
+    st = _dozed("status")
+    assert st.get("ok") and st.get("bpf_attached"), f"dozed BPF gate not attached: {st}"
+    assert "tier-3" in st.get("bpf_cgroups", ""), f"gate not on tier-3: {st}"
+    was_blocked = bool(st.get("net_blocked"))
+    try:
+        on = _dozed("net_gate on")
+        assert on.get("ok") and on.get("net_blocked") is True, on
+        blocked_errno = _gate_send_errno()
+        off = _dozed("net_gate off")
+        assert off.get("ok") and off.get("net_blocked") is False, off
+        open_errno = _gate_send_errno()
+    finally:
+        _dozed("net_gate " + ("on" if was_blocked else "off"))
+    # Linux: a cgroup/skb egress DROP surfaces to a UDP sender as EPERM.
+    assert blocked_errno == 1, f"gate on: UDP send from tier-3 returned errno {blocked_errno}, want EPERM"
+    assert open_errno == 0, f"gate off: UDP send from tier-3 returned errno {open_errno}, want success"
+    return {"map_create_ok": True, "blocked_errno": blocked_errno, "open_errno": open_errno,
+            "bpf_cgroups": st.get("bpf_cgroups")}
 
 def t_storage_suite():
     work = tempfile.mkdtemp(prefix="avos_d6_stor_")
@@ -333,14 +374,20 @@ def run_one(kind):
         "-device", "virtio-gpu-pci", "-display", "none",
         "-serial", "stdio",
     ]
-    con = vp.QemuConsole(cmd, f"/tmp/verify_track_c_d6_{kind}.log")
+    logp = f"/tmp/verify_track_c_d6_{kind}.log"
+    con = vp.QemuConsole(cmd, logp)
+    rc = 1
     try:
         con.wait_prompt(timeout=150.0)
         rc, out = upload_and_run(con, GUEST_D6, "/tmp/tc_d6.py", timeout=180.0)
         print(f"=== Track C D6 ({kind}) rc={rc} ===\n{out}", flush=True)
-        return rc
     finally:
         con.close()
+        findings = console_health.scan_file(logp)
+        if findings:
+            print(console_health.format_findings(findings, label=logp), file=sys.stderr, flush=True)
+            rc = 1
+    return rc
 
 def main():
     ap = argparse.ArgumentParser()
