@@ -39,6 +39,7 @@ python3 tools/check-doc-claims.py
 python3 tools/test_bench_console.py
 python3 tools/test_bench_victory.py
 python3 tools/test_check_verus_static.py
+python3 tools/test_diff_suites_parse.py
 ./tools/bhost
 (cd levia_os/daemons && cargo test)
 

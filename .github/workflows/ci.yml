@@ -50,6 +50,7 @@ jobs:
           python3 tools/test_bench_console.py
           python3 tools/test_bench_victory.py
           python3 tools/test_check_verus_static.py
+          python3 tools/test_diff_suites_parse.py
 
       - name: Run kernel host unit tests (bhost, the 19-test host_tests suite)
         run: ./tools/bhost

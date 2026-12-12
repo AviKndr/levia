@@ -25,6 +25,10 @@ GTEST_OK_RE = re.compile(r"^\[\s+OK\s+\]\s+(\S+)")
 GTEST_FAIL_RE = re.compile(r"^\[\s+FAILED\s+\]\s+(\S+)")
 GTEST_SKIP_RE = re.compile(r"^\[\s+SKIPPED\s+\]\s+(\S+)")
 KTAP_OK_RE = re.compile(r"^(not )?ok\s+\d+\s+(.*)$")
+# A kernel log line can land on the same console line as a TAP result
+# ("ok 17 global.KILL_one[   81.145088] audit: ..."). The printk timestamp
+# and what follows it are not part of the case name.
+KLOG_TAIL_RE = re.compile(r"\[\s*\d+\.\d{6}\]\s.*$")
 
 
 def make_shard_initrd(base_initrd, tests, per_test_timeout, out_initrd):
@@ -128,7 +132,7 @@ def parse_shard_log(txt):
                     mk = KTAP_OK_RE.match(cl)
                     if mk:
                         is_not = bool(mk.group(1))
-                        desc = mk.group(2).strip()
+                        desc = KLOG_TAIL_RE.sub("", mk.group(2)).strip()
                         if "# SKIP" in desc or "# skip" in desc:
                             st = "SKIP"
                         elif is_not:
