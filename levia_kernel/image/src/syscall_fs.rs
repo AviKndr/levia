@@ -33,6 +33,11 @@ pub(crate) exec static INODE_FLAGS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(
 pub(crate) exec static INODE_FLAGS_MAP_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 pub(crate) exec static IMMUTABLE_APPEND_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static XATTRS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+exec static APPEND_LOCK_CLASS: LockClass = LockClass::new("append_write");
+exec static APPEND_LOCK_0: sync::mutex::Mutex<()> = sync::mutex::Mutex::new(&APPEND_LOCK_CLASS, ());
+exec static APPEND_LOCK_1: sync::mutex::Mutex<()> = sync::mutex::Mutex::new(&APPEND_LOCK_CLASS, ());
+exec static APPEND_LOCK_2: sync::mutex::Mutex<()> = sync::mutex::Mutex::new(&APPEND_LOCK_CLASS, ());
+exec static APPEND_LOCK_3: sync::mutex::Mutex<()> = sync::mutex::Mutex::new(&APPEND_LOCK_CLASS, ());
 exec static DEFAULT_ACL_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 pub(crate) exec static ZERO_4K: [u8; 4096] = [0u8; 4096];
 
@@ -690,6 +695,10 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                     fs.release(loc.ino);
                                     return Err(EISDIR);
                                 }
+                                if vfs::is_dir(a.mode) && (flags & O_DIRECT) != 0 {
+                                    fs.release(loc.ino);
+                                    return Err(EINVAL);
+                                }
                                 let mask = open_perm_mask(flags);
                                 let fmt = a.mode & vfs::S_IFMT;
                                 if mask & vfs::MAY_WRITE != 0 && is_ro && (fmt == vfs::S_IFREG || fmt == vfs::S_IFDIR) {
@@ -768,10 +777,11 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                     crate::storage::init_ns(),
                                     loc,
                                     fs,
-                                    open_keep_flags(flags, false),
+                                    open_f_flags(open_keep_flags(flags, false)),
                                     fast_path_str,
                                     true,
                                     parent_inotify,
+                                    false,
                                 );
                                 if !want_inotify
                                     && hit.parent_ino != 0
@@ -923,10 +933,11 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                                             crate::storage::init_ns(),
                                                             loc,
                                                             fs,
-                                                            open_keep_flags(flags, false),
+                                                            open_f_flags(open_keep_flags(flags, false)),
                                                             fast_path_str,
                                                             true,
                                                             None,
+                                                            true,
                                                         );
                                                         if !crate::anon::has_inotify_watches()
                                                             || !crate::anon::inotify_may_match((fs_id, ino), Some((fs_id, dir_loc.ino)), 0x0fff_ffffu32)
@@ -1025,7 +1036,7 @@ pub(crate) fn do_open_path_file(
         nm.push_str(" (deleted)");
         let f = File::new_full(
             Kind::Inode { ns: v.clone(), loc, fs: v.fs(loc) },
-            open_keep_flags(flags, true),
+            open_f_flags(open_keep_flags(flags, true)),
             Some(nm),
             true,
             None,
@@ -1093,6 +1104,7 @@ pub(crate) fn do_open_path_file(
     if flags & O_DIRECTORY != 0 && !vfs::is_dir(a.mode) { return Err(ENOTDIR); }
     if flags & O_NOFOLLOW != 0 && vfs::is_lnk(a.mode) && flags & O_PATH == 0 { return Err(ELOOP); }
     if vfs::is_dir(a.mode) && (flags & O_ACCMODE != O_RDONLY || (existed && flags & O_CREAT != 0) || flags & O_TRUNC != 0) { return Err(EISDIR); }
+    if vfs::is_dir(a.mode) && flags & O_DIRECT != 0 && flags & O_PATH == 0 { return Err(EINVAL); }
     if existed && flags & O_PATH == 0 {
         const O_NOATIME: u32 = 0o1000000;
         if flags & O_NOATIME != 0 && crate::perm::owner_or_capable(&a).is_err() {
@@ -1287,7 +1299,7 @@ pub(crate) fn do_open_path_file(
     {
         crate::fanotify::notify_perm(v, l, vfs::is_dir(a.mode), crate::fanotify::FAN_OPEN_PERM)?;
     }
-    if flags & O_TRUNC != 0 && !(created && prev_size == 0) && a.mode & vfs::S_IFMT == vfs::S_IFREG && flags & O_ACCMODE != O_RDONLY {
+    if flags & O_TRUNC != 0 && !(created && prev_size == 0) && a.mode & vfs::S_IFMT == vfs::S_IFREG {
         let seals = memfd_seals(&fs_arc, l.ino);
         if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0) || (prev_size > 0 && seals & F_SEAL_SHRINK != 0) {
             return Err(EPERM);
@@ -1318,7 +1330,7 @@ pub(crate) fn do_open_path_file(
             crate::fanotify::notify_file(v, l, fan_par, crate::fanotify::FAN_OPEN, vfs::is_dir(a.mode));
         }
     }
-    let f = File::new_full(kind, open_keep_flags(flags, false), resolved_path, created, parent_inotify);
+    let f = File::new_full(kind, open_f_flags(open_keep_flags(flags, false)), resolved_path, created, parent_inotify);
     if ll_trunc_denied {
         f.ll_trunc_denied.store(true);
     }
@@ -1347,7 +1359,7 @@ fn open_proc_fd_file(tpid: u32, tfd: i32, flags: u32) -> Result<Shared<File>, i3
             Err(_) => return Err(ENOENT),
         }
     };
-    let keep = open_keep_flags(flags, false);
+    let keep = open_f_flags(open_keep_flags(flags, false));
     let acc = flags & O_ACCMODE;
     match &tf.kind {
         Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRW(p) => {
@@ -1389,7 +1401,7 @@ fn open_proc_fd_file(tpid: u32, tfd: i32, flags: u32) -> Result<Shared<File>, i3
 pub(crate) fn open_fifo_file(fs_id: usize, ino: u64, flags: u32) -> Result<Shared<File>, i32> {
     let p = process::Pipe::fifo(fs_id, ino);
     let nb = flags & O_NONBLOCK != 0;
-    let keep = open_keep_flags(flags, false);
+    let keep = open_f_flags(open_keep_flags(flags, false));
     let acc = flags & O_ACCMODE;
     let wait_for = {
         let _g = p.buf.lock();
@@ -1635,6 +1647,16 @@ pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: 
             if FSVERITY_ACTIVE.load_relaxed() && is_fsverity_enabled(fs.sb_id(), loc.ino) { return Err(EACCES); }
             let _pos_guard = if at.is_none() && !skip_pos_lock { Some(f.pos_lock.lock()) } else { None };
             let f_flags = f.flags.load_relaxed();
+            let _append_guard = if !noappend && f_flags & O_APPEND != 0 {
+                Some(match (loc.ino ^ (fs.sb_id() as u64)) & 3u64 {
+                    0u64 => APPEND_LOCK_0.lock(),
+                    1u64 => APPEND_LOCK_1.lock(),
+                    2u64 => APPEND_LOCK_2.lock(),
+                    _ => APPEND_LOCK_3.lock(),
+                })
+            } else {
+                None
+            };
             let pos = if !noappend && f_flags & O_APPEND != 0 {
                 fs.getattr(loc.ino)?.size
             } else {
@@ -3360,25 +3382,58 @@ pub(crate) fn sys_writev_opt(fd: i32, iov: u64, cnt: usize, at: Option<u64>, noa
                 let take = rem.min(k.len() - chunk_len);
                 if take == 0 { break; }
                 let mut tmp = vfs::vops::vec_zeroed(take);
+                let mut got = take;
                 if copy_from_user(&mut tmp, b.wrapping_add(seg_off as u64)).is_err() {
+                    got = 0;
+                    let src0 = b.wrapping_add(seg_off as u64);
+                    while got < take
+                        invariant
+                            0 <= got <= take,
+                            tmp@.len() == take,
+                        decreases take - got,
+                    {
+                        let addr = src0.wrapping_add(got as u64);
+                        let to_pg = (4096u64 - (addr % 4096u64)) as usize;
+                        let step = if take - got < to_pg { take - got } else { to_pg };
+                        let mut pbuf = vfs::vops::vec_zeroed(step);
+                        if copy_from_user(&mut pbuf, addr).is_err() {
+                            break;
+                        }
+                        let mut pj: usize = 0;
+                        while pj < step
+                            invariant
+                                0 <= pj <= step,
+                                pbuf@.len() == step,
+                                got + step <= take,
+                                tmp@.len() == take,
+                            decreases step - pj,
+                        {
+                            tmp[got + pj] = pbuf[pj];
+                            pj += 1;
+                        }
+                        got += step;
+                    }
                     faulted = true;
-                    break;
                 }
                 let _old_klen = k.len();
                 let mut ci: usize = 0;
-                while ci < take
+                while ci < got
                     invariant
-                        0 <= ci <= take,
+                        0 <= ci <= got,
+                        got <= take,
                         tmp@.len() == take,
                         chunk_len + take <= _old_klen,
                         k@.len() == _old_klen,
-                    decreases take - ci,
+                    decreases got - ci,
                 {
                     k[chunk_len + ci] = tmp[ci];
                     ci += 1;
                 }
-                chunk_len += take;
-                if seg_off + take == l { seg_i += 1; seg_off = 0; } else { seg_off += take; }
+                chunk_len += got;
+                if seg_off + got == l { seg_i += 1; seg_off = 0; } else { seg_off += got; }
+                if faulted {
+                    break;
+                }
             }
             if chunk_len == 0 {
                 if total > 0 {
@@ -3547,6 +3602,44 @@ pub(crate) fn sys_lseek(fd: i32, off: i64, whence: u32) -> R {
         }
         return Ok(new as i64);
     }
+    if whence == crate::syscall::SEEK_END {
+        if let Kind::Inode { fs, loc, .. } = &f.kind {
+            let sa = fs.getattr(loc.ino)?;
+            if vfs::is_dir(sa.mode) && fs_is_tmp_or_ram(fs.name()) {
+                return Err(EINVAL);
+            }
+            if sa.mode & vfs::S_IFMT == vfs::S_IFREG && vfs::vops::str_eq(fs.name(), "proc") {
+                if let Some(ref pp) = f.path {
+                    let pb = pp.as_bytes();
+                    if pb.len() > 6 && vfs::vops::str_starts_with(pp, "/proc/") {
+                        // a file directly in /proc, not under a pid or a subdirectory
+                        let mut top = pb[6] < b'0' || pb[6] > b'9';
+                        let mut bi: usize = 6;
+                        while bi < pb.len() && top
+                            invariant
+                                6 <= bi <= pb@.len(),
+                            decreases pb@.len() - bi,
+                        {
+                            if pb[bi] == b'/' {
+                                top = false;
+                            }
+                            bi += 1;
+                        }
+                        // the ones that are not seq_file: kcore, kmsg, sysrq-trigger, kpage*, config.gz
+                        if top
+                            && !vfs::vops::str_eq(pp, "/proc/kcore")
+                            && !vfs::vops::str_eq(pp, "/proc/kmsg")
+                            && !vfs::vops::str_eq(pp, "/proc/sysrq-trigger")
+                            && !vfs::vops::str_eq(pp, "/proc/config.gz")
+                            && !vfs::vops::str_starts_with(pp, "/proc/kpage")
+                        {
+                            return Err(EINVAL);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let size = match &f.kind {
         Kind::Inode { fs, loc, .. } => fs.getattr(loc.ino)?.size,
         Kind::Chr { dev, .. } if dev.seekable() => match dev.seek_size() { Some(s) => s, None => 0 },
@@ -3599,7 +3692,7 @@ pub(crate) fn sys_getdents64(fd: i32, ubuf: u64, count: usize) -> R {
         Kind::Inode { ns: f_ns, fs, loc } => (f_ns, fs, loc),
         _ => return Err(ENOTDIR),
     };
-    if count == 0 { return Err(EINVAL); }
+    if count == 0 || count > 0x7fff_ffffusize { return Err(EINVAL); }
     if !crate::uaccess::access_ok(ubuf, count) { return Err(EFAULT); }
     {
         let _pos_guard = f.pos_lock.lock();
@@ -3744,6 +3837,40 @@ pub(crate) fn sys_dup3(old: i32, new: i32, flags: u32) -> R {
     Ok(new as i64)
 }
 
+/// find_vpid(): whether `vpid` names a thread, a process, or a process group or session
+/// in use, in the caller's pid namespace.
+fn vpid_in_use(vpid: i32) -> (yes: bool)
+    ensures
+        vpid <= 0i32 ==> !yes,
+{
+    if vpid <= 0 {
+        return false;
+    }
+    let hp = match crate::nsproxy::host_pid_for_current(vpid as u32) {
+        Some(x) => x,
+        None => return false,
+    };
+    if process::find_thread(hp).is_some() || process::find_process(hp).is_some() {
+        return true;
+    }
+    let tbl = process::PROCS.lock_irqsave();
+    let pids = vfs::vops::btree_keys(&*tbl);
+    let mut i: usize = 0;
+    while i < pids.len()
+        invariant
+            0 <= i <= pids@.len(),
+        decreases pids@.len() - i,
+    {
+        if let Some(p) = tbl.get(&pids[i]) {
+            if p.pgid.load() == hp || p.sid.load() == hp {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> R {
     const F_DUPFD: u32 = 0;
     const F_GETFD: u32 = 1;
@@ -3765,6 +3892,7 @@ pub(crate) fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> R {
     const F_SETLEASE: u32 = 1024;
     const F_GETLEASE: u32 = 1025;
     const F_NOTIFY: u32 = 1026;
+    const F_DUPFD_QUERY: u32 = 1027;
     const F_CREATED_QUERY: u32 = 1028;
     const F_DUPFD_CLOEXEC: u32 = 1030;
     const F_SETPIPE_SZ: u32 = 1031;
@@ -3772,6 +3900,13 @@ pub(crate) fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> R {
     const F_ADD_SEALS: u32 = 1033;
     const F_GET_SEALS: u32 = 1034;
     let f = file(fd)?;
+    // check_fcntl_cmd(): an O_PATH fd takes only these.
+    if f.is_path()
+        && !(cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC || cmd == F_DUPFD_QUERY || cmd == F_GETFD
+            || cmd == F_SETFD || cmd == F_GETFL || cmd == F_CREATED_QUERY)
+    {
+        return Err(EBADF);
+    }
     match cmd {
         F_DUPFD | F_DUPFD_CLOEXEC => {
             #[verifier::truncate]
@@ -3794,7 +3929,12 @@ pub(crate) fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> R {
         }
         F_GETFL => Ok(f.flags.load() as i64),
         F_SETFL => {
-            let next = fcntl_apply_setfl(f.flags.load(), arg);
+            let cur = f.flags.load();
+            let next = fcntl_apply_setfl(cur, arg);
+            // fasync_helper() records the fd that turns O_ASYNC on (fa_fd): si_fd.
+            if (cur & O_ASYNC) == 0 && (next & O_ASYNC) != 0 {
+                f.async_fd.store(fd);
+            }
             f.flags.store(next);
             if next & O_ASYNC != 0 {
                 if let Kind::PipeRead(p) | Kind::PipeRW(p) = &f.kind {
@@ -3825,7 +3965,10 @@ pub(crate) fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> R {
             Ok(0)
         }
         F_SETOWN => {
-            let (oty, pid) = fcntl_encode_setown(arg);
+            let (oty, pid) = fcntl_encode_setown(arg)?;
+            if pid != 0 && !vpid_in_use(pid) {
+                return Err(ESRCH);
+            }
             let sc = crate::perm::current();
             f.owner_type.store(oty);
             f.owner_pid.store(pid);
@@ -3849,6 +3992,9 @@ pub(crate) fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> R {
         F_SETOWN_EX => {
             let ex: [i32; 2] = match read_val(arg) { Ok(v) => v, Err(_) => return Err(EFAULT) };
             let (oty, pid) = fcntl_validate_setown_ex(ex[0], ex[1])?;
+            if pid != 0 && !vpid_in_use(pid) {
+                return Err(ESRCH);
+            }
             let sc = crate::perm::current();
             f.owner_type.store(oty);
             f.owner_pid.store(pid);
@@ -5150,6 +5296,40 @@ pub(crate) fn sys_renameat2(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> R
 }
 
 pub(crate) fn do_renameat2_path(v: &Arc<Vfs>, ob: Loc, o: &str, nb: Loc, n: &str, flags: u32) -> R {
+    // do_renameat2(): after filename_parentat() of both names, a last component
+    // that is ".", ".." or the root itself (resolve_parent's EEXIST) is EBUSY.
+    {
+        let mut odd_last = false;
+        let mut first_err: Option<i32> = None;
+        let rename_names = [(ob, o), (nb, n)];
+        let mut ri: usize = 0;
+        while ri < 2
+            decreases 2usize - ri,
+        {
+            let (rb, rp) = rename_names[ri];
+            match v.resolve_parent(rb, rp) {
+                Ok((_, nm)) => {
+                    if vfs::vops::str_eq(&nm, ".") || vfs::vops::str_eq(&nm, "..") {
+                        odd_last = true;
+                    }
+                }
+                Err(e) => {
+                    if e == EEXIST {
+                        odd_last = true;
+                    } else if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            ri += 1;
+        }
+        if odd_last {
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+            return Err(EBUSY);
+        }
+    }
     let opar_cmp = match v.resolve_parent(ob, o) {
         Ok((l, _)) => Some(l),
         Err(_) => None,
@@ -5624,6 +5804,14 @@ pub(crate) fn sys_truncate(path: u64, len: i64) -> R {
         if let Some(xt) = crate::process::current_thread() { crate::signal::send_thread_info(&xt, 25, crate::signal::info_from_current(25, crate::signal::SI_USER)); }
         return Err(EFBIG);
     }
+    if vfs::is_reg(a.mode) && !crate::perm::has(crate::perm::CAP_FSETID) {
+        let mut kill: u32 = 0;
+        if a.mode & vfs::S_ISUID != 0 { kill |= vfs::S_ISUID; }
+        if a.mode & (vfs::S_ISGID | 0o010) == (vfs::S_ISGID | 0o010) { kill |= vfs::S_ISGID; }
+        if kill != 0 && !crate::perm::capable_wrt_inode(&a, crate::perm::CAP_FSETID) {
+            v.fs(l).setattr(l.ino, &vfs::SetAttr { mode: Some(a.mode & 0o7777 & !kill), ..Default::default() })?;
+        }
+    }
     let r = setattr_at(AT_FDCWD, path, 0, vfs::SetAttr { size: Some(len as u64), ..Default::default() })?;
     if (len as u64) < a.size {
         if crate::pstore_quota::QUOTA_ACTIVE.load() {
@@ -5707,6 +5895,7 @@ pub(crate) fn do_fallocate_file(f: &File, mode: u32, off: i64, len: i64) -> R {
     if !f.writable() { return Err(EBADF); }
     let (f_ns, fs, loc) = match &f.kind {
         Kind::Inode { ns: f_ns, fs, loc } => (f_ns, fs, loc),
+        Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRW(_) => return Err(ESPIPE),
         _ => return Err(ENODEV),
     };
     if f_ns.is_ro(*loc) { return Err(EROFS); }
@@ -5719,7 +5908,26 @@ pub(crate) fn do_fallocate_file(f: &File, mode: u32, off: i64, len: i64) -> R {
         if mode & 2 != 0 && seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 { return Err(EPERM); }
         if mode == 0 && (end_i64 as u64) > a.size && seals & F_SEAL_GROW != 0 { return Err(EPERM); }
     }
+    if mode & 0x01 == 0 && mode & 0x02 == 0 && (end_i64 as u64) > a.size {
+        let fsize_lim = match current_process() {
+            Some(p) => p.rlimits.lock_irqsave()[1][0],
+            None => u64::MAX,
+        };
+        if (end_i64 as u64) > fsize_lim {
+            if let Some(xt) = crate::process::current_thread() { crate::signal::send_thread_info(&xt, 25, crate::signal::info_from_current(25, crate::signal::SI_USER)); }
+            return Err(EFBIG);
+        }
+    }
     fs.fs_ctl(loc.ino, vfs::FsOp::Fallocate { mode, off: off as u64, len: len as u64 })?;
+    {
+        let now_total = crate::time::realtime_ns();
+        let se = vfs::SetAttrExt {
+            base: vfs::SetAttr { mtime: Some(now_total / 1_000_000_000), ..Default::default() },
+            atime_ns: None,
+            mtime_ns: Some((now_total % 1_000_000_000) as u32),
+        };
+        let _ = fs.fs_ctl(loc.ino, vfs::FsOp::SetAttrExt(se));
+    }
     if mode & 0x08 != 0 {
         usermm::punch_file_cache_and_unmap(fs, loc.ino, off as u64, u64::MAX);
         if let Ok(na) = fs.getattr(loc.ino) {
@@ -6128,7 +6336,14 @@ pub(crate) fn sys_getcwd(buf: u64, size: usize) -> R {
         }
         fs.cwd
     };
-    let mut s = ns().path_of(cwd)?;
+    let (walked, reachable) = ns().path_of_walk(cwd, true)?;
+    let mut s = if reachable {
+        walked
+    } else {
+        let mut u = String::from("(unreachable)");
+        u.push_str(walked.as_str());
+        u
+    };
     s.push('\0');
     if s.as_str().len() > size { return Err(ERANGE); }
     match copy_to_user(buf, s.as_str().as_bytes()) {
@@ -7784,6 +7999,14 @@ pub(crate) fn memfd_fcntl(f: &File, add: bool, arg: u32) -> R {
         Kind::Inode { fs, loc, .. } => (fs, loc),
         _ => return Err(EINVAL),
     };
+    if vfs::vops::str_eq(fs.name(), "tmpfs") {
+        let ta = fs.getattr(loc.ino)?;
+        if ta.mode & vfs::S_IFMT != vfs::S_IFREG { return Err(EINVAL); }
+        if !add { return Ok(F_SEAL_SEAL as i64); }
+        if !f.writable() { return Err(EPERM); }
+        if arg & !0x3f != 0 { return Err(EINVAL); }
+        return Err(EPERM);
+    }
     if !vfs::vops::str_eq(fs.name(), "memfd") { return Err(EINVAL); }
     if !add { return Ok(memfd_seals(fs, loc.ino) as i64); }
     if !f.writable() { return Err(EPERM); }
@@ -8381,6 +8604,18 @@ pub(crate) fn do_setxattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String>
 
 pub(crate) fn do_getxattr((v, l, mode, abs_p): (Arc<Vfs>, Loc, u32, Option<String>), name_ptr: u64, val_ptr: u64, size: usize) -> R {
     let name = read_xattr_name(name_ptr)?;
+    let xa_user = vfs::vops::str_starts_with(&name, "user.");
+    if xa_user {
+        check_xattr_ns(&name, mode, false)?;
+    }
+    if xa_user
+        || !(vfs::vops::str_starts_with(&name, "security.")
+            || vfs::vops::str_starts_with(&name, "system.")
+            || vfs::vops::str_starts_with(&name, "trusted."))
+    {
+        let xa = v.stat(l)?;
+        crate::perm::check_loc(&v.fs(l), l.ino, &xa, vfs::MAY_READ)?;
+    }
     check_xattr_ns(&name, mode, false)?;
     let val = match v.fs(l).fs_ctl(l.ino, vfs::FsOp::GetXattr(&name)) {
         Ok(vfs::FsOpReply::Bytes(b)) => b,

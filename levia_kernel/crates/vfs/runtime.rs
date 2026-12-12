@@ -4875,7 +4875,20 @@ impl Vfs {
     }
 
     /// The path of `l`, walking `".."` to the root: `getcwd(2)`, `/proc/mounts`.
-    pub fn path_of(&self, mut l: Loc) -> Result<String> {
+    pub fn path_of(&self, l: Loc) -> Result<String> {
+        match self.path_of_walk(l, false) {
+            Ok((s, _)) => Ok(s),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The path of `l`, and whether the walk met the process root. With
+    /// `allow_outside` a location outside that root yields its global path and
+    /// `false` instead of ENOENT.
+    pub fn path_of_walk(&self, mut l: Loc, allow_outside: bool) -> (res: Result<(String, bool)>)
+        ensures
+            (res.is_ok() && !allow_outside) ==> res.unwrap().1,
+    {
         let mut parts: Vec<String> = Vec::new();
         let proot = match perm() {
             Some(p) => p.root(),
@@ -4927,9 +4940,12 @@ impl Vfs {
             step += 1;
         }
         if proot.is_some() && !hit_proot {
-            return Err(ENOENT);
+            if !allow_outside {
+                return Err(ENOENT);
+            }
+            return Ok((format_parts_reverse(&parts), false));
         }
-        Ok(format_parts_reverse(&parts))
+        Ok((format_parts_reverse(&parts), true))
     }
 
     fn fs_root_path(fs: &FsHandle, ino: Ino) -> String {
@@ -5496,9 +5512,11 @@ impl Vfs {
     }
 
     pub fn link_loc(&self, src: Loc, cwd: Loc, new: &str) -> Result<()> {
-        if vops::bytes_ends_with(new.as_bytes(), b"/") { return Err(EISDIR); }
+        let trailing_slash = vops::bytes_ends_with(new.as_bytes(), b"/");
         let (d, name) = self.resolve_parent(cwd, new)?;
         if self.lookup_one(d, &name).is_ok() { return Err(EEXIST); }
+        // filename_create(): with a trailing slash a directory was asked for.
+        if trailing_slash { return Err(ENOENT); }
         let _ = self.may_create(d)?;
         if src.mnt != d.mnt { return Err(EXDEV); }
         if is_dir(self.stat(src)?.mode) { return Err(EPERM); }

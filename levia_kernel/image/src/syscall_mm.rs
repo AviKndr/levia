@@ -244,6 +244,10 @@ fn proc_rlim_as() -> u64 {
 
 pub(crate) fn sys_brk(addr: u64) -> R {
     let (rlim, rlim_as) = proc_rlim_stack_as();
+    let rlim_data = match current_process() {
+        Some(p) => p.rlimits.lock_irqsave()[2][0],
+        None => u64::MAX,
+    };
     let cap_ipc_lock = crate::perm::has(14);
     let mm = match process::current_mm() {
         Some(m) => m,
@@ -253,6 +257,9 @@ pub(crate) fn sys_brk(addr: u64) -> R {
         let mut g = mm.lock();
         let cur = g.brk;
         if !brk_addr_in_bounds(g.brk_start, addr) {
+            return Ok(cur as i64);
+        }
+        if rlim_data != u64::MAX && addr.saturating_sub(g.brk_start) > rlim_data {
             return Ok(cur as i64);
         }
         let old_end = page_up(cur);
@@ -323,8 +330,17 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
         return Err(EINVAL);
     }
     let is_shared = validate_mmap_pre_fd(flags, off)?;
+    // do_mmap(): an anonymous mapping is MAP_SHARED or MAP_PRIVATE, nothing else.
+    if flags & MAP_ANONYMOUS != 0 && (flags & 0x0f) == crate::syscall::MAP_SHARED_VALIDATE {
+        return Err(EINVAL);
+    }
     let f_opt = if flags & MAP_ANONYMOUS == 0 {
-        Some(file(fd)?)
+        let f = file(fd)?;
+        // fget() does not return O_PATH files.
+        if f.is_path() {
+            return Err(EBADF);
+        }
+        Some(f)
     } else {
         None
     };
@@ -341,6 +357,21 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
     let (file_ref, special) = if let Some(f) = f_opt {
         if !f.readable() {
             return Err(EACCES);
+        }
+        // do_mmap(): a directory has no f_op->mmap; file_mmap_ok() bounds a
+        // regular file's last page by MAX_LFS_FILESIZE.
+        if let Kind::Inode { ns: d_ns, loc: d_loc, .. } = &f.kind {
+            if let Ok(a) = d_ns.stat(*d_loc) {
+                if vfs::is_dir(a.mode) {
+                    return Err(ENODEV);
+                }
+                if vfs::is_reg(a.mode) {
+                    let max_lfs: u64 = 0x7fff_ffff_ffff_ffffu64;
+                    if len > max_lfs || (off >> 12) > ((max_lfs - len) >> 12) {
+                        return Err(vfs::errno::EOVERFLOW);
+                    }
+                }
+            }
         }
         if is_shared && prot & PROT_WRITE != 0 {
             // written back when the last mapping goes or on msync; read() and
@@ -592,8 +623,11 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
         (false, u64::MAX)
     };
     if want_lock {
+        if flags & MAP_LOCKED_FLAG != 0 && rlim == 0 && !cap_ipc_lock {
+            return Err(EPERM);
+        }
         if !cap_ipc_lock && ((g.locked_pages() as u64).saturating_mul(PAGE)).saturating_add(len) > rlim {
-            return Err(ENOMEM);
+            return Err(EAGAIN);
         }
     }
     if !is_shared && file_ref.is_none() && special.is_none() && !is_hugetlb && (prot & PROT_WRITE != 0) {
@@ -745,7 +779,24 @@ pub(crate) fn sys_mlock(addr: u64, len: u64, flags: u32) -> R {
         Some(m) => m,
         None => return Err(ENOMEM),
     };
-    mm.lock().mlock_range(start, end, true, flags & 1 != 0, rlim, cap)?;
+    let mut g = mm.lock();
+    g.mlock_range(start, end, true, flags & 1 != 0, rlim, cap)?;
+    if flags & 1 == 0 {
+        let vkeys = vfs::vops::btree_keys(&g.vmas);
+        let mut vi: usize = 0;
+        while vi < vkeys.len()
+            invariant
+                0 <= vi <= vkeys@.len(),
+            decreases vkeys@.len() - vi,
+        {
+            if let Some(v) = g.vmas.get(&vkeys[vi]) {
+                if v.start < end && v.end > start && v.prot & (PROT_READ | PROT_WRITE | 4u32) == 0 {
+                    return Err(ENOMEM);
+                }
+            }
+            vi += 1;
+        }
+    }
     Ok(0)
 }
 
@@ -1413,6 +1464,15 @@ pub(crate) fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_a
     }
     if v.special.is_some() && nl > ol {
         return Err(EFAULT);
+    }
+    if v.locked && nl > ol && !crate::perm::has(14) {
+        let ml = match current_process() {
+            Some(p) => p.rlimits.lock_irqsave()[8][0],
+            None => u64::MAX,
+        };
+        if ((g.locked_pages() as u64).saturating_mul(PAGE)).saturating_add(nl - ol) > ml {
+            return Err(EAGAIN);
+        }
     }
     if v.hugetlb {
         let m = usermm::HUGE_PAGE_SIZE - 1;

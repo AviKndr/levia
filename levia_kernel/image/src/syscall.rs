@@ -72,6 +72,7 @@ pub const ABI_O_RDONLY: u32 = 0;
 pub const ABI_O_WRONLY: u32 = 1;
 pub const ABI_O_RDWR: u32 = 2;
 pub const ABI_O_CREAT: u32 = 0o100;
+pub const ABI_O_NOCTTY: u32 = 0o400;
 pub const ABI_O_EXCL: u32 = 0o200;
 pub const ABI_O_TRUNC: u32 = 0o1000;
 pub const ABI_O_APPEND: u32 = 0o2000;
@@ -80,6 +81,8 @@ pub const ABI_O_ASYNC: u32 = 0o20000;
 pub const ABI_O_DIRECTORY: u32 = 0o40000;
 pub const ABI_O_NOFOLLOW: u32 = 0o100000;
 pub const ABI_O_DIRECT: u32 = 0o200000;
+/// arm64's O_LARGEFILE, which 64-bit open() forces on (force_o_largefile()).
+pub const ABI_O_LARGEFILE: u32 = 0o400000;
 #[allow(dead_code)]
 pub const ABI_O_NOATIME: u32 = 0o1000000;
 pub const ABI_O_CLOEXEC: u32 = 0o2000000;
@@ -587,6 +590,21 @@ pub const fn open_keep_flags(flags: u32, is_tmpfile: bool) -> (kept: u32)
             );
     }
     kept
+}
+
+/// The status flags open() leaves in struct file (f_flags), which F_GETFL reports:
+/// build_open_how() keeps only O_PATH_FLAGS with O_PATH (O_CLOEXEC is never stored),
+/// do_dentry_open() drops O_NOCTTY, and 64-bit open() forces O_LARGEFILE otherwise.
+pub const fn open_f_flags(kept: u32) -> (ff: u32)
+    ensures
+        (kept & ABI_O_PATH) != 0u32 ==> ff == (kept & (ABI_O_PATH | ABI_O_DIRECTORY | ABI_O_NOFOLLOW)),
+        (kept & ABI_O_PATH) == 0u32 ==> ff == ((kept & !ABI_O_NOCTTY) | ABI_O_LARGEFILE),
+{
+    if (kept & ABI_O_PATH) != 0 {
+        kept & (ABI_O_PATH | ABI_O_DIRECTORY | ABI_O_NOFOLLOW)
+    } else {
+        (kept & !ABI_O_NOCTTY) | ABI_O_LARGEFILE
+    }
 }
 
 #[verifier::spinoff_prover]
@@ -1617,18 +1635,22 @@ pub const fn fcntl_validate_setsig(arg: u64) -> (res: Result<u32, i32>)
     }
 }
 
-pub const fn fcntl_encode_setown(arg: u64) -> (out: (u32, i32))
+pub const fn fcntl_encode_setown(arg: u64) -> (out: Result<(u32, i32), i32>)
     ensures
-        ((arg as i32) < 0i32) ==> out.0 == 2u32,
-        ((arg as i32) >= 0i32) ==> (out.0 == 1u32 && out.1 == (arg as i32)),
+        ((arg as i32) == i32::MIN) ==> out == Err::<(u32, i32), i32>(EINVAL),
+        ((arg as i32) < 0i32 && (arg as i32) != i32::MIN) ==> out == Ok::<(u32, i32), i32>((2u32, -(arg as i32))),
+        ((arg as i32) >= 0i32) ==> out == Ok::<(u32, i32), i32>((1u32, arg as i32)),
 {
     #[verifier::truncate]
     let pid = arg as i32;
     if pid < 0 {
-        let neg_pid = if pid == i32::MIN { i32::MIN } else { -pid };
-        (2u32, neg_pid)
+        // f_setown(): "avoid overflow below"
+        if pid == i32::MIN {
+            return Err(EINVAL);
+        }
+        Ok((2u32, -pid))
     } else {
-        (1u32, pid)
+        Ok((1u32, pid))
     }
 }
 
@@ -1636,10 +1658,14 @@ pub const fn fcntl_validate_setown_ex(owner_type: i32, pid: i32) -> (res: Result
     ensures
         res.is_ok() <==> (0i32 <= owner_type && owner_type <= 2i32 && pid >= 0i32),
         res.is_ok() ==> res.unwrap() == (owner_type as u32, pid),
-        res.is_err() ==> res.unwrap_err() == EINVAL,
+        !(0i32 <= owner_type && owner_type <= 2i32) ==> res == Err::<(u32, i32), i32>(EINVAL),
+        (0i32 <= owner_type && owner_type <= 2i32 && pid < 0i32) ==> res == Err::<(u32, i32), i32>(ESRCH),
 {
-    if owner_type < 0 || owner_type > 2 || pid < 0 {
+    if owner_type < 0 || owner_type > 2 {
         Err(EINVAL)
+    } else if pid < 0 {
+        // f_setown_ex(): find_vpid() finds nothing for a negative pid.
+        Err(ESRCH)
     } else {
         Ok((owner_type as u32, pid))
     }
@@ -3619,22 +3645,30 @@ fn sys_clone3(regs: &mut PtRegs, args: u64, size: usize) -> R {
     let set_tid_size = read_u64_le_at(&raw, 72);
     let cg_raw = read_u64_le_at(&raw, 80);
     let sp = validate_clone3_args(flags, exit_signal, stack, stack_size, set_tid, set_tid_size, size)?;
-    let req_tid: Option<u32> = if set_tid_size > 0 {
+    // copy_clone_args_from_user() reads every set_tid entry; alloc_pid() takes
+    // none below 1 (the upper bound is checked per namespace).
+    let mut req_tids: Vec<u32> = Vec::new();
+    if set_tid_size > 0 {
         let old = crate::nsproxy::current();
         let cap_cr = crate::nsproxy::ns_capable(&old.user, crate::perm::CAP_CHECKPOINT_RESTORE);
         let cap_admin = crate::nsproxy::ns_capable(&old.user, crate::perm::CAP_SYS_ADMIN);
-        require_cap(cap_cr || cap_admin)?;
-        let tid0: i32 = match read_val(set_tid) {
-            Ok(v) => v,
-            Err(e) => return Err(efault(e)),
-        };
-        if tid0 <= 0 {
-            return Err(EINVAL);
+        let mut si: u64 = 0;
+        while si < set_tid_size && si < 32
+            decreases 32u64 - si,
+        {
+            let addr = match set_tid.checked_add(si * 4) { Some(a) => a, None => return Err(EFAULT) };
+            let t: i32 = match read_val(addr) {
+                Ok(v) => v,
+                Err(e) => return Err(efault(e)),
+            };
+            if t <= 0 {
+                return Err(EINVAL);
+            }
+            req_tids.push(t as u32);
+            si += 1;
         }
-        Some(tid0 as u32)
-    } else {
-        None
-    };
+        require_cap(cap_cr || cap_admin)?;
+    }
     let target_cg = if flags & ABI_CLONE_INTO_CGROUP != 0 {
         let cg_fd = cg_raw as i32;
         let f = file(cg_fd)?;
@@ -3659,7 +3693,7 @@ fn sys_clone3(regs: &mut PtRegs, args: u64, size: usize) -> R {
             Err(e) => return Err(efault(e)),
         };
     }
-    let tid = process::clone_into_tid(regs, (flags & !(ABI_CLONE_CLEAR_SIGHAND | ABI_CLONE_INTO_CGROUP | ABI_CLONE_PIDFD)) | exit_signal, sp, parent_tid, tls, child_tid, target_cg, req_tid)?;
+    let tid = process::clone_into_tid(regs, (flags & !(ABI_CLONE_CLEAR_SIGHAND | ABI_CLONE_INTO_CGROUP | ABI_CLONE_PIDFD | ABI_CLONE_NEWTIME)) | exit_signal, sp, parent_tid, tls, child_tid, target_cg, req_tids, flags & ABI_CLONE_CLEAR_SIGHAND != 0, flags & ABI_CLONE_NEWTIME != 0)?;
     if flags & ABI_CLONE_PIDFD != 0 {
         let pfd = crate::anon::alloc_pidfd_for(tid)?;
         match write_val(pidfd, &pfd) {
@@ -3892,6 +3926,32 @@ fn sys_execve(regs: &mut PtRegs, dirfd: i32, path: u64, argv: u64, envp: u64, fl
     Ok(0)
 }
 
+/// struct rusage for a reported child (getrusage(p, RUSAGE_BOTH) in wait_task_zombie()):
+/// `ut` is its whole CPU time, `stime` the system part.
+/// struct rusage as 18 words.
+pub type RusageWords = [u64; 18];
+
+fn child_rusage_words(ut: u64, stime: u64, cru: &process::ChildRusage) -> (ru: RusageWords)
+    ensures
+        ru[2] == stime / 1_000_000_000u64,
+        ru[3] == (stime % 1_000_000_000u64) / 1000u64,
+{
+    let mut ru = [0u64; 18];
+    let ut_only = ut.saturating_sub(stime);
+    ru[0] = ut_only / 1_000_000_000;
+    ru[1] = (ut_only % 1_000_000_000) / 1000;
+    ru[2] = stime / 1_000_000_000;
+    ru[3] = (stime % 1_000_000_000) / 1000;
+    ru[4] = cru.maxrss_kb;
+    ru[8] = cru.minflt;
+    ru[9] = cru.majflt;
+    ru[11] = cru.inblock;
+    ru[12] = cru.oublock;
+    ru[16] = cru.nvcsw;
+    ru[17] = cru.nivcsw;
+    ru
+}
+
 fn sys_wait4(pid: i64, status: u64, options: u32, rusage: u64) -> R {
     validate_wait4_args(pid, options)?;
     let qpid = if pid > 0 {
@@ -3922,19 +3982,7 @@ fn sys_wait4(pid: i64, status: u64, options: u32, rusage: u64) -> R {
         }
         if rusage != 0 {
             require_user_range(rusage, 144)?;
-            let mut ru = [0u64; 18];
-            let ut_only = ut.saturating_sub(stime);
-            ru[0] = ut_only / 1_000_000_000;
-            ru[1] = (ut_only % 1_000_000_000) / 1000;
-            ru[2] = stime / 1_000_000_000;
-            ru[3] = (stime % 1_000_000_000) / 1000;
-            ru[4] = cru.maxrss_kb;
-            ru[8] = cru.minflt;
-            ru[9] = cru.majflt;
-            ru[11] = cru.inblock;
-            ru[12] = cru.oublock;
-            ru[16] = cru.nvcsw;
-            ru[17] = cru.nivcsw;
+            let ru = child_rusage_words(ut, stime, &cru);
             match write_val(rusage, &ru) {
                 Ok(_) => {}
                 Err(e) => return Err(efault(e)),
@@ -3945,7 +3993,7 @@ fn sys_wait4(pid: i64, status: u64, options: u32, rusage: u64) -> R {
 }
 
 /// waitid(2): which children, which events; the answer in a siginfo.
-fn sys_waitid(idtype: u32, id: i32, infop: u64, options: u32, _ru: u64) -> R {
+fn sys_waitid(idtype: u32, id: i32, infop: u64, options: u32, ru: u64) -> R {
     const WNOHANG: u32 = 1;
     const WSTOPPED: u32 = 2;
     const WEXITED: u32 = 4;
@@ -3989,9 +4037,16 @@ fn sys_waitid(idtype: u32, id: i32, infop: u64, options: u32, _ru: u64) -> R {
         _ => return Err(EINVAL),
     };
     let wait_flags = (options & (WNOHANG | WSTOPPED | WEXITED | WCONTINUED)) | if pidfd_nb { WNOHANG } else { 0 };
-    let (vpid, st, ut, _, uid, _) = process::wait_opts(pid, wait_flags, options & WNOWAIT != 0)?;
+    let (vpid, st, ut, stime, uid, cru) = process::wait_opts(pid, wait_flags, options & WNOWAIT != 0)?;
     if vpid == 0 && pidfd_nb && options & WNOHANG == 0 {
         return Err(EAGAIN);
+    }
+    // SYSCALL_DEFINE5(waitid): the rusage of a reported child goes to the fifth argument.
+    if vpid != 0 && ru != 0 {
+        let words = child_rusage_words(ut, stime, &cru);
+        if write_val(ru, &words).is_err() {
+            return Err(EFAULT);
+        }
     }
     if infop != 0 {
         require_user_range(infop, 128)?;
@@ -7141,6 +7196,7 @@ pub fn dispatch(regs: &mut PtRegs) {
             return;
         }
     }
+    let mut traced_skip = false;
     let nr = if (sflags & sched::SFLAG_PTRACED) != 0 {
         // As arm64 el0_svc_common(): a user-issued syscall(-1) returns -ENOSYS even
         // if the tracer skips it without setting x0.
@@ -7150,13 +7206,13 @@ pub fn dispatch(regs: &mut PtRegs) {
         let sc_before = regs.syscallno;
         crate::ptrace::ptrace_syscall_enter(regs);
         // syscall_trace_enter() returns regs->syscallno: a tracer changes the syscall
-        // with NT_ARM_SYSTEM_CALL, not x8. -1 skips it with x0 as the result; another
-        // number runs as invoke_syscall()'s unsigned scno (ENOSYS when out of range).
+        // with NT_ARM_SYSTEM_CALL, not x8. -1 skips it with x0 as the result, after
+        // secure_computing() has seen it; another number runs as invoke_syscall()'s
+        // unsigned scno (ENOSYS when out of range).
         if regs.syscallno == -1 {
-            crate::ptrace::ptrace_syscall_exit(regs);
-            return;
-        }
-        if regs.syscallno != sc_before { regs.syscallno as u32 as usize } else { nr }
+            traced_skip = true;
+            0xffff_ffffusize
+        } else if regs.syscallno != sc_before { regs.syscallno as u32 as usize } else { nr }
     } else {
         nr
     };
@@ -7168,6 +7224,10 @@ pub fn dispatch(regs: &mut PtRegs) {
         if (sched::current_syscall_fast_flags() & sched::SFLAG_PTRACED) != 0 {
             crate::ptrace::ptrace_syscall_exit(regs);
         }
+        return;
+    }
+    if traced_skip {
+        crate::ptrace::ptrace_syscall_exit(regs);
         return;
     }
     // A SECCOMP_RET_TRACE tracer may have changed the syscall; check_syscall() skipped
@@ -7538,7 +7598,7 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         }
         59 => sys_pipe2(a0, a1 as u32),
         60 => crate::pstore_quota::sys_quotactl(a0 as u32, a1, a2 as u32, a3),
-        61 => sys_getdents64(a0 as i32, a1, a2 as usize),
+        61 => sys_getdents64(a0 as i32, a1, a2 as u32 as usize),
         62 => sys_lseek(a0 as i32, a1 as i64, a2 as u32),
         63 => sys_read(a0 as i32, a1, a2 as usize, None),
         64 => sys_write(a0 as i32, a1, a2 as usize, None),
@@ -7568,7 +7628,30 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             } else {
                 0
             };
-            sys_pselect6(a0 as usize, a1, a2, a3, a4, sm)
+            // poll_select_set_timeout(): the deadline, so the time left can be written back.
+            let end: Option<u64> = if a4 != 0 {
+                match get_ts(a4) {
+                    Ok(t) => if t != 0 { Some(crate::time::now_ns().saturating_add(t)) } else { None },
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            let r = sys_pselect6(a0 as usize, a1, a2, a3, a4, sm);
+            // poll_select_finish(): with a nonzero timeout, the time left (0 once past) is
+            // written back whatever the result; if that fails, an ERESTARTNOHAND becomes EINTR.
+            if let Some(e) = end {
+                let rem = e.saturating_sub(crate::time::now_ns());
+                let ts: [i64; 2] = [(rem / 1_000_000_000) as i64, (rem % 1_000_000_000) as i64];
+                if write_val(a4, &ts).is_err() {
+                    if let Err(code) = r {
+                        if code == signal::ERESTARTNOHAND {
+                            return Err(EINTR);
+                        }
+                    }
+                }
+            }
+            r
         }
         73 => sys_ppoll(a0, a1 as usize, a2, a3),
         78 => sys_readlinkat(a0 as i32, a1, a2, a3 as usize),

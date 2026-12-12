@@ -235,7 +235,10 @@ impl PidNs {
         pid_ns_chain_find(self.clone(), ancestor.id).is_some()
     }
 
-    pub fn register_host_id(self: &Arc<PidNs>, host_id: u32) -> Result<u32, i32> {
+    /// Gives `host_id` a number in this namespace and each one above it up to the
+    /// root (whose number is the host id). clone3's set_tid: `want[i]` is the number
+    /// asked for `i` levels above this one; levels past the list take the next free.
+    pub fn register_host_id(self: &Arc<PidNs>, host_id: u32, want: &[u32]) -> Result<u32, i32> {
         if self.id == 0 {
             return Ok(host_id);
         }
@@ -259,9 +262,17 @@ impl PidNs {
             decreases chain.len(),
         {
             let Some(ns) = chain.pop() else { break };
+            let depth: usize = if self.level >= ns.level { (self.level - ns.level) as usize } else { usize::MAX };
             let res = {
                 let mut g = ns.map.lock_irqsave_inv();
-                let r = g.borrow_mut().register_id(host_id);
+                let r = if depth < want.len() {
+                    match g.borrow_mut().register_id_at(host_id, want[depth]) {
+                        Ok(vp) => Ok((vp, true)),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    g.borrow_mut().register_id(host_id)
+                };
                 g.unlock();
                 r
             };

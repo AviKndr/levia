@@ -587,8 +587,8 @@ pub extern "C" fn el0_exception(regs: &mut PtRegs, kind: u64) {
                 El0SyncAction::Syscall => crate::syscall::dispatch(regs),
                 El0SyncAction::UserFault => crate::usermm::user_fault(regs, far, esr),
                 El0SyncAction::FpTrap => crate::usermm::fp_trap(regs),
-                El0SyncAction::AlignmentBus => crate::signal::force_with_esr(regs, crate::signal::SIGBUS, far, esr),
-                El0SyncAction::BreakpointTrap => crate::signal::force_with_esr(regs, crate::signal::SIGTRAP, regs.user_regs.pc, esr),
+                El0SyncAction::AlignmentBus => crate::signal::force_with_esr(regs, crate::signal::SIGBUS, far, esr, 0),
+                El0SyncAction::BreakpointTrap => crate::signal::force_with_esr(regs, crate::signal::SIGTRAP, regs.user_regs.pc, esr, 0),
                 El0SyncAction::SoftStep => {
                     let pc = regs.user_regs.pc;
                     crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_NOTIFY_SINGLESTEP_TRAP, pc, Some(regs));
@@ -601,10 +601,10 @@ pub extern "C" fn el0_exception(regs: &mut PtRegs, kind: u64) {
                         }
                         regs.user_regs.pc = regs.user_regs.pc.wrapping_add(4);
                     } else {
-                        crate::signal::force_with_esr(regs, crate::signal::SIGILL, regs.user_regs.pc, esr);
+                        crate::signal::force_with_esr(regs, crate::signal::SIGILL, regs.user_regs.pc, esr, 0);
                     }
                 }
-                El0SyncAction::Illegal => crate::signal::force_with_esr(regs, crate::signal::SIGILL, regs.user_regs.pc, esr),
+                El0SyncAction::Illegal => crate::signal::force_with_esr(regs, crate::signal::SIGILL, regs.user_regs.pc, esr, 0),
             }
         }
         _ => crate::signal::force(regs, crate::signal::SIGKILL, 0),

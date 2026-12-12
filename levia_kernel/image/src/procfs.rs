@@ -1837,6 +1837,54 @@ impl ProcFs {
                     vfs::vops::push_dec_u64(&mut s, cr.groups[gi] as u64);
                     gi += 1;
                 }
+                // task_state(): a trailing space after the groups, then each id in
+                // every pid namespace from the reader's down to the task's own.
+                s.push(' ');
+                let mut ns_chain: Vec<Arc<crate::nsproxy::PidNs>> = Vec::new();
+                {
+                    let mut cur = p.ns.lock_irqsave().pid.clone();
+                    loop
+                        decreases cur.level,
+                    {
+                        ns_chain.push(cur.clone());
+                        if cur.id == self.pid_ns.id || cur.id == 0 {
+                            break;
+                        }
+                        match cur.parent.clone() {
+                            Some(par) if par.level < cur.level => cur = par,
+                            _ => break,
+                        }
+                    }
+                }
+                // unshare(CLONE_NEWPID) moves only the children: no number there yet
+                let mut inner: usize = 0;
+                while inner < ns_chain.len() && ns_chain[inner].vpid_of(target_tid) == 0
+                    invariant
+                        inner <= ns_chain@.len(),
+                    decreases ns_chain@.len() - inner,
+                {
+                    inner += 1;
+                }
+                let ns_ids: [u32; 4] = [pid, target_tid, p.pgid.load(), p.sid.load()];
+                let ns_labels: [&str; 4] = ["\nNStgid:", "\nNSpid:", "\nNSpgid:", "\nNSsid:"];
+                let mut nk: usize = 0;
+                while nk < 4usize
+                    decreases 4usize - nk,
+                {
+                    s.push_str(ns_labels[nk]);
+                    let mut ci = ns_chain.len();
+                    while ci > inner
+                        invariant
+                            inner <= ci <= ns_chain@.len(),
+                        decreases ci,
+                    {
+                        ci -= 1;
+                        s.push('\t');
+                        vfs::vops::push_dec_u64(&mut s, ns_chain[ci].vpid_of(ns_ids[nk]) as u64);
+                    }
+                    nk += 1;
+                }
+                s.push_str("\nKthread:\t0");
                 s.push_str("\nVmPeak:\t"); vfs::vops::push_dec_u64_padded(&mut s, vsz / 1024, 8, ' ');
                 s.push_str(" kB\nVmSize:\t"); vfs::vops::push_dec_u64_padded(&mut s, vsz / 1024, 8, ' ');
                 s.push_str(" kB\nVmLck:\t"); vfs::vops::push_dec_u64_padded(&mut s, lck.saturating_mul(4), 8, ' ');
@@ -2145,15 +2193,37 @@ impl ProcFs {
             }
             E::Limits => {
                 let rl = *p.rlimits.lock_irqsave();
+                // proc_pid_limits(): "%-25s %-20s %-20s %-10s\n" for each of the
+                // RLIM_NLIMITS limits; a limit without a unit ends after the hard limit.
+                let names: [&str; 16] = [
+                    "Max cpu time", "Max file size", "Max data size", "Max stack size",
+                    "Max core file size", "Max resident set", "Max processes", "Max open files",
+                    "Max locked memory", "Max address space", "Max file locks", "Max pending signals",
+                    "Max msgqueue size", "Max nice priority", "Max realtime priority", "Max realtime timeout",
+                ];
+                let units: [&str; 16] = [
+                    "seconds", "bytes", "bytes", "bytes", "bytes", "bytes", "processes", "files",
+                    "bytes", "bytes", "locks", "signals", "bytes", "", "", "us",
+                ];
                 let mut s = String::from("Limit                     Soft Limit           Hard Limit           Units     \n");
-                s.push_str("Max file size             "); proc_push_lim_left(&mut s, rl[1][0]); s.push(' '); proc_push_lim_left(&mut s, rl[1][1]); s.push_str(" bytes     \n");
-                s.push_str("Max stack size            "); proc_push_lim_left(&mut s, rl[3][0]); s.push(' '); proc_push_lim_left(&mut s, rl[3][1]); s.push_str(" bytes     \n");
-                s.push_str("Max open files            "); proc_push_lim_left(&mut s, rl[7][0]); s.push(' '); proc_push_lim_left(&mut s, rl[7][1]); s.push_str(" files     \n");
-                s.push_str("Max locked memory         "); proc_push_lim_left(&mut s, rl[8][0]); s.push(' '); proc_push_lim_left(&mut s, rl[8][1]); s.push_str(" bytes     \n");
-                s.push_str("Max pending signals       "); proc_push_lim_left(&mut s, rl[11][0]); s.push(' '); proc_push_lim_left(&mut s, rl[11][1]); s.push_str(" signals   \n");
-                s.push_str("Max msgqueue size         "); proc_push_lim_left(&mut s, rl[12][0]); s.push(' '); proc_push_lim_left(&mut s, rl[12][1]); s.push_str(" bytes     \n");
-                s.push_str("Max nice priority         "); proc_push_lim_left(&mut s, rl[13][0]); s.push(' '); proc_push_lim_left(&mut s, rl[13][1]); s.push_str("           \n");
-                s.push_str("Max realtime priority     "); proc_push_lim_left(&mut s, rl[14][0]); s.push(' '); proc_push_lim_left(&mut s, rl[14][1]); s.push_str("           \n");
+                let mut li: usize = 0;
+                while li < 16usize
+                    invariant
+                        0 <= li <= 16usize,
+                    decreases 16usize - li,
+                {
+                    proc_push_str_left(&mut s, names[li], 25);
+                    s.push(' ');
+                    proc_push_lim_left(&mut s, rl[li][0]);
+                    s.push(' ');
+                    proc_push_lim_left(&mut s, rl[li][1]);
+                    s.push(' ');
+                    if units[li].len() > 0 {
+                        proc_push_str_left(&mut s, units[li], 10);
+                    }
+                    s.push('\n');
+                    li += 1;
+                }
                 vfs::vops::vec_from_slice(s.as_str().as_bytes())
             }
             E::FdInfo => {

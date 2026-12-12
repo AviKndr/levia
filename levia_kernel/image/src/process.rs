@@ -73,6 +73,8 @@ pub struct File {
     pub owner_userns: AtomicU32Cell,
     pub owner_cred_set: AtomicBoolCell,
     pub f_sig: AtomicU32Cell,
+    /// fasync's fa_fd: the fd F_SETFL used to turn O_ASYNC on, reported as si_fd.
+    pub async_fd: AtomicI32Cell,
     pub ll_trunc_denied: AtomicBoolCell,
     pub ll_ioctl_dev_denied: AtomicBoolCell,
     pub tmpfile_excl: AtomicBoolCell,
@@ -171,6 +173,7 @@ impl File {
         path: Option<String>,
         open_ref_done: bool,
         parent_inotify: Option<((usize, u64), String, bool)>,
+        created: bool,
     ) -> Shared<File> {
         if !open_ref_done {
             fs.open_ref(loc.ino);
@@ -199,7 +202,7 @@ impl File {
             dir: SpinLock::new(&DIR_CLASS, None),
             poll_gen: AtomicU64Cell::new(ev),
             path,
-            created: false,
+            created,
             owner_type: AtomicU32Cell::new(1),
             owner_pid: AtomicI32Cell::new(0),
             owner_uid: AtomicU32Cell::new(u32::MAX),
@@ -207,6 +210,7 @@ impl File {
             owner_userns: AtomicU32Cell::new(0),
             owner_cred_set: AtomicBoolCell::new(false),
             f_sig: AtomicU32Cell::new(0),
+            async_fd: AtomicI32Cell::new(-1),
             ll_trunc_denied: AtomicBoolCell::new(false),
             ll_ioctl_dev_denied: AtomicBoolCell::new(false),
             tmpfile_excl: AtomicBoolCell::new(false),
@@ -331,6 +335,7 @@ impl File {
             owner_userns: AtomicU32Cell::new(0),
             owner_cred_set: AtomicBoolCell::new(false),
             f_sig: AtomicU32Cell::new(0),
+            async_fd: AtomicI32Cell::new(-1),
             ll_trunc_denied: AtomicBoolCell::new(false),
             ll_ioctl_dev_denied: AtomicBoolCell::new(false),
             tmpfile_excl: AtomicBoolCell::new(false),
@@ -346,8 +351,8 @@ impl File {
         })
     }
     /// An O_PATH descriptor can be neither: it names a file, nothing more.
-    pub fn readable(&self) -> bool { let f = self.flags.load(); f & O_PATH == 0 && f & O_ACCMODE != O_WRONLY }
-    pub fn writable(&self) -> bool { let f = self.flags.load(); f & O_PATH == 0 && f & O_ACCMODE != O_RDONLY }
+    pub fn readable(&self) -> bool { let f = self.flags.load(); f & O_PATH == 0 && (f & O_ACCMODE == O_RDONLY || f & O_ACCMODE == O_RDWR) }
+    pub fn writable(&self) -> bool { let f = self.flags.load(); f & O_PATH == 0 && (f & O_ACCMODE == O_WRONLY || f & O_ACCMODE == O_RDWR) }
     pub fn is_path(&self) -> bool { self.flags.load() & O_PATH != 0 }
     pub fn nonblock(&self) -> bool { self.flags.load() & O_NONBLOCK != 0 }
     pub fn loc(&self) -> Option<(Arc<Vfs>, Loc)> {
@@ -1222,7 +1227,7 @@ impl Pipe {
                         let async_targets = collect_pipe_async_targets(&self.async_files);
                         let mut ti: usize = 0;
                         while ti < async_targets.len() {
-                            crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO);
+                            crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO, crate::signal::POLL_IN);
                             ti += 1;
                         }
                     }
@@ -1272,7 +1277,7 @@ impl Pipe {
                     let async_targets = collect_pipe_async_targets(&self.async_files);
                     let mut ti: usize = 0;
                     while ti < async_targets.len() {
-                        crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO);
+                        crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO, crate::signal::POLL_IN);
                         ti += 1;
                     }
                 }
@@ -1318,7 +1323,7 @@ impl Pipe {
                         let async_targets = collect_pipe_async_targets(&self.async_files);
                         let mut ti: usize = 0;
                         while ti < async_targets.len() {
-                            crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO);
+                            crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO, crate::signal::POLL_IN);
                             ti += 1;
                         }
                     }
@@ -1480,7 +1485,7 @@ impl Pipe {
                     let async_targets = collect_pipe_async_targets(&self.async_files);
                     let mut ti: usize = 0;
                     while ti < async_targets.len() {
-                        crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO);
+                        crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO, crate::signal::POLL_IN);
                         ti += 1;
                     }
                 }
@@ -1524,7 +1529,7 @@ impl Pipe {
                         let async_targets = collect_pipe_async_targets(&self.async_files);
                         let mut ti: usize = 0;
                         while ti < async_targets.len() {
-                            crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO);
+                            crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO, crate::signal::POLL_IN);
                             ti += 1;
                         }
                     }
@@ -3350,7 +3355,7 @@ pub fn clone(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tls: u64, c
 }
 
 pub fn clone_into(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64, target_cg: Option<u64>) -> Result<u32, i32> {
-    clone_into_tid(regs, flags, stack, ptid, tls, ctid, target_cg, None)
+    clone_into_tid(regs, flags, stack, ptid, tls, ctid, target_cg, Vec::new(), false, false)
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(never))]
@@ -3359,7 +3364,7 @@ fn clone_sighand(sh_ref: &Shared<SpinLock<[uapi::Sigaction; 65]>>) -> Shared<Spi
     Shared::new(SpinLock::new(&SIGHAND_CLASS, s))
 }
 
-pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64, target_cg: Option<u64>, req_tid: Option<u32>) -> Result<u32, i32> {
+pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64, target_cg: Option<u64>, req_tids: Vec<u32>, clear_sighand: bool, newtime: bool) -> Result<u32, i32> {
     let me = match current_thread() {
         Some(t) => t,
         None => return Err(EINVAL),
@@ -3383,7 +3388,7 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         let vroot = crate::storage::ns().root();
         let chrooted = p.fs.lock_irqsave().root != vroot;
         let old = p.ns.lock_irqsave().clone();
-        crate::nsproxy::copy(flags, &old, &p.cred(), chrooted, false)?
+        crate::nsproxy::copy(if newtime { flags | crate::nsproxy::CLONE_NEWTIME } else { flags }, &old, &p.cred(), chrooted, false)?
     } else {
         (p.ns.lock_irqsave().clone(), p.cred())
     };
@@ -3402,14 +3407,21 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
             }
         }
     }
+    // alloc_pid(): set_tid holds at most one number per pid namespace level
+    let tid_levels = (child_ns.pid.level as usize).saturating_add(1);
+    if req_tids.len() > tid_levels {
+        return Err(EINVAL);
+    }
     if flags & CLONE_THREAD == 0 {
         crate::cgroup::try_fork_admit(p.pid, target_cg)?;
     }
-    let tid = match req_tid {
-        Some(r) => alloc_specific_pid(r)?,
-        None => alloc_pid()?,
+    // a full list ends with the number in the root namespace, the host's
+    let tid = if req_tids.len() == tid_levels {
+        alloc_specific_pid(req_tids[tid_levels - 1])?
+    } else {
+        alloc_pid()?
     };
-    let child_vpid = child_ns.pid.register_host_id(tid)?;
+    let child_vpid = child_ns.pid.register_host_id(tid, req_tids.as_slice())?;
     let (proc_, new_proc) = if flags & CLONE_THREAD != 0 {
         (p.clone(), false)
     } else {
@@ -3463,6 +3475,24 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         let sighand = if flags & CLONE_SIGHAND != 0 {
             p.sighand_unshared.store(false);
             p.sighand.lock_irqsave().clone()
+        } else if clear_sighand {
+            let sh_ref = p.sighand.lock_irqsave().clone();
+            let mut acts = *sh_ref.lock_irqsave();
+            let mut si: usize = 0;
+            while si < 65
+                decreases 65 - si,
+            {
+                let mut a = acts[si];
+                if a.sa_handler != image_proc::signal::SIG_IGN {
+                    a.sa_handler = image_proc::signal::SIG_DFL;
+                }
+                a.sa_flags = 0;
+                a.sa_restorer = 0;
+                a.sa_mask = uapi::SigsetT { sig: [0u64; 1] };
+                acts[si] = a;
+                si += 1;
+            }
+            Shared::new(SpinLock::new(&SIGHAND_CLASS, acts))
         } else {
             let sh_ref = p.sighand.lock_irqsave().clone();
             clone_sighand(&sh_ref)
@@ -3473,7 +3503,7 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         if flags & CLONE_SIGHAND != 0 {
             np.sighand_unshared.store(false);
         }
-        np.sig_caught_mask.store_relaxed(p.sig_caught_mask.load_relaxed());
+        np.sig_caught_mask.store_relaxed(if clear_sighand { 0 } else { p.sig_caught_mask.load_relaxed() });
         np.vdso_base.store_relaxed(p.vdso_base.load_relaxed());
         np.exit_signal.store((flags & 0xff) as u32);
         np.has_chroot.store(p.has_chroot.load());
@@ -4256,6 +4286,7 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             kl.print_line();
             crate::psci::system_off(true);
         }
+        crate::seccomp::release_filters(&*p);
         p.zombie.store(true);
         crate::anon::record_pidfd_exit(&p);
         crate::anon::wake_pidfds(p.pid);

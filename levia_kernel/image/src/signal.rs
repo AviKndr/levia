@@ -540,7 +540,7 @@ fn log_unhandled_signal(t: &Thread, sig: u32, addr: u64, esr: u64, regs: &PtRegs
 }
 
 /// Synchronous fault signal with explicit `esr_el1` value recorded for `esr_context`.
-pub fn force_with_esr(regs: &mut PtRegs, sig: u32, addr: u64, esr: u64) {
+pub fn force_with_esr(regs: &mut PtRegs, sig: u32, addr: u64, esr: u64, code: i32) {
     if !valid_sig(sig) { return; }
     let t = match current_thread() {
         Some(th) => th,
@@ -567,7 +567,15 @@ pub fn force_with_esr(regs: &mut PtRegs, sig: u32, addr: u64, esr: u64) {
             a_copy.sa_handler = SIG_DFL;
             acts[sig as usize] = a_copy;
         }
-        (new_mask, si)
+        let mut si_coded = si;
+        if code != 0 {
+            let cu = code as u32;
+            si_coded[8] = (cu & 0xff) as u8;
+            si_coded[9] = ((cu >> 8) & 0xff) as u8;
+            si_coded[10] = ((cu >> 16) & 0xff) as u8;
+            si_coded[11] = ((cu >> 24) & 0xff) as u8;
+        }
+        (new_mask, si_coded)
     };
     t.sigmask.store(new_mask);
     t.fault_addr.store(addr);
@@ -611,7 +619,7 @@ pub fn force_info(sig: u32, i: Info) -> (queued: bool)
 /// one reverts to its default (force_sig_fault()).
 pub fn force(regs: &mut PtRegs, sig: u32, addr: u64) {
     let esr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadEsrEl1, 0);
-    force_with_esr(regs, sig, addr, esr);
+    force_with_esr(regs, sig, addr, esr, 0);
 }
 
 #[derive(Clone, Copy)]
@@ -761,7 +769,8 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
     loop {
         if t.ptrace_interrupt.swap(false) && t.ptracer_pid.load_relaxed() != 0 {
             let stop_sig: u32 = SIGTRAP | (128u32 << 8);
-            let si = info(SIGTRAP, ((stop_sig as i32) << 8) | 0x7f);
+            // ptrace_do_notify(): si_code is the stop's exit code.
+            let si = info(SIGTRAP, stop_sig as i32);
             *t.ptrace_siginfo.lock_irqsave() = si;
             t.ptrace_stop_sig.store(stop_sig);
             t.ptrace_stop_reported.store(false);

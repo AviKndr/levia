@@ -2169,6 +2169,10 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
                 if slot >= g.slots.len() { return Err(EINVAL); }
                 if let Some(ref w) = g.slots[slot] {
                     let old_ev = w.events.load_relaxed();
+                    // do_epoll_ctl(): an EPOLLEXCLUSIVE interest cannot be modified.
+                    if (old_ev & EPOLLEXCLUSIVE) != 0 {
+                        return Err(EINVAL);
+                    }
                     let ws = epoll_ctl_apply(events);
                     w.events.store(ws.events);
                     w.data.store(data);
@@ -3601,15 +3605,23 @@ impl AnonFile for PidFd {
     fn name(&self) -> &'static str { "[pidfd]" }
     fn anon_id(&self) -> u64 { Shared::id(&self.core) }
     fn poll(&self) -> u16 {
-        let exited = if self.is_thread {
-            !crate::process::tid_exists(self.pid)
+        // pidfd_poll(): a reaped task is EPOLLIN | EPOLLHUP, an exited one EPOLLIN.
+        if self.is_thread {
+            if !crate::process::tid_exists(self.pid) { POLLIN | crate::syscall::POLLHUP } else { 0 }
         } else {
             match crate::process::find_process(self.pid) {
-                Some(p) => p.pidfd_id != self.pidfd_id || p.zombie.load(),
-                None => true,
+                Some(p) => {
+                    if p.pidfd_id != self.pidfd_id {
+                        POLLIN | crate::syscall::POLLHUP
+                    } else if p.zombie.load() {
+                        POLLIN
+                    } else {
+                        0
+                    }
+                }
+                None => POLLIN | crate::syscall::POLLHUP,
             }
-        };
-        if exited { POLLIN } else { 0 }
+        }
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> R {
         const EREMOTE: i32 = 66;
@@ -3637,8 +3649,8 @@ impl AnonFile for PidFd {
                 None => 0,
             };
             let vpid = caller_pns.vpid_of(p.pid);
-            let zombie = p.zombie.load();
-            if req_mask & 8 != 0 && zombie { out_mask |= 8; }
+            // A zombie has no exit information yet: pidfs_exit() records it
+            // when the task is reaped.
             if sz >= 88 && req_mask & 32 != 0 { out_mask |= 32; }
             anon_put_u64_le(&mut buf, 0, out_mask);
             anon_put_u64_le(&mut buf, 8, crate::cgroup::cgroup_id_of_pid(p.pid));
@@ -3657,9 +3669,6 @@ impl AnonFile for PidFd {
                 anon_put_u32_le(&mut buf, 28 + ci * 4, creds[ci]);
                 ci += 1;
             }
-            if out_mask & 8 != 0 {
-                anon_put_u32_le(&mut buf, 60, p.exit_status.load() as u32);
-            }
             if sz >= 88 && out_mask & 32 != 0 {
                 anon_put_u64_le(&mut buf, 80, 0x2fu64);
             }
@@ -3672,28 +3681,15 @@ impl AnonFile for PidFd {
                 if req_mask & 8 == 0 {
                     return Err(ESRCH);
                 }
-                if req_mask & 8 != 0 { out_mask |= 8; }
+                // pidfd_info() for a reaped task: only the exit record, which
+                // carries the cgroup id; no credentials or pids.
+                out_mask = 4 | 8;
                 if sz >= 88 && req_mask & 32 != 0 { out_mask |= 32; }
                 anon_put_u64_le(&mut buf, 0, out_mask);
                 anon_put_u64_le(&mut buf, 8, ex.cgroup_id);
                 let _ = ex.ppid;
-                let creds = [
-                    ex.cred.uid, ex.cred.gid, ex.cred.euid, ex.cred.egid,
-                    ex.cred.suid, ex.cred.sgid, ex.cred.fsuid, ex.cred.fsgid,
-                ];
                 if buf.len() < 64 || sz != buf.len() {
                     return Err(EINVAL);
-                }
-                let mut ci: usize = 0;
-                while ci < 8
-                    invariant
-                        0 <= ci <= 8,
-                        buf@.len() == sz,
-                        sz >= 64,
-                    decreases 8usize - ci,
-                {
-                    anon_put_u32_le(&mut buf, 28 + ci * 4, creds[ci]);
-                    ci += 1;
                 }
                 if out_mask & 8 != 0 {
                     anon_put_u32_le(&mut buf, 60, ex.exit_status as u32);
@@ -3842,6 +3838,9 @@ pub fn sys_pidfd_open(pid: i32, flags: u32) -> R {
         None => return Err(ESRCH),
     };
     let is_thread = flags & PIDFD_THREAD != 0;
+    if !is_thread && crate::process::find_process(hpid).is_none() && crate::process::tid_exists(hpid) {
+        return Err(ENOENT);
+    }
     let fd = alloc_pidfd_impl(hpid, is_thread, true, true)?;
     if flags & PIDFD_NONBLOCK != 0 {
         if let Ok(f) = crate::syscall::file(fd) {

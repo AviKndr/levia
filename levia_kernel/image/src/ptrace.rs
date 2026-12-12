@@ -267,7 +267,8 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
         crate::signal::SIGTRAP | (event << 8)
     };
 
-    let si = crate::signal::info(crate::signal::SIGTRAP, ((stop_sig as i32) << 8) | 0x7f);
+    // ptrace_do_notify(): the stop's siginfo carries its exit code as si_code.
+    let si = crate::signal::info(crate::signal::SIGTRAP, stop_sig as i32);
     *th.ptrace_siginfo.lock_irqsave() = si;
     th.ptrace_stop_sig.store(stop_sig);
     th.ptrace_stop_reported.store(false);
@@ -576,6 +577,136 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
             }
             ptrace_copy_prefix_to_user(data, &md, size)?;
             Ok(size as i64)
+        }
+        PTRACE_GET_SYSCALL_INFO | PTRACE_SET_SYSCALL_INFO => {
+            let msg = match PTRACE_META.lock_irqsave().get(&th_id) {
+                Some(m) => m.event_msg,
+                None => 0,
+            };
+            let op = syscall_info_op(target_th.ptrace_stop_sig.load(), msg);
+            let task = target_th.task_get().ok_or(ESRCH)?;
+            let frame = task.user_frame();
+            let mut r = uapi::PtRegs::default();
+            crate::sched::arch_sched_op(crate::sched::ArchSchedOp::ReadPtRegs { frame, out: &mut r });
+            if request == PTRACE_GET_SYSCALL_INFO {
+                // ptrace_get_syscall_info()
+                let mut info = [0u8; 88];
+                let mut words: [u64; 11] = [0u64; 11];
+                words[0] = (op as u64) | ((AUDIT_ARCH_AARCH64_PTRACE as u64) << 32);
+                words[1] = r.user_regs.pc;
+                words[2] = r.user_regs.sp;
+                if op == PTRACE_SYSCALL_INFO_ENTRY || op == PTRACE_SYSCALL_INFO_SECCOMP {
+                    // syscall_get_nr() and syscall_get_arguments(): orig_x0, x1..x5.
+                    words[3] = (r.syscallno as i64) as u64;
+                    words[4] = r.orig_x0;
+                    words[5] = r.user_regs.regs[1];
+                    words[6] = r.user_regs.regs[2];
+                    words[7] = r.user_regs.regs[3];
+                    words[8] = r.user_regs.regs[4];
+                    words[9] = r.user_regs.regs[5];
+                    if op == PTRACE_SYSCALL_INFO_SECCOMP {
+                        words[10] = msg & 0xffff_ffff;
+                    }
+                } else if op == PTRACE_SYSCALL_INFO_EXIT {
+                    // syscall_get_error(): an error value is IS_ERR_VALUE(x0).
+                    let x0 = r.user_regs.regs[0];
+                    words[3] = x0;
+                    words[4] = if x0 >= ((-4095i64) as u64) { 1 } else { 0 };
+                }
+                let mut wi: usize = 0;
+                while wi < 11usize
+                    invariant
+                        0 <= wi <= 11usize,
+                    decreases 11usize - wi,
+                {
+                    let b = vfs::vops::u64_to_le(words[wi]);
+                    let mut bi: usize = 0;
+                    while bi < 8usize
+                        invariant
+                            0 <= bi <= 8usize,
+                            0 <= wi < 11usize,
+                        decreases 8usize - bi,
+                    {
+                        info[wi * 8 + bi] = b[bi];
+                        bi += 1;
+                    }
+                    wi += 1;
+                }
+                let actual = syscall_info_size(op);
+                let wsize: usize = if addr < actual as u64 { addr as usize } else { actual };
+                ptrace_copy_prefix_to_user(data, &info, wsize)?;
+                Ok(actual as i64)
+            } else {
+                // ptrace_set_syscall_info()
+                if addr < PTRACE_SYSCALL_INFO_SIZE as u64 {
+                    return Err(EINVAL);
+                }
+                let raw = ptrace_read_prefix_from_user(data, PTRACE_SYSCALL_INFO_SIZE)?;
+                // Reserved for future use: reserved and flags.
+                if raw[1] != 0 || raw[2] != 0 || raw[3] != 0 {
+                    return Err(EINVAL);
+                }
+                // Changing the type of the stop is not supported.
+                if raw[0] != op {
+                    return Err(EINVAL);
+                }
+                let mut words: [u64; 7] = [0u64; 7];
+                let mut wi: usize = 0;
+                while wi < 7usize
+                    invariant
+                        0 <= wi <= 7usize,
+                        raw@.len() == PTRACE_SYSCALL_INFO_SIZE,
+                    decreases 7usize - wi,
+                {
+                    let mut b = [0u8; 8];
+                    let mut bi: usize = 0;
+                    while bi < 8usize
+                        invariant
+                            0 <= bi <= 8usize,
+                            0 <= wi < 7usize,
+                            raw@.len() == PTRACE_SYSCALL_INFO_SIZE,
+                        decreases 8usize - bi,
+                    {
+                        b[bi] = raw[24 + wi * 8 + bi];
+                        bi += 1;
+                    }
+                    words[wi] = vfs::vops::u64_from_le(b);
+                    wi += 1;
+                }
+                if op == PTRACE_SYSCALL_INFO_ENTRY || op == PTRACE_SYSCALL_INFO_SECCOMP {
+                    // ptrace_set_syscall_info_entry(): nr must be an int or a sign-extended one.
+                    #[verifier::truncate]
+                    let nr = words[0] as i32;
+                    if ((nr as i64) as u64) != words[0] {
+                        return Err(ERANGE);
+                    }
+                    // syscall_set_nr(): -1 skips the syscall with -ENOSYS as its result,
+                    // and the arguments are left alone (x0 holds the result).
+                    r.syscallno = nr;
+                    if nr == -1 {
+                        r.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
+                    } else {
+                        // syscall_set_arguments(): x0..x5, and orig_x0 = x0.
+                        let mut ai: usize = 0;
+                        while ai < 6usize
+                            invariant
+                                0 <= ai <= 6usize,
+                            decreases 6usize - ai,
+                        {
+                            r.user_regs.regs[ai] = words[ai + 1];
+                            ai += 1;
+                        }
+                        r.orig_x0 = words[1];
+                    }
+                } else if op == PTRACE_SYSCALL_INFO_EXIT {
+                    // ptrace_set_syscall_info_exit(): rval is the result either way.
+                    r.user_regs.regs[0] = words[0];
+                } else {
+                    return Err(EINVAL);
+                }
+                crate::sched::arch_sched_op(crate::sched::ArchSchedOp::WritePtRegs { frame, regs: &r });
+                Ok(0)
+            }
         }
         PTRACE_GETEVENTMSG => {
             let msg = {

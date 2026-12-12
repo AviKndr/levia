@@ -1273,6 +1273,9 @@ impl RamFs {
                 Some(d) => d,
                 None => return Err(ENOENT),
             };
+            if d.attr.nlink == 0 && matches!(d.body, Body::Dir(_)) {
+                return Err(ENOENT);
+            }
             let ents = match &mut d.body {
                 Body::Dir(ents) => ents,
                 _ => return Err(ENOTDIR),

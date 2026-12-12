@@ -16095,7 +16095,26 @@ pub fn user_fault(regs: &mut PtRegs, far: u64, esr: u64) {
     let is_perm = !exec && (esr & 0x3cu64) == 0x0cu64;
     if let Err(sig) = handle_fault_ex(far, write, exec, is_perm) {
         if !crate::signal::fatal_pending_for_current() {
-            crate::signal::force_with_esr(regs, sig, far, esr);
+            let mut code: i32 = 0;
+            if sig == crate::signal::SIGSEGV {
+                if let Some(p) = crate::process::current_process() {
+                    let mm = p.mm.lock_irqsave().clone();
+                    let g = mm.lock();
+                    if let Some(v) = g.find(far) {
+                        let want = if exec {
+                            PROT_EXEC
+                        } else if write {
+                            PROT_WRITE
+                        } else {
+                            PROT_READ | PROT_WRITE | PROT_EXEC
+                        };
+                        if (v.prot & want) == 0 {
+                            code = 2;
+                        }
+                    }
+                }
+            }
+            crate::signal::force_with_esr(regs, sig, far, esr, code);
         }
     }
 }

@@ -79,6 +79,42 @@ pub type Info = [u8; 128];
 
 pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
+/// SIGPOLL si_code values: the reason kill_fasync() was called.
+pub const POLL_IN: i32 = 1;
+pub const POLL_OUT: i32 = 2;
+pub const POLL_MSG: i32 = 3;
+pub const POLL_ERR: i32 = 4;
+pub const POLL_PRI: i32 = 5;
+pub const POLL_HUP: i32 = 6;
+
+/// band_table[] in fs/fcntl.c: the poll bits si_band carries for each POLL_* reason
+/// (~0 for any other, as send_sigio_to_task() does).
+pub const fn poll_reason_band(reason: i32) -> (band: u64)
+    ensures
+        reason == POLL_IN ==> band == 0x41u64,
+        reason == POLL_OUT ==> band == 0x304u64,
+        reason == POLL_MSG ==> band == 0x441u64,
+        reason == POLL_ERR ==> band == 0x8u64,
+        reason == POLL_PRI ==> band == 0x82u64,
+        reason == POLL_HUP ==> band == 0x18u64,
+        (reason < POLL_IN || reason > POLL_HUP) ==> band == 0xffff_ffff_ffff_ffffu64,
+{
+    if reason == POLL_IN {
+        0x41 // EPOLLIN | EPOLLRDNORM
+    } else if reason == POLL_OUT {
+        0x304 // EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND
+    } else if reason == POLL_MSG {
+        0x441 // EPOLLIN | EPOLLRDNORM | EPOLLMSG
+    } else if reason == POLL_ERR {
+        0x8 // EPOLLERR
+    } else if reason == POLL_PRI {
+        0x82 // EPOLLPRI | EPOLLRDBAND
+    } else if reason == POLL_HUP {
+        0x18 // EPOLLHUP | EPOLLERR
+    } else {
+        0xffff_ffff_ffff_ffff
+    }
+}
 #[allow(dead_code)]
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TIMER: i32 = -2;

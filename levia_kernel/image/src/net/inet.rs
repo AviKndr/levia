@@ -732,37 +732,29 @@ impl IpOpts {
             41 => return self.msf4_set_ip_msfilter(net, v, max_msf),
             48 => return self.msf4_set_mcast_msfilter(net, v, max_msf),
             32 => { // IP_MULTICAST_IF
-                if v.len() >= 12 {
-                    let addr = vfs::vops::u32_from_be([v[4], v[5], v[6], v[7]]);
-                    let idx = vfs::vops::u32_from_le([v[8], v[9], v[10], v[11]]);
-                    if idx != 0 {
-                        if net.by_index(idx).is_none() { return Err(ENODEV); }
-                        self.mc_if.store(idx);
-                        self.mc_if_addr.store(addr);
-                        return Ok(());
-                    }
-                    if addr == 0 {
-                        self.mc_if.store(0);
-                        self.mc_if_addr.store(0);
-                        return Ok(());
-                    }
-                    let Some(didx) = find_dev4_by_addr(net, addr) else { return Err(EADDRNOTAVAIL); };
-                    self.mc_if.store(didx);
-                    self.mc_if_addr.store(addr);
-                    return Ok(());
-                } else if v.len() >= 4 {
-                    let addr = vfs::vops::u32_from_be([v[0], v[1], v[2], v[3]]);
-                    if addr == 0 {
-                        self.mc_if.store(0);
-                        self.mc_if_addr.store(0);
-                        return Ok(());
-                    }
-                    let Some(didx) = find_dev4_by_addr(net, addr) else { return Err(EADDRNOTAVAIL); };
-                    self.mc_if.store(didx);
+                if v.len() < 4 { return Err(EINVAL); }
+                let (addr, idx) = if v.len() >= 12 {
+                    (vfs::vops::u32_from_be([v[4], v[5], v[6], v[7]]), vfs::vops::u32_from_le([v[8], v[9], v[10], v[11]]))
+                } else if v.len() >= 8 {
+                    (vfs::vops::u32_from_be([v[4], v[5], v[6], v[7]]), 0u32)
+                } else {
+                    (vfs::vops::u32_from_be([v[0], v[1], v[2], v[3]]), 0u32)
+                };
+                if idx != 0 {
+                    if net.by_index(idx).is_none() { return Err(EADDRNOTAVAIL); }
+                    self.mc_if.store(idx);
                     self.mc_if_addr.store(addr);
                     return Ok(());
                 }
-                return Err(EINVAL);
+                if addr == 0 {
+                    self.mc_if.store(0);
+                    self.mc_if_addr.store(0);
+                    return Ok(());
+                }
+                let Some(didx) = find_dev4_by_addr(net, addr) else { return Err(EADDRNOTAVAIL); };
+                self.mc_if.store(didx);
+                self.mc_if_addr.store(addr);
+                return Ok(());
             }
             4 => return self.set_ip4_options(v),
             50 => { // IP_UNICAST_IF (big-endian ifindex, 4 bytes)

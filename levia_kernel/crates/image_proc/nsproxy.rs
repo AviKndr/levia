@@ -1375,6 +1375,50 @@ impl PidMap {
         Ok((found, true))
     }
 
+    /// alloc_pid() with set_tid: `want` becomes this namespace's number for
+    /// `host_id`. EINVAL for 0 or past the pid limit, or for anything but 1 while
+    /// the namespace has no pid 1 (no child reaper); EEXIST when it is taken.
+    pub fn register_id_at(&mut self, host_id: u32, want: u32) -> (res: Result<u32, i32>)
+        requires
+            old(self).spec_wf(),
+        ensures
+            final(self).spec_wf(),
+            old(self).spec_is_dead() ==> res.is_err(),
+            (host_id == 0u32 || want == 0u32 || want >= PIDNS_MAX_PID) ==> res.is_err(),
+            (want != 1u32 && !old(self).spec_v2h().contains_key(1u32)) ==> res.is_err(),
+            old(self).spec_v2h().contains_key(want) ==> res.is_err(),
+            res.is_ok() ==> (
+                res.unwrap() == want
+                && final(self).spec_v2h().contains_key(want)
+                && final(self).spec_v2h()[want] == host_id
+                && final(self).spec_h2v().contains_key(host_id)
+                && final(self).spec_h2v()[host_id] == want
+            ),
+            res.is_err() ==> (
+                final(self).spec_v2h() == old(self).spec_v2h()
+                && final(self).spec_h2v() == old(self).spec_h2v()
+            ),
+    {
+        if self.dead {
+            return Err(ENOMEM);
+        }
+        if host_id == 0 || want == 0 || want >= PIDNS_MAX_PID {
+            return Err(EINVAL);
+        }
+        if want != 1 && !self.v2h.contains_key(1) {
+            return Err(EINVAL);
+        }
+        if self.v2h.contains_key(want) {
+            return Err(EEXIST);
+        }
+        if self.h2v.contains_key(host_id) {
+            return Err(EEXIST);
+        }
+        let _ = self.v2h.insert(want, host_id);
+        let _ = self.h2v.insert(host_id, want);
+        Ok(want)
+    }
+
     pub fn unregister_id(&mut self, host_id: u32)
         requires
             old(self).spec_wf(),

@@ -40,6 +40,62 @@ pub const PTRACE_INTERRUPT: i64 = 0x4207;
 pub const PTRACE_LISTEN: i64 = 0x4208;
 pub const PTRACE_GETSIGMASK: i64 = 0x420a;
 pub const PTRACE_SECCOMP_GET_METADATA: i64 = 0x420d;
+pub const PTRACE_GET_SYSCALL_INFO: i64 = 0x420e;
+pub const PTRACE_SET_SYSCALL_INFO: i64 = 0x4212;
+pub const PTRACE_SYSCALL_INFO_NONE: u8 = 0;
+pub const PTRACE_SYSCALL_INFO_ENTRY: u8 = 1;
+pub const PTRACE_SYSCALL_INFO_EXIT: u8 = 2;
+pub const PTRACE_SYSCALL_INFO_SECCOMP: u8 = 3;
+/// sizeof(struct ptrace_syscall_info) since Linux 6.16 (seccomp.reserved2 included).
+pub const PTRACE_SYSCALL_INFO_SIZE: usize = 88;
+/// AUDIT_ARCH_AARCH64, syscall_get_arch() on arm64.
+pub const AUDIT_ARCH_AARCH64_PTRACE: u32 = 0xC000_00B7;
+
+/// ptrace_get_syscall_info_op(): the kind of syscall stop, from the stop's si_code
+/// (its exit code) and ptrace_message. Syscall stops count only with PTRACE_O_TRACESYSGOOD.
+pub const fn syscall_info_op(stop_code: u32, event_msg: u64) -> (op: u8)
+    ensures
+        (stop_code == (5u32 | 0x80u32) && event_msg == PTRACE_EVENTMSG_SYSCALL_ENTRY) ==> op == PTRACE_SYSCALL_INFO_ENTRY,
+        (stop_code == (5u32 | 0x80u32) && event_msg == PTRACE_EVENTMSG_SYSCALL_EXIT) ==> op == PTRACE_SYSCALL_INFO_EXIT,
+        stop_code == (5u32 | (PTRACE_EVENT_SECCOMP << 8u32)) ==> op == PTRACE_SYSCALL_INFO_SECCOMP,
+        (stop_code != (5u32 | 0x80u32) && stop_code != (5u32 | (PTRACE_EVENT_SECCOMP << 8u32))) ==> op == PTRACE_SYSCALL_INFO_NONE,
+        op <= 3u8,
+{
+    if stop_code == (5u32 | 0x80u32) {
+        if event_msg == PTRACE_EVENTMSG_SYSCALL_ENTRY {
+            PTRACE_SYSCALL_INFO_ENTRY
+        } else if event_msg == PTRACE_EVENTMSG_SYSCALL_EXIT {
+            PTRACE_SYSCALL_INFO_EXIT
+        } else {
+            PTRACE_SYSCALL_INFO_NONE
+        }
+    } else if stop_code == (5u32 | (PTRACE_EVENT_SECCOMP << 8u32)) {
+        PTRACE_SYSCALL_INFO_SECCOMP
+    } else {
+        PTRACE_SYSCALL_INFO_NONE
+    }
+}
+
+/// The size PTRACE_GET_SYSCALL_INFO returns for each op: offsetof(entry),
+/// offsetofend(entry.args), offsetofend(exit.is_error), offsetofend(seccomp.reserved2).
+pub const fn syscall_info_size(op: u8) -> (n: usize)
+    ensures
+        op == PTRACE_SYSCALL_INFO_ENTRY ==> n == 80usize,
+        op == PTRACE_SYSCALL_INFO_EXIT ==> n == 33usize,
+        op == PTRACE_SYSCALL_INFO_SECCOMP ==> n == 88usize,
+        op > 3u8 || op == PTRACE_SYSCALL_INFO_NONE ==> n == 24usize,
+        n <= PTRACE_SYSCALL_INFO_SIZE,
+{
+    if op == PTRACE_SYSCALL_INFO_ENTRY {
+        80
+    } else if op == PTRACE_SYSCALL_INFO_EXIT {
+        33
+    } else if op == PTRACE_SYSCALL_INFO_SECCOMP {
+        88
+    } else {
+        24
+    }
+}
 pub const PTRACE_SETSIGMASK: i64 = 0x420b;
 
 pub const PTRACE_O_TRACESYSGOOD: u32 = 1 << 0;
