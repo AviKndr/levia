@@ -5738,7 +5738,11 @@ fn restore_mask(old: Option<u64>, r: &R) {
         Some(x) => x,
         None => return,
     };
-    if r.is_err() {
+    let interrupted = match r {
+        Err(e) => signal::call_mask_outlives_return(*e),
+        Ok(_) => false,
+    };
+    if interrupted {
         *t.saved_mask.lock_irqsave() = Some(old);
         t.has_saved_mask.store(true);
     } else {

@@ -611,7 +611,11 @@ pub fn poll_wait_event_driven_files(
     };
     if let Some(r0) = fast_r {
         if let (Some(old), Some(t)) = (old, crate::process::current_thread()) {
-            if r0.is_err() {
+            let interrupted = match &r0 {
+                Err(e) => crate::signal::call_mask_outlives_return(*e),
+                Ok(_) => false,
+            };
+            if interrupted {
                 *t.saved_mask.lock_irqsave() = Some(old);
                 t.has_saved_mask.store(true);
             } else {
@@ -732,7 +736,11 @@ pub fn poll_wait_event_driven_files(
         global_poll_hub().set_sub(&waiter, false);
     }
     if let (Some(old), Some(t)) = (old, crate::process::current_thread()) {
-        if r.is_err() {
+        let interrupted = match &r {
+            Err(e) => crate::signal::call_mask_outlives_return(*e),
+            Ok(_) => false,
+        };
+        if interrupted {
             *t.saved_mask.lock_irqsave() = Some(old);
             t.has_saved_mask.store(true);
         } else {
@@ -2420,7 +2428,11 @@ pub fn sys_epoll_pwait(epfd: i32, evs: u64, max: i32, timeout_ms: i32, sigmask: 
                 global_poll_hub().set_sub(&waiter, false);
             }
             if let (Some(old), Some(t)) = (old, crate::process::current_thread()) {
-                if res.is_err() {
+                let interrupted = match &res {
+                    Err(e) => crate::signal::call_mask_outlives_return(*e),
+                    Ok(_) => false,
+                };
+                if interrupted {
                     *t.saved_mask.lock_irqsave() = Some(old);
                     t.has_saved_mask.store(true);
                 } else {

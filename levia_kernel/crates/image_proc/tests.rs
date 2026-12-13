@@ -2,6 +2,17 @@ use crate::{futex, ipc, mqueue, nsproxy, process, ptrace, signal};
 use vfs::errno::{EACCES, EINVAL, ENAMETOOLONG, ENOSYS};
 
 #[test]
+fn call_mask_outlives_return_only_for_interruptions() {
+    assert!(signal::call_mask_outlives_return(signal::EINTR));
+    assert!(signal::call_mask_outlives_return(signal::ERESTARTSYS));
+    assert!(signal::call_mask_outlives_return(signal::ERESTARTNOHAND));
+    // EFAULT, EINVAL, ENOMEM, EBADF: the mask is restored before return.
+    for e in [14, 22, 12, 9, 0] {
+        assert!(!signal::call_mask_outlives_return(e));
+    }
+}
+
+#[test]
 fn nsproxy_pid_map_and_extents() {
     let ext = nsproxy::validate_extent(0, 1000, 65536).expect("valid extent");
     assert_eq!(ext.first, 0);

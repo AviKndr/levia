@@ -52,6 +52,18 @@ pub const ERESTART_RESTARTBLOCK: i32 = 516;
 pub const NR_RESTART_SYSCALL: u64 = 128;
 pub const EINTR: i32 = 4;
 
+/// A call that sets a signal mask for its duration (ppoll, pselect6,
+/// epoll_pwait) leaves that mask in force past its return only when a
+/// signal interrupted it; it is then restored once the signal is handled.
+/// Any other result restores it at once: restore_saved_sigmask_unless() in
+/// poll_select_finish() and epoll_pwait().
+pub fn call_mask_outlives_return(err: i32) -> (res: bool)
+    ensures
+        res <==> (err == EINTR || err == ERESTARTSYS || err == ERESTARTNOHAND),
+{
+    err == EINTR || err == ERESTARTSYS || err == ERESTARTNOHAND
+}
+
 pub const SA_NOCLDSTOP: u64 = 1;
 #[allow(dead_code)]
 pub const SA_SIGINFO: u64 = 4;
