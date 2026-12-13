@@ -451,11 +451,6 @@ impl<D: Disk> Ext4<D> {
         let l = ind.links().saturating_sub(1u16);
         set16(ind.raw.as_mut_slice(), I_LINKS, l);
         ind.set_xtime_ns(isz, I_CTIME, I_CTIME_EXTRA, sec, nsec);
-        if let Some((r_ino, _, _, _)) = self.trunc_reuse {
-            if r_ino == ino {
-                self.trunc_reuse = None;
-            }
-        }
         if l == 0u16 && evict_if_unlinked {
             match self.destroy_inode_direct(&mut ind) {
                 Ok(()) => {}

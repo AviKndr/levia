@@ -96,12 +96,18 @@ pub struct XtPktMeta {
     pub pkt_len: u64,
     pub ct_mark: u32,
     pub ct_state: u32,
-    pub xfrm_ipsec: bool,
+    /// The packet carries an xfrm sec path: an IPsec state decapsulated it
+    /// on input (`-m policy --dir in`).
+    pub xfrm_sec_path: bool,
+    /// An xfrm bundle transforms the packet on output (`-m policy --dir out`).
+    pub xfrm_bundle: bool,
     pub has_rev_route: bool,
     pub clamp_mss: Option<u16>,
     pub nflog_hits: u32,
     pub pkt_head: [u8; 128],
     pub pkt_head_len: usize,
+    /// Monotonic time in ns when the packet reached the hook (`limit` match).
+    pub now_ns: u64,
 }
 
 impl XtPktMeta {
@@ -129,12 +135,14 @@ impl XtPktMeta {
             pkt_len: 0,
             ct_mark: 0,
             ct_state: XT_STATE_NEW,
-            xfrm_ipsec: false,
+            xfrm_sec_path: false,
+            xfrm_bundle: false,
             has_rev_route: true,
             clamp_mss: None,
             nflog_hits: 0,
             pkt_head: [0u8; 128],
             pkt_head_len: 0,
+            now_ns: 0,
         }
     }
 
@@ -223,11 +231,13 @@ pub fn xt_match_supported_rev(is_v6: bool, name: &str, rev: u8) -> bool {
     {
         return rev == 0;
     }
-    if vfs::vops::str_eq(name, "mark")
-        || vfs::vops::str_eq(name, "owner")
-        || vfs::vops::str_eq(name, "multiport")
-        || vfs::vops::str_eq(name, "connmark")
-    {
+    // owner rev 0 (ipt_owner_info: pid/sid/comm) and multiport rev 0
+    // (xt_multiport without per-port flags) have layouts the evaluator does
+    // not decode; Linux itself only registers revision 1 of both.
+    if vfs::vops::str_eq(name, "owner") || vfs::vops::str_eq(name, "multiport") {
+        return rev == 1;
+    }
+    if vfs::vops::str_eq(name, "mark") || vfs::vops::str_eq(name, "connmark") {
         return rev <= 1;
     }
     if vfs::vops::str_eq(name, "conntrack") {
@@ -241,6 +251,142 @@ pub fn xt_match_supported_rev(is_v6: bool, name: &str, rev: u8) -> bool {
     } else {
         vfs::vops::str_eq(name, "icmp") && rev == 0
     }
+}
+
+/// `xt_conntrack` match_flags the evaluator implements: STATE (0x1), PROTO
+/// (0x2) and STATE_ALIAS (0x2000, set for `-m state` translated by
+/// iptables-nft). Any other criterion (addresses, ports, status, expiry,
+/// direction) is refused at SET_REPLACE rather than silently ignored.
+pub const XT_CONNTRACK_SUPPORTED_FLAGS: u16 = 0x0001 | 0x0002 | 0x2000;
+
+/// Per-match checks of the match data itself, done once at SET_REPLACE (the
+/// role of Linux `checkentry`). A rule the evaluator cannot honour exactly is
+/// refused with EOPNOTSUPP, never accepted and silently ignored.
+pub fn xt_match_data_supported(name: &str, rev: u8, data: &[u8]) -> Result<(), i32> {
+    if vfs::vops::str_eq(name, "conntrack") {
+        if data.len() < 152 {
+            return Err(EINVAL);
+        }
+        let mflags = r16_le(data, 146);
+        if (mflags & !XT_CONNTRACK_SUPPORTED_FLAGS) != 0 {
+            return Err(EOPNOTSUPP);
+        }
+        let _ = rev;
+        return Ok(());
+    }
+    if vfs::vops::str_eq(name, "limit") {
+        // xt_rateinfo: avg, burst, then kernel-private state (>= 24 bytes used)
+        if data.len() < 24 {
+            return Err(EINVAL);
+        }
+        if r32_le(data, 0) == 0 || r32_le(data, 4) == 0 {
+            return Err(EINVAL);
+        }
+        return Ok(());
+    }
+    if vfs::vops::str_eq(name, "policy") {
+        // struct xt_policy_info: 4 x 76-byte xt_policy_elem, then u16 flags
+        // at 304 and u16 len at 306. Linux policy_mt_check: a direction is
+        // required and at most XT_POLICY_MAX_ELEM (4) elements.
+        if data.len() < 308 {
+            return Err(EINVAL);
+        }
+        let flags = r16_le(data, 304);
+        let plen = r16_le(data, 306);
+        if (flags & (XT_POLICY_MATCH_IN | XT_POLICY_MATCH_OUT)) == 0 || plen > 4u16 {
+            return Err(EINVAL);
+        }
+        if (flags & XT_POLICY_MATCH_NONE) != 0 {
+            return Ok(());
+        }
+        // The packet path records whether a sec path or bundle exists, not
+        // the states in it, so only `--pol ipsec` without per-state criteria
+        // (one non-strict element with no match bits) can be evaluated.
+        if !xt_policy_any_ipsec(flags, plen, data[74]) {
+            return Err(EOPNOTSUPP);
+        }
+        return Ok(());
+    }
+    if vfs::vops::str_eq(name, "rpfilter") {
+        // The packet path has no reverse-route lookup to feed this match;
+        // refuse it instead of matching on a constant.
+        return Err(EOPNOTSUPP);
+    }
+    Ok(())
+}
+
+/// `xt_policy_info.flags` bits (Linux include/uapi/linux/netfilter/xt_policy.h).
+pub const XT_POLICY_MATCH_IN: u16 = 0x1;
+pub const XT_POLICY_MATCH_OUT: u16 = 0x2;
+pub const XT_POLICY_MATCH_NONE: u16 = 0x4;
+pub const XT_POLICY_MATCH_STRICT: u16 = 0x8;
+
+/// The `--pol ipsec` form the evaluator implements: not strict, exactly one
+/// element, and that element's `match` bits (saddr, daddr, proto, mode, spi,
+/// reqid) all clear, so any sec path or bundle satisfies it.
+pub fn xt_policy_any_ipsec(flags: u16, plen: u16, elem0_match: u8) -> (ok: bool)
+    ensures ok == ((flags & XT_POLICY_MATCH_STRICT) == 0u16 && plen == 1u16 && elem0_match == 0u8),
+{
+    (flags & XT_POLICY_MATCH_STRICT) == 0 && plen == 1 && elem0_match == 0
+}
+
+/// Linux policy_mt for the forms `xt_match_data_supported` accepts:
+/// `--dir in` looks at the sec path, `--dir out` at the bundle; `--pol none`
+/// matches when there is none.
+pub fn xt_policy_eval(flags: u16, plen: u16, elem0_match: u8, sec_path: bool, bundle: bool) -> (hit: bool)
+    ensures
+        hit == ({
+            let present = if (flags & XT_POLICY_MATCH_IN) != 0u16 { sec_path } else { bundle };
+            if (flags & XT_POLICY_MATCH_NONE) != 0u16 {
+                !present
+            } else {
+                present && (flags & XT_POLICY_MATCH_STRICT) == 0u16 && plen == 1u16 && elem0_match == 0u8
+            }
+        }),
+{
+    let present = if (flags & XT_POLICY_MATCH_IN) != 0 { sec_path } else { bundle };
+    if (flags & XT_POLICY_MATCH_NONE) != 0 {
+        return !present;
+    }
+    present && xt_policy_any_ipsec(flags, plen, elem0_match)
+}
+
+/// Token-bucket `limit` match (Linux xt_limit) over the rule's own
+/// kernel-private bytes: `prev_ns` at 8 and `credit_ns` at 16. `avg` is the
+/// period per packet in 1/10000 s (XT_LIMIT_SCALE) and `burst` the bucket size.
+pub fn xt_limit_match(data: &mut [u8], now_ns: u64) -> bool {
+    if data.len() < 24 {
+        return false;
+    }
+    let avg = r32_le(data, 0) as u64;
+    let burst = r32_le(data, 4) as u64;
+    if avg == 0 || burst == 0 {
+        return false;
+    }
+    let cost = avg * 100_000u64;
+    let cap = match cost.checked_mul(burst) {
+        Some(v) => v,
+        None => u64::MAX,
+    };
+    let prev = r64_le(data, 8);
+    let mut credit = r64_le(data, 16);
+    if prev == 0 || prev > now_ns {
+        // first packet (or garbage from user space): start with a full bucket
+        credit = cap;
+    } else {
+        let elapsed = now_ns - prev;
+        credit = if credit > u64::MAX - elapsed { u64::MAX } else { credit + elapsed };
+        if credit > cap {
+            credit = cap;
+        }
+    }
+    let hit = credit >= cost;
+    if hit {
+        credit = credit - cost;
+    }
+    w64_le(data, 8, if now_ns == 0 { 1 } else { now_ns });
+    w64_le(data, 16, credit);
+    hit
 }
 
 pub fn xt_match_supported(is_v6: bool, name: &str) -> bool {
@@ -355,6 +501,10 @@ pub fn validate_xt_table(
             let mrev = entries[mp + 31];
             if !xt_match_supported_rev(is_v6, mname.as_str(), mrev) {
                 return Err(ENOENT);
+            }
+            let mdata = &entries[mp + XT_EXT_HDR_LEN..mp + msz];
+            if let Err(e) = xt_match_data_supported(mname.as_str(), mrev, mdata) {
+                return Err(e);
             }
             has_rules = true;
             mp += msz;
@@ -779,9 +929,21 @@ fn eval_single_match<H: XtBpfHook>(mname: &str, mrev: u8, data: &[u8], m: &XtPkt
         }
         let mflags = r16_le(data, 146);
         let iflags = r16_le(data, 148);
-        let smask = r16_le(data, 150) as u32;
-        if (mflags & 1u16) != 0 {
-            return ((m.ct_state & smask) != 0) ^ ((iflags & 1u16) != 0);
+        if (mflags & !XT_CONNTRACK_SUPPORTED_FLAGS) != 0 {
+            return false;
+        }
+        // rev 1 (xt_conntrack_mtinfo1) has a u8 state_mask; rev 2/3 a u16
+        let smask = if mrev == 1 { data[150] as u32 } else { r16_le(data, 150) as u32 };
+        if (mflags & 0x2001u16) != 0 {
+            if !(((m.ct_state & smask) != 0) ^ ((iflags & 0x2001u16) != 0)) {
+                return false;
+            }
+        }
+        if (mflags & 2u16) != 0 {
+            let l4 = r16_le(data, 136);
+            if !(((m.proto as u16) == l4) ^ ((iflags & 2u16) != 0)) {
+                return false;
+            }
         }
         return true;
     }
@@ -918,11 +1080,7 @@ fn eval_single_match<H: XtBpfHook>(mname: &str, mrev: u8, data: &[u8], m: &XtPkt
         if data.len() < 308 {
             return false;
         }
-        let flags = r16_le(data, 304);
-        if (flags & 0x04u16) != 0 {
-            return !m.xfrm_ipsec;
-        }
-        return m.xfrm_ipsec;
+        return xt_policy_eval(r16_le(data, 304), r16_le(data, 306), data[74], m.xfrm_sec_path, m.xfrm_bundle);
     }
     if vfs::vops::str_eq(mname, "rpfilter") {
         if data.is_empty() {
@@ -931,9 +1089,8 @@ fn eval_single_match<H: XtBpfHook>(mname: &str, mrev: u8, data: &[u8], m: &XtPkt
         let inv = (data[0] & 0x08u8) != 0;
         return m.has_rev_route ^ inv;
     }
-    if vfs::vops::str_eq(mname, "limit") {
-        return data.len() >= 8;
-    }
+    // `limit` is evaluated by `xt_limit_match` on the mutable rule bytes;
+    // `rpfilter` is refused at SET_REPLACE.
     false
 }
 
@@ -1016,7 +1173,12 @@ pub fn eval_xt_table<H: XtBpfHook>(
                     return XtVerdict::Drop;
                 };
                 let mrev = entries[mp + 31];
-                if !eval_single_match(mname.as_str(), mrev, &entries[mp + XT_EXT_HDR_LEN..mp + msz], meta, bpf_hook) {
+                let hit = if vfs::vops::str_eq(mname.as_str(), "limit") {
+                    xt_limit_match(&mut entries[mp + XT_EXT_HDR_LEN..mp + msz], meta.now_ns)
+                } else {
+                    eval_single_match(mname.as_str(), mrev, &entries[mp + XT_EXT_HDR_LEN..mp + msz], meta, bpf_hook)
+                };
+                if !hit {
                     matched = false;
                     break;
                 }
@@ -1049,9 +1211,11 @@ pub fn eval_xt_table<H: XtBpfHook>(
                 }
                 let v = r32_le(entries, tp + 32);
                 if v >= 0x8000_0000_u32 {
-                    if v == XT_VERDICT_ACCEPT || v == XT_VERDICT_QUEUE || v == XT_VERDICT_STOLEN {
+                    if v == XT_VERDICT_ACCEPT {
                         return XtVerdict::Accept;
-                    } else if v == XT_VERDICT_DROP {
+                    } else if v == XT_VERDICT_DROP || v == XT_VERDICT_QUEUE || v == XT_VERDICT_STOLEN {
+                        // No userspace queue exists (Linux drops NF_QUEUE
+                        // without a listener); STOLEN means no delivery.
                         return XtVerdict::Drop;
                     } else if v == XT_RETURN_VERDICT {
                         if sp > 0 {

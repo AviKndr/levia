@@ -740,21 +740,15 @@ pub(crate) enum ArchSchedOp<'a> {
     CurPipeWrite1 { fd: i32, ch: u8, out: &'a mut Option<Result<usize, i32>> },
     CurPipeRead1 { fd: i32, ubuf: u64, out: &'a mut (Option<Result<usize, i32>>, Option<(Arc<crate::process::Pipe>, bool)>) },
     CurFilesFast { out: &'a mut Option<sync::shared::Shared<crate::process::FilesTable>> },
-    CurSeccompSnapshot { out: &'a mut Option<Arc<Vec<sync::shared::Shared<Vec<crate::seccomp::SockFilter>>>>> },
-    CurSeccompFastAllow { nr: usize },
     CurCwd { out: &'a mut Option<vfs::Loc> },
     CurRlimitAs,
     CurRlimitFsize,
     CurRlimitNofile,
     CurPid,
     CurUmask,
-    CurCredUid,
-    CurCredEuid,
-    CurCredFsuid,
-    CurCredEgid,
-    CurCredFsgid,
-    CurCredUserns,
-    CurCredCapEff,
+    /// The running task and its user thread, if any. The credential reads
+    /// (current_cred_*_fast(), perm::current()) are safe code over these.
+    CurTaskThreadRef { task: &'a mut Option<&'static Task>, thread: &'a mut Option<&'static crate::process::Thread> },
     CurIsInitMntNs,
     CurCanWalkSameFs,
     CurCgV2Raw,
@@ -1587,51 +1581,6 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 }
                 0
             }
-            ArchSchedOp::CurSeccompSnapshot { out } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        let mode = pr.seccomp_mode.load_relaxed();
-                        if mode == 0 {
-                            return 0;
-                        }
-                        if mode == 1 {
-                            return 1;
-                        }
-                        if ((*tp).ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) != 0 {
-                            return 0;
-                        }
-                        *out = Some(pr.seccomp_filters.lock_irqsave().clone());
-                        return 2;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurSeccompFastAllow { nr } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        if pr.seccomp_mode.load_relaxed() == 2
-                            && pr.seccomp_bitmap_ready.load()
-                            && ((*tp).ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) == 0
-                            && nr < 512usize
-                        {
-                            let wi = nr >> 6usize;
-                            let bi = nr & 63usize;
-                            if wi < 8usize && bi < 64usize {
-                                if (pr.seccomp_allow_bitmap[wi].load() & (1u64 << bi)) != 0 {
-                                    return 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                0
-            }
             ArchSchedOp::CurCwd { out } => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
@@ -1709,7 +1658,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                         if th.ptracer_pid.load_relaxed() != 0 {
                             bits |= SFLAG_PTRACED;
                         }
-                        if pr.seccomp_mode.load_relaxed() != 0 {
+                        if th.seccomp_mode.load_relaxed() != 0 {
                             bits |= SFLAG_SECCOMP;
                         }
                         let own_p = th.pending.load_relaxed();
@@ -1813,103 +1762,16 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 }
                 0o022
             }
-            ArchSchedOp::CurCredUid => {
+            ArchSchedOp::CurTaskThreadRef { task, thread } => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                *task = None;
+                *thread = None;
                 if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_uid.load_relaxed() as u64;
-                    }
+                    *task = Some(&*p);
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.cred_uid.load_relaxed() as u64;
-                    }
+                    if !tp.is_null() { *thread = Some(&*tp); }
                 }
                 0
-            }
-            ArchSchedOp::CurCredEuid => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_euid.load_relaxed() as u64;
-                    }
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.cred_euid.load_relaxed() as u64;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurCredFsuid => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_fsuid.load_relaxed() as u64;
-                    }
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.cred_fsuid.load_relaxed() as u64;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurCredEgid => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_egid.load_relaxed() as u64;
-                    }
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.cred_egid.load_relaxed() as u64;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurCredFsgid => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_fsgid.load_relaxed() as u64;
-                    }
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.cred_fsgid.load_relaxed() as u64;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurCredUserns => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_userns.load_relaxed() as u64;
-                    }
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.cred_userns.load_relaxed() as u64;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurCredCapEff => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_cap_eff.load_relaxed();
-                    }
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        return pr.cred_cap_eff.load_relaxed();
-                    }
-                }
-                u64::MAX
             }
             ArchSchedOp::CurIsInitMntNs => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
@@ -2889,14 +2751,48 @@ pub fn current_pipe_read_1byte(fd: i32, ubuf: u64) -> (Option<Result<usize, i32>
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_seccomp_snapshot() -> (u64, Option<Arc<Vec<sync::shared::Shared<Vec<crate::seccomp::SockFilter>>>>>) {
-    let mut out: Option<Arc<Vec<sync::shared::Shared<Vec<crate::seccomp::SockFilter>>>>> = None;
-    let mode = arch_sched_op(ArchSchedOp::CurSeccompSnapshot { out: &mut out });
-    (mode, out)
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    match th {
+        Some(t) => {
+            let mode = t.seccomp_mode.load_relaxed();
+            if mode == 0 {
+                return (0, None);
+            }
+            if mode == 1 {
+                return (1, None);
+            }
+            if (t.ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) != 0 {
+                return (0, None);
+            }
+            (2, Some(t.seccomp_filters.lock_irqsave().clone()))
+        }
+        None => (0, None),
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_seccomp_fast_allow(nr: usize) -> bool {
-    arch_sched_op(ArchSchedOp::CurSeccompFastAllow { nr }) != 0
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    match th {
+        Some(t) => {
+            if t.seccomp_mode.load_relaxed() == 2
+                && t.seccomp_bitmap_ready.load()
+                && (t.ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) == 0
+                && nr < 512usize
+            {
+                let wi = nr >> 6usize;
+                let bi = nr & 63usize;
+                wi < 8usize && bi < 64usize && (t.seccomp_allow_bitmap[wi].load() & (1u64 << bi)) != 0
+            } else {
+                false
+            }
+        }
+        None => false,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
@@ -2940,37 +2836,114 @@ pub fn current_umask_fast() -> u32 {
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_uid_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurCredUid) as u32
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_uid.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_uid.load_relaxed() } else { x.process.cred_uid.load_relaxed() },
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_euid_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurCredEuid) as u32
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_euid.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_euid.load_relaxed() } else { x.process.cred_euid.load_relaxed() },
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_fsuid_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurCredFsuid) as u32
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_fsuid.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_fsuid.load_relaxed() } else { x.process.cred_fsuid.load_relaxed() },
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_egid_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurCredEgid) as u32
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_egid.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_egid.load_relaxed() } else { x.process.cred_egid.load_relaxed() },
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_fsgid_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurCredFsgid) as u32
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_fsgid.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_fsgid.load_relaxed() } else { x.process.cred_fsgid.load_relaxed() },
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_userns_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurCredUserns) as u32
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_userns.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_userns.load_relaxed() } else { x.process.cred_userns.load_relaxed() },
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_cap_eff_fast() -> u64 {
-    arch_sched_op(ArchSchedOp::CurCredCapEff)
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_cap_eff.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_cap_eff.load_relaxed() } else { x.process.cred_cap_eff.load_relaxed() },
+        None => u64::MAX,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
@@ -4359,12 +4332,19 @@ fn wake_up_ex(t: &Arc<Task>, sync: bool) -> bool {
             CPUS.on(target).parked.lock_irqsave().push_back(t.clone());
             return true;
         }
+        let src_cpu = t.cpu.load();
         let tc = CPUS.on(target);
         let mut rq2 = tc.rq.lock_irqsave_inv();
         let cand_vr = if cand_cls == SCHED_CLASS_FAIR {
             let min_vr = rq2.borrow().core.min_vruntime();
             let old_vr = t.vruntime.load_relaxed();
-            let vr = eevdf_wakeup_vruntime(old_vr, min_vr, short_burst);
+            // A different CPU's vruntime clock: carry the task's position, not its value.
+            let here_vr = if src_cpu != target && valid_cpu(src_cpu) {
+                fair_migrate_vruntime(old_vr, CPUS.on(src_cpu).min_vruntime.load(), min_vr)
+            } else {
+                old_vr
+            };
+            let vr = eevdf_wakeup_vruntime(here_vr, min_vr, short_burst);
             if vr != old_vr {
                 t.vruntime.store_relaxed(vr);
             }
@@ -4488,11 +4468,19 @@ fn rq_steal(cpu: usize, now: u64) -> Option<Arc<Task>> {
                             sync_rq_meta(v, victim, rq.borrow());
                             rq.unlock();
                         } else {
+                            let src_min = rq.borrow().core.min_vruntime();
                             sync_rq_meta(v, victim, rq.borrow());
                             if asym {
                                 sync_rq_eas_meta(v, rq.borrow(), None);
                             }
                             rq.unlock();
+                            if effective_sched_class(t.policy.load(), t.pi_prio.load()) == SCHED_CLASS_FAIR {
+                                let old_vr = t.vruntime.load();
+                                let vr = fair_migrate_vruntime(old_vr, src_min, CPUS.on(cpu).min_vruntime.load());
+                                if vr != old_vr {
+                                    t.vruntime.store(vr);
+                                }
+                            }
                             t.cpu.store(cpu);
                             return Some(t);
                         }
@@ -4593,7 +4581,7 @@ pub fn schedule() {
             );
             if crate::cgroup::CPU_WEIGHT_CUSTOM.load_relaxed() {
                 let cg_w = match prev.thread() {
-                    Some(t) => crate::cgroup::cpu_weight_of_raw(t.process.cg_v2_raw.load_relaxed()),
+                    Some(t) => crate::cgroup::cpu_weight_of_proc(&t.process),
                     None => 100,
                 };
                 dv = cgroup_weighted_delta(dv, cg_w);
@@ -4874,7 +4862,7 @@ pub fn schedule() {
         }
         if let Some(dst) = target_cpu {
             let dst_throttled = CPUS.on(dst).rt_throttled.load();
-            let push_task = {
+            let (push_task, src_min) = {
                 let mut rql = c.rq.lock_inv();
                 rq_refresh(rql.borrow_mut(), now);
                 let res = if let Some(moved) = rql.borrow_mut().core.rebalance(dst, dst_throttled, 0) {
@@ -4884,8 +4872,9 @@ pub fn schedule() {
                 } else {
                     None
                 };
+                let src_min = rql.borrow().core.min_vruntime();
                 rql.unlock();
-                res
+                (res, src_min)
             };
             if let Some(pt) = push_task {
                 let dc = CPUS.on(dst);
@@ -4896,7 +4885,7 @@ pub fn schedule() {
                     if effective_sched_class(pt_pol, pt_pi) == SCHED_CLASS_FAIR {
                         let min_vr = drq.borrow().core.min_vruntime();
                         let old_vr = pt.vruntime.load();
-                        let vr = fair_wakeup_vruntime(old_vr, min_vr);
+                        let vr = fair_migrate_vruntime(old_vr, src_min, min_vr);
                         if vr != old_vr {
                             pt.vruntime.store(vr);
                         }
@@ -4936,7 +4925,7 @@ pub fn schedule() {
         }
         if let Some(dst) = fair_dst {
             let dst_throttled = CPUS.on(dst).rt_throttled.load();
-            let push_task = {
+            let (push_task, src_min) = {
                 let mut rql = c.rq.lock_inv();
                 rq_refresh(rql.borrow_mut(), now);
                 let res = if let Some(moved) = rql.borrow_mut().core.rebalance(dst, dst_throttled, -1) {
@@ -4946,8 +4935,9 @@ pub fn schedule() {
                 } else {
                     None
                 };
+                let src_min = rql.borrow().core.min_vruntime();
                 rql.unlock();
-                res
+                (res, src_min)
             };
             if let Some(pt) = push_task {
                 let dc = CPUS.on(dst);
@@ -4958,7 +4948,7 @@ pub fn schedule() {
                     if effective_sched_class(pt_pol, pt_pi) == SCHED_CLASS_FAIR {
                         let min_vr = drq.borrow().core.min_vruntime();
                         let old_vr = pt.vruntime.load();
-                        let vr = fair_wakeup_vruntime(old_vr, min_vr);
+                        let vr = fair_migrate_vruntime(old_vr, src_min, min_vr);
                         if vr != old_vr {
                             pt.vruntime.store(vr);
                         }
@@ -5412,7 +5402,7 @@ pub fn tick() {
                 );
                 if crate::cgroup::CPU_WEIGHT_CUSTOM.load_relaxed() {
                     let cg_w = match cur.thread() {
-                        Some(t) => crate::cgroup::cpu_weight_of_raw(t.process.cg_v2_raw.load_relaxed()),
+                        Some(t) => crate::cgroup::cpu_weight_of_proc(&t.process),
                         None => 100,
                     };
                     dv = cgroup_weighted_delta(dv, cg_w);

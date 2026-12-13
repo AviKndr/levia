@@ -39,8 +39,10 @@ import tempfile
 import time
 
 KTREE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-VM_DIR = os.path.normpath(os.path.join(KTREE, "../vm"))
-VERIFY_PY = os.path.join(KTREE, "tools/verify-baseline-log.py")
+VM_DIR = os.environ.get("VM_DIR") or os.environ.get("LEVIA_OUT_DIR") or os.path.join(KTREE, ".build", "vm")
+VERIFY_PY = os.path.join(KTREE, "tools", "verify-baseline-log.py")
+sys.path.insert(0, os.path.join(KTREE, "tools"))
+from console_health import format_findings, scan_file  # noqa: E402
 
 # Suites sensitive to CPU contention, timing jitter, network-ns concurrency, or TCG/OOM pressure.
 SERIAL_ONLY_SUITES = {"sched", "cpuhotplug", "tracing", "net.features", "net.ipv6", "kernel_misc"}
@@ -109,6 +111,7 @@ export TMPDIR=/mnt/scratch
 export LTP_IPC_PATH=/mnt/scratch/ltp_ipc
 export LTP_VIRT_OVERRIDE=kvm
 export LTPROOT=/mnt/ltp/opt/ltp
+export LD_LIBRARY_PATH="/mnt/ltp/lib:/lib"
 
 # Run tests inside a child shell so OOM tests (e.g. overcommit_memory01) never kill PID 1.
 sh /lt-worker.sh
@@ -257,36 +260,39 @@ fi
 
 
 def build_initramfs(work_dir, shard_lists=None):
-    root = os.path.join(work_dir, "initramfs")
-    if os.path.exists(root):
-        shutil.rmtree(root)
-    os.makedirs(root)
-    cpio_in = os.path.join(VM_DIR, "initramfs.cpio")
-    if not os.path.isfile(cpio_in):
-        raise RuntimeError(f"missing {cpio_in} (run vm/prepare.sh)")
-    with open(cpio_in, "rb") as f:
-        subprocess.run(["cpio", "-id", "--quiet"], cwd=root, stdin=f, stderr=subprocess.DEVNULL)
+    ovl = os.path.join(work_dir, "initramfs_ovl")
+    if os.path.exists(ovl):
+        shutil.rmtree(ovl)
+    os.makedirs(ovl)
+    base_cpio = os.path.join(VM_DIR, "test-initramfs.cpio.gz")
+    if not os.path.isfile(base_cpio):
+        raise RuntimeError(f"missing {base_cpio} (run tools/prepare-vm-assets.sh)")
     for name, content in (("lt-par.sh", LT_PAR_SH), ("lt-worker.sh", LT_WORKER_SH)):
-        p = os.path.join(root, name)
+        p = os.path.join(ovl, name)
         with open(p, "w", encoding="utf-8") as f:
             f.write(content)
         os.chmod(p, 0o755)
     if shard_lists:
         for idx, tests in enumerate(shard_lists):
-            with open(os.path.join(root, f"shard_{idx}.list"), "w", encoding="utf-8") as f:
+            with open(os.path.join(ovl, f"shard_{idx}.list"), "w", encoding="utf-8") as f:
                 f.write("\n".join(tests) + ("\n" if tests else ""))
+    ovl_cpio = os.path.join(work_dir, "ovl.cpio.gz")
     out_cpio = os.path.join(work_dir, "lt-par.cpio.gz")
-    # Pack and fast-gzip (compresslevel=1) so initrd stays <8 MiB (matches initramfs.cpio.gz).
-    p1 = subprocess.Popen(["find", "."], cwd=root, stdout=subprocess.PIPE)
-    p2 = subprocess.Popen(["cpio", "-o", "-H", "newc", "--quiet"], cwd=root, stdin=p1.stdout, stdout=subprocess.PIPE)
+    p1 = subprocess.Popen(["find", "."], cwd=ovl, stdout=subprocess.PIPE)
+    p2 = subprocess.Popen(["cpio", "-o", "-H", "newc", "--quiet"], cwd=ovl, stdin=p1.stdout, stdout=subprocess.PIPE)
     p1.stdout.close()
-    with gzip.open(out_cpio, "wb", compresslevel=1) as gz_f:
+    with gzip.open(ovl_cpio, "wb", compresslevel=1) as gz_f:
         shutil.copyfileobj(p2.stdout, gz_f)
     p2.stdout.close()
     rc = p2.wait()
     p1.wait()
     if rc != 0:
         raise RuntimeError(f"cpio pack failed rc={rc}")
+    with open(out_cpio, "wb") as out_f:
+        with open(base_cpio, "rb") as bf:
+            shutil.copyfileobj(bf, out_f)
+        with open(ovl_cpio, "rb") as of:
+            shutil.copyfileobj(of, out_f)
     return out_cpio
 
 
@@ -302,8 +308,10 @@ def shard_test_list(tests, n_shards):
     return shards
 
 
-def run_one_vm(label, kind, image, initrd, append_extra, log_path, timeout_s, smp, mem, accel, sha, allow_dirty=False):
+def run_one_vm(label, kind, image, initrd, append_extra, log_path, timeout_s, smp, mem, accel, sha, allow_dirty=False, disk_img=None, scratch_img=None):
     cpu = "max,pauth-impdef=on" if accel == "tcg" else "host"
+    disk_img = disk_img or os.path.join(VM_DIR, "disk.ext4")
+    scratch_img = scratch_img or os.path.join(VM_DIR, "scratch.ext4")
     cmd = [
         "qemu-system-aarch64",
         "-M", f"virt,accel={accel}",
@@ -313,9 +321,9 @@ def run_one_vm(label, kind, image, initrd, append_extra, log_path, timeout_s, sm
         "-kernel", image,
         "-initrd", initrd,
         "-append", f"console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/lt-par.sh panic=-1 loglevel=7 {append_extra}",
-        "-drive", f"file={VM_DIR}/disk.ext4,format=raw,if=none,id=d0", "-device", "virtio-blk-pci,drive=d0",
+        "-drive", f"file={disk_img},format=raw,if=none,id=d0", "-device", "virtio-blk-pci,drive=d0",
         "-drive", f"file={VM_DIR}/ltp.ext4,format=raw,readonly=on,if=none,id=d1", "-device", "virtio-blk-pci,drive=d1",
-        "-drive", f"file={VM_DIR}/scratch.ext4,format=raw,if=none,id=d2", "-device", "virtio-blk-pci,drive=d2",
+        "-drive", f"file={scratch_img},format=raw,if=none,id=d2", "-device", "virtio-blk-pci,drive=d2",
         "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0",
         "-device", "virtio-rng-pci",
         "-device", "virtio-balloon-pci",
@@ -347,7 +355,11 @@ def run_one_vm(label, kind, image, initrd, append_extra, log_path, timeout_s, sm
     if allow_dirty:
         v_cmd.append("--allow-dirty")
     vp = subprocess.run(v_cmd, capture_output=True, text=True)
-    ok = (vp.returncode == 0)
+    ch_findings = scan_file(log_path)
+    ok = (vp.returncode == 0) and (not ch_findings)
+    verify_out = (vp.stdout + vp.stderr).strip()
+    if ch_findings:
+        verify_out = (verify_out + "\n" if verify_out else "") + format_findings(ch_findings, label=label)
     summary_line = ""
     txt = open(log_path, encoding="utf-8", errors="replace").read()
     m = re.findall(r"AVOS_LTP(?:_RUNTEST)?:[^\r\n]+", txt)
@@ -360,7 +372,7 @@ def run_one_vm(label, kind, image, initrd, append_extra, log_path, timeout_s, sm
         "rc": rc,
         "elapsed_s": dt,
         "valid": ok,
-        "verify_out": (vp.stdout + vp.stderr).strip(),
+        "verify_out": verify_out,
         "summary": summary_line,
     }
 
@@ -440,6 +452,20 @@ def main():
 
     work_dir = tempfile.mkdtemp(prefix="avos_ltppar_")
     try:
+        ltp_img = os.path.join(VM_DIR, "ltp.ext4")
+        if not os.path.isfile(ltp_img):
+            subprocess.run([os.path.join(KTREE, "tools", "build-ltp-disk.sh")], check=True)
+        mke2fs = shutil.which("mke2fs") or "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs"
+        if not os.path.isfile(mke2fs) and os.path.isfile("/opt/homebrew/bin/mke2fs"):
+            mke2fs = "/opt/homebrew/bin/mke2fs"
+        disk_img = os.path.join(VM_DIR, "disk.ext4")
+        if not os.path.isfile(disk_img):
+            disk_img = os.path.join(work_dir, "disk.ext4")
+            subprocess.run([mke2fs, "-q", "-t", "ext4", "-O", "^orphan_file", disk_img, "16M"], check=True)
+        scratch_img = os.path.join(VM_DIR, "scratch.ext4")
+        if not os.path.isfile(scratch_img):
+            scratch_img = os.path.join(work_dir, "scratch.ext4")
+            subprocess.run([mke2fs, "-q", "-t", "ext4", "-O", "^orphan_file", scratch_img, "128M"], check=True)
         shard_lists = None
         eff_shards = max(1, args.shards)
         if args.syscalls:
@@ -500,7 +526,7 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
             futs = [
                 pool.submit(
-                    run_one_vm, lbl, kind, img, initrd, append, logp, args.vm_timeout, smp, mem, args.accel, args.sha, args.dev
+                    run_one_vm, lbl, kind, img, initrd, append, logp, args.vm_timeout, smp, mem, args.accel, args.sha, args.dev, disk_img, scratch_img
                 )
                 for (lbl, kind, img, append, logp, _) in tasks
             ]

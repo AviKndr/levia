@@ -33,6 +33,10 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from console_health import format_findings, scan_file, scan_text  # noqa: E402
+from vm_images import nixos_test_image  # noqa: E402
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VM_OUT = os.environ.get("LEVIA_OUT_DIR", os.path.join(REPO_ROOT, ".build", "vm"))
 TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
@@ -63,7 +67,9 @@ ANDROID17_MOD_ORDER = [
 KERNELS = {
     "levia": {
         "label": "Levia (-O2)",
-        "image": os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image"),
+        # LEVIA_KERNEL_IMAGE benchmarks a saved build without touching bazel-bin.
+        "image": os.environ.get("LEVIA_KERNEL_IMAGE")
+        or os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image"),
         "append_base": "console=ttyAMA0 earlycon=pl011,0x09000000 rdinit=/init panic=-1 quiet",
         "needs_modules": False,
     },
@@ -263,12 +269,42 @@ def run_qemu_once(
     try:
         p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout_s)
         dt = time.monotonic() - t0
-        return p.returncode, p.stdout + "\n" + p.stderr, dt
+        out = p.stdout + "\n" + p.stderr
+        findings = scan_text(out)
+        if findings:
+            raise RuntimeError(f"bench_full_matrix({kernel_id}): {format_findings(findings)}")
+        return p.returncode, out, dt
     except subprocess.TimeoutExpired as exc:
         dt = time.monotonic() - t0
         out = (exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")) + "\n" + \
               (exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+        findings = scan_text(out)
+        if findings:
+            raise RuntimeError(f"bench_full_matrix({kernel_id} timeout): {format_findings(findings)}")
         return -99, out, dt
+
+
+def parse_bench_stats(txt: str) -> dict[str, dict[str, int]]:
+    """BENCH_STAT <name> k=v ... lines: counters a benchmark reports so both
+    kernels can be shown to run in the same regime (e.g. futex sleeps)."""
+    out: dict[str, dict[str, int]] = {}
+    for raw in txt.replace("\r", "").splitlines():
+        ln = raw.strip()
+        if not ln.startswith("BENCH_STAT "):
+            continue
+        parts = ln.split()
+        if len(parts) < 3:
+            continue
+        kv = {}
+        for tok in parts[2:]:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                try:
+                    kv[k] = int(v)
+                except ValueError:
+                    pass
+        out[parts[1]] = kv
+    return out
 
 
 def parse_bench_lines(txt: str) -> tuple[dict[str, float], dict[str, str], bool]:
@@ -418,69 +454,101 @@ def run_tier1(bins: dict[str, str], kernels: list[str], runs_core: int, runs_sub
             "export LEVIA_NO_REBOOT=1\n"
             f"/bin/{sname}\n"
         )
+        initrds = {}
         for k in kernels:
-            initrd = os.path.join(tmp_dir, f"t1_{k}_{sname}.cpio.gz")
-            build_initrd(k, bins, inc, autorun, initrd)
-            if sname == "bench_binder":
-                rtts = []
-                last_txt = ""
-                for r in range(nruns):
-                    rc, txt, _ = run_qemu_once(k, initrd, smp=4, mem_mb=1024, disk_path=None, timeout_s=tmo)
-                    last_txt = txt
+            initrds[k] = os.path.join(tmp_dir, f"t1_{k}_{sname}.cpio.gz")
+            build_initrd(k, bins, inc, autorun, initrds[k])
+        if sname == "bench_binder":
+            rtts: dict[str, list] = {k: [] for k in kernels}
+            last_txt: dict[str, str] = {k: "" for k in kernels}
+            for r in range(nruns):
+                for k in kernels:
+                    rc, txt, _ = run_qemu_once(k, initrds[k], smp=4, mem_mb=1024, disk_path=None, timeout_s=tmo)
+                    last_txt[k] = txt
                     b = parse_binder_line(txt)
                     if b:
-                        rtts.append(b)
-                if rtts:
-                    med = statistics.median(x["median_us"] for x in rtts)
-                    p95 = statistics.median(x["p95_us"] for x in rtts)
-                    p99 = statistics.median(x["p99_us"] for x in rtts)
+                        rtts[k].append(b)
+            for k in kernels:
+                if rtts[k]:
+                    med = statistics.median(x["median_us"] for x in rtts[k])
+                    p95 = statistics.median(x["p95_us"] for x in rtts[k])
+                    p99 = statistics.median(x["p99_us"] for x in rtts[k])
                     res[k]["binder"] = {
                         "median_us": round(med, 2),
                         "p95_us": round(p95, 2),
                         "p99_us": round(p99, 2),
-                        "samples": rtts,
+                        "median_us_runs": [x["median_us"] for x in rtts[k]],
+                        "p95_us_runs": [x["p95_us"] for x in rtts[k]],
+                        "p99_us_runs": [x["p99_us"] for x in rtts[k]],
+                        "samples": rtts[k],
                     }
-                    print(f"  {k:<10} binder: med={med:.2f}us p95={p95:.2f}us p99={p99:.2f}us")
+                    print(f"  {k:<10} binder: med={med:.2f}us p95={p95:.2f}us p99={p99:.2f}us (n={len(rtts[k])})")
                 else:
-                    res[k]["binder"] = {"error": True, "tail": last_txt[-800:]}
-                    print(f"  {k:<10} binder: FAIL/UNAVAILABLE ({last_txt[-200:].strip()})")
-                continue
+                    res[k]["binder"] = {"error": True, "tail": last_txt[k][-800:]}
+                    print(f"  {k:<10} binder: FAIL/UNAVAILABLE ({last_txt[k][-200:].strip()})")
+            continue
 
-            per_metric: dict[str, list[float]] = {}
-            skips: dict[str, str] = {}
-            order: list[str] = []
-            for r in range(nruns):
+        per_metric: dict[str, dict[str, list[float]]] = {k: {} for k in kernels}
+        stats: dict[str, list] = {k: [] for k in kernels}
+        skips: dict[str, dict[str, str]] = {k: {} for k in kernels}
+        order: dict[str, list[str]] = {k: [] for k in kernels}
+        for r in range(nruns):
+            for k in kernels:
                 rc, txt, dt = run_qemu_once(
-                    k, initrd, smp=4, mem_mb=1024,
+                    k, initrds[k], smp=4, mem_mb=1024,
                     disk_path=disk if need_disk else None, snapshot=True, timeout_s=tmo
                 )
                 vals, sk, done = parse_bench_lines(txt)
                 if not done:
                     print(f"  WARNING {k} {sname} run {r+1} rc={rc} did not emit BENCH_DONE")
-                    with open(os.path.join(tmp_dir, f"fail_{k}_{sname}.log"), "w") as lf:
+                    with open(os.path.join(tmp_dir, f"fail_{k}_{sname}_{r+1}.log"), "w") as lf:
                         lf.write(txt)
                 for mname, mv in vals.items():
-                    if mname not in order:
-                        order.append(mname)
-                    per_metric.setdefault(mname, []).append(mv)
-                skips.update(sk)
+                    if mname not in order[k]:
+                        order[k].append(mname)
+                    per_metric[k].setdefault(mname, []).append(mv)
+                st = parse_bench_stats(txt)
+                if st:
+                    stats[k].append(st)
+                skips[k].update(sk)
+        for k in kernels:
             summary = {}
-            for mname in order:
-                arr = per_metric[mname]
+            for mname in order[k]:
+                arr = per_metric[k][mname]
                 summary[mname] = {
                     "median_ns": round(statistics.median(arr), 2),
                     "runs": arr,
                 }
-            res[k]["suites"][sname] = {"metrics": summary, "skips": skips}
-            print(f"  {k:<10} {sname}: {len(summary)} metrics, {len(skips)} skips")
+            res[k]["suites"][sname] = {"metrics": summary, "skips": skips[k], "stats": stats[k]}
+            print(f"  {k:<10} {sname}: {len(summary)} metrics, {len(skips[k])} skips")
     return res
 
 
 # -------- Tier 2 & Tier 3 (Distro + Real Apps) --------
 
+def rc_marker_pattern(marker: str, rc: str = r"-?\d+") -> str:
+    """Regex for the `<marker>:<rc>` line printed after a guest command.
+
+    Kernel console messages share the serial line, so a printk can follow the
+    exit code without a newline (stock 7.3 printed `binder: ... unknown
+    command` right after `__MX_RC_...:0`). The code therefore ends at the
+    first non-digit, not at a newline.
+    """
+    return rf"(?:^|\n){re.escape(marker)}:({rc})(?!\d)"
+
+
+def parse_rc_marker(text: str, marker: str) -> tuple[int, str]:
+    """Exit code and output of a guest command, given the console text."""
+    m = re.search(rc_marker_pattern(marker), text)
+    if not m:
+        return -1, text
+    return int(m.group(1)), text[:m.start()].strip()
+
+
 class QemuPTY:
     def __init__(self, cmd: list[str], log_path: str):
         self.master_fd, slave_fd = pty.openpty()
+        self.log_path = log_path
         self.log_f = open(log_path, "w", encoding="utf-8", errors="replace")
         self.buf = ""
         self.prompt = "__MX_PROMPT__# "
@@ -549,7 +617,7 @@ class QemuPTY:
                 marker = f"__MX_INIT_{int(time.time()*1000)}__"
                 self.buf = ""
                 self.send_slow(f"{setup}; printf '\\n%s:0\\n' '{marker}'\n".encode())
-                self.wait_for(rf"{marker}:0\n.*{re.escape(self.prompt)}", timeout=25.0)
+                self.wait_for(rc_marker_pattern(marker, "0") + rf".*{re.escape(self.prompt)}", timeout=25.0)
                 return boot_s
             if not nudged and ("Reached target Graphical Interface" in cleaned or "Reached target Multi-User System" in cleaned):
                 os.write(self.master_fd, b"\n")
@@ -562,11 +630,8 @@ class QemuPTY:
         c = cmd.strip().rstrip(";")
         payload = f"{{ {c}; }}; _mx_rc=$?; printf '\\n%s:%s\\n' '{marker}' \"$_mx_rc\"\n".encode()
         self.send_slow(payload)
-        text = self.wait_for(rf"(?:^|\n){marker}:(-?\d+)\n.*{re.escape(self.prompt)}", timeout=timeout)
-        m = re.search(rf"(?:^|\n){marker}:(-?\d+)\n", text)
-        rc = int(m.group(1)) if m else -1
-        body = text[:m.start()].strip() if m else text
-        return rc, body
+        text = self.wait_for(rc_marker_pattern(marker) + rf".*{re.escape(self.prompt)}", timeout=timeout)
+        return parse_rc_marker(text, marker)
 
     def close(self) -> None:
         try:
@@ -590,6 +655,9 @@ class QemuPTY:
             except OSError:
                 pass
             self.log_f.close()
+        findings = scan_file(self.log_path)
+        if findings:
+            raise RuntimeError(f"bench_full_matrix({self.log_path}): {format_findings(findings)}")
 
 
 def build_android_distro_initrd(kernel_id: str, out_path: str, try_systemd: bool = True) -> None:
@@ -894,13 +962,66 @@ def boot_distro_vm(kernel_id: str, disk_img: str, stage_img: str, tmp_dir: str) 
         return con, boot_s, "fallback_nixos_root"
 
 
-def run_tiers_2_3_4b(bins: dict[str, str], kernels: list[str], stage_img: str, tmp_dir: str) -> tuple[dict, dict, dict]:
+def _aggregate_runs(runs: list):
+    """Merge per-run result dicts: each numeric leaf becomes the median of the
+    runs, with the per-run values kept next to it as <key>_runs; errors from any
+    run are kept under "run_errors"."""
+    runs = [r for r in runs if r is not None]
+    if not runs:
+        return {}
+    if all(isinstance(r, dict) for r in runs):
+        out: dict = {}
+        keys: list = []
+        for r in runs:
+            for k in r:
+                if k not in keys:
+                    keys.append(k)
+        errs = [r["error"] for r in runs if "error" in r]
+        for k in keys:
+            if k == "error":
+                continue
+            vals = [r[k] for r in runs if k in r]
+            if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+                out[k] = round(statistics.median(vals), 3)
+                out[f"{k}_runs"] = vals
+            elif all(isinstance(v, dict) for v in vals):
+                out[k] = _aggregate_runs(vals)
+            else:
+                out[k] = vals[0]
+        if errs:
+            out["run_errors"] = errs
+            if len(errs) == len(runs):
+                out["error"] = errs[-1]
+        out["n_runs"] = len(runs) - len(errs)
+        return out
+    return runs[0]
+
+
+def run_tiers_2_3_4b(bins: dict[str, str], kernels: list[str], stage_img: str, tmp_dir: str, runs: int = 5) -> tuple[dict, dict, dict]:
+    """PLAN A9.1: boot every kernel once per run, interleaved A-B-C-A-B-C, and
+    report medians with the per-run values."""
+    per = {"t2": {k: [] for k in kernels}, "t3": {k: [] for k in kernels}, "t4b": {k: [] for k in kernels}}
+    for r in range(runs):
+        print(f"\n[Distro] interleaved run {r + 1}/{runs}")
+        for k in kernels:
+            t2, t3, t4b = _run_tiers_2_3_4b_once(bins, [k], stage_img, tmp_dir)
+            per["t2"][k].append(t2.get(k))
+            per["t3"][k].append(t3.get(k))
+            per["t4b"][k].append(t4b.get(k))
+    return (
+        {k: _aggregate_runs(per["t2"][k]) for k in kernels},
+        {k: _aggregate_runs(per["t3"][k]) for k in kernels},
+        {k: _aggregate_runs(per["t4b"][k]) for k in kernels},
+    )
+
+
+def _run_tiers_2_3_4b_once(bins: dict[str, str], kernels: list[str], stage_img: str, tmp_dir: str) -> tuple[dict, dict, dict]:
     print("\n================ TIERS 2, 3 & 4B: DISTRO, REAL APPS & DISTRO SUSTAINED (-smp 4 -m 2048M) ================")
-    disk_img = os.path.join(VM_OUT, "avos-nixos-desktop.ext4")
+    disk_img = nixos_test_image(VM_OUT, "desktop")
     t2_res, t3_res, t4b_res = {}, {}, {}
 
     for k in kernels:
-        print(f"\n[Distro] Booting {k} on avos-nixos-desktop.ext4...")
+        print(f"\n[Distro] Booting {k} on {os.path.basename(disk_img)}...")
         con, boot_s, init_mode = boot_distro_vm(k, disk_img, stage_img, tmp_dir)
         print(f"  {k} booted ({init_mode}) in {boot_s:.2f}s")
         try:
@@ -1004,7 +1125,16 @@ def run_tiers_2_3_4b(bins: dict[str, str], kernels: list[str], stage_img: str, t
 
 # -------- Tier 4A (bench_sustained) --------
 
-def run_tier4a(bins: dict[str, str], kernels: list[str], secs: int, tmp_dir: str) -> dict:
+def run_tier4a(bins: dict[str, str], kernels: list[str], secs: int, tmp_dir: str, runs: int = 5) -> dict:
+    per: dict[str, list] = {k: [] for k in kernels}
+    for r in range(runs):
+        print(f"\n[Tier 4A] interleaved run {r + 1}/{runs}")
+        for k in kernels:
+            per[k].append(_run_tier4a_once(bins, [k], secs, tmp_dir).get(k))
+    return {k: _aggregate_runs(per[k]) for k in kernels}
+
+
+def _run_tier4a_once(bins: dict[str, str], kernels: list[str], secs: int, tmp_dir: str) -> dict:
     print(f"\n================ TIER 4A: SUSTAINED LOAD (bench_sustained --secs {secs}, -smp 4 -m 1024M) ================")
     disk = os.path.join(tmp_dir, "tier4_ext4.img")
     make_scratch_ext4(disk, 256)
@@ -1108,7 +1238,7 @@ def run_levia_profiling(bins: dict[str, str], sust_secs: int, stage_img: str, tm
         print(f"  [Prof {sname}] locks={len(locks)} syscalls={len(syss)} wakes={wdelta}")
 
     # 2. Profile Tier 3 App A & App C inside booted NixOS distro on Levia
-    disk_img = os.path.join(VM_OUT, "avos-nixos-desktop.ext4")
+    disk_img = nixos_test_image(VM_OUT, "desktop")
     con, _, _ = boot_distro_vm("levia", disk_img, stage_img, tmp_dir)
     try:
         for pname, cmd in [
@@ -1149,9 +1279,11 @@ def run_levia_profiling(bins: dict[str, str], sust_secs: int, stage_img: str, tm
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--kernels", default="levia,stock73,android17", help="Comma-separated kernels")
-    ap.add_argument("--tier1-core-runs", type=int, default=3)
-    ap.add_argument("--tier1-sub-runs", type=int, default=1)
+    # PLAN A9.1: >= 5 interleaved runs per tier.
+    ap.add_argument("--tier1-core-runs", type=int, default=5)
+    ap.add_argument("--tier1-sub-runs", type=int, default=5)
     ap.add_argument("--sust-secs", type=int, default=15)
+    ap.add_argument("--distro-runs", type=int, default=5, help="interleaved runs for Tiers 2, 3, 4a and 4b")
     ap.add_argument("--skip-profile", action="store_true")
     ap.add_argument("--results-json", default=os.path.join(VM_OUT, "bench_results.json"))
     ap.add_argument("--profile-json", default=os.path.join(VM_OUT, "bench_profile.json"))
@@ -1170,10 +1302,17 @@ def main() -> int:
 
         results = {"kernels": kernels}
         results["tier1"] = run_tier1(bins, kernels, args.tier1_core_runs, args.tier1_sub_runs, tmp_dir)
-        t2, t3, t4b = run_tiers_2_3_4b(bins, kernels, stage_img, tmp_dir)
+        results["protocol"] = {
+            "interleaved": True,
+            "tier1_core_runs": args.tier1_core_runs,
+            "tier1_sub_runs": args.tier1_sub_runs,
+            "distro_runs": args.distro_runs,
+            "kernel_images": {k: KERNELS[k]["image"] for k in kernels},
+        }
+        t2, t3, t4b = run_tiers_2_3_4b(bins, kernels, stage_img, tmp_dir, args.distro_runs)
         results["tier2"] = t2
         results["tier3"] = t3
-        results["tier4a"] = run_tier4a(bins, kernels, args.sust_secs, tmp_dir)
+        results["tier4a"] = run_tier4a(bins, kernels, args.sust_secs, tmp_dir, args.distro_runs)
         results["tier4b"] = t4b
 
         with open(args.results_json, "w", encoding="utf-8") as f:

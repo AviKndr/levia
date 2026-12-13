@@ -1,6 +1,18 @@
 use crate::{aio, anon, binder, blk, drm, fanotify, fuse, io_uring, storage, trace, uffd, virtio_snd, zram};
 
 #[test]
+fn nr_open_sysctl_range_is_linuxs() {
+    // sysctl_nr_open_min = BITS_PER_LONG, sysctl_nr_open_max = INT_MAX & -64
+    assert!(!storage::validate_nr_open(0));
+    assert!(!storage::validate_nr_open(63));
+    assert!(storage::validate_nr_open(64));
+    assert!(storage::validate_nr_open(1 << 22));
+    assert!(storage::validate_nr_open(2_147_483_584));
+    assert!(!storage::validate_nr_open(2_147_483_585));
+    assert!(!storage::validate_nr_open(u32::MAX));
+}
+
+#[test]
 fn anon_and_blk_and_zram_basics() {
     assert_eq!(anon::eventfd_signal_step(3, 5), 8);
     assert_eq!(anon::eventfd_read_step(4, true), Ok((1, 3)));

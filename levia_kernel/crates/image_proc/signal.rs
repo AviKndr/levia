@@ -52,6 +52,18 @@ pub const ERESTART_RESTARTBLOCK: i32 = 516;
 pub const NR_RESTART_SYSCALL: u64 = 128;
 pub const EINTR: i32 = 4;
 
+/// A call that sets a signal mask for its duration (ppoll, pselect6,
+/// epoll_pwait) leaves that mask in force past its return only when a
+/// signal interrupted it; it is then restored once the signal is handled.
+/// Any other result restores it at once: restore_saved_sigmask_unless() in
+/// poll_select_finish() and epoll_pwait().
+pub fn call_mask_outlives_return(err: i32) -> (res: bool)
+    ensures
+        res <==> (err == EINTR || err == ERESTARTSYS || err == ERESTARTNOHAND),
+{
+    err == EINTR || err == ERESTARTSYS || err == ERESTARTNOHAND
+}
+
 pub const SA_NOCLDSTOP: u64 = 1;
 #[allow(dead_code)]
 pub const SA_SIGINFO: u64 = 4;
@@ -79,6 +91,42 @@ pub type Info = [u8; 128];
 
 pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
+/// SIGPOLL si_code values: the reason kill_fasync() was called.
+pub const POLL_IN: i32 = 1;
+pub const POLL_OUT: i32 = 2;
+pub const POLL_MSG: i32 = 3;
+pub const POLL_ERR: i32 = 4;
+pub const POLL_PRI: i32 = 5;
+pub const POLL_HUP: i32 = 6;
+
+/// band_table[] in fs/fcntl.c: the poll bits si_band carries for each POLL_* reason
+/// (~0 for any other, as send_sigio_to_task() does).
+pub const fn poll_reason_band(reason: i32) -> (band: u64)
+    ensures
+        reason == POLL_IN ==> band == 0x41u64,
+        reason == POLL_OUT ==> band == 0x304u64,
+        reason == POLL_MSG ==> band == 0x441u64,
+        reason == POLL_ERR ==> band == 0x8u64,
+        reason == POLL_PRI ==> band == 0x82u64,
+        reason == POLL_HUP ==> band == 0x18u64,
+        (reason < POLL_IN || reason > POLL_HUP) ==> band == 0xffff_ffff_ffff_ffffu64,
+{
+    if reason == POLL_IN {
+        0x41 // EPOLLIN | EPOLLRDNORM
+    } else if reason == POLL_OUT {
+        0x304 // EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND
+    } else if reason == POLL_MSG {
+        0x441 // EPOLLIN | EPOLLRDNORM | EPOLLMSG
+    } else if reason == POLL_ERR {
+        0x8 // EPOLLERR
+    } else if reason == POLL_PRI {
+        0x82 // EPOLLPRI | EPOLLRDBAND
+    } else if reason == POLL_HUP {
+        0x18 // EPOLLHUP | EPOLLERR
+    } else {
+        0xffff_ffff_ffff_ffff
+    }
+}
 #[allow(dead_code)]
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TIMER: i32 = -2;
@@ -750,6 +798,18 @@ pub const fn is_restart_errno(ret: i64) -> (yes: bool) {
         || ret == -(ERESTART_RESTARTBLOCK as i64)
 }
 
+/// Whether a clock's time is wall-clock time, counted from the Unix epoch:
+/// CLOCK_REALTIME (0), CLOCK_REALTIME_ALARM (8) and CLOCK_TAI (11). TAI is
+/// REALTIME plus the kernel's TAI offset, which is 0 here (adjtimex reports
+/// `tai` 0). An absolute deadline on such a clock has to be converted to the
+/// monotonic clock that kernel deadlines are kept in.
+pub const fn clock_is_wall_time(clk: u32) -> (res: bool)
+    ensures
+        res <==> (clk == 0u32 || clk == 8u32 || clk == 11u32),
+{
+    clk == 0 || clk == 8 || clk == 11
+}
+
 /// Decode static (`2`, `3`) or dynamic (`clk < 0`) POSIX CPU clock IDs into
 /// `Some((per_thread, dynamic_pid, pid))`.
 pub const fn decode_cpu_clock_id(clk: i32) -> (out: Option<(bool, bool, u32)>) {
@@ -1381,6 +1441,33 @@ pub const fn deliverable_nonzero(own: u64, shared: u64, blocked: u64) -> (yes: b
             requires (eff & s) == 0u64;
     }
     yes
+}
+
+/// The pending signals `blocked` does not hold back (SIGKILL and SIGSTOP never are).
+pub const fn deliverable_bits(own: u64, shared: u64, blocked: u64) -> (m: u64)
+    ensures
+        m == (own | shared) & !spec_sanitize_mask(blocked),
+        (m != 0u64) <==> (spec_deliverable_mask(own, blocked) != 0u64 || spec_deliverable_mask(shared, blocked) != 0u64),
+{
+    let eff = sanitize_sigmask(blocked);
+    let m = (own | shared) & !eff;
+    proof {
+        assert((((own | shared) & !eff) != 0u64) <==> ((own & !eff) != 0u64 || (shared & !eff) != 0u64)) by (bit_vector);
+    }
+    m
+}
+
+/// Whether the default action of `sig` ends the process (Term or Core): every signal
+/// that `default_action` does not class as Ignore, Stop or Cont.
+pub const fn kills_by_default(sig: u32) -> (yes: bool)
+    ensures
+        yes <==> (spec_valid_sig(sig)
+            && !(sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT
+                || sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU)),
+{
+    1 <= sig && sig <= 64
+        && !(sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT
+            || sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU)
 }
 
 pub const fn has_exit_work(deliverable: bool, stopped: bool, ptrace_stopped: bool) -> (yes: bool)

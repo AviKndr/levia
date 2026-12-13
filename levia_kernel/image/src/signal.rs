@@ -29,7 +29,7 @@ verus! {
 /// From the calling process: si_pid and si_uid filled.
 pub fn info_from_current(sig: u32, code: i32) -> Info {
     match current_thread() {
-        Some(t) => info_with_sender(sig, code, t.process.pid, t.process.cred_uid.load_relaxed()),
+        Some(t) => info_with_sender(sig, code, t.process.pid, crate::sched::current_cred_uid_fast()),
         None => info(sig, code),
     }
 }
@@ -161,24 +161,30 @@ fn dequeue(q: &SpinLock<Vec<(u32, Info)>>, pending: &AtomicU64Cell, sig: u32) ->
             let rearm = {
                 let mut ts = p.timers.lock_irqsave();
                 if let Some(tm) = ts.get_mut(&id) {
-                    tm.last_overrun = tm.overrun;
+                    // posixtimer_rearm() forwards the timer before the overrun is
+                    // reported, so the periods missed while queued count here.
+                    let mut total = tm.overrun;
                     tm.overrun = 0;
                     tm.queued = false;
-                    out = patch_timer_si_overrun(out, tm.last_overrun);
-                    if tm.expiry != 0 && tm.interval > 0 {
+                    let rearm_at = if tm.expiry != 0 && tm.interval > 0 {
                         let now = match now_opt {
                             Some(n) => n,
                             None => clock_now_for(&p, tm.clock, tm.creator_tid),
                         };
                         if now >= tm.expiry {
+                            // tm.expiry itself passed unsignalled: hrtimer_forward()
+                            // counts it with the later periods.
                             let (missed, next_exp) = timer_next_expiry_step(tm.expiry, tm.interval, now);
-                            tm.overrun = timer_clamp_overrun_add(tm.overrun, missed, 0);
+                            total = timer_clamp_overrun_add(total, missed, 1);
                             tm.expiry = next_exp;
                         }
                         Some((tm.expiry, tm.gen, tm.clock))
                     } else {
                         None
-                    }
+                    };
+                    tm.last_overrun = total;
+                    out = patch_timer_si_overrun(out, total);
+                    rearm_at
                 } else {
                     None
                 }
@@ -267,7 +273,7 @@ pub fn send_self_user_signal(sig: u32, cur_pid: u32) -> Result<(), i32> {
     if sig == 0 {
         return Ok(());
     }
-    let si = info_from_process_fast(sig, SI_USER, cur_pid, p.cred_uid.load_relaxed());
+    let si = info_from_process_fast(sig, SI_USER, cur_pid, crate::sched::current_cred_uid_fast());
     if valid_sig(sig)
         && sig != SIGKILL
         && !is_stop_signal(sig)
@@ -460,6 +466,32 @@ pub fn pending_for_current() -> bool {
     }
 }
 
+/// Whether `deliverable` holds a signal whose action in `acts` is the default and kills.
+/// Linux's complete_signal() turns such a signal into SIGKILL for the group when it is
+/// queued to an untraced process, so fatal_signal_pending() and TASK_KILLABLE waits see
+/// it; Levia keeps the original signal, so a killable wait asks this.
+pub fn default_fatal_in(deliverable: u64, acts: &[uapi::Sigaction; 65]) -> (yes: bool)
+    ensures
+        deliverable == 0u64 ==> !yes,
+{
+    if deliverable == 0 {
+        return false;
+    }
+    let mut sig: u32 = 1;
+    while sig <= 64
+        invariant
+            1 <= sig <= 65,
+            deliverable != 0u64,
+        decreases 65 - sig,
+    {
+        if (deliverable & bit(sig)) != 0 && acts[sig as usize].sa_handler == SIG_DFL && kills_by_default(sig) {
+            return true;
+        }
+        sig += 1;
+    }
+    false
+}
+
 /// Fatal signal (SIGKILL) pending or process already exiting.
 pub fn fatal_pending_for_current() -> bool {
     match current_thread() {
@@ -515,7 +547,7 @@ fn log_unhandled_signal(t: &Thread, sig: u32, addr: u64, esr: u64, regs: &PtRegs
 }
 
 /// Synchronous fault signal with explicit `esr_el1` value recorded for `esr_context`.
-pub fn force_with_esr(regs: &mut PtRegs, sig: u32, addr: u64, esr: u64) {
+pub fn force_with_esr(regs: &mut PtRegs, sig: u32, addr: u64, esr: u64, code: i32) {
     if !valid_sig(sig) { return; }
     let t = match current_thread() {
         Some(th) => th,
@@ -542,7 +574,15 @@ pub fn force_with_esr(regs: &mut PtRegs, sig: u32, addr: u64, esr: u64) {
             a_copy.sa_handler = SIG_DFL;
             acts[sig as usize] = a_copy;
         }
-        (new_mask, si)
+        let mut si_coded = si;
+        if code != 0 {
+            let cu = code as u32;
+            si_coded[8] = (cu & 0xff) as u8;
+            si_coded[9] = ((cu >> 8) & 0xff) as u8;
+            si_coded[10] = ((cu >> 16) & 0xff) as u8;
+            si_coded[11] = ((cu >> 24) & 0xff) as u8;
+        }
+        (new_mask, si_coded)
     };
     t.sigmask.store(new_mask);
     t.fault_addr.store(addr);
@@ -550,11 +590,43 @@ pub fn force_with_esr(regs: &mut PtRegs, sig: u32, addr: u64, esr: u64) {
     enqueue(&t.sigq, &t.pending, sig, i);
 }
 
+/// force_sig_info_to_task(HANDLER_CURRENT) with the caller's siginfo: a
+/// blocked or ignored signal is unblocked and reset to SIG_DFL, so it is
+/// always taken (force_sig_seccomp()).
+pub fn force_info(sig: u32, i: Info) -> (queued: bool)
+    ensures
+        queued ==> (1u32 <= sig && sig <= 64u32),
+{
+    if !valid_sig(sig) { return false; }
+    let t = match current_thread() {
+        Some(th) => th,
+        None => return false,
+    };
+    let h = t.process.sighand.lock_irqsave().clone();
+    let cur_mask = t.sigmask.load();
+    let new_mask = {
+        let mut acts = h.lock_irqsave();
+        let (reset_to_dfl, new_mask, _) = match prepare_force_sig(sig, acts[sig as usize].sa_handler, cur_mask, 0) {
+            Some(v) => v,
+            None => return false,
+        };
+        if reset_to_dfl {
+            let mut a_copy = acts[sig as usize];
+            a_copy.sa_handler = SIG_DFL;
+            acts[sig as usize] = a_copy;
+        }
+        new_mask
+    };
+    t.sigmask.store(new_mask);
+    enqueue(&t.sigq, &t.pending, sig, i);
+    true
+}
+
 /// A synchronous fault: the signal must be taken, so a blocked or ignored
 /// one reverts to its default (force_sig_fault()).
 pub fn force(regs: &mut PtRegs, sig: u32, addr: u64) {
     let esr = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadEsrEl1, 0);
-    force_with_esr(regs, sig, addr, esr);
+    force_with_esr(regs, sig, addr, esr, 0);
 }
 
 #[derive(Clone, Copy)]
@@ -704,7 +776,8 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
     loop {
         if t.ptrace_interrupt.swap(false) && t.ptracer_pid.load_relaxed() != 0 {
             let stop_sig: u32 = SIGTRAP | (128u32 << 8);
-            let si = info(SIGTRAP, ((stop_sig as i32) << 8) | 0x7f);
+            // ptrace_do_notify(): si_code is the stop's exit code.
+            let si = info(SIGTRAP, stop_sig as i32);
             *t.ptrace_siginfo.lock_irqsave() = si;
             t.ptrace_stop_sig.store(stop_sig);
             t.ptrace_stop_reported.store(false);
@@ -1247,10 +1320,7 @@ pub fn clock_now_for(p: &Process, c: u32, creator_tid: u32) -> u64 {
             }
         };
     }
-    match c {
-        0 | 8 | 11 => crate::time::realtime_ns(),
-        _ => crate::time::now_ns(),
-    }
+    if clock_is_wall_time(c) { crate::time::realtime_ns() } else { crate::time::now_ns() }
 }
 
 #[verifier::exec_allows_no_decreases_clause]

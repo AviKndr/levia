@@ -474,6 +474,7 @@ impl Udp {
             && !net.lo_route_custom.load_relaxed()
             && net.lo.up()
             && !super::xfrm::XFRM_ACTIVE.load_relaxed()
+            && !super::xtables::XTABLES_ACTIVE.load_relaxed()
             && !super::BPF_SOCKMAP_ACTIVE.load_relaxed()
             && !crate::sched::in_atomic_uaccess()
         {

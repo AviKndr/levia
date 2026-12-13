@@ -611,7 +611,11 @@ pub fn poll_wait_event_driven_files(
     };
     if let Some(r0) = fast_r {
         if let (Some(old), Some(t)) = (old, crate::process::current_thread()) {
-            if r0.is_err() {
+            let interrupted = match &r0 {
+                Err(e) => crate::signal::call_mask_outlives_return(*e),
+                Ok(_) => false,
+            };
+            if interrupted {
                 *t.saved_mask.lock_irqsave() = Some(old);
                 t.has_saved_mask.store(true);
             } else {
@@ -732,7 +736,11 @@ pub fn poll_wait_event_driven_files(
         global_poll_hub().set_sub(&waiter, false);
     }
     if let (Some(old), Some(t)) = (old, crate::process::current_thread()) {
-        if r.is_err() {
+        let interrupted = match &r {
+            Err(e) => crate::signal::call_mask_outlives_return(*e),
+            Ok(_) => false,
+        };
+        if interrupted {
             *t.saved_mask.lock_irqsave() = Some(old);
             t.has_saved_mask.store(true);
         } else {
@@ -890,7 +898,8 @@ impl AnonFile for EventFd {
         Ok(8)
     }
     fn write(&self, buf: &[u8], nb: bool) -> R {
-        if buf.len() < 8 { return Err(EINVAL); }
+        // eventfd_write(): count != sizeof(u64) is EINVAL.
+        if buf.len() != 8 { return Err(EINVAL); }
         let v = vfs::vops::u64_from_le([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
         self.write_u64(v, nb)
     }
@@ -977,7 +986,7 @@ pub(crate) fn timerfd_fire_cb(w: WeakShared<TimerFdCore>, gen: u64, clock: u32) 
         if s.gen != gen || s.expiry == 0 { return; }
         s.armed_seq = 0;
         let now = if s.interval > 0 {
-            if clock == 0 || clock == 8 { crate::time::realtime_ns() } else { crate::time::now_ns() }
+            if crate::signal::clock_is_wall_time(clock) { crate::time::realtime_ns() } else { crate::time::now_ns() }
         } else {
             0
         };
@@ -1964,15 +1973,17 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
     const ADD: u32 = 1;
     const DEL: u32 = 2;
     const MOD: u32 = 3;
+    // Linux epoll_ctl(): the event is copied first (EFAULT), then both fds
+    // are looked up (EBADF, O_PATH included), then the target must be
+    // pollable (EPERM), and only then is a non-epoll epfd EINVAL.
+    let (events, data) = if op != DEL {
+        let e: [u32; 4] = match read_val(ev) { Ok(v) => v, Err(_) => return Err(EFAULT) };
+        (e[0], e[2] as u64 | (e[3] as u64) << 32)
+    } else { (0, 0) };
     let ef = crate::syscall::file(epfd)?;
-    let ep_anon = match &ef.kind {
-        Kind::Anon(a) => match a.as_epoll() {
-            Some(e) => e,
-            None => return Err(EINVAL),
-        },
-        _ => return Err(EINVAL),
-    };
-    let ep = &ep_anon.core;
+    if ef.is_path() {
+        return Err(EBADF);
+    }
     let target = crate::syscall::file(fd)?;
     if target.is_path() {
         return Err(EBADF);
@@ -1999,10 +2010,14 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
         _ => {}
     }
     if Shared::ptr_eq(&ef, &target) { return Err(EINVAL); }
-    let (events, data) = if op != DEL {
-        let e: [u32; 4] = match read_val(ev) { Ok(v) => v, Err(_) => return Err(EFAULT) };
-        (e[0], e[2] as u64 | (e[3] as u64) << 32)
-    } else { (0, 0) };
+    let ep_anon = match &ef.kind {
+        Kind::Anon(a) => match a.as_epoll() {
+            Some(e) => e,
+            None => return Err(EINVAL),
+        },
+        _ => return Err(EINVAL),
+    };
+    let ep = &ep_anon.core;
     epoll_ctl_validate_exclusive(op, events)?;
 
     let mut target_ep_weak: Option<WeakShared<EpollCore>> = None;
@@ -2162,6 +2177,10 @@ pub fn sys_epoll_ctl(epfd: i32, op: u32, fd: i32, ev: u64) -> R {
                 if slot >= g.slots.len() { return Err(EINVAL); }
                 if let Some(ref w) = g.slots[slot] {
                     let old_ev = w.events.load_relaxed();
+                    // do_epoll_ctl(): an EPOLLEXCLUSIVE interest cannot be modified.
+                    if (old_ev & EPOLLEXCLUSIVE) != 0 {
+                        return Err(EINVAL);
+                    }
                     let ws = epoll_ctl_apply(events);
                     w.events.store(ws.events);
                     w.data.store(data);
@@ -2409,7 +2428,11 @@ pub fn sys_epoll_pwait(epfd: i32, evs: u64, max: i32, timeout_ms: i32, sigmask: 
                 global_poll_hub().set_sub(&waiter, false);
             }
             if let (Some(old), Some(t)) = (old, crate::process::current_thread()) {
-                if res.is_err() {
+                let interrupted = match &res {
+                    Err(e) => crate::signal::call_mask_outlives_return(*e),
+                    Ok(_) => false,
+                };
+                if interrupted {
                     *t.saved_mask.lock_irqsave() = Some(old);
                     t.has_saved_mask.store(true);
                 } else {
@@ -3485,6 +3508,62 @@ exec static PIDFD_LIST_CLASS: LockClass = LockClass::new("pidfd_list");
 exec static PIDFD_WQ_CLASS: LockClass = LockClass::new("pidfd_wq");
 exec static PIDFD_CACHE_CLASS: LockClass = LockClass::new("pidfd_cache");
 exec static PIDFDS: SpinLock<Vec<WeakShared<PidFdCore>>> = SpinLock::new(&PIDFD_LIST_CLASS, Vec::new());
+
+// ---- pidfs mounts ---------------------------------------------------------------
+// open_tree(pidfd, OPEN_TREE_CLONE) gives a detached mount of pidfs whose root
+// is the pidfd's inode; move_mount() can put it on a file. The mount holds the
+// inode and with it the task's struct pid (here the PidFd): opening its root
+// gives a new pidfd for the task, reaped or not.
+
+/// pidfs's mode for a pidfd's inode: S_IRWXU and no file type
+/// (pidfs_init_inode()).
+pub const PIDFS_MODE: u32 = 0o700;
+
+exec static PIDFS_PIN_CLASS: LockClass = LockClass::new("pidfs_pins");
+
+/// What a pidfs mount holds: the pidfd it was made from, and the superblock id
+/// its PidFs reports, by which open() finds it.
+pub struct PidFsPin {
+    pub pidfd: Arc<PidFd>,
+    pub sb_id: usize,
+}
+
+/// The live pidfs mounts. A dead entry is dropped when the next is added.
+pub(crate) exec static PIDFS_PINS: SpinLock<Vec<WeakShared<PidFsPin>>> = SpinLock::new(&PIDFS_PIN_CLASS, Vec::new());
+
+/// One OPEN_TREE_CLONE of a pidfd; clones of that mount share it.
+pub struct PidFs {
+    pub pin: Shared<PidFsPin>,
+}
+
+impl vfs::FileSystem for PidFs {
+    fn name(&self) -> &'static str {
+        "pidfs"
+    }
+
+    fn root(&self) -> vfs::Ino {
+        self.pin.pidfd.pidfd_id
+    }
+
+    fn sb_id(&self) -> usize {
+        self.pin.sb_id
+    }
+
+    fn getattr(&self, ino: vfs::Ino) -> vfs::Result<vfs::Attr> {
+        if ino != self.pin.pidfd.pidfd_id {
+            return Err(ENOENT);
+        }
+        Ok(vfs::Attr { ino, mode: PIDFS_MODE, nlink: 1, blksize: 4096, ..Default::default() })
+    }
+
+    fn read(&self, _ino: vfs::Ino, _off: u64, _buf: &mut [u8]) -> vfs::Result<usize> {
+        Err(EINVAL)
+    }
+
+    fn write(&self, _ino: vfs::Ino, _off: u64, _buf: &[u8]) -> vfs::Result<usize> {
+        Err(EINVAL)
+    }
+}
 exec static PIDFD_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 
 struct PidExitInfo {
@@ -3519,6 +3598,8 @@ pub struct PidFd {
     pub pidfd_id: u64,
     pub pid_ns: Arc<crate::nsproxy::PidNs>,
     pub is_thread: bool,
+    /// For a thread pidfd, the task's sched id when opened (0 if unknown).
+    pub task_id: u64,
     pub(crate) core: Shared<PidFdCore>,
 }
 
@@ -3547,7 +3628,9 @@ impl Drop for PidFd {
     }
 }
 
-pub fn record_pidfd_exit(p: &crate::process::Process) {
+/// pidfs_exit(): the exit record on every pidfd of `p`, or with `th`, on
+/// the thread pidfds of that exiting thread (status: its exit code).
+pub fn record_pidfd_exit(p: &crate::process::Process, th: Option<(&crate::process::Thread, i32)>) {
     if !PIDFD_ACTIVE.load_relaxed() {
         return;
     }
@@ -3555,9 +3638,19 @@ pub fn record_pidfd_exit(p: &crate::process::Process) {
         Some(x) => x.pid,
         None => 0,
     };
+    let is_thread = th.is_some();
+    let (key_pid, key_id, status, cred) = match th {
+        Some((t, st)) => {
+            // Copy the thread's own credentials out before p.cred(): the lock
+            // order is proc.cred, then thread.own_cred.
+            let own = *t.own_cred.lock_irqsave();
+            (t.tid, t.tid as u64, st, crate::perm::pick_cred(own, p.cred()))
+        }
+        None => (p.pid, p.pidfd_id, p.exit_status.load(), p.cred()),
+    };
     let info = PidExitInfo {
-        exit_status: p.exit_status.load(),
-        cred: p.cred(),
+        exit_status: status,
+        cred,
         ppid,
         cgroup_id: crate::cgroup::cgroup_id_of_pid(p.pid),
     };
@@ -3573,7 +3666,7 @@ pub fn record_pidfd_exit(p: &crate::process::Process) {
                 let _ = g_v.remove(i);
             } else {
                 if let Some(pf) = g_v[i].upgrade() {
-                    if pf.pid == p.pid && pf.pidfd_id == p.pidfd_id {
+                    if pf.pid == key_pid && pf.pidfd_id == key_id {
                         list.push(pf);
                     }
                 }
@@ -3585,7 +3678,14 @@ pub fn record_pidfd_exit(p: &crate::process::Process) {
     while li < list.len()
         decreases list.len() - li,
     {
-        *list[li].exit_cache.lock_irqsave() = Some(info.clone_info());
+        {
+            // A thread pidfd that already has a record belongs to an earlier
+            // thread with the same tid.
+            let mut ec = list[li].exit_cache.lock_irqsave();
+            if !is_thread || ec.is_none() {
+                *ec = Some(info.clone_info());
+            }
+        }
         li += 1;
     }
 }
@@ -3594,18 +3694,75 @@ impl AnonFile for PidFd {
     fn name(&self) -> &'static str { "[pidfd]" }
     fn anon_id(&self) -> u64 { Shared::id(&self.core) }
     fn poll(&self) -> u16 {
-        let exited = if self.is_thread {
-            !crate::process::tid_exists(self.pid)
+        // pidfd_poll(): a reaped task is EPOLLIN | EPOLLHUP, an exited one EPOLLIN.
+        if self.is_thread {
+            if !crate::process::tid_exists(self.pid) { POLLIN | crate::syscall::POLLHUP } else { 0 }
         } else {
             match crate::process::find_process(self.pid) {
-                Some(p) => p.pidfd_id != self.pidfd_id || p.zombie.load(),
-                None => true,
+                Some(p) => {
+                    if p.pidfd_id != self.pidfd_id {
+                        POLLIN | crate::syscall::POLLHUP
+                    } else if p.zombie.load() {
+                        POLLIN
+                    } else {
+                        0
+                    }
+                }
+                None => POLLIN | crate::syscall::POLLHUP,
             }
-        };
-        if exited { POLLIN } else { 0 }
+        }
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> R {
         const EREMOTE: i32 = 66;
+        // FS_IOC_GETVERSION, _IOR('v', 1, long): the pidfs inode generation,
+        // which is 0 on 64-bit (pidfs_gen()).
+        if cmd == 0x8008_7601u32 {
+            return match crate::uaccess::write_val(arg, &0u32) {
+                Ok(_) => Ok(0),
+                Err(_) => Err(EFAULT),
+            };
+        }
+        // PIDFD_GET_*_NAMESPACE, _IO(0xFF, 1..10): the task's namespace as a new
+        // nsfs fd (pidfd_ioctl() -> open_namespace(), always O_CLOEXEC).
+        if (cmd >> 8) == 0xff && (cmd & 0xff) >= 1 && (cmd & 0xff) <= 10 {
+            // procfs ns order: cgroup, ipc, mnt, net, pid, pid_for_children,
+            // time, time_for_children, user, uts.
+            let kind: &str = match cmd & 0xff {
+                1 => "cgroup",
+                2 => "ipc",
+                3 => "mnt",
+                4 => "net",
+                5 => "pid",
+                6 => "pid_for_children",
+                7 => "time",
+                8 => "time_for_children",
+                9 => "user",
+                _ => "uts",
+            };
+            let caller_pns = crate::nsproxy::current().pid;
+            if !self.pid_ns.descends_from(&caller_pns) { return Err(ESRCH); }
+            match crate::process::find_process(self.pid) {
+                Some(p) if p.pidfd_id == self.pidfd_id && !p.zombie.load_relaxed() => {}
+                _ => return Err(ESRCH),
+            }
+            let vpid = caller_pns.vpid_of(self.pid);
+            if vpid == 0 { return Err(ESRCH); }
+            let me = match crate::process::current_process() {
+                Some(x) => x,
+                None => return Err(ESRCH),
+            };
+            let root = me.fs.lock_irqsave().root;
+            let mut path = String::from("/proc/");
+            vfs::vops::push_dec_u64(&mut path, vpid as u64);
+            path.push_str("/ns/");
+            path.push_str(kind);
+            let v = crate::storage::ns();
+            let f = match crate::syscall_fs::do_open_path_file(&v, root, &path, crate::process::O_CLOEXEC, 0, 0, 0) {
+                Ok(f) => f,
+                Err(e) => return Err(if e == ENOENT { EOPNOTSUPP } else { e }),
+            };
+            return crate::syscall::install(f, true);
+        }
         if (cmd >> 30) != 3 || ((cmd >> 8) & 0xff) != 0xff || (cmd & 0xff) != 11 {
             return Err(ENOTTY);
         }
@@ -3617,25 +3774,40 @@ impl AnonFile for PidFd {
         if !self.pid_ns.descends_from(&caller_pns) {
             return Err(EREMOTE);
         }
+        // A thread pidfd of a live thread reports that thread: pid is its
+        // tid, tgid its process, credentials its own.
+        let live_thread = if self.is_thread { crate::process::find_thread(self.pid) } else { None };
         let live = match crate::process::find_process(self.pid) {
             Some(p) if p.pidfd_id == self.pidfd_id => Some(p),
-            _ => None,
+            _ => match &live_thread {
+                Some(t) => Some(t.process.clone()),
+                None => None,
+            },
         };
         let mut buf = vfs::vops::vec_zeroed(sz);
         let mut out_mask: u64 = 1 | 2 | 4;
         if let Some(p) = live {
-            let cr = p.cred();
+            // Copy the thread's own credentials out before p.cred(): the lock
+            // order is proc.cred, then thread.own_cred (commit_cred_locked()).
+            let cr = match &live_thread {
+                Some(t) => {
+                    let own = *t.own_cred.lock_irqsave();
+                    crate::perm::pick_cred(own, p.cred())
+                }
+                None => p.cred(),
+            };
             let ppid = match p.parent_proc() {
                 Some(x) => caller_pns.vpid_of(x.pid),
                 None => 0,
             };
             let vpid = caller_pns.vpid_of(p.pid);
-            let zombie = p.zombie.load();
-            if req_mask & 8 != 0 && zombie { out_mask |= 8; }
+            // A zombie has no exit information yet: pidfs_exit() records it
+            // when the task is reaped.
             if sz >= 88 && req_mask & 32 != 0 { out_mask |= 32; }
             anon_put_u64_le(&mut buf, 0, out_mask);
             anon_put_u64_le(&mut buf, 8, crate::cgroup::cgroup_id_of_pid(p.pid));
-            anon_put_u32_le(&mut buf, 16, vpid);
+            let vtid = if live_thread.is_some() { caller_pns.vpid_of(self.pid) } else { vpid };
+            anon_put_u32_le(&mut buf, 16, vtid);
             anon_put_u32_le(&mut buf, 20, vpid);
             anon_put_u32_le(&mut buf, 24, ppid);
             let creds = [cr.uid, cr.gid, cr.euid, cr.egid, cr.suid, cr.sgid, cr.fsuid, cr.fsgid];
@@ -3650,9 +3822,6 @@ impl AnonFile for PidFd {
                 anon_put_u32_le(&mut buf, 28 + ci * 4, creds[ci]);
                 ci += 1;
             }
-            if out_mask & 8 != 0 {
-                anon_put_u32_le(&mut buf, 60, p.exit_status.load() as u32);
-            }
             if sz >= 88 && out_mask & 32 != 0 {
                 anon_put_u64_le(&mut buf, 80, 0x2fu64);
             }
@@ -3665,28 +3834,15 @@ impl AnonFile for PidFd {
                 if req_mask & 8 == 0 {
                     return Err(ESRCH);
                 }
-                if req_mask & 8 != 0 { out_mask |= 8; }
+                // pidfd_info() for a reaped task: only the exit record, which
+                // carries the cgroup id; no credentials or pids.
+                out_mask = 4 | 8;
                 if sz >= 88 && req_mask & 32 != 0 { out_mask |= 32; }
                 anon_put_u64_le(&mut buf, 0, out_mask);
                 anon_put_u64_le(&mut buf, 8, ex.cgroup_id);
                 let _ = ex.ppid;
-                let creds = [
-                    ex.cred.uid, ex.cred.gid, ex.cred.euid, ex.cred.egid,
-                    ex.cred.suid, ex.cred.sgid, ex.cred.fsuid, ex.cred.fsgid,
-                ];
                 if buf.len() < 64 || sz != buf.len() {
                     return Err(EINVAL);
-                }
-                let mut ci: usize = 0;
-                while ci < 8
-                    invariant
-                        0 <= ci <= 8,
-                        buf@.len() == sz,
-                        sz >= 64,
-                    decreases 8usize - ci,
-                {
-                    anon_put_u32_le(&mut buf, 28 + ci * 4, creds[ci]);
-                    ci += 1;
                 }
                 if out_mask & 8 != 0 {
                     anon_put_u32_le(&mut buf, 60, ex.exit_status as u32);
@@ -3723,10 +3879,12 @@ fn alloc_pidfd_impl(id: u32, is_thread: bool, cloexec: bool, check_exists: bool)
         };
         if let Some(tp) = tid_proc {
             let pns = tp.ns.lock_irqsave().pid.clone();
-            (id as u64, pns)
+            // The leader's thread pidfd is the same struct pid as its
+            // thread-group pidfd: same pidfs inode.
+            (if tp.pid == id { tp.pidfd_id } else { id as u64 }, pns)
         } else if let Some(p) = crate::process::find_process(id) {
             let pns = p.ns.lock_irqsave().pid.clone();
-            (id as u64, pns)
+            (p.pidfd_id, pns)
         } else {
             (id as u64, crate::nsproxy::current().pid)
         }
@@ -3766,11 +3924,38 @@ fn alloc_pidfd_impl(id: u32, is_thread: bool, cloexec: bool, check_exists: bool)
         g_v.push(Shared::downgrade(&core));
         PIDFD_ACTIVE.store(true);
     }
+    // A task that exited before this pidfd existed (a CLONE_PIDFD child that
+    // exits at once, or pidfd_open of a zombie) gets its exit record here:
+    // pidfs_exit() keeps it on the struct pid that every pidfd shares. The core
+    // is already listed, so an exit after this check records it too.
+    if let Some(p) = crate::process::find_process(id) {
+        if p.pidfd_id == pidfd_id && p.zombie.load() {
+            let ppid = match p.parent_proc() {
+                Some(x) => x.pid,
+                None => 0,
+            };
+            *core.exit_cache.lock_irqsave() = Some(PidExitInfo {
+                exit_status: p.exit_status.load(),
+                cred: p.cred(),
+                ppid,
+                cgroup_id: crate::cgroup::cgroup_id_of_pid(p.pid),
+            });
+        }
+    }
+    let task_id = if is_thread {
+        match crate::process::find_thread(id) {
+            Some(t) => t.task_id.load(),
+            None => 0,
+        }
+    } else {
+        0
+    };
     let s = Arc::new(PidFd {
         pid: id,
         pidfd_id,
         pid_ns,
         is_thread,
+        task_id,
         core,
     });
     let extra = if is_thread { 0o200 } else { 0 };
@@ -3789,6 +3974,87 @@ pub fn alloc_pidfd_for(pid: u32) -> Result<i32, i32> {
 
 pub fn alloc_pidfd_for_fanotify(host_id: u32, is_thread: bool) -> Result<i32, i32> {
     alloc_pidfd_impl(host_id, is_thread, true, true)
+}
+
+/// The pidfs inode number a file handle for pidfd `fd` carries (pidfs_encode_fh()
+/// stores pid->ino; here the pidfd's st_ino). A non-leader thread's pidfd sets
+/// bit 63 so the decoder opens that thread again.
+pub(crate) fn pidfd_handle_ino(fd: i32) -> (r: Option<u64>)
+    ensures
+        fd < 0i32 ==> r.is_none(),
+{
+    if fd < 0 { return None; }
+    let f = match crate::syscall::file(fd) {
+        Ok(f) => f,
+        Err(_) => return None,
+    };
+    match &f.kind {
+        Kind::Anon(a) => match a.as_pidfd() {
+            Some(pf) => {
+                let is_proc = match crate::process::find_process(pf.pid) {
+                    Some(p) => p.pidfd_id == pf.pidfd_id,
+                    None => false,
+                };
+                Some(if pf.is_thread && !is_proc { pf.pidfd_id | 0x8000_0000_0000_0000u64 } else { pf.pidfd_id })
+            }
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// open_by_handle_at() on pidfs. pidfs_export_permission() takes only
+/// O_ACCMODE|O_NONBLOCK|O_CLOEXEC|O_EXCL plus the forced O_LARGEFILE;
+/// pidfs_fh_to_dentry() finds the task by its pidfs inode number while it is
+/// in the table (a zombie decodes, a reaped task is ESTALE) and visible in the
+/// caller's pid namespace; pidfs_export_open() opens O_RDWR.
+pub(crate) fn open_pidfd_by_handle(ino: u64, flags: u32) -> (r: R)
+    ensures
+        (flags & !0o2404203u32) != 0u32 ==> (r.is_err() && r.unwrap_err() == EINVAL),
+{
+    const ESTALE: i32 = 116;
+    if flags & !0o2404203u32 != 0 { return Err(EINVAL); }
+    let caller_pns = crate::nsproxy::current().pid;
+    let (hpid, vis_pid, is_thread) = if ino & 0x8000_0000_0000_0000u64 != 0 {
+        let low = ino & 0x7fff_ffff_ffff_ffffu64;
+        if low == 0 || low > 0xffff_ffffu64 { return Err(ESTALE); }
+        let tid = low as u32;
+        let t = match crate::process::find_thread(tid) {
+            Some(t) => t,
+            None => return Err(ESTALE),
+        };
+        (tid, t.process.pid, true)
+    } else {
+        let keys = {
+            let g = crate::process::PROCS.lock_irqsave();
+            vfs::vops::btree_keys(&*g)
+        };
+        let mut found: u32 = 0;
+        let mut i: usize = 0;
+        while i < keys.len()
+            invariant 0 <= i <= keys@.len(),
+            decreases keys@.len() - i,
+        {
+            if let Some(p) = crate::process::find_process(keys[i]) {
+                if p.pidfd_id == ino {
+                    found = keys[i];
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if found == 0 { return Err(ESTALE); }
+        (found, found, false)
+    };
+    if caller_pns.vpid_of(vis_pid) == 0 { return Err(ESTALE); }
+    // O_EXCL is PIDFD_THREAD.
+    let fd = alloc_pidfd_impl(hpid, is_thread || flags & 0o200u32 != 0, flags & 0o2000000u32 != 0, true)?;
+    if flags & 0o4000u32 != 0 {
+        if let Ok(f) = crate::syscall::file(fd) {
+            let _ = f.flags.fetch_or(0o4000u32);
+        }
+    }
+    Ok(fd as i64)
 }
 
 pub fn wake_pidfds(pid: u32) {
@@ -3835,6 +4101,9 @@ pub fn sys_pidfd_open(pid: i32, flags: u32) -> R {
         None => return Err(ESRCH),
     };
     let is_thread = flags & PIDFD_THREAD != 0;
+    if !is_thread && crate::process::find_process(hpid).is_none() && crate::process::tid_exists(hpid) {
+        return Err(ENOENT);
+    }
     let fd = alloc_pidfd_impl(hpid, is_thread, true, true)?;
     if flags & PIDFD_NONBLOCK != 0 {
         if let Ok(f) = crate::syscall::file(fd) {
@@ -3845,36 +4114,71 @@ pub fn sys_pidfd_open(pid: i32, flags: u32) -> R {
 }
 
 pub fn sys_pidfd_send_signal(pidfd: i32, sig: u32, info: u64, flags: u32) -> R {
-    if flags & !2 != 0 || sig > 64 { return Err(EINVAL); }
-    let f = crate::syscall::file(pidfd)?;
-    let p = match &f.kind {
-        Kind::Anon(a) => {
-            let pf = match a.as_pidfd() { Some(x) => x, None => return Err(EBADF) };
-            let p = match crate::process::find_process(pf.pid) {
-                Some(x) => x,
-                None => return Err(ESRCH),
-            };
-            if p.pidfd_id != pf.pidfd_id {
-                return Err(ESRCH);
+    // PIDFD_SIGNAL_THREAD (1) or PIDFD_SIGNAL_THREAD_GROUP (2), not both.
+    if flags & !3u32 != 0 || flags == 3u32 || sig > 64 { return Err(EINVAL); }
+    const PIDFD_SELF_THREAD: i32 = -10000;
+    const PIDFD_SELF_THREAD_GROUP: i32 = -10001;
+    // The process, the thread a thread-scoped signal goes to, and the scope the
+    // pidfd implies (a thread pidfd or PIDFD_SELF_THREAD is thread-scoped).
+    let (p, tgt_thread, thread_scope) = if pidfd == PIDFD_SELF_THREAD || pidfd == PIDFD_SELF_THREAD_GROUP {
+        let me = match crate::process::current_thread() {
+            Some(t) => t,
+            None => return Err(ESRCH),
+        };
+        let p = me.process.clone();
+        (p, Some(me), pidfd == PIDFD_SELF_THREAD)
+    } else {
+        let f = crate::syscall::file(pidfd)?;
+        match &f.kind {
+            Kind::Anon(a) => {
+                let pf = match a.as_pidfd() { Some(x) => x, None => return Err(EBADF) };
+                if pf.is_thread {
+                    let t = match crate::process::find_thread(pf.pid) {
+                        Some(t) => t,
+                        None => return Err(ESRCH),
+                    };
+                    // The pidfd names the task it was opened on: the leader's
+                    // tid stays with its process (pidfd_id), any other tid is
+                    // that task only (its scheduler task id), not a reuse.
+                    if pf.pid == t.process.pid {
+                        if t.process.pidfd_id != pf.pidfd_id { return Err(ESRCH); }
+                    } else if pf.task_id != 0 && t.task_id.load() != pf.task_id {
+                        return Err(ESRCH);
+                    }
+                    let p = t.process.clone();
+                    (p, Some(t), true)
+                } else {
+                    let p = match crate::process::find_process(pf.pid) {
+                        Some(x) => x,
+                        None => return Err(ESRCH),
+                    };
+                    if p.pidfd_id != pf.pidfd_id {
+                        return Err(ESRCH);
+                    }
+                    let lead = crate::process::find_thread(p.pid);
+                    (p, lead, false)
+                }
             }
-            p
-        }
-        Kind::Inode { fs, loc, .. } => {
-            let (pid, gen) = match crate::procfs::pid_of_dir(fs.name(), loc.ino) {
-                Some(pair) => pair,
-                None => return Err(EBADF),
-            };
-            let p = match crate::process::find_process(pid) {
-                Some(x) => x,
-                None => return Err(ESRCH),
-            };
-            if gen != 0 && crate::procfs::pid_gen(&p) != gen {
-                return Err(ESRCH);
+            Kind::Inode { fs, loc, .. } => {
+                let (pid, gen) = match crate::procfs::pid_of_dir(fs.name(), loc.ino) {
+                    Some(pair) => pair,
+                    None => return Err(EBADF),
+                };
+                let p = match crate::process::find_process(pid) {
+                    Some(x) => x,
+                    None => return Err(ESRCH),
+                };
+                if gen != 0 && crate::procfs::pid_gen(&p) != gen {
+                    return Err(ESRCH);
+                }
+                let lead = crate::process::find_thread(p.pid);
+                (p, lead, false)
             }
-            p
+            _ => return Err(EBADF),
         }
-        _ => return Err(EBADF),
     };
+    let thread_scope = if flags == 1u32 { true } else if flags == 2u32 { false } else { thread_scope };
+    if thread_scope && tgt_thread.is_none() { return Err(ESRCH); }
     let target_pid = p.pid;
     if p.zombie.load() { return Err(ESRCH); }
     if !crate::perm::may_signal(&p.cred()) { return Err(EPERM); }
@@ -3884,19 +4188,36 @@ pub fn sys_pidfd_send_signal(pidfd: i32, sig: u32, info: u64, flags: u32) -> R {
         let si_signo = vfs::vops::i32_from_le([s[0], s[1], s[2], s[3]]);
         if si_signo != sig as i32 { return Err(EINVAL); }
         let code = crate::signal::info_code(&s);
-        let me_pid = match crate::process::current_process() {
-            Some(x) => x.pid,
+        // Only the task whose struct pid the signal names may send itself an
+        // arbitrary siginfo (do_pidfd_send_signal(): task_pid(current) != pid).
+        let me_tid = match crate::process::current_thread() {
+            Some(t) => t.tid,
             None => 0,
         };
-        if (code >= 0 || code == crate::signal::SI_TKILL) && target_pid != me_pid {
+        let tgt_id = if thread_scope {
+            match &tgt_thread {
+                Some(t) => t.tid,
+                None => 0,
+            }
+        } else {
+            target_pid
+        };
+        if (code >= 0 || code == crate::signal::SI_TKILL) && tgt_id != me_tid {
             return Err(EPERM);
         }
         s
     } else {
-        crate::signal::info_from_current(sig, crate::signal::SI_USER)
+        // prepare_kill_siginfo(): SI_TKILL for a thread-scoped signal.
+        crate::signal::info_from_current(sig, if thread_scope { crate::signal::SI_TKILL } else { crate::signal::SI_USER })
     };
     if sig != 0 {
-        crate::signal::send_process_info(&p, sig, si);
+        if thread_scope {
+            if let Some(t) = &tgt_thread {
+                crate::signal::send_thread_info(t, sig, si);
+            }
+        } else {
+            crate::signal::send_process_info(&p, sig, si);
+        }
     }
     Ok(0)
 }

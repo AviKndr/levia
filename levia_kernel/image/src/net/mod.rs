@@ -1182,12 +1182,19 @@ pub fn create(family: u16, ty: u32, proto: u32) -> Result<SocketHandle, i32> {
 
 pub fn sys_socket(family: u32, ty: u32, proto: u32) -> R {
     let kind = validate_sock_type(ty)?;
-    let s = create(family as u16, kind, proto)?;
+    let s = create_checked(family as u16, kind, proto, crate::sched::current_cg_v2_raw())?;
+    install(s, ty)
+}
+
+/// socket creation shared by socket(2) and IORING_OP_SOCKET: create the socket
+/// and run the BPF_CGROUP_INET_SOCK_CREATE program of `raw_cg` (the caller's
+/// cgroup; an io_uring worker passes the submitter's).
+pub(crate) fn create_checked(family: u16, kind: u32, proto: u32, raw_cg: u64) -> Result<SocketHandle, i32> {
+    let s = create(family, kind, proto)?;
     let fam = s.family();
     if (fam == AF_INET || fam == AF_INET6)
         && (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & (1u64 << 2u64)) != 0
     {
-        let raw_cg = crate::sched::current_cg_v2_raw();
         if crate::cgroup::v2_raw_has_bpf_type(raw_cg, 2) {
             let cookie = s.common().cookie;
             let mut ctx = [0u8; 80];
@@ -1216,7 +1223,7 @@ pub fn sys_socket(family: u32, ty: u32, proto: u32) -> R {
             }
         }
     }
-    install(s, ty)
+    Ok(s)
 }
 
 pub fn sys_socketpair(family: u32, ty: u32, proto: u32, sv: u64) -> R {
@@ -1495,6 +1502,19 @@ fn put_net_io_buf(v: Vec<u8>) {
             g.push(v);
         }
     }
+}
+
+/// True when a `BPF_CGROUP_INET_INGRESS` program may run for the current
+/// task on an `family` socket. Receive paths that copy straight into user
+/// memory must not be used then: the program has to see the data first.
+pub(crate) fn cgroup_skb_ingress_may_apply(family: u16) -> bool {
+    if (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & 1u64) == 0 {
+        return false;
+    }
+    if family != AF_INET && family != AF_INET6 {
+        return false;
+    }
+    crate::cgroup::v2_raw_has_bpf_type(crate::sched::current_cg_v2_raw(), 0)
 }
 
 pub(crate) fn cgroup_skb_allow(family: u16, attach_type: u32, payload_len: usize) -> Result<bool, i32> {

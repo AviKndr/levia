@@ -8,6 +8,144 @@
 
 ---
 
+## Status (checked 2026-12-13, branch `remediation/complete-plan`)
+
+Evidence is in committed files:
+- `docs/results/2026-12-13/b96.md`: image b96 (`1d614f4`, batch 39), SHA-256 `9c1dd083…`: a lost `poll()` wakeup in the 1-byte pipe write fast path found and fixed, every suite, and three more strict diffs against stock 7.3 (0 unexpected regressions in each, no result changing on either side across b95's and b96's runs).
+- `docs/results/2026-12-13/b95.md`: image b95 (`b110f35`, batch 38), SHA-256 `04248e3d…`: a scheduler starvation found under load and fixed, every suite, and three more strict diffs against stock 7.3 (0 unexpected regressions in each, no result changing on either side across b94's and b95's runs).
+- `docs/results/2026-12-13/b94.md`: image b94 (`e1e4b74`, batches 36–37), SHA-256 `7eb57347…`: every suite, three strict diffs against stock 7.3 (0 unexpected regressions in each, no Levia-side result changing between runs), and Levia under CPU load.
+- `docs/results/2026-12-13/b93.md`: every suite on image b93 (`50101a4`, batch 35), SHA-256 `ebe829b2…`, and the strict diff against stock 7.3: 0 unexpected regressions.
+- `docs/results/2026-12-13/b89.md`–`b92.md`: images b89–b92 (batches 23–34), each with its diff against stock 7.3, its probes and the cause of every regression it showed. The `diff-suites-report-b8*.json`/`b9*.json` files sit beside them.
+- `docs/results/2026-12-12/b88.md`: every suite on image b88 (`82d5533`, batch 22), SHA-256 `e2719f91…`, the diff against stock 7.3, and the batch 22 probes on b87, b88 and stock 7.3.
+- `docs/results/2026-12-12/b87.md`: image b87 (`488172a`, batch 21), SHA-256 `f0289262…`: the diff and every suite but Android.
+- `docs/results/2026-12-12/b86.md`: image b86 (`a47249e`), with the cause of each regression at b86 and the batch 20 probes.
+- `docs/results/2026-12-12/b84.md` and `b85.md`: batches 12–18, each with its diff against stock 7.3. The `diff-suites-report-b8*.json` files sit beside them.
+- `docs/results/2026-12-10/b81.md`: every suite on image b81, SHA-256 `221db66c…`. Benchmarks, LTP and CI were last measured on b81; rows that cite them say so.
+- `docs/results/2026-12-10/probes-before-after.md`: probes for the batch 9–11 fixes, before and after each fix and on stock 7.3.
+- `docs/diff-suites-triage.md` (b81) and `docs/results/2026-12-10/diff-suites-report-b81.json`: the ABI differences at b81, grouped by root cause. `b88.md` lists the 8 left.
+- `benchmarks/2026-12-11-b81/`: benchmark results on b81.
+- `tools/test_remediation.c`: the regression probes.
+
+Commit messages `30f6398`, `cda2eb5`, `1b51fde`, `7ee4239` and those of batches 12–37 give the per-batch evidence. Raw logs stay in the git-ignored `.build/results/remediation/`.
+
+| Phase / checkpoint | Status | Evidence |
+| :--- | :--- | :--- |
+| A0–A1 (M1) | ✅ Done | b96: M1 20/20; remediation probes 51/51 + W^X audit |
+| A2–A3 (M2) | ✅ Done, except the eBPF soundness proof (A8) | b96: M2 9/9 (b94, b95: 9/9) with the corrected `a22_ro_mprotect_blocked` probe. The committed probe failed on b85 and b86 because batch 17 made memfd sealing follow Linux 6.7+ (`b86.md`) |
+| A4–A5 (M3) | ✅ Done | b96: M3 7/7 |
+| A6 (M4a) | ✅ Done; SELinux still boots permissive | b96: M4a 7/7; Android `selinux_binary_policy_enforcing_denial` passes after `enforce=1` |
+| A7.1 diff-suites | ✅ Done | `--strict` is the default. It exits 0 on b93 (2177 cases) and in three runs each on b94, b95 and b96 (2176 cases each): 0 stock-pass/Levia-fail, 0 panics, no documented XFAILs, and no Levia-side result changing between the ten runs (`b93.md`–`b96.md`). Under CPU load, `seccomp_bpf` failed a case in 2 of 8 runs on b96, 1 of 8 on b95 and all 8 on b94: see the scheduling items in the open items. Earlier counts: 540 at the audit, 416 at batch 1, 333 on b81 (old parser), 121 on b84, 29 on b85 (re-parsed), 13 on b86, 11 on b87, 8 on b88, 6 on b89, 5 on b90, 4 on b91 and 0 on b92. Stock's own results still change between runs where a test depends on timing or on state an earlier test left (`nanosleep` after `leapcrash`'s leap seconds; `b89.md`–`b95.md`). `gvisor:alarm` gets 60 s instead of 20 (owner decision, 2026-12-12) |
+| A7.2 verify-phase rc | ✅ Done | Every n1 check needs rc 0 and the expected output; NixOS n1 14/14 in 10/10 boots on b80 and 10/10 on b81; 14/14 on b88–b96 |
+| A7.3 console scanner | ✅ Done | `tools/console_health.py` is called by every QEMU harness: the M1–M4/remediation verifiers, Track B/C, verify-phase, debug-smoke, m12a/b, m5, diff-suites, LTP, the Android VM runner and the bench scripts. No b86 run tripped it |
+| A7.4 lockdep, debug-smoke | ✅ Done | Lockdep is on in every boot: `sync::lockdep::ENABLED` starts true and turns off only after a class overflow, which it reports. The selftest `lockdep_inverted_pair` checks that it reports. On b85 it reported a real `proc.cred`/`thread.own_cred` inversion (batches 16 and 18), fixed in batch 20. No lockdep/WARN/BUG lines in the b86 Track B/C, n1, debug-smoke or diff-suites logs, nor in b93's, b94's or b95's Track B/C |
+| A7.5 suites | ⚠️ Mostly done | m12b gates KUnit 24/24 and a live kexec reboot. Its boot 1 must print `M12B_PASS: fs_net_tail`, which includes quotactl on/set/get/getnext and EDQUOT enforcement. Android 17: 79/79 on both targets on b88–b96 and b86 (3 runs on b81), including the binary-policy enforcing denial. Track B 6/8 on b96 (open items below). debug-smoke clean on b93–b96 (it failed on b92 from batch 33; batch 35 fixed it). LTP on b81 vs stock 7.3 (`docs/results/2026-12-10/ltp-b81.md`): socket list 0 regressions; syscalls 1,052 vs 1,061 pass, 15 regressions |
+| A7.6 CI | ✅ Passes on GitHub (run 48905632751, at b81); not run since on GitHub: the commits after it have not been pushed | `.github/workflows/ci.yml` runs the static gates, three harness unit tests, bhost, the daemons' `cargo test`, Verus `--no-cache`, the image build, and a TCG boot with KUnit and M1 smoke. Each step passed locally (`tools/ci-local.sh --skip-build --fast-verus`: `CI_LOCAL_ALL_PASS` on b81). The first GitHub run (PR #1, run 48887136036) failed in setup in all three jobs, before any repository code ran: Bazelisk could not be written to `/usr/local/bin`, and the Rust toolchain Verus requires was not installed. `cd72ec9` fixes those and three failures that were waiting behind them (`check-verus.py --static-only` needed a Verus binary, the no-C gate's SKIP exit, and missing `llvm-ar`/`llvm-readelf`). The second run (48888980102) passed setup and the static gates, then failed in three steps that had never run: bhost, because the host tests assume an AArch64 host (`image_arch`'s host build compiles its AArch64 asm unguarded), so the job now runs on `ubuntu-24.04-arm` and runs the 19-test `host_tests` suite; the image build, because `ubuntu-latest` moved to a release without `libxml2.so.2`, which LLVM 20's `ld.lld` needs, so the Bazel jobs pin Ubuntu 24.04; and Verus, because `lemma_abs_cycle_iff_reaches` (`crates/sync/lockdep.rs`) exceeded rlimit 10 on Linux x86_64 after the module's other queries, though alone it needs 2–3 there and on macOS. It now runs in its own Z3 instance (`spinoff_prover`): reproduced and fixed in an amd64 container with the same Verus and Z3 4.16.0, where it now passes at rlimit 5 in its module and fails at 4 (measurements in `e5baaad`; logs `.build/results/remediation/verus-ci2-*.log`). The full x86_64 run then failed on `image_arch`: Verus compiles each crate for the machine it runs on, and that crate's AArch64 asm compiles only for AArch64. So the Verus job also runs on `ubuntu-24.04-arm`, with Verus's arm64-linux build, and first builds the vDSO that the `image` crate embeds. In an ARM64 Ubuntu 24.04 container, `check-verus.py --no-cache --threads 2` is CLEAN for all 18 crates. In the third run (48897958460) the Verus job passed on GitHub: all 18 crates, `--no-cache`, after building the vDSO with Bazel on ARM64. bhost failed there to link `image_arch_test`: its test stubs define the kernel linker symbol `__data_start`, which glibc's `Scrt1.o` also defines on Linux. The stub is now skipped on Linux; with that, `image_arch_test` and the 11 host tests Bazel had not reached build and pass in an ARM64 Ubuntu 24.04 container (built by hand with rustc 1.90.0 and gcc's linker, not Bazel). In the fourth run (48899704859) the host-test job passed on GitHub (static gates, `host_tests` 19/19, daemon tests) and Verus passed again. The image build did not complete in the third or fourth run: the runner died while compiling `image_lib`, the whole kernel in one crate at `-Copt-level=3` (48897958460: runner lost after about 45 minutes, no log uploaded; 48899704859: shutdown signal about 3 minutes in). The fifth run (48905632751, `9229083`) passed all three jobs. Its kernel job adds a 32 GB swap file and samples memory every 15 s. `image_lib` took 75 minutes (the build 79). About 6 minutes in, RAM plus swap in use peaked at about 22.5 GiB (one `rustc` at 14.5 GiB resident), against the runner's 15.6 GiB of RAM and 3 GiB of swap. Swap use passed 3 GiB 138 s into `image_lib`, consistent with the fourth run dying after its 161 s progress line; the third run's timing is not explained. No process was killed for memory in the fifth run. The strict no-C gate passed, and the TCG boot met its gates (KUnit 24/24 and at least 15 M1 cases); the counts were not printed, so the step now prints them (log `.build/results/remediation/ci-run-48905632751-kernel.log`, samples `ci-run-48905632751-mem.txt`). Host tests and Verus do not run on x86_64. `ci-local.sh --full` would fail on Track B, which exits 1 (2 of 8 checks, open items); strict diff-suites exits 0 on b93 |
+| A8.1 reporting, MMIO | ✅ Done | Verus `--no-cache` CLEAN on the b96 tree: 18 crates, 0 errors, 0 assume/admit, 24,531 Verus items, 3:55 (`verus-b96-nocache.log`; b93's–b95's trees too). Ratchets: `cfg(not(verus_keep_ghost))` 588/588, no `ensures` 7149/7153, no `decreases` 217/218, `external_body` 14/14, uncalled 255/255. Unsafe: 2,739 lines in 43 blocks (2,784 on b86, 2,871 on b81); 2,421 asm lines. Virtio/MSI-X offsets bounded by the BAR (`bar_range_ok`, `notify_in_bounds`) |
+| A8.1 `arch_sched_op` split | ❌ Open | Still one `unsafe` block, now 1,252 lines, at `image/src/sched.rs:801` (1,384 on b81). Batch 20 moved the credential reads out of it into safe code |
+| A8.2 proofs | ⚠️ Partly done | `perm::has` decides through the named contract `cred_grants_cap`. `cow_*_step` results are used and proved. The syscall Named Exit Theorem contracts (`require_user_range`, `require_cap`, `syscall.rs:3163`) are called by exec code (52 and 16 references). `validate_user_pstate` has a real `ensures`. Open items below |
+| A8.3 image host tests | ⚠️ Partly done | Logic moved out of `image/` into 9 `image_*` crates with host tests, plus `host_sim` (bhost 19/19); `//levia_kernel/image` itself has no host tests |
+| A9.1 benchmarks | ⚠️ Done, with one open review | `benchmarks/2026-12-11-b81/`: 319 like-for-like comparisons with stock 7.3 and Android GKI, 287 WIN, 23 TIE, 9 LOSS; every comparison is listed, and the 43 Android fallback-root comparisons are reported separately. Protocol: interleaved, 5 runs per tier, 2% margin + Mann-Whitney, ties never count as wins. Futex and binder return codes are checked; the binder ref-ack command numbers were wrong on every kernel until `a036f86`. Fast paths removed: ext4 trunc+rewrite and io_uring NOP/READ. The seven syscall-entry shortcuts stay, by the owner's decision (open items) |
+| A9.2 docs, provenance | ✅ Done | README tree numbers generated and checked by `tools/check-doc-claims.py`. `docs/PROVENANCE.md` records the owner's two decisions (2026-12-12): the avos import is theirs and Apache-2.0; `NOTICE` keeps "The Levia Authors", named in `AUTHORS` |
+
+### Milestone exit gates
+
+| Checkpoint | Met? | Why |
+| :--- | :--- | :--- |
+| M1 | ✅ Yes | M1 20/20 and the remediation probes on b96 |
+| M2 | ✅ Yes | M2 9/9 on b96; W^X/PXN audit in the remediation suite; no panics or power-offs in any b96 run |
+| M3 | ✅ Yes | M3 7/7 |
+| M4 | ⚠️ Met locally on b96; CI not rerun | Strict `diff-suites.py` exits 0 on b93 and in three runs each on b94, b95 and b96 (0 regressions, 0 panics); debug-smoke clean; 0 lockdep lines in Track B/C; binary policydb denials, iptables filtering and cgroup device BPF as before. CI passed on GitHub at b81 (run 48905632751); batches 21–39 have not been pushed, so CI has not run on them. Under CPU load, `seccomp_bpf`'s `tsync_vs_dead_thread_leader` failed in 2 of 8 runs on b96 and 1 of 8 on b95 (open items) |
+| M5 | ❌ No | No eBPF checker-to-interpreter soundness proof, and `DrmGem` is not tied to code. The other M5 items are met: Verus `--no-cache` CLEAN with the unverified-code report, 5-run interleaved benchmarks committed, README/PLAN reconciled, the provenance checklist complete |
+
+### Open items
+
+ABI and suites:
+- **diff-suites:** b88's 8 regressions are fixed:
+  - TSYNC ×3: batch 23.
+  - The interrupted ADDFD: batch 24.
+  - The fd cap ×2: batches 25 and 30.
+  - `pidfd_bind_mount` ×2: batch 26.
+
+  Each later image found more:
+  - **b89:** gVisor `AmbientCapabilitiesTest.PreservedAcrossExecve`. comm was wrong after `execve` (batch 28). The test also races on comm, so it fails on stock in some runs.
+  - **b90:** five `setrlimit(RLIMIT_NOFILE)` EPERMs from batch 25's starting hard limit (batch 30).
+  - **b91:** nanosleep `CLOCK_TAI` (batch 31) and three `seccomp_bpf` cases lost to time. A tracer never saw its tracee exit (batch 32), and a pending notification was never answered when the listener closed (batch 33).
+  - **b92 and b93:** none in the diff. Following up b93 found two more bugs, each probed against stock 7.3:
+    - `exit_thread()` woke a `pthread_join`er before walking the robust list and before its `PTRACE_EVENT_EXIT` stop, and TSYNC did not skip exiting threads (batch 36).
+    - `NOTIF_RECV` reported the process, not the thread that made the call (batch 37).
+  - **b94:** none, in three runs. Following up b94 under load found a scheduler bug: a fair task moved to another CPU kept its absolute vruntime, and each CPU's vruntime clock runs at its own rate, so the task could wait minutes for a CPU (batch 38).
+  - **b95:** none, in three runs. Following up b95's slow `seccomp_bpf` test found a lost wakeup: the fast path for 1-byte pipe writes did not notify a `poll()` that subscribed while it ran, so the poll slept to its timeout (batch 39).
+  - **b96:** none, in three runs.
+
+  Batch 32 differs from Linux in two ways:
+  - The real parent can reap a traced process before its tracer has seen the exit.
+  - A traced leader that exits before its other threads is off the tracer's list until the process is a zombie.
+- **Paths to removed directories** (`b88.md`): `readlink` of `/proc/self/cwd` in a removed directory is ENOENT, where Linux returns the old path with ` (deleted)`. `/proc/self/fd/N` for one lacks the ` (deleted)` suffix. No diff-suite case covers either.
+- **`AlarmTest.Interrupt`** can take longer than diff-suites' 20 s per-binary timeout on a correct kernel. It failed on b84 and b85 and passed on b86–b88. By the owner's decision (2026-12-12), `gvisor:alarm` gets 60 s (`BINARY_TIMEOUT_S` in `tools/diff-suites.py`); every other binary keeps 20 s.
+- **M2 `a22_mremap_cross_vma` against Linux 7.3:** PLAN A2.2 requires EFAULT for an `mremap` range that spans several VMAs. Stock 7.3 (6.17+) moves such a range with `MREMAP_FIXED | MREMAP_MAYMOVE` and equal lengths. The owner chose to keep EFAULT (2026-12-12). It is listed in README's known gaps.
+- **Track B `b0_memd_access`:** the NixOS test image predates the memd peer-credential fix; its `avos-memd` has no `SO_PEERCRED` check. Rebuild it with `levia_os/build-image.sh` (needs the colima nix builder).
+- **Track B `b3_snapshot_resume`:** CRIU stops in kerndat because `/proc/<pid>/map_files` is not implemented.
+- **15 LTP syscalls tests pass on stock and not on Levia:**
+  - `get_mempolicy01`, `mbind01`, `migrate_pages01`: NUMA masks and errnos.
+  - `landlock07`: keyctl EOPNOTSUPP.
+  - `memfd_create01`, `memfd_create04`: reopen through `/proc/self/fd`; hugetlb ENODEV.
+  - `msgstress01`: no `/proc/sys/kernel/threads-max`.
+  - `name_to_handle_at01`: ESTALE.
+  - `readlink03`, `readlinkat02`: a NULL or zero-size buffer is accepted.
+  - `sendmsg02`.
+  - `setgroups03`, `setgroups04`: EINVAL before EFAULT.
+  - `sigaltstack02`: invalid flags are accepted.
+  - `delete_module02`: `__NR_delete_module` is missing.
+  - Details are in `docs/results/2026-12-10/ltp-b81.md`.
+- **Benchmarks:**
+  - 9 losses:
+    - `stat()` on tmpfs: 3.0× slower than stock.
+    - `smp4_futex_uncontended` and `smp4_pipe_pingpong`: 1.6–2.2× slower.
+    - The ext4 sustained mix's p95/p99: 2–10% higher.
+  - On an otherwise idle machine, cross-task wakeups are 10–20× faster on Levia than on both Linux kernels: Tier 1 binder (6 of the WINs) and `ctx_switch_pipe`. Both kernels block (Levia's binder waits through `schedule()`, and its idle loop executes WFI), but the cause of the gap is not established.
+  - Android's distro tiers ran on a fallback root because the harness's Android initramfs has no `switch_root` (`/autorun.sh: exec: switch_root: not found`). That is a harness gap, and those 43 comparisons are not scored.
+- **CI** passed on GitHub in the fifth run of PR #1 (48905632751), after four failed runs; the causes and fixes are under A7.6. Verus has passed there three times, the host tests and daemon tests twice, and the image build, strict no-C gate and TCG boot once. The image build needs the 32 GB swap file the kernel job adds (peak about 22.5 GiB in use on a 15.6 GiB runner) and takes about 80 minutes. Host tests and Verus run only on ARM64 runners. Its TCG boot passed 18 of the 20 M1 cases: CI's init did not mount tracefs or cgroup2, so `a1_tracefs_debugfs_devtmpfs_perms` and `a1_cgroup_migration_and_clone3` failed, as they do on b81 under TCG with that init (`.build/results/remediation/ci-boot-b81-tcg-oldinit.log`). The init now mounts what `tools/verify_m1_security.py` mounts, b81 passes 20 of 20 with it (`ci-boot-b81-tcg-newinit.log`), and the step requires all 20 instead of at least 15.
+- **A9.1.4 review: seven syscall-entry shortcuts.** `syscall::dispatch` answers seven calls before the generic path, skipping `current_syscall_enter`/`_exit` (the `/proc/<pid>/syscall` bookkeeping):
+  - `getpid`
+  - a 1-byte `read`/`write` on an uncontended pipe
+  - `pread64`/`pwrite64`
+  - `FUTEX_WAKE`/`FUTEX_WAKE_BITSET`
+  - `epoll_pwait` with a zero timeout and no sigmask
+  - Each one calls the same function as the normal path and is off under ptrace, seccomp and the syscall histogram.
+  - Only the pipe shortcut is named after a benchmark (`pipe_pingpong`). I found no behaviour it changes.
+  - Tier 1 measures several of these calls: `getpid` +45%, `futex_wake_empty` +48%, the pread rows. Their WINs partly measure skipping the generic dispatch.
+  - The owner chose to keep them (2026-12-12), with two changes in batch 25: the `pread64`/`pwrite64` shortcut, which can wait for the disk, now does the `/proc/<pid>/syscall` bookkeeping, and the pipe fast path is no longer described by the benchmark it speeds up. Benchmark reports mark the rows these shortcuts affect.
+
+Proofs and unsafe (A8):
+- The eBPF checker-to-interpreter soundness proof is not done. `theorem_helper_call_typesafe` still restates its precondition.
+- The `DrmGem` model is used only by proof functions; no exec code is tied to it.
+- These have no named contract in `contracts.policy` and no `ensures` that states the check: `ns_capable`, `do_setxattr`, `override_creds` (read and confirmed), mprotect's `may_write` (`sys_mprotect` ensures only alignment and the return value), the rename ancestor check, and `drm_mmap` ownership.
+- `arch_sched_op` has not been split into smaller unsafe primitives. The `cfg(not(verus_keep_ghost))` count is held at 588, not reduced.
+
+Behaviour that differs from Linux:
+- **SELinux** boots permissive: there is no `enforcing=` parser and no AVC cache.
+- **Credentials** are per thread (batch 16), including securebits (batch 20), and so are seccomp filters (batch 23). Ambient capabilities, `no_new_privs` and the parent death signal are still per process.
+- **Keyrings** are simplified:
+  - Thread keyrings are per process.
+  - Keyrings and keys are never freed.
+- **Scoped `openat2`** has no final `path_is_under` check (`complete_walk`). A file found inside the scope can be returned after a rename has moved it out.
+- **KILL_PRIV** has no `S_NOSEC` cache. Once any `security.capability` has been set since boot, every write and every `chown` of a non-directory removes it through the filesystem (one xattr call).
+- **uname** reports `7.2.3-verus-rust`.
+- **xtables** has gaps, listed in README Known gaps.
+
+Scheduling:
+- **`tsync_vs_dead_thread_leader` under CPU load.** It failed in 2 of 8 loaded runs on b96 and 1 of 8 on b95 (0 of 5 on stock). The test passes only if the exiting leader's kernel exit comes before its joiner's `TSYNC`, and with the test image's glibc 2.44 the joiner returned first in 293 joins of 300 on b95 (1 on stock; `p47.c`). Batches 38 and 39 did not change this, and the cause is not established.
+- **A woken thread preempts its waker when both are pinned to one CPU.** On b95 it ran before its waker had returned from `FUTEX_WAKE` in 300 of 300 wakeups, idle or with 6 busy tasks; stock 7.3 in 1 of 300 idle and 110 of 300 loaded (`p54.c`). Unpinned, the kernels behave the same, so this is not shown to cause the item above. When to preempt the waker is a scheduler policy decision for the owner.
+- **Under load, one `seccomp_bpf` test is slow after another.** With 12 busy tasks on 2 CPUs, `user_notification_wait_killable_after_reply` takes 6.3–6.5 s on b96 right after `user_notification_wait_killable_fatal`, against 8.6 s on b95 and 2.0–3.1 s on stock. Batch 39, the only change from b95, accounts for that drop. In the four b96 stall dumps that caught the test's processes, they were making progress, and one of the two had spent 4.55–4.69 s waiting on a runqueue (about 48 µs per wakeup), so the rest looks like scheduling, not a lost wakeup. Its cause is not established. Under that load `seccomp_bpf` takes 8.5–9.6 s on b96 (b95 10.7–16.1 s), against 5.1 s on stock and the diff's 20 s limit (`b96.md`).
+- **The pipe read and write paths lack a fence.** `Pipe::read_to_user()` and `Pipe::write_from_user()` store the pipe's length and then check for waiters and pollers with no fence between; `has_waiters_seqcst()` is an acquire load (`LDAPR` under `+rcpc`), which Arm lets complete before the earlier store-release. `Pipe::read()` and `Pipe::write()` fence there. `p60.c` saw no lost wakeup in 24,000 waits on b96 (`poll()` and `epoll_wait()`, 1- and 2-byte writes; `b96.md`). With no failing test it is not fixed; adding the fence is a one-line change for each store.
+- What stalled `seccomp_bpf` for 33–190 s on b90 and b91, beyond the closed-listener hang batch 33 fixed, is not established. Under load b94 stalled for up to 123 s; b95, which differs from it only by batch 38, has not stalled like that in 8 runs, nor has b96 in 8. The b90/b91 stalls happened in diff runs without added load. The SIGKILL-pending tasks in the b91 stall dumps were not reproduced by probes of their shapes.
+
+Environment:
+- **Android on QEMU virt:** the Bluetooth HAL crash-loops because there is no controller. The pre-batch-1 Levia image does the same. The harness counts these crashes separately.
+- **Cromite** `am start` timed out once in 5 runs on b79, and in none of 3 runs on b81.
+
+---
+
 ## Audit Baseline & Scope Summary
 
 - **Audited commit:** `ff535c5` (code at `980f951`).

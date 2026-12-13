@@ -908,7 +908,11 @@ pub fn sb_update_csum(sb: &mut [u8], csum: bool)
     }
 }
 
-pub fn sb_block_num(bs: usize) -> (bno: u64) {
+/// The superblock lives at byte 1024: block 1 for 1 KiB blocks, else block 0.
+pub fn sb_block_num(bs: usize) -> (bno: u64)
+    ensures
+        bno == (if bs == 1024usize { 1u64 } else { 0u64 }),
+{
     if bs == 1024usize { 1u64 } else { 0u64 }
 }
 

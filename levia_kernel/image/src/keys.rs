@@ -6,7 +6,7 @@ use crate::uaccess::{copy_from_user, copy_to_user, read_cstr};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use sync::hooks::AtomicU32Cell;
+use sync::hooks::{AtomicBoolCell, AtomicU32Cell};
 use sync::lockdep::LockClass;
 use sync::spin::SpinLock;
 use vfs::errno::*;
@@ -98,8 +98,13 @@ struct KeyStore {
     next_serial: i32,
     keys: BTreeMap<i32, KeyObj>,
     uid_quota: Vec<(u32, usize, usize)>,
+    /// tid -> thread keyring
     thread_rings: Vec<(u32, i32)>,
+    /// pid -> process keyring
     proc_rings: Vec<(u32, i32)>,
+    /// pid -> session keyring. Linux keeps it in the task's credentials
+    /// (inherited at fork, replaced for the caller alone by
+    /// KEYCTL_JOIN_SESSION_KEYRING), not per POSIX session.
     session_rings: Vec<(u32, i32)>,
     user_rings: Vec<(u32, i32)>,
     user_ses_rings: Vec<(u32, i32)>,
@@ -108,10 +113,20 @@ struct KeyStore {
     reqkey_defl: Vec<(u32, i32)>,
 }
 
-fn vec_u32_i32_get(v: &Vec<(u32, i32)>, k: u32) -> Option<i32> {
+pub open spec fn spec_vec_has_key(v: Seq<(u32, i32)>, k: u32) -> bool {
+    exists|i: int| 0 <= i < v.len() && #[trigger] v[i].0 == k
+}
+
+fn vec_u32_i32_get(v: &Vec<(u32, i32)>, k: u32) -> (r: Option<i32>)
+    ensures
+        r.is_some() <==> spec_vec_has_key(v@, k),
+        r.is_some() ==> exists|i: int| 0 <= i < v@.len() && #[trigger] v@[i] == (k, r.unwrap()),
+{
     let mut i: usize = 0;
     while i < v.len()
-        invariant 0 <= i <= v@.len(),
+        invariant
+            0 <= i <= v@.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] v@[j]).0 != k,
         decreases v@.len() - i,
     {
         if v[i].0 == k {
@@ -122,7 +137,9 @@ fn vec_u32_i32_get(v: &Vec<(u32, i32)>, k: u32) -> Option<i32> {
     None
 }
 
-fn vec_u32_i32_set(v: &mut Vec<(u32, i32)>, k: u32, val: i32) {
+fn vec_u32_i32_set(v: &mut Vec<(u32, i32)>, k: u32, val: i32)
+    ensures spec_vec_has_key(final(v)@, k),
+{
     let mut i: usize = 0;
     while i < v.len()
         invariant 0 <= i <= v@.len(),
@@ -130,17 +147,49 @@ fn vec_u32_i32_set(v: &mut Vec<(u32, i32)>, k: u32, val: i32) {
     {
         if v[i].0 == k {
             v[i].1 = val;
+            proof {
+                assert(v@[i as int].0 == k);
+            }
             return;
         }
         i += 1;
     }
     v.push((k, val));
+    proof {
+        assert(v@[v@.len() - 1].0 == k);
+    }
 }
 
-fn vec_u32_i32_has_val(v: &Vec<(u32, i32)>, target: i32) -> bool {
+/// Remove every binding for `k`.
+fn vec_u32_i32_remove(v: &mut Vec<(u32, i32)>, k: u32)
+    ensures
+        !spec_vec_has_key(final(v)@, k),
+        final(v)@.len() <= old(v)@.len(),
+{
     let mut i: usize = 0;
     while i < v.len()
-        invariant 0 <= i <= v@.len(),
+        invariant
+            0 <= i <= v@.len(),
+            v@.len() <= old(v)@.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] v@[j]).0 != k,
+        decreases v@.len() - i,
+    {
+        if v[i].0 == k {
+            let _ = v.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn vec_u32_i32_has_val(v: &Vec<(u32, i32)>, target: i32) -> (r: bool)
+    ensures r <==> exists|i: int| 0 <= i < v@.len() && #[trigger] v@[i].1 == target,
+{
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+            forall|j: int| 0 <= j < i ==> (#[trigger] v@[j]).1 != target,
         decreases v@.len() - i,
     {
         if v[i].1 == target {
@@ -254,6 +303,44 @@ impl KeyStore {
         }
     }
 
+    /// Linux copy_creds: the child starts with the parent's session keyring,
+    /// and with no thread keyring (and, for a new process, no process
+    /// keyring). Bindings left by an exited task with the same id go first.
+    fn fork_bindings(&mut self, parent_pid: u32, child_pid: u32, child_tid: u32, new_proc: bool)
+        ensures
+            !spec_vec_has_key(final(self).thread_rings@, child_tid),
+            new_proc ==> !spec_vec_has_key(final(self).proc_rings@, child_pid),
+            new_proc ==> (spec_vec_has_key(final(self).session_rings@, child_pid)
+                <==> spec_vec_has_key(old(self).session_rings@, parent_pid)),
+    {
+        vec_u32_i32_remove(&mut self.thread_rings, child_tid);
+        if new_proc {
+            vec_u32_i32_remove(&mut self.proc_rings, child_pid);
+            match vec_u32_i32_get(&self.session_rings, parent_pid) {
+                Some(r) => vec_u32_i32_set(&mut self.session_rings, child_pid, r),
+                None => vec_u32_i32_remove(&mut self.session_rings, child_pid),
+            }
+        }
+    }
+
+    /// Drop a task's bindings: its thread keyring; with `process_too` the
+    /// process keyring (exit, and execve as in prepare_exec_creds); with
+    /// `session_too` the session keyring (exit only).
+    fn drop_bindings(&mut self, pid: u32, tid: u32, process_too: bool, session_too: bool)
+        ensures
+            !spec_vec_has_key(final(self).thread_rings@, tid),
+            process_too ==> !spec_vec_has_key(final(self).proc_rings@, pid),
+            session_too ==> !spec_vec_has_key(final(self).session_rings@, pid),
+    {
+        vec_u32_i32_remove(&mut self.thread_rings, tid);
+        if process_too {
+            vec_u32_i32_remove(&mut self.proc_rings, pid);
+        }
+        if session_too {
+            vec_u32_i32_remove(&mut self.session_rings, pid);
+        }
+    }
+
     fn get_key(&self, serial: i32) -> Option<&KeyObj> {
         self.keys.get(&serial)
     }
@@ -338,7 +425,7 @@ impl KeyStore {
         Ok(serial)
     }
 
-    fn resolve_keyring(&mut self, id: i32, create: bool, tid: u32, pid: u32, sid: u32, uid: u32, gid: u32) -> Result<i32, i32> {
+    fn resolve_keyring(&mut self, id: i32, create: bool, tid: u32, pid: u32, uid: u32, gid: u32) -> Result<i32, i32> {
         match id {
             KEY_SPEC_THREAD_KEYRING => {
                 if let Some(s) = vec_u32_i32_get(&self.thread_rings, tid) {
@@ -347,6 +434,7 @@ impl KeyStore {
                 if !create { return Err(ENOKEY); }
                 let s = self.create_keyring("_tid", uid, gid)?;
                 vec_u32_i32_set(&mut self.thread_rings, tid, s);
+                KEY_BINDINGS_USED.store(true);
                 Ok(s)
             }
             KEY_SPEC_PROCESS_KEYRING => {
@@ -356,10 +444,11 @@ impl KeyStore {
                 if !create { return Err(ENOKEY); }
                 let s = self.create_keyring("_pid", uid, gid)?;
                 vec_u32_i32_set(&mut self.proc_rings, pid, s);
+                KEY_BINDINGS_USED.store(true);
                 Ok(s)
             }
             KEY_SPEC_SESSION_KEYRING => {
-                if let Some(s) = vec_u32_i32_get(&self.session_rings, sid) {
+                if let Some(s) = vec_u32_i32_get(&self.session_rings, pid) {
                     if self.has_key(s) { return Ok(s); }
                 }
                 let uses = if let Some(s) = vec_u32_i32_get(&self.user_ses_rings, uid) {
@@ -381,7 +470,8 @@ impl KeyStore {
                     vec_u32_i32_set(&mut self.user_ses_rings, uid, us);
                     us
                 };
-                vec_u32_i32_set(&mut self.session_rings, sid, uses);
+                vec_u32_i32_set(&mut self.session_rings, pid, uses);
+                KEY_BINDINGS_USED.store(true);
                 Ok(uses)
             }
             KEY_SPEC_USER_KEYRING => {
@@ -426,12 +516,12 @@ impl KeyStore {
     }
 
     #[verifier::exec_allows_no_decreases_clause]
-    fn is_possessed(&self, target: i32, tid: u32, pid: u32, sid: u32, uid: u32, gid: u32) -> bool {
+    fn is_possessed(&self, target: i32, tid: u32, pid: u32, uid: u32, gid: u32) -> bool {
         let now = crate::time::realtime_ns() / 1_000_000_000;
         let mut stack: Vec<(i32, usize)> = Vec::new();
         if let Some(r) = vec_u32_i32_get(&self.thread_rings, tid) { stack.push((r, 0)); }
         if let Some(r) = vec_u32_i32_get(&self.proc_rings, pid) { stack.push((r, 0)); }
-        if let Some(r) = vec_u32_i32_get(&self.session_rings, sid) { stack.push((r, 0)); }
+        if let Some(r) = vec_u32_i32_get(&self.session_rings, pid) { stack.push((r, 0)); }
         if let Some(r) = vec_u32_i32_get(&self.user_rings, uid) { stack.push((r, 0)); }
         if let Some(r) = vec_u32_i32_get(&self.user_ses_rings, uid) { stack.push((r, 0)); }
         while !stack.is_empty() {
@@ -588,18 +678,41 @@ impl KeyStore {
 exec static KEYS_CLASS: LockClass = LockClass::new("keys_store");
 exec static STORE: SpinLock<KeyStore> = SpinLock::new(&KEYS_CLASS, KeyStore::new());
 
-fn caller_ids() -> (u32, u32, u32, u32, u32) {
+/// Set once any thread, process or session keyring binding exists, so clone,
+/// exec and exit skip the store lock on systems that never use keyrings.
+exec static KEY_BINDINGS_USED: AtomicBoolCell = AtomicBoolCell::new(false);
+
+/// Keyring bindings for a new task (see `KeyStore::fork_bindings`).
+pub fn on_clone(parent_pid: u32, child_pid: u32, child_tid: u32, new_proc: bool) {
+    if !KEY_BINDINGS_USED.load() {
+        return;
+    }
+    let mut sg = STORE.lock_irqsave();
+    let st = &mut *sg;
+    st.fork_bindings(parent_pid, child_pid, child_tid, new_proc);
+}
+
+/// Drop a task's bindings at exit or execve (see `KeyStore::drop_bindings`).
+pub fn drop_task_bindings(pid: u32, tid: u32, process_too: bool, session_too: bool) {
+    if !KEY_BINDINGS_USED.load() {
+        return;
+    }
+    let mut sg = STORE.lock_irqsave();
+    let st = &mut *sg;
+    st.drop_bindings(pid, tid, process_too, session_too);
+}
+
+fn caller_ids() -> (u32, u32, u32, u32) {
     let tid = match process::current_thread() {
         Some(t) => t.tid,
         None => 1,
     };
-    let p = process::current_process();
-    let (pid, sid) = match p {
-        Some(ref x) => (x.pid, x.sid.load()),
-        None => (1, 1),
+    let pid = match process::current_process() {
+        Some(ref x) => x.pid,
+        None => 1,
     };
     let cr = crate::perm::current();
-    (tid, pid, sid, cr.fsuid, cr.fsgid)
+    (tid, pid, cr.fsuid, cr.fsgid)
 }
 
 pub fn sys_add_key(type_ptr: u64, desc_ptr: u64, payload_ptr: u64, plen: usize, ringid: i32) -> Result<i64, i32> {
@@ -610,12 +723,12 @@ pub fn sys_add_key(type_ptr: u64, desc_ptr: u64, payload_ptr: u64, plen: usize, 
     if desc.is_empty() { return Err(EINVAL); }
     validate_payload_len(kind, plen)?;
     let payload = copy_key_payload_user(plen, payload_ptr)?;
-    let (tid, pid, sid, uid, gid) = caller_ids();
+    let (tid, pid, uid, gid) = caller_ids();
     let now = crate::time::realtime_ns() / 1_000_000_000;
     let mut sg = STORE.lock_irqsave();
     let st = &mut *sg;
-    let dest = st.resolve_keyring(ringid, true, tid, pid, sid, uid, gid)?;
-    let dest_pos = st.is_possessed(dest, tid, pid, sid, uid, gid);
+    let dest = st.resolve_keyring(ringid, true, tid, pid, uid, gid)?;
+    let dest_pos = st.is_possessed(dest, tid, pid, uid, gid);
     let dest_children = {
         let Some(dk) = st.get_key(dest) else { return Err(ENOKEY) };
         if !dk.key.is_keyring() { return Err(ENOTDIR); }
@@ -652,7 +765,7 @@ pub fn sys_add_key(type_ptr: u64, desc_ptr: u64, payload_ptr: u64, plen: usize, 
         ci += 1;
     }
     if let Some(existing) = existing_hit {
-        let existing_pos = st.is_possessed(existing, tid, pid, sid, uid, gid);
+        let existing_pos = st.is_possessed(existing, tid, pid, uid, gid);
         let (kuid, old_len) = {
             let Some(k) = st.get_key(existing) else { return Err(ENOKEY) };
             k.key.check_perm(uid, gid, existing_pos, KEY_NEED_WRITE, now)?;
@@ -767,12 +880,12 @@ pub fn sys_request_key(type_ptr: u64, desc_ptr: u64, callout_ptr: u64, dest_ring
     if callout_ptr != 0 {
         let _ = read_cstr(callout_ptr, 4096)?;
     }
-    let (tid, pid, sid, uid, gid) = caller_ids();
+    let (tid, pid, uid, gid) = caller_ids();
     let now = crate::time::realtime_ns() / 1_000_000_000;
     let mut sg = STORE.lock_irqsave();
     let st = &mut *sg;
     let explicit_dest = if dest_ringid != 0 {
-        let d = st.resolve_keyring(dest_ringid, true, tid, pid, sid, uid, gid)?;
+        let d = st.resolve_keyring(dest_ringid, true, tid, pid, uid, gid)?;
         let Some(dk) = st.get_key(d) else { return Err(ENOKEY) };
         if !dk.key.is_keyring() { return Err(ENOTDIR); }
         Some(d)
@@ -792,14 +905,14 @@ pub fn sys_request_key(type_ptr: u64, desc_ptr: u64, callout_ptr: u64, dest_ring
         decreases 4usize - si,
     {
         let spec = specs[si];
-        if let Ok(ring) = st.resolve_keyring(spec, false, tid, pid, sid, uid, gid) {
+        if let Ok(ring) = st.resolve_keyring(spec, false, tid, pid, uid, gid) {
             match st.search_ring(ring, ktype.as_str(), desc.as_str(), 0, now, uid, gid, true) {
                 Ok(found) => {
                     if let Some(dest) = explicit_dest {
-                        let found_pos = st.is_possessed(found, tid, pid, sid, uid, gid);
+                        let found_pos = st.is_possessed(found, tid, pid, uid, gid);
                         let Some(fk) = st.get_key(found) else { return Err(ENOKEY) };
                         fk.key.check_perm(uid, gid, found_pos, KEY_NEED_LINK, now)?;
-                        let dest_pos = st.is_possessed(dest, tid, pid, sid, uid, gid);
+                        let dest_pos = st.is_possessed(dest, tid, pid, uid, gid);
                         let Some(dk) = st.get_key(dest) else { return Err(ENOKEY) };
                         dk.key.check_perm(uid, gid, dest_pos, KEY_NEED_WRITE, now)?;
                         st.link_child(dest, found)?;
@@ -827,11 +940,11 @@ pub fn sys_request_key(type_ptr: u64, desc_ptr: u64, callout_ptr: u64, dest_ring
                 None => 0,
             };
             match defl {
-                1 => st.resolve_keyring(KEY_SPEC_THREAD_KEYRING, true, tid, pid, sid, uid, gid)?,
-                2 => st.resolve_keyring(KEY_SPEC_PROCESS_KEYRING, true, tid, pid, sid, uid, gid)?,
-                3 | 7 => st.resolve_keyring(KEY_SPEC_SESSION_KEYRING, true, tid, pid, sid, uid, gid)?,
-                4 => st.resolve_keyring(KEY_SPEC_USER_KEYRING, true, tid, pid, sid, uid, gid)?,
-                5 => st.resolve_keyring(KEY_SPEC_USER_SESSION_KEYRING, true, tid, pid, sid, uid, gid)?,
+                1 => st.resolve_keyring(KEY_SPEC_THREAD_KEYRING, true, tid, pid, uid, gid)?,
+                2 => st.resolve_keyring(KEY_SPEC_PROCESS_KEYRING, true, tid, pid, uid, gid)?,
+                3 | 7 => st.resolve_keyring(KEY_SPEC_SESSION_KEYRING, true, tid, pid, uid, gid)?,
+                4 => st.resolve_keyring(KEY_SPEC_USER_KEYRING, true, tid, pid, uid, gid)?,
+                5 => st.resolve_keyring(KEY_SPEC_USER_SESSION_KEYRING, true, tid, pid, uid, gid)?,
                 _ => {
                     let mut hit: Option<i32> = None;
                     let mut sj: usize = 0;
@@ -839,7 +952,7 @@ pub fn sys_request_key(type_ptr: u64, desc_ptr: u64, callout_ptr: u64, dest_ring
                         invariant 0 <= sj <= 4usize,
                         decreases 4usize - sj,
                     {
-                        if let Ok(r) = st.resolve_keyring(specs[sj], false, tid, pid, sid, uid, gid) {
+                        if let Ok(r) = st.resolve_keyring(specs[sj], false, tid, pid, uid, gid) {
                             hit = Some(r);
                             break;
                         }
@@ -847,12 +960,12 @@ pub fn sys_request_key(type_ptr: u64, desc_ptr: u64, callout_ptr: u64, dest_ring
                     }
                     match hit {
                         Some(r) => r,
-                        None => st.resolve_keyring(KEY_SPEC_SESSION_KEYRING, true, tid, pid, sid, uid, gid)?,
+                        None => st.resolve_keyring(KEY_SPEC_SESSION_KEYRING, true, tid, pid, uid, gid)?,
                     }
                 }
             }
         };
-        let dest_pos = st.is_possessed(dest, tid, pid, sid, uid, gid);
+        let dest_pos = st.is_possessed(dest, tid, pid, uid, gid);
         {
             let Some(dk) = st.get_key(dest) else { return Err(ENOKEY) };
             if !dk.key.is_keyring() { return Err(ENOTDIR); }
@@ -894,14 +1007,14 @@ pub fn sys_request_key(type_ptr: u64, desc_ptr: u64, callout_ptr: u64, dest_ring
 
 pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Result<i64, i32> {
     let cmd = validate_keyctl_cmd(cmd)?;
-    let (tid, pid, sid, uid, gid) = caller_ids();
+    let (tid, pid, uid, gid) = caller_ids();
     let now = crate::time::realtime_ns() / 1_000_000_000;
     match cmd {
         KEYCTL_GET_KEYRING_ID => {
             let id = arg2 as i32;
             let create = arg3 != 0;
             let mut sg = STORE.lock_irqsave();
-            Ok(sg.resolve_keyring(id, create, tid, pid, sid, uid, gid)? as i64)
+            Ok(sg.resolve_keyring(id, create, tid, pid, uid, gid)? as i64)
         }
         KEYCTL_JOIN_SESSION_KEYRING => {
             let name = if arg2 != 0 { Some(read_cstr(arg2, KEY_DESC_MAX_LEN)?) } else { None };
@@ -916,7 +1029,7 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
             let ring = match name {
                 Some(n) => {
                     if let Some(existing) = vec_str_i32_get(&st.named_ses_rings, n.as_str()) {
-                        let pos = st.is_possessed(existing, tid, pid, sid, uid, gid);
+                        let pos = st.is_possessed(existing, tid, pid, uid, gid);
                         let Some(ek) = st.get_key(existing) else { return Err(ENOKEY) };
                         ek.key.check_perm(uid, gid, pos, KEY_NEED_SEARCH, now)?;
                         existing
@@ -928,7 +1041,8 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
                 }
                 None => st.create_keyring("_ses", uid, gid)?,
             };
-            vec_u32_i32_set(&mut st.session_rings, sid, ring);
+            vec_u32_i32_set(&mut st.session_rings, pid, ring);
+            KEY_BINDINGS_USED.store(true);
             Ok(ring as i64)
         }
         KEYCTL_UPDATE => {
@@ -938,8 +1052,8 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
             let data = copy_key_payload_user(plen, arg3)?;
             let mut sg = STORE.lock_irqsave();
             let st = &mut *sg;
-            let target = st.resolve_keyring(id, false, tid, pid, sid, uid, gid)?;
-            let pos = st.is_possessed(target, tid, pid, sid, uid, gid);
+            let target = st.resolve_keyring(id, false, tid, pid, uid, gid)?;
+            let pos = st.is_possessed(target, tid, pid, uid, gid);
             let (kuid, old_len) = {
                 let Some(k) = st.get_key(target) else { return Err(ENOKEY) };
                 if k.key.is_keyring() { return Err(EOPNOTSUPP); }
@@ -962,8 +1076,8 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
         KEYCTL_REVOKE => {
             let mut sg = STORE.lock_irqsave();
             let st = &mut *sg;
-            let target = st.resolve_keyring(arg2 as i32, false, tid, pid, sid, uid, gid)?;
-            let pos = st.is_possessed(target, tid, pid, sid, uid, gid);
+            let target = st.resolve_keyring(arg2 as i32, false, tid, pid, uid, gid)?;
+            let pos = st.is_possessed(target, tid, pid, uid, gid);
             let Some(tk) = st.keys.get_mut(&target) else { return Err(ENOKEY) };
             tk.key.check_perm(uid, gid, pos, KEY_NEED_WRITE, now)?;
             tk.key.flags |= KEY_FLAG_REVOKED;
@@ -972,7 +1086,7 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
         KEYCTL_CHOWN => {
             let mut sg = STORE.lock_irqsave();
             let st = &mut *sg;
-            let target = st.resolve_keyring(arg2 as i32, false, tid, pid, sid, uid, gid)?;
+            let target = st.resolve_keyring(arg2 as i32, false, tid, pid, uid, gid)?;
             check_chown_access(uid)?;
             let (old_uid, plen) = {
                 let Some(k) = st.get_key(target) else { return Err(ENOKEY) };
@@ -1004,8 +1118,8 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
             if (new_perm & !KEY_PERM_MASK) != 0 { return Err(EINVAL); }
             let mut sg = STORE.lock_irqsave();
             let st = &mut *sg;
-            let target = st.resolve_keyring(arg2 as i32, false, tid, pid, sid, uid, gid)?;
-            let pos = st.is_possessed(target, tid, pid, sid, uid, gid);
+            let target = st.resolve_keyring(arg2 as i32, false, tid, pid, uid, gid)?;
+            let pos = st.is_possessed(target, tid, pid, uid, gid);
             let has_admin = crate::perm::has(crate::perm::CAP_SYS_ADMIN);
             let Some(tk) = st.keys.get_mut(&target) else { return Err(ENOKEY) };
             check_setperm_access(&tk.key, uid, gid, pos, new_perm, has_admin, now)?;
@@ -1016,8 +1130,8 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
             let desc_str = {
                 let mut sg = STORE.lock_irqsave();
                 let st = &mut *sg;
-                let target = st.resolve_keyring(arg2 as i32, false, tid, pid, sid, uid, gid)?;
-                let pos = st.is_possessed(target, tid, pid, sid, uid, gid);
+                let target = st.resolve_keyring(arg2 as i32, false, tid, pid, uid, gid)?;
+                let pos = st.is_possessed(target, tid, pid, uid, gid);
                 let Some(k) = st.get_key(target) else { return Err(ENOKEY) };
                 k.key.check_perm(uid, gid, pos, KEY_NEED_VIEW, now)?;
                 let mut out = String::from(k.key_type.as_str());
@@ -1041,8 +1155,8 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
         KEYCTL_CLEAR => {
             let mut sg = STORE.lock_irqsave();
             let st = &mut *sg;
-            let target = st.resolve_keyring(arg2 as i32, false, tid, pid, sid, uid, gid)?;
-            let pos = st.is_possessed(target, tid, pid, sid, uid, gid);
+            let target = st.resolve_keyring(arg2 as i32, false, tid, pid, uid, gid)?;
+            let pos = st.is_possessed(target, tid, pid, uid, gid);
             let Some(tk) = st.keys.get_mut(&target) else { return Err(ENOKEY) };
             if !tk.key.is_keyring() { return Err(ENOTDIR); }
             tk.key.check_perm(uid, gid, pos, KEY_NEED_WRITE, now)?;
@@ -1052,15 +1166,15 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
         KEYCTL_LINK => {
             let mut sg = STORE.lock_irqsave();
             let st = &mut *sg;
-            let key_id = st.resolve_keyring(arg2 as i32, false, tid, pid, sid, uid, gid)?;
-            let ring_id = st.resolve_keyring(arg3 as i32, true, tid, pid, sid, uid, gid)?;
+            let key_id = st.resolve_keyring(arg2 as i32, false, tid, pid, uid, gid)?;
+            let ring_id = st.resolve_keyring(arg3 as i32, true, tid, pid, uid, gid)?;
             if key_id == ring_id { return Err(EDEADLK_OR_EINVAL); }
-            let spos = st.is_possessed(key_id, tid, pid, sid, uid, gid);
+            let spos = st.is_possessed(key_id, tid, pid, uid, gid);
             {
                 let Some(sk) = st.get_key(key_id) else { return Err(ENOKEY) };
                 sk.key.check_perm(uid, gid, spos, KEY_NEED_LINK, now)?;
             }
-            let pos = st.is_possessed(ring_id, tid, pid, sid, uid, gid);
+            let pos = st.is_possessed(ring_id, tid, pid, uid, gid);
             {
                 let Some(dk) = st.get_key(ring_id) else { return Err(ENOKEY) };
                 if !dk.key.is_keyring() { return Err(ENOTDIR); }
@@ -1072,9 +1186,9 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
         KEYCTL_UNLINK => {
             let mut sg = STORE.lock_irqsave();
             let st = &mut *sg;
-            let key_id = st.resolve_keyring(arg2 as i32, false, tid, pid, sid, uid, gid)?;
-            let ring_id = st.resolve_keyring(arg3 as i32, false, tid, pid, sid, uid, gid)?;
-            let pos = st.is_possessed(ring_id, tid, pid, sid, uid, gid);
+            let key_id = st.resolve_keyring(arg2 as i32, false, tid, pid, uid, gid)?;
+            let ring_id = st.resolve_keyring(arg3 as i32, false, tid, pid, uid, gid)?;
+            let pos = st.is_possessed(ring_id, tid, pid, uid, gid);
             let Some(rk) = st.keys.get_mut(&ring_id) else { return Err(ENOKEY) };
             if !rk.key.is_keyring() { return Err(ENOTDIR); }
             rk.key.check_perm(uid, gid, pos, KEY_NEED_WRITE, now)?;
@@ -1086,18 +1200,18 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
             let desc = read_cstr(arg4, 4096)?;
             let mut sg = STORE.lock_irqsave();
             let st = &mut *sg;
-            let ring_id = st.resolve_keyring(arg2 as i32, false, tid, pid, sid, uid, gid)?;
-            let ring_pos = st.is_possessed(ring_id, tid, pid, sid, uid, gid);
+            let ring_id = st.resolve_keyring(arg2 as i32, false, tid, pid, uid, gid)?;
+            let ring_pos = st.is_possessed(ring_id, tid, pid, uid, gid);
             let found = st.search_ring(ring_id, ktype.as_str(), desc.as_str(), 0, now, uid, gid, ring_pos)?;
             let dest_id = arg5 as i32;
             if dest_id != 0 {
-                let dest = st.resolve_keyring(dest_id, true, tid, pid, sid, uid, gid)?;
-                let found_pos = st.is_possessed(found, tid, pid, sid, uid, gid);
+                let dest = st.resolve_keyring(dest_id, true, tid, pid, uid, gid)?;
+                let found_pos = st.is_possessed(found, tid, pid, uid, gid);
                 {
                     let Some(fk) = st.get_key(found) else { return Err(ENOKEY) };
                     fk.key.check_perm(uid, gid, found_pos, KEY_NEED_LINK, now)?;
                 }
-                let pos = st.is_possessed(dest, tid, pid, sid, uid, gid);
+                let pos = st.is_possessed(dest, tid, pid, uid, gid);
                 {
                     let Some(dk) = st.get_key(dest) else { return Err(ENOKEY) };
                     if !dk.key.is_keyring() { return Err(ENOTDIR); }
@@ -1111,8 +1225,8 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
             let data = {
                 let mut sg = STORE.lock_irqsave();
                 let st = &mut *sg;
-                let target = st.resolve_keyring(arg2 as i32, false, tid, pid, sid, uid, gid)?;
-                let pos = st.is_possessed(target, tid, pid, sid, uid, gid);
+                let target = st.resolve_keyring(arg2 as i32, false, tid, pid, uid, gid)?;
+                let pos = st.is_possessed(target, tid, pid, uid, gid);
                 let Some(k) = st.get_key(target) else { return Err(ENOKEY) };
                 k.key.check_perm(uid, gid, pos, KEY_NEED_READ, now)?;
                 if k.key.is_keyring() {
@@ -1133,8 +1247,8 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
         KEYCTL_SET_TIMEOUT => {
             let mut sg = STORE.lock_irqsave();
             let st = &mut *sg;
-            let target = st.resolve_keyring(arg2 as i32, false, tid, pid, sid, uid, gid)?;
-            let pos = st.is_possessed(target, tid, pid, sid, uid, gid);
+            let target = st.resolve_keyring(arg2 as i32, false, tid, pid, uid, gid)?;
+            let pos = st.is_possessed(target, tid, pid, uid, gid);
             let Some(tk) = st.keys.get_mut(&target) else { return Err(ENOKEY) };
             tk.key.check_perm(uid, gid, pos, KEY_NEED_WRITE, now)?;
             tk.key.expiry = if arg3 == 0 { 0 } else { now.saturating_add(arg3) };
@@ -1143,8 +1257,8 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
         KEYCTL_INVALIDATE => {
             let mut sg = STORE.lock_irqsave();
             let st = &mut *sg;
-            let target = st.resolve_keyring(arg2 as i32, false, tid, pid, sid, uid, gid)?;
-            let pos = st.is_possessed(target, tid, pid, sid, uid, gid);
+            let target = st.resolve_keyring(arg2 as i32, false, tid, pid, uid, gid)?;
+            let pos = st.is_possessed(target, tid, pid, uid, gid);
             let mut rel: Option<(u32, usize)> = None;
             if let Some(tk) = st.keys.get_mut(&target) {
                 tk.key.check_perm(uid, gid, pos, KEY_NEED_WRITE, now)?;
@@ -1165,7 +1279,7 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
             check_get_persistent_access(target_uid, uid)?;
             let mut sg = STORE.lock_irqsave();
             let st = &mut *sg;
-            let dest = st.resolve_keyring(arg3 as i32, true, tid, pid, sid, uid, gid)?;
+            let dest = st.resolve_keyring(arg3 as i32, true, tid, pid, uid, gid)?;
             let ring = if let Some(p) = vec_u32_i32_get(&st.persistent_rings, target_uid) {
                 p
             } else {
@@ -1189,9 +1303,9 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
             match req {
                 -1 => return Ok(old as i64),
                 0 | 4 | 5 | 7 => {}
-                1 => { let _ = st.resolve_keyring(KEY_SPEC_THREAD_KEYRING, true, tid, pid, sid, uid, gid)?; }
-                2 => { let _ = st.resolve_keyring(KEY_SPEC_PROCESS_KEYRING, true, tid, pid, sid, uid, gid)?; }
-                3 => { let _ = st.resolve_keyring(KEY_SPEC_SESSION_KEYRING, true, tid, pid, sid, uid, gid)?; }
+                1 => { let _ = st.resolve_keyring(KEY_SPEC_THREAD_KEYRING, true, tid, pid, uid, gid)?; }
+                2 => { let _ = st.resolve_keyring(KEY_SPEC_PROCESS_KEYRING, true, tid, pid, uid, gid)?; }
+                3 => { let _ = st.resolve_keyring(KEY_SPEC_SESSION_KEYRING, true, tid, pid, uid, gid)?; }
                 _ => return Err(EINVAL),
             }
             vec_u32_i32_set(&mut st.reqkey_defl, tid, req);

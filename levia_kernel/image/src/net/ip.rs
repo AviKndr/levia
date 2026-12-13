@@ -2213,6 +2213,23 @@ fn output_opts_full_depth(
     net.snmp.ip_out_requests.fetch_add(1);
     let mut fwmark = fwmark;
     let src = if src != 0 { src } else { rsrc };
+    // Linux resolves the xfrm bundle with the route, before LOCAL_OUT, so
+    // `-m policy --dir out` sees it there; xfrm4_output then runs
+    // POST_ROUTING on the plaintext before the transform.
+    let mut xfrm_out: Option<(u8, [u8; 4], [u8; 4], Vec<u8>)> = None;
+    if xfrm_depth > 0 && super::xfrm::XFRM_ACTIVE.load_relaxed() && proto != 50 && proto != 51 && proto != 108 {
+        match super::xfrm::xfrm4_output(
+            vfs::vops::u32_to_be(src),
+            vfs::vops::u32_to_be(dst),
+            proto,
+            payload,
+        ) {
+            Ok(r) => {
+                xfrm_out = r;
+            }
+            Err(e) => return Err(if e == i32::MIN { super::EINVAL } else if e < 0 { -e } else { e }),
+        }
+    }
     if xfrm_depth == 6 && super::xtables::XTABLES_ACTIVE.load_relaxed() {
         let cur_gid = crate::perm::current().gid;
         super::xtables::eval_pkt_v4(
@@ -2231,37 +2248,51 @@ fn output_opts_full_depth(
             uid,
             cur_gid,
             true,
+            false,
+            xfrm_out.is_some(),
         )?;
     }
-    if xfrm_depth > 0 && super::xfrm::XFRM_ACTIVE.load_relaxed() && proto != 50 && proto != 51 && proto != 108 {
-        match super::xfrm::xfrm4_output(
-            vfs::vops::u32_to_be(src),
-            vfs::vops::u32_to_be(dst),
-            proto,
-            payload,
-        ) {
-            Ok(Some((np, ns, nd, nbuf))) => {
-                return output_opts_full_depth(
-                    net,
-                    vfs::vops::u32_from_be(ns),
-                    vfs::vops::u32_from_be(nd),
-                    np,
-                    nbuf.as_slice(),
-                    ttl,
-                    tos,
-                    set_df,
-                    forbid_frag,
-                    oif,
-                    mc_loop,
-                    ip_opts,
-                    fwmark,
-                    uid,
-                    xfrm_depth - 1,
-                );
-            }
-            Ok(None) => {}
-            Err(e) => return Err(if e == i32::MIN { super::EINVAL } else if e < 0 { -e } else { e }),
+    if let Some((np, ns, nd, nbuf)) = xfrm_out {
+        if super::xtables::XTABLES_ACTIVE.load_relaxed() {
+            let cur_gid = crate::perm::current().gid;
+            let mut post_mark = fwmark;
+            super::xtables::eval_pkt_v4(
+                net,
+                super::xtables::XT_HOOK_POST_ROUTING,
+                src,
+                dst,
+                proto,
+                tos,
+                false,
+                payload,
+                20usize.saturating_add(ip_opts.len()).saturating_add(payload.len()),
+                "",
+                &i.name(),
+                &mut post_mark,
+                uid,
+                cur_gid,
+                true,
+                false,
+                true,
+            )?;
         }
+        return output_opts_full_depth(
+            net,
+            vfs::vops::u32_from_be(ns),
+            vfs::vops::u32_from_be(nd),
+            np,
+            nbuf.as_slice(),
+            ttl,
+            tos,
+            set_df,
+            forbid_frag,
+            oif,
+            mc_loop,
+            ip_opts,
+            fwmark,
+            uid,
+            xfrm_depth - 1,
+        );
     }
     if ip_opts.len() > 40 {
         return Err(super::EINVAL);
@@ -2298,6 +2329,8 @@ fn output_opts_full_depth(
             uid,
             cur_gid,
             true,
+            false,
+            false,
         )?;
     }
     if ip_opts.is_empty() && i.is_loopback() && payload.len() <= 300 && 20 + payload.len() <= mtu {
@@ -2719,6 +2752,8 @@ fn ipv4_rcv(i: &Shared<Iface>, p: &[u8]) {
             0,
             0,
             false,
+            false,
+            false,
         ).is_err() {
             return;
         }
@@ -2805,6 +2840,8 @@ fn ipv4_rcv(i: &Shared<Iface>, p: &[u8]) {
                 0,
                 0,
                 false,
+                false,
+                fwd_use_xfrm,
             ).is_err() {
                 return;
             }
@@ -2945,6 +2982,30 @@ fn ipv4_rcv(i: &Shared<Iface>, p: &[u8]) {
     let data: &[u8] = if use_xfrm { xfrm_buf.as_slice() } else { &pkt[pi..] };
     if super::xtables::XTABLES_ACTIVE.load_relaxed() {
         let mut in_mark = xt_fwmark;
+        // Linux runs PRE_ROUTING again on the decapsulated packet with the
+        // sec path attached (xfrm4_transport_finish; tunnel mode re-enters
+        // ip_rcv), so `-m policy --dir in` matches there and in INPUT.
+        if use_xfrm && super::xtables::eval_pkt_v4(
+            &net,
+            super::xtables::XT_HOOK_PRE_ROUTING,
+            src,
+            dst,
+            proto,
+            tos,
+            false,
+            data,
+            20usize.saturating_add(data.len()),
+            &i.name(),
+            "",
+            &mut in_mark,
+            0,
+            0,
+            false,
+            true,
+            false,
+        ).is_err() {
+            return;
+        }
         if super::xtables::eval_pkt_v4(
             &net,
             super::xtables::XT_HOOK_LOCAL_IN,
@@ -2960,6 +3021,8 @@ fn ipv4_rcv(i: &Shared<Iface>, p: &[u8]) {
             &mut in_mark,
             0,
             0,
+            false,
+            use_xfrm,
             false,
         ).is_err() {
             return;

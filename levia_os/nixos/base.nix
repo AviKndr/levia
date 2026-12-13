@@ -29,7 +29,10 @@
       "niri.cachix.org-1:Wv0OmO7PsuocRKzfDoJ3mulSl7Z6oezYhGhR+3W2964="
       "dux-1:lrBykuzHKu9F6WsCbK83C9/uOrfqUY1kflRZtrUcMF0="
     ];
-    trusted-users = [ "root" "@wheel" ];
+    # Only root may act as a trusted Nix user: a trusted user can add
+    # substituters and import unsigned store paths, which is root-equivalent.
+    # nixos/dev-vm.nix adds @wheel for test VMs.
+    trusted-users = [ "root" ];
   };
 
   users.mutableUsers = true;

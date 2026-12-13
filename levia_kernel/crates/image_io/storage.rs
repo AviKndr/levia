@@ -107,6 +107,17 @@ pub fn validate_lease_break_time(x: u32) -> (ok: bool)
     x <= LEASE_BREAK_TIME_MAX
 }
 
+/// fs.nr_open's range: sysctl_nr_open_min (BITS_PER_LONG) to
+/// sysctl_nr_open_max.
+pub const NR_OPEN_SYSCTL_MIN: u32 = 64;
+pub const NR_OPEN_SYSCTL_MAX: u32 = 2_147_483_584;
+
+pub fn validate_nr_open(x: u32) -> (ok: bool)
+    ensures ok <==> (NR_OPEN_SYSCTL_MIN <= x && x <= NR_OPEN_SYSCTL_MAX),
+{
+    NR_OPEN_SYSCTL_MIN <= x && x <= NR_OPEN_SYSCTL_MAX
+}
+
 pub fn validate_u32_max(x: u32, max: u32) -> (ok: bool)
     ensures ok <==> x <= max,
 {

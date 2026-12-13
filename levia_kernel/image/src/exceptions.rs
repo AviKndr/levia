@@ -259,7 +259,9 @@ pub fn compute_arm64_hwcaps(ids: &Arm64IdRegs) -> (caps: (u64, u64)) {
     }
     if nibble(ids.pfr0, 48) >= 1 { c1 |= 1u64 << 24; } // HWCAP_DIT
 
-    if nibble(ids.pfr1, 0) >= 1 { c2 |= 1u64 << 17; } // HWCAP2_BTI
+    // HWCAP2_BTI (bit 17) is not advertised: user-space BTI is not enforced
+    // (SCTLR_EL1.BT0 is clear and PROT_BTI user pages get no GP bit), and
+    // Linux advertises the hwcap only where it enforces it.
     if nibble(ids.pfr1, 4) >= 2 { c1 |= 1u64 << 28; } // HWCAP_SSBS
 
     let aes = nibble(ids.isar0, 4);
@@ -585,8 +587,8 @@ pub extern "C" fn el0_exception(regs: &mut PtRegs, kind: u64) {
                 El0SyncAction::Syscall => crate::syscall::dispatch(regs),
                 El0SyncAction::UserFault => crate::usermm::user_fault(regs, far, esr),
                 El0SyncAction::FpTrap => crate::usermm::fp_trap(regs),
-                El0SyncAction::AlignmentBus => crate::signal::force_with_esr(regs, crate::signal::SIGBUS, far, esr),
-                El0SyncAction::BreakpointTrap => crate::signal::force_with_esr(regs, crate::signal::SIGTRAP, regs.user_regs.pc, esr),
+                El0SyncAction::AlignmentBus => crate::signal::force_with_esr(regs, crate::signal::SIGBUS, far, esr, 0),
+                El0SyncAction::BreakpointTrap => crate::signal::force_with_esr(regs, crate::signal::SIGTRAP, regs.user_regs.pc, esr, 0),
                 El0SyncAction::SoftStep => {
                     let pc = regs.user_regs.pc;
                     crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_NOTIFY_SINGLESTEP_TRAP, pc, Some(regs));
@@ -599,10 +601,10 @@ pub extern "C" fn el0_exception(regs: &mut PtRegs, kind: u64) {
                         }
                         regs.user_regs.pc = regs.user_regs.pc.wrapping_add(4);
                     } else {
-                        crate::signal::force_with_esr(regs, crate::signal::SIGILL, regs.user_regs.pc, esr);
+                        crate::signal::force_with_esr(regs, crate::signal::SIGILL, regs.user_regs.pc, esr, 0);
                     }
                 }
-                El0SyncAction::Illegal => crate::signal::force_with_esr(regs, crate::signal::SIGILL, regs.user_regs.pc, esr),
+                El0SyncAction::Illegal => crate::signal::force_with_esr(regs, crate::signal::SIGILL, regs.user_regs.pc, esr, 0),
             }
         }
         _ => crate::signal::force(regs, crate::signal::SIGKILL, 0),

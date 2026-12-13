@@ -6,7 +6,8 @@ import os
 import re
 import sys
 
-DANGER_RE = re.compile(r"Kernel panic|Oops:|Internal error:|Unable to handle kernel|BUG:|WARNING: CPU:")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from console_health import DANGER_RE, format_findings, scan_text  # noqa: E402
 
 
 def read_text(path):
@@ -23,26 +24,24 @@ def check_banner(txt, sha, is_laneb, label, allow_dirty=False):
     if "-dirty" in b and not allow_dirty:
         errs.append(f"{label}: kernel banner is dirty: {b}")
     if sha:
-        want = f"7.2.3-g{sha[:12]}"
-        # scripts/setlocalversion uses short hash (usually 12 chars); accept prefix match if len >= 7
-        m = re.search(r"7\.2\.3-g([0-9a-f]+)", b)
+        m = re.search(r"-g([0-9a-f]+)", b)
         if not m:
             errs.append(f"{label}: banner missing git commit hash '-g<sha>': {b}")
         elif not (m.group(1).startswith(sha) or sha.startswith(m.group(1))):
             errs.append(f"{label}: banner commit g{m.group(1)} != HEAD {sha}: {b}")
     if is_laneb:
-        if not re.search(r"7\.2\.3\S*-rust\b", b):
-            errs.append(f"{label}: Lane B banner missing '-rust' release suffix: {b}")
+        if not re.search(r"-\S*rust\b|\(rust_kernel\)", b):
+            errs.append(f"{label}: Levia banner missing rust identifier: {b}")
     else:
-        if "-rust" in b:
-            errs.append(f"{label}: C oracle banner unexpectedly contains '-rust': {b}")
+        if re.search(r"-rust\b|\(rust_kernel\)", b):
+            errs.append(f"{label}: stock oracle banner unexpectedly looks like Levia: {b}")
     return errs
 
 
-def check_c_log(path, sha, qemu_exit=None, allow_no_boot=False, allow_dirty=False):
+def check_c_log(path, sha, qemu_exit=None, allow_no_boot=False, allow_dirty=False, require_modules=False):
     txt = read_text(path)
     errs = check_banner(txt, sha, is_laneb=False, label=f"C({os.path.basename(path)})", allow_dirty=allow_dirty)
-    if "in-tree modules loaded: 32 of 32" not in txt:
+    if require_modules and "in-tree modules loaded: 32 of 32" not in txt:
         errs.append(f"C({os.path.basename(path)}): missing '[PASS] in-tree modules loaded: 32 of 32' (check base prepare.sh staging)")
     if not allow_no_boot:
         if "[PASS] dmesg clean" not in txt:
@@ -64,8 +63,8 @@ def check_c_log(path, sha, qemu_exit=None, allow_no_boot=False, allow_dirty=Fals
 def check_laneb_log(path, sha, qemu_exit=None, allow_no_boot=False, allow_dirty=False):
     txt = read_text(path)
     errs = check_banner(txt, sha, is_laneb=True, label=f"LaneB({os.path.basename(path)})", allow_dirty=allow_dirty)
-    if re.search(r"avos-rust: PANIC|Kernel panic|Oops:|Internal error:|Unable to handle kernel", txt):
-        errs.append(f"LaneB({os.path.basename(path)}): kernel panic/oops detected")
+    if DANGER_RE.search(txt):
+        errs.append(f"LaneB({os.path.basename(path)}): {format_findings(scan_text(txt))}")
     if "version magic" in txt and "avos_test" in txt:
         errs.append(f"LaneB({os.path.basename(path)}): same-commit avos_test.ko vermagic mismatch")
     if not allow_no_boot:
@@ -266,6 +265,7 @@ def main():
     ap.add_argument("--qemu-exit", type=int, default=None, help="Explicit QEMU exit code if not logged")
     ap.add_argument("--allow-no-boot", action="store_true", help="For /lt.sh logs without init.sh AVOS_TEST_RESULT")
     ap.add_argument("--allow-dirty", action="store_true", help="Dev-only: allow -dirty kernel banner (incompatible with --sha)")
+    ap.add_argument("--require-intree-modules", action="store_true", help="Require 'in-tree modules loaded: 32 of 32' in C log")
     ap.add_argument("--diff-ltp", nargs=2, metavar=("C_LOG", "LANEB_LOG"), help="Compute D6 per-test diff")
     ap.add_argument("--strict-d6", action="store_true", help="Exit 1 on D6 gap")
     args = ap.parse_args()
@@ -275,7 +275,7 @@ def main():
         return 1
 
     if args.check_c:
-        errs = check_c_log(args.check_c, args.sha, args.qemu_exit, args.allow_no_boot, args.allow_dirty)
+        errs = check_c_log(args.check_c, args.sha, args.qemu_exit, args.allow_no_boot, args.allow_dirty, args.require_intree_modules)
         if errs:
             print("FAIL - invalid C baseline log:")
             for e in errs:

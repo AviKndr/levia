@@ -40,7 +40,7 @@ _BENCH_SPEC.loader.exec_module(bench_a17)
 BIN_DIR = os.path.join(REPO_ROOT, ".build", "android17", "bin")
 
 
-def compile_selftest_bin() -> tuple[str, str]:
+def compile_selftest_bin() -> tuple[str, str, str]:
     os.makedirs(BIN_DIR, exist_ok=True)
     cc = bench_a17.find_ndk_clang()
     binder_bin, _ = bench_a17.ensure_ndk_bins()
@@ -48,7 +48,11 @@ def compile_selftest_bin() -> tuple[str, str]:
     out = os.path.join(BIN_DIR, "android17_sys_selftest")
     if not os.path.isfile(out) or os.path.getmtime(src) > os.path.getmtime(out):
         subprocess.run([cc, "-O2", "-Wall", "-Wextra", "-pthread", src, "-o", out], check=True)
-    return out, binder_bin
+    sec_src = os.path.join(REPO_ROOT, "levia_android", "android17_sec_selftest.c")
+    sec_out = os.path.join(BIN_DIR, "android17_sec_selftest")
+    if not os.path.isfile(sec_out) or os.path.getmtime(sec_src) > os.path.getmtime(sec_out):
+        subprocess.run([cc, "-O2", "-Wall", "-Wextra", sec_src, "-o", sec_out], check=True)
+    return out, binder_bin, sec_out
 
 
 class SuiteRecorder:
@@ -68,11 +72,14 @@ class SuiteRecorder:
         return {"target": self.target, "passed": passed, "failed": failed, "checks": self.checks}
 
 
-def run_target(target_name: str, selftest_bin: str, binder_bin: str) -> dict:
+def run_target(target_name: str, selftest_bin: str, binder_bin: str, sec_bin: str) -> dict:
     print(f"\n==================== GENERAL ANDROID 17 TEST SUITE: {target_name} ====================")
     is_lineage = target_name == "levia-on-lineage24"
     distro = "lineage24-android17" if is_lineage else "levia-android17-cocoon"
-    k_ov = os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image") if is_lineage else None
+    # LEVIA_KERNEL_IMAGE tests another image (e.g. a saved build) without touching bazel-bin;
+    # the cocoon distro's launch spec otherwise boots bazel-bin too.
+    k_env = os.environ.get("LEVIA_KERNEL_IMAGE")
+    k_ov = k_env or (os.path.join(REPO_ROOT, "bazel-bin", "levia_kernel", "image", "Image") if is_lineage else None)
     i_ov = (
         os.path.join(REPO_ROOT, ".build", "android17", "distros", "_shared", "stage1-initrd-levia.cpio.gz")
         if is_lineage
@@ -275,13 +282,73 @@ def run_target(target_name: str, selftest_bin: str, binder_bin: str) -> dict:
             rec.check("7_lineage24_compat", "servicemanager_vintf_reload", "IPower/default in device VINTF manifest" in uart2, "VINTF IPower found")
             rec.check("7_lineage24_compat", "netbpfload_success", "NetBpfLoad: success" in uart2, "NetBpfLoad ok")
 
+        # 8. SELinux binary-policy enforcing denial & kernel security regressions
+        vm.adb("push", sec_bin, "/data/local/tmp/android17_sec_selftest", timeout=20)
+        vm.adb("shell", "chmod 755 /data/local/tmp/android17_sec_selftest", timeout=10)
+        unpriv_r = vm.adb("shell", "/data/local/tmp/android17_sec_selftest --unpriv", timeout=20)
+        unpriv_line = next((l.strip() for l in unpriv_r.stdout.splitlines() if "android_kernel_security_regressions" in l), "")
+        rec.check(
+            "8_security_selinux",
+            "android_kernel_security_regressions",
+            unpriv_r.returncode == 0 and unpriv_line.startswith("PASS "),
+            unpriv_line or f"rc={unpriv_r.returncode} out={unpriv_r.stdout.strip()[:120]}",
+        )
+
+        # Enforcing binary-policy test needs root to write /sys/fs/selinux/enforce & transition context;
+        # on ro.debuggable=0 production builds (LineageOS 24), verify live kernel AVC via /sys/fs/selinux/access.
+        dbg = vm.adb("shell", "getprop ro.debuggable", timeout=8).stdout.strip()
+        if dbg == "1":
+            vm.adb("root", timeout=15)
+            root_ok = False
+            root_deadline = time.monotonic() + 15.0
+            while time.monotonic() < root_deadline:
+                time.sleep(0.5)
+                subprocess.run(
+                    [vm.adb_bin, "connect", vm.adb_serial],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=4.0,
+                )
+                idr = vm.adb("shell", "id", timeout=4)
+                if idr.returncode == 0 and "uid=0" in (idr.stdout or ""):
+                    root_ok = True
+                    break
+            if root_ok:
+                enf_r = vm.adb("shell", "/data/local/tmp/android17_sec_selftest --enforcing", timeout=20)
+                enf_line = next((l.strip() for l in enf_r.stdout.splitlines() if "selinux_binary_policy_enforcing_denial" in l), "")
+                enf_ok = enf_r.returncode == 0 and enf_line.startswith("PASS ")
+                enf_detail = enf_line or f"rc={enf_r.returncode} out={enf_r.stdout.strip()[:120]}"
+            else:
+                enf_ok = False
+                enf_detail = "adb root reconnect timeout (uid=0 not attained)"
+        else:
+            aq_r = vm.adb("shell", "/data/local/tmp/android17_sec_selftest --access-query", timeout=20)
+            aq_line = next((l.strip() for l in aq_r.stdout.splitlines() if "selinux_binary_policy_enforcing_denial" in l), "")
+            enf_ok = aq_r.returncode == 0 and aq_line.startswith("PASS ")
+            enf_detail = aq_line or f"rc={aq_r.returncode} out={aq_r.stdout.strip()[:120]}"
+        rec.check(
+            "8_security_selinux",
+            "selinux_binary_policy_enforcing_denial",
+            enf_ok,
+            enf_detail,
+        )
+
         # Final health checks
         final_mi = bench_a17.parse_meminfo(vm.adb("shell", "cat /proc/meminfo", timeout=10).stdout)
         crash_txt = vm.adb("shell", "logcat -b crash -d -t 1500", timeout=10).stdout
-        bad_n, bad_lines = bench_a17.check_bad_crash_lines(crash_txt)
+        bad_n, bad_lines, bt_excluded = bench_a17.check_bad_crash_lines(crash_txt)
+        # Keep the raw crash buffer: the check's sample line alone cannot say
+        # which process crashed or why.
+        crash_dir = os.environ.get("LEVIA_A17_CRASH_DIR")
+        if crash_dir:
+            os.makedirs(crash_dir, exist_ok=True)
+            with open(os.path.join(crash_dir, f"{target_name}-crash.txt"), "w", encoding="utf-8") as cf:
+                cf.write(crash_txt)
         danger = vm.has_kernel_danger()
         rec.check("1_boot", "zero_kernel_dangers_final", not danger, f"MemFree={final_mi.get('MemFree')} MemAvail={final_mi.get('MemAvailable')}")
-        rec.check("1_boot", "zero_non_bt_crashes_final", bad_n == 0, f"bad_crashes={bad_n}" + (f" sample={bad_lines[0]}" if bad_lines else ""))
+        rec.check("1_boot", "zero_non_bt_crashes_final", bad_n == 0,
+                  f"bad_crashes={bad_n} bluetooth_excluded={bt_excluded}" + (f" sample={bad_lines[0]}" if bad_lines else ""))
     finally:
         srv.close()
         vm.close()
@@ -294,12 +361,12 @@ def main() -> int:
     ap.add_argument("--out", default=os.path.join(REPO_ROOT, ".build", "android17_general_test.json"))
     args = ap.parse_args()
 
-    selftest_bin, binder_bin = compile_selftest_bin()
+    selftest_bin, binder_bin, sec_bin = compile_selftest_bin()
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
     results = []
     total_pass = total_fail = 0
     for t in targets:
-        res = run_target(t, selftest_bin, binder_bin)
+        res = run_target(t, selftest_bin, binder_bin, sec_bin)
         results.append(res)
         total_pass += res["passed"]
         total_fail += res["failed"]

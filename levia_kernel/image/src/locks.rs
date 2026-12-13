@@ -863,20 +863,41 @@ pub(crate) fn file_signal_owner_may_kill(f: &File, target: &process::Process) ->
     owner_may_signal(f.owner_uid.load(), f.owner_euid.load(), f.owner_userns.load(), target)
 }
 
-pub fn send_file_signal(f: &File, default_sig: u32) {
+pub fn send_file_signal(f: &File, default_sig: u32, reason: i32) {
+    let f_sig = f.f_sig.load();
     let Some((sig, id, otype)) = resolve_file_signal_params(
-        f.f_sig.load(),
+        f_sig,
         default_sig,
         f.owner_pid.load(),
         f.owner_type.load(),
     ) else {
         return;
     };
+    // send_sigio_to_task(): with F_SETSIG set, the signal carries si_code = the POLL_*
+    // reason, si_band = its poll bits and si_fd = fa_fd; otherwise a plain SIGIO.
+    let mut sinfo = crate::signal::info(sig, crate::signal::SI_KERNEL);
+    if f_sig != 0 {
+        sinfo = crate::signal::info(sig, reason);
+        let band = vfs::vops::u64_to_le(crate::signal::poll_reason_band(reason));
+        let fdb = vfs::vops::i32_to_le(f.async_fd.load());
+        let mut bi: usize = 0;
+        while bi < 8usize
+            invariant
+                0 <= bi <= 8usize,
+            decreases 8usize - bi,
+        {
+            sinfo[16 + bi] = band[bi];
+            if bi < 4 {
+                sinfo[24 + bi] = fdb[bi];
+            }
+            bi += 1;
+        }
+    }
     match otype {
         0 => {
             if let Some(t) = process::TIDS.lock_irqsave().get(&id).cloned() {
                 if file_signal_owner_may_kill(f, &t.process) {
-                    crate::signal::send_thread(&t, sig);
+                    crate::signal::send_thread_info(&t, sig, sinfo);
                 }
             }
         }
@@ -905,7 +926,7 @@ pub fn send_file_signal(f: &File, default_sig: u32) {
                 decreases procs@.len() - pi,
             {
                 if file_signal_owner_may_kill(f, &procs[pi]) {
-                    crate::signal::send_process(&procs[pi], sig);
+                    crate::signal::send_process_info(&procs[pi], sig, sinfo);
                 }
                 pi += 1;
             }
@@ -913,7 +934,7 @@ pub fn send_file_signal(f: &File, default_sig: u32) {
         _ => {
             if let Some(p) = process::find_process(id) {
                 if file_signal_owner_may_kill(f, &p) {
-                    crate::signal::send_process(&p, sig);
+                    crate::signal::send_process_info(&p, sig, sinfo);
                 }
             }
         }
@@ -1159,7 +1180,7 @@ pub fn break_leases(key: InodeKey, want_write: bool, nonblock: bool) -> Result<(
         {
             let (ref fo, pid) = notify[ni];
             if let Some(ref f) = *fo {
-                send_file_signal(&**f, crate::signal::SIGIO);
+                send_file_signal(&**f, crate::signal::SIGIO, crate::signal::POLL_MSG);
             } else if let Some(p) = process::find_process(pid) {
                 crate::signal::send_process(&p, crate::signal::SIGIO);
             }

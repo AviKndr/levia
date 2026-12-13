@@ -47,6 +47,24 @@ impl Journal {
     }
 }
 
+/// `h_commit_sec` of a jbd2 commit block (big-endian u64 at 0x30); 0 when
+/// the block is too short to hold it.
+fn commit_time_sec(blk: &[u8]) -> u64 {
+    if blk.len() < 0x38 {
+        return 0;
+    }
+    let mut v: u64 = 0;
+    let mut i: usize = 0x30;
+    while i < 0x38
+        invariant 0x30 <= i <= 0x38, blk@.len() >= 0x38,
+        decreases 0x38 - i,
+    {
+        v = (v << 8u64) | (blk[i] as u64);
+        i += 1;
+    }
+    v
+}
+
 impl<D: Disk> Ext4<D> {
     fn jread(&self, j: &Journal, b: u32) -> (res: Result<Vec<u8>>)
         requires
@@ -192,10 +210,18 @@ impl<D: Disk> Ext4<D> {
             jsb@.len() == self.bs,
     {
 
-        // SCAN: how far the committed log reaches
+        // SCAN: how far the committed log reaches. As in Linux do_one_pass,
+        // a descriptor or revoke block with a bad checksum does not end the
+        // log by itself (lazily initialised journals hold stale blocks): it
+        // marks the transaction, and its commit block decides. A valid commit
+        // no older than the last one means a committed transaction is corrupt
+        // and recovery fails; an older one means stale data, and the log ends
+        // before that transaction.
         let mut pos = start;
         let mut seq = seq0;
         let mut guard: u64 = 0;
+        let mut need_check_commit_time = false;
+        let mut last_commit_time: u64 = 0;
         let limit = journal_scan_limit(j.maxlen);
         while guard < limit
             invariant
@@ -220,7 +246,7 @@ impl<D: Disk> Ext4<D> {
             }
             if hdr.blocktype == DESCRIPTOR {
                 if !j.desc_ok(&b) {
-                    break;
+                    need_check_commit_time = true;
                 }
                 let tags = j.tags(&b);
                 proof {
@@ -239,13 +265,23 @@ impl<D: Disk> Ext4<D> {
                 }
             } else if hdr.blocktype == COMMIT {
                 if !j.commit_ok(&b) {
+                    // torn last commit: the log ends before this transaction
                     break;
                 }
+                let ct = commit_time_sec(&b);
+                if need_check_commit_time {
+                    if ct >= last_commit_time {
+                        return Err(Error::Corrupt("jbd2: checksum error in a committed transaction"));
+                    }
+                    // stale block from an earlier use of the journal
+                    break;
+                }
+                last_commit_time = ct;
                 seq = seq.wrapping_add(1);
                 pos = j.next(pos);
             } else if hdr.blocktype == REVOKE {
                 if !j.desc_ok(&b) {
-                    break;
+                    need_check_commit_time = true;
                 }
                 pos = j.next(pos);
             } else {

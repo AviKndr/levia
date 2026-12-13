@@ -114,9 +114,9 @@ run_one() {
         cat "$log" >&2
         exit 1
     fi
-    if [[ "$kind" = "rust" ]] && grep -qE "BUG:|WARNING:|lockdep" "$log"; then
-        echo "WARNING/BUG detected in rust#${idx}:" >&2
-        grep -E "BUG:|WARNING:|lockdep" "$log" | head -n 10 >&2
+    if ! python3 "$(cd "$(dirname "$0")" && pwd)/console_health.py" "$log"; then
+        echo "KERNEL CONSOLE DANGER in ${kind}#${idx}" >&2
+        exit 1
     fi
 }
 

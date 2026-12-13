@@ -1,0 +1,690 @@
+{
+  "bench_workload": {
+    "top_locks": [],
+    "top_syscalls": [],
+    "wakeup_deltas": {
+      "wake_irq": 0,
+      "wake_timer": 2,
+      "wake_ipi": 293,
+      "wake_futex": 0,
+      "wake_pipe_sock": 0,
+      "wake_signal": 0,
+      "wake_other": 0,
+      "nohz_stops": 295,
+      "timerslack_saved": 0,
+      "timerslack_coalesced_ns": 0
+    },
+    "pmu": "pmu_supported:\t1\npmu_counters:\t0\npmuserenr_el0:\t0\nactive_slots:\t0\npmi_overflows:\t0\ntimer_samples:\t0\npmu_ctx_switches:\t0\nslots:",
+    "lockstat_raw_sample": "# lockstat enabled=0 classes=165",
+    "syscalls_raw_sample": "# syscalls enabled=0"
+  },
+  "bench_systems": {
+    "top_locks": [],
+    "top_syscalls": [],
+    "wakeup_deltas": {
+      "wake_irq": 1,
+      "wake_timer": 34,
+      "wake_ipi": 893,
+      "wake_futex": 23,
+      "wake_pipe_sock": 0,
+      "wake_signal": 0,
+      "wake_other": 0,
+      "nohz_stops": 931,
+      "timerslack_saved": 0,
+      "timerslack_coalesced_ns": 0
+    },
+    "pmu": "pmu_supported:\t1\npmu_counters:\t0\npmuserenr_el0:\t0\nactive_slots:\t0\npmi_overflows:\t0\ntimer_samples:\t0\npmu_ctx_switches:\t0\nslots:",
+    "lockstat_raw_sample": "# lockstat enabled=0 classes=199",
+    "syscalls_raw_sample": "# syscalls enabled=0"
+  },
+  "bench_sustained": {
+    "top_locks": [],
+    "top_syscalls": [],
+    "wakeup_deltas": {
+      "wake_irq": 6,
+      "wake_timer": 2716,
+      "wake_ipi": 667605,
+      "wake_futex": 7,
+      "wake_pipe_sock": 0,
+      "wake_signal": 0,
+      "wake_other": 0,
+      "nohz_stops": 670330,
+      "timerslack_saved": 0,
+      "timerslack_coalesced_ns": 0
+    },
+    "pmu": "pmu_supported:\t1\npmu_counters:\t0\npmuserenr_el0:\t0\nactive_slots:\t0\npmi_overflows:\t0\ntimer_samples:\t0\npmu_ctx_switches:\t0\nslots:",
+    "lockstat_raw_sample": "# lockstat enabled=0 classes=190",
+    "syscalls_raw_sample": "# syscalls enabled=0",
+    "trace_sample": ""
+  },
+  "distro_app_a": {
+    "top_locks": [
+      {
+        "lock": "futex_hash",
+        "acq": 1298291,
+        "contend": 11140,
+        "wait_ns": 3575790,
+        "max_wait_ns": 33458,
+        "hold_ns": 131751099,
+        "max_hold_ns": 27458
+      },
+      {
+        "lock": "mmap_lock",
+        "acq": 124114,
+        "contend": 761,
+        "wait_ns": 1531228,
+        "max_wait_ns": 346375,
+        "hold_ns": 123328386,
+        "max_hold_ns": 812625
+      },
+      {
+        "lock": "hrtimer_bases",
+        "acq": 890286,
+        "contend": 1513,
+        "wait_ns": 287401,
+        "max_wait_ns": 5708,
+        "hold_ns": 100416223,
+        "max_hold_ns": 27583
+      },
+      {
+        "lock": "files_struct",
+        "acq": 111881,
+        "contend": 215,
+        "wait_ns": 176667,
+        "max_wait_ns": 45083,
+        "hold_ns": 37454977,
+        "max_hold_ns": 27083
+      },
+      {
+        "lock": "fd_stripe",
+        "acq": 857013,
+        "contend": 155,
+        "wait_ns": 55918,
+        "max_wait_ns": 4958,
+        "hold_ns": 57458002,
+        "max_hold_ns": 11000
+      },
+      {
+        "lock": "proc.mm",
+        "acq": 141977,
+        "contend": 206,
+        "wait_ns": 55909,
+        "max_wait_ns": 1250,
+        "hold_ns": 7664785,
+        "max_hold_ns": 4125
+      },
+      {
+        "lock": "tcp_conns",
+        "acq": 285619,
+        "contend": 16,
+        "wait_ns": 28000,
+        "max_wait_ns": 4959,
+        "hold_ns": 119763860,
+        "max_hold_ns": 93250
+      },
+      {
+        "lock": "wait_queue",
+        "acq": 1538,
+        "contend": 23,
+        "wait_ns": 12500,
+        "max_wait_ns": 3083,
+        "hold_ns": 107453,
+        "max_hold_ns": 3042
+      },
+      {
+        "lock": "tcp_metrics_hash",
+        "acq": 127868,
+        "contend": 8,
+        "wait_ns": 1957,
+        "max_wait_ns": 417,
+        "hold_ns": 18985998,
+        "max_hold_ns": 10584
+      },
+      {
+        "lock": "tid_table",
+        "acq": 73150,
+        "contend": 6,
+        "wait_ns": 1002,
+        "max_wait_ns": 250,
+        "hold_ns": 13448778,
+        "max_hold_ns": 13667
+      },
+      {
+        "lock": "proc.fs",
+        "acq": 185023,
+        "contend": 6,
+        "wait_ns": 876,
+        "max_wait_ns": 208,
+        "hold_ns": 6672932,
+        "max_hold_ns": 4375
+      },
+      {
+        "lock": "proc_table",
+        "acq": 18523,
+        "contend": 2,
+        "wait_ns": 834,
+        "max_wait_ns": 500,
+        "hold_ns": 2038530,
+        "max_hold_ns": 6334
+      },
+      {
+        "lock": "proc.cred",
+        "acq": 92270,
+        "contend": 7,
+        "wait_ns": 792,
+        "max_wait_ns": 167,
+        "hold_ns": 4606588,
+        "max_hold_ns": 4584
+      },
+      {
+        "lock": "task_reg",
+        "acq": 54899,
+        "contend": 5,
+        "wait_ns": 666,
+        "max_wait_ns": 166,
+        "hold_ns": 10580243,
+        "max_hold_ns": 9833
+      },
+      {
+        "lock": "process_nsproxy",
+        "acq": 73551,
+        "contend": 2,
+        "wait_ns": 626,
+        "max_wait_ns": 417,
+        "hold_ns": 9689175,
+        "max_hold_ns": 4334
+      }
+    ],
+    "top_syscalls": [
+      {
+        "nr": 98,
+        "count": 1890159,
+        "err": 115186,
+        "total_ns": 93173623180,
+        "mean_ns": 49294.1,
+        "raw": "nr=98 count=1890159 err=115186 total_ns=93173623180 hist=0:36284,5:275941,6:238247,7:64201,8:42605,9:21181,10:123109,11:497516,12:97441,13:122957,14:93014,15:127111,16:125601,17:23797,18:1072,19:35,20:8,21:1,28:18,30:13,31:7"
+      },
+      {
+        "nr": 73,
+        "count": 80610,
+        "err": 4,
+        "total_ns": 39920111630,
+        "mean_ns": 495225.3,
+        "raw": "nr=73 count=80610 err=4 total_ns=39920111630 hist=8:20380,9:20625,10:11671,11:118,12:55,13:55,14:235,15:847,16:1294,17:3668,18:5115,19:7411,20:7841,21:1106,22:116,23:12,24:15,25:39,26:1,27:2,28:1,31:3"
+      },
+      {
+        "nr": 22,
+        "count": 50,
+        "err": 0,
+        "total_ns": 22255467218,
+        "mean_ns": 445109344.4,
+        "raw": "nr=22 count=50 err=0 total_ns=22255467218 hist=7:4,8:4,9:1,13:1,14:3,15:8,16:3,17:4,19:1,20:1,25:1,27:1,28:1,29:8,30:9"
+      },
+      {
+        "nr": 260,
+        "count": 6,
+        "err": 1,
+        "total_ns": 8658049836,
+        "mean_ns": 1443008306.0,
+        "raw": "nr=260 count=6 err=1 total_ns=8658049836 hist=9:1,11:3,12:1,31:1"
+      },
+      {
+        "nr": 242,
+        "count": 18297,
+        "err": 0,
+        "total_ns": 7434976972,
+        "mean_ns": 406349.5,
+        "raw": "nr=242 count=18297 err=0 total_ns=7434976972 hist=9:4496,10:13361,11:299,12:106,13:6,14:3,15:9,16:7,18:5,29:1,30:4"
+      },
+      {
+        "nr": 115,
+        "count": 789,
+        "err": 0,
+        "total_ns": 6920149502,
+        "mean_ns": 8770785.2,
+        "raw": "nr=115 count=789 err=0 total_ns=6920149502 hist=12:1,13:2,19:617,20:155,21:3,22:8,30:3"
+      },
+      {
+        "nr": 207,
+        "count": 39490,
+        "err": 7,
+        "total_ns": 556418147,
+        "mean_ns": 14090.1,
+        "raw": "nr=207 count=39490 err=7 total_ns=556418147 hist=9:6,10:17,11:31426,12:5091,13:203,14:711,15:459,16:481,17:535,18:437,19:120,20:4"
+      },
+      {
+        "nr": 79,
+        "count": 183694,
+        "err": 18365,
+        "total_ns": 356383980,
+        "mean_ns": 1940.1,
+        "raw": "nr=79 count=183694 err=18365 total_ns=356383980 hist=9:5124,10:144554,11:32216,12:1485,13:165,14:37,15:45,16:24,17:12,18:12,19:6,20:6,21:4,22:4"
+      },
+      {
+        "nr": 203,
+        "count": 18314,
+        "err": 18284,
+        "total_ns": 170059660,
+        "mean_ns": 9285.8,
+        "raw": "nr=203 count=18314 err=18284 total_ns=170059660 hist=9:4,10:8,11:4,12:11540,13:5323,14:851,15:583,16:1"
+      },
+      {
+        "nr": 435,
+        "count": 18285,
+        "err": 0,
+        "total_ns": 155535834,
+        "mean_ns": 8506.2,
+        "raw": "nr=435 count=18285 err=0 total_ns=155535834 hist=11:8,12:8607,13:9599,14:67,16:3,17:1"
+      },
+      {
+        "nr": 57,
+        "count": 55908,
+        "err": 0,
+        "total_ns": 139933375,
+        "mean_ns": 2502.9,
+        "raw": "nr=57 count=55908 err=0 total_ns=139933375 hist=6:1,7:29,8:3906,9:7049,10:22758,11:7825,12:13890,13:422,14:24,15:4"
+      },
+      {
+        "nr": 206,
+        "count": 59426,
+        "err": 0,
+        "total_ns": 126772809,
+        "mean_ns": 2133.3,
+        "raw": "nr=206 count=59426 err=0 total_ns=126772809 hist=8:3661,9:19020,10:14673,11:12734,12:9032,13:270,14:23,15:13"
+      },
+      {
+        "nr": 67,
+        "count": 59214,
+        "err": 0,
+        "total_ns": 106037521,
+        "mean_ns": 1790.8,
+        "raw": "nr=67 count=59214 err=0 total_ns=106037521 hist=7:2,8:37,9:26541,10:23723,11:8592,12:198,13:74,14:15,15:4,16:11,17:4,18:5,19:1,20:2,21:4,22:1"
+      },
+      {
+        "nr": 210,
+        "count": 18295,
+        "err": 0,
+        "total_ns": 65746470,
+        "mean_ns": 3593.7,
+        "raw": "nr=210 count=18295 err=0 total_ns=65746470 hist=8:14,9:9,10:2,11:16265,12:1896,13:98,14:9,15:1,16:1"
+      },
+      {
+        "nr": 215,
+        "count": 18816,
+        "err": 0,
+        "total_ns": 60869467,
+        "mean_ns": 3235.0,
+        "raw": "nr=215 count=18816 err=0 total_ns=60869467 hist=7:3,8:251,9:53,10:1176,11:15427,12:1724,13:169,14:2,15:6,16:4,17:1"
+      },
+      {
+        "nr": 56,
+        "count": 19413,
+        "err": 146,
+        "total_ns": 59304598,
+        "mean_ns": 3054.9,
+        "raw": "nr=56 count=19413 err=146 total_ns=59304598 hist=9:86,10:661,11:17176,12:1264,13:141,14:31,15:46,16:6,17:2"
+      },
+      {
+        "nr": 25,
+        "count": 66031,
+        "err": 0,
+        "total_ns": 58239042,
+        "mean_ns": 882.0,
+        "raw": "nr=25 count=66031 err=0 total_ns=58239042 hist=6:3,7:123,8:19981,9:22759,10:22513,11:326,12:235,13:83,14:8"
+      },
+      {
+        "nr": 80,
+        "count": 91855,
+        "err": 0,
+        "total_ns": 41109990,
+        "mean_ns": 447.6,
+        "raw": "nr=80 count=91855 err=0 total_ns=41109990 hist=7:605,8:78675,9:11050,10:530,11:920,12:46,13:22,14:5,17:1,18:1"
+      },
+      {
+        "nr": 83,
+        "count": 54,
+        "err": 0,
+        "total_ns": 33725956,
+        "mean_ns": 624554.7,
+        "raw": "nr=83 count=54 err=0 total_ns=33725956 hist=7:1,8:7,9:11,10:2,16:7,17:11,18:2,19:1,20:7,21:3,22:2"
+      },
+      {
+        "nr": 55,
+        "count": 18272,
+        "err": 0,
+        "total_ns": 32076714,
+        "mean_ns": 1755.5,
+        "raw": "nr=55 count=18272 err=0 total_ns=32076714 hist=10:17633,11:512,12:105,13:18,14:3,15:1"
+      }
+    ],
+    "wakeup_deltas": {
+      "wake_irq": 9,
+      "wake_timer": 858,
+      "wake_ipi": 371287,
+      "wake_futex": 622594,
+      "wake_pipe_sock": 85,
+      "wake_signal": 0,
+      "wake_other": 0,
+      "nohz_stops": 372154,
+      "timerslack_saved": 2,
+      "timerslack_coalesced_ns": 2500001042
+    },
+    "lockstat_raw_sample": "# lockstat enabled=0 classes=290\nvdso_time_frame acq=2021 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=664320 max_hold_ns=53458\nvdso_state acq=11 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=5627 max_hold_ns=3958\nvmalloc acq=5708 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=7497495 max_hold_ns=27084\nwait_queue acq=1538 contend=23 wait_ns=12500 max_wait_ns=3083 hold_ns=107453 max_hold_ns=3042\nkmsg_ring acq=9 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=670 max_hold_ns=209\ndevmodel acq=16 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=140834 max_hold_ns=23583\ngic_handlers acq=9 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=3624 max_hold_ns=583\ntask_thread acq=789452 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=42350781 max_hold_ns=18083\nvirtio_blk_devs acq=9 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=3458 max_hold_ns=625\nhrtimer_bases acq=890286 contend=1513 wait_ns=287401 max_wait_ns=5708 hold_ns=100416223 max_hold_ns=27583\nvirtio_blk_slot_wq acq=18 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=2463 max_hold_ns=417\npsi_state acq=25 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=21499 max_hold_ns=3083\next4_open_refs acq=38874 contend=3 wait_ns=583 max_wait_ns=375 hold_ns=5003486 max_hold_ns=4792\ninit_nsproxy acq=36649 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=4191949 max_hold_ns=4500\nnet_all_ns acq=840 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=387300 max_hold_ns=7333\nnet_ifaces acq=2100 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=459905 max_hold_ns=4625\nsynthfs acq=333 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=10",
+    "syscalls_raw_sample": "# syscalls enabled=0\nnr=9 count=1 err=1 total_ns=32667 hist=14:1\nnr=19 count=21 err=0 total_ns=10082 hist=7:2,8:12,9:7\nnr=20 count=11 err=0 total_ns=21625 hist=9:2,10:7,12:2\nnr=21 count=65 err=0 total_ns=124498 hist=8:13,9:19,10:15,11:13,12:4,14:1\nnr=22 count=50 err=0 total_ns=22255467218 hist=7:4,8:4,9:1,13:1,14:3,15:8,16:3,17:4,19:1,20:1,25:1,27:1,28:1,29:8,30:9\nnr=24 count=17 err=0 total_ns=9333 hist=7:6,8:3,9:6,10:2\nnr=25 count=66031 err=0 total_ns=58239042 hist=6:3,7:123,8:19981,9:22759,10:22513,11:326,12:235,13:83,14:8\nnr=27 count=12 err=12 total_ns=44291 hist=9:4,10:1,11:2,12:4,13:1\nnr=29 count=18337 err=46 total_ns=4256451 hist=6:77,7:16381,8:1839,9:24,10:6,11:3,12:6,13:1\nnr=35 count=5 err=0 total_ns=988292 hist=13:1,14:1,15:1,16:1,19:1\nnr=37 count=1 err=0 total_ns=58417 hist=15:1\nnr=43 count=8 err=0 total_ns=51250 hist=10:4,13:4\nnr=44 count=2 err=0 total_ns=791 hist=7:1,9:1\nnr=46 count=11 err=0 total_ns=493459 hist=11:3,12:3,13:3,15:1,18:1\nnr=48 count=37 err=31 total_ns=248833 hist=9:3,10:11,11:10,12:8,13:2,14:1,15:2\nnr=52 count=1 err=0 total_ns=6334 hist=12:1\nnr=55 count=18272 err=0 total_ns=32076714 hist=10:17633,11:512,12:105,13:18,14:3,15:1\nnr=56 count=19413 err=146 total_ns=59304598 hist=9:86,10:661,11:17176,12:1264,13:141,14:31,15:46,16:6,17:2\nnr=57 count=55908 err=0 total_ns=139933375 hist=6:1,7:29,8:3906,9:7049,10:22758,11:7825,12:13890,13:422,14:24,15:4\nnr=59 count=9 err=0 total_ns=13291 hist=9:4,10:4,11:1\nnr=61 count=52 err=0 total_ns=365088 hist=9:15,10:13"
+  },
+  "distro_app_c": {
+    "top_locks": [
+      {
+        "lock": "mmap_lock",
+        "acq": 227,
+        "contend": 2,
+        "wait_ns": 186167,
+        "max_wait_ns": 168708,
+        "hold_ns": 2197084,
+        "max_hold_ns": 109625
+      },
+      {
+        "lock": "file_pos_lock",
+        "acq": 13,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 1440584,
+        "max_hold_ns": 1124709
+      },
+      {
+        "lock": "tcp_conns",
+        "acq": 64,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 615917,
+        "max_hold_ns": 15042
+      },
+      {
+        "lock": "eventpoll_ready",
+        "acq": 5048,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 307288,
+        "max_hold_ns": 1417
+      },
+      {
+        "lock": "fd_stripe",
+        "acq": 2707,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 174151,
+        "max_hold_ns": 2041
+      },
+      {
+        "lock": "hrtimer_bases",
+        "acq": 1686,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 162383,
+        "max_hold_ns": 3042
+      },
+      {
+        "lock": "page_cache",
+        "acq": 154,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 143996,
+        "max_hold_ns": 13250
+      },
+      {
+        "lock": "epoll_wait_wq",
+        "acq": 1682,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 135340,
+        "max_hold_ns": 625
+      },
+      {
+        "lock": "file_cache_res",
+        "acq": 32,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 97954,
+        "max_hold_ns": 10500
+      },
+      {
+        "lock": "poll_hub",
+        "acq": 843,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 55176,
+        "max_hold_ns": 542
+      },
+      {
+        "lock": "task_thread",
+        "acq": 873,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 49463,
+        "max_hold_ns": 500
+      },
+      {
+        "lock": "files_struct",
+        "acq": 72,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 49166,
+        "max_hold_ns": 21375
+      },
+      {
+        "lock": "synthfs",
+        "acq": 28,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 36165,
+        "max_hold_ns": 18375
+      },
+      {
+        "lock": "proc_table",
+        "acq": 27,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 24828,
+        "max_hold_ns": 9458
+      },
+      {
+        "lock": "ext4_open_refs",
+        "acq": 52,
+        "contend": 0,
+        "wait_ns": 0,
+        "max_wait_ns": 0,
+        "hold_ns": 19547,
+        "max_hold_ns": 1667
+      }
+    ],
+    "top_syscalls": [
+      {
+        "nr": 260,
+        "count": 2,
+        "err": 1,
+        "total_ns": 22819668,
+        "mean_ns": 11409834.0,
+        "raw": "nr=260 count=2 err=1 total_ns=22819668 hist=9:1,24:1"
+      },
+      {
+        "nr": 22,
+        "count": 841,
+        "err": 0,
+        "total_ns": 13747878,
+        "mean_ns": 16347.1,
+        "raw": "nr=22 count=841 err=0 total_ns=13747878 hist=12:822,13:5,14:3,17:4,18:3,19:1,20:2,21:1"
+      },
+      {
+        "nr": 83,
+        "count": 10,
+        "err": 0,
+        "total_ns": 8187749,
+        "mean_ns": 818774.9,
+        "raw": "nr=83 count=10 err=0 total_ns=8187749 hist=17:6,19:1,20:2,21:1"
+      },
+      {
+        "nr": 221,
+        "count": 1,
+        "err": 0,
+        "total_ns": 1787167,
+        "mean_ns": 1787167.0,
+        "raw": "nr=221 count=1 err=0 total_ns=1787167 hist=20:1"
+      },
+      {
+        "nr": 63,
+        "count": 845,
+        "err": 0,
+        "total_ns": 1519494,
+        "mean_ns": 1798.2,
+        "raw": "nr=63 count=845 err=0 total_ns=1519494 hist=6:24,7:808,8:8,10:1,15:2,17:1,20:1"
+      },
+      {
+        "nr": 64,
+        "count": 853,
+        "err": 0,
+        "total_ns": 730542,
+        "mean_ns": 856.4,
+        "raw": "nr=64 count=853 err=0 total_ns=730542 hist=8:1,9:828,10:7,11:6,12:1,13:9,14:1"
+      },
+      {
+        "nr": 98,
+        "count": 1,
+        "err": 0,
+        "total_ns": 489541,
+        "mean_ns": 489541.0,
+        "raw": "nr=98 count=1 err=0 total_ns=489541 hist=18:1"
+      },
+      {
+        "nr": 56,
+        "count": 16,
+        "err": 0,
+        "total_ns": 428750,
+        "mean_ns": 26796.9,
+        "raw": "nr=56 count=16 err=0 total_ns=428750 hist=12:1,13:6,14:5,15:3,16:1"
+      },
+      {
+        "nr": 135,
+        "count": 22,
+        "err": 0,
+        "total_ns": 279628,
+        "mean_ns": 12710.4,
+        "raw": "nr=135 count=22 err=0 total_ns=279628 hist=5:1,6:14,7:3,8:2,9:1,18:1"
+      },
+      {
+        "nr": 220,
+        "count": 1,
+        "err": 0,
+        "total_ns": 184250,
+        "mean_ns": 184250.0,
+        "raw": "nr=220 count=1 err=0 total_ns=184250 hist=17:1"
+      },
+      {
+        "nr": 79,
+        "count": 1,
+        "err": 1,
+        "total_ns": 90792,
+        "mean_ns": 90792.0,
+        "raw": "nr=79 count=1 err=1 total_ns=90792 hist=16:1"
+      },
+      {
+        "nr": 57,
+        "count": 30,
+        "err": 0,
+        "total_ns": 69332,
+        "mean_ns": 2311.1,
+        "raw": "nr=57 count=30 err=0 total_ns=69332 hist=6:1,7:1,8:2,9:5,10:11,11:6,12:2,13:2"
+      },
+      {
+        "nr": 35,
+        "count": 1,
+        "err": 0,
+        "total_ns": 67709,
+        "mean_ns": 67709.0,
+        "raw": "nr=35 count=1 err=0 total_ns=67709 hist=16:1"
+      },
+      {
+        "nr": 222,
+        "count": 18,
+        "err": 0,
+        "total_ns": 51876,
+        "mean_ns": 2882.0,
+        "raw": "nr=222 count=18 err=0 total_ns=51876 hist=10:7,11:7,12:4"
+      },
+      {
+        "nr": 215,
+        "count": 8,
+        "err": 0,
+        "total_ns": 36209,
+        "mean_ns": 4526.1,
+        "raw": "nr=215 count=8 err=0 total_ns=36209 hist=9:5,10:1,12:1,14:1"
+      },
+      {
+        "nr": 279,
+        "count": 1,
+        "err": 0,
+        "total_ns": 32917,
+        "mean_ns": 32917.0,
+        "raw": "nr=279 count=1 err=0 total_ns=32917 hist=15:1"
+      },
+      {
+        "nr": 29,
+        "count": 5,
+        "err": 1,
+        "total_ns": 27459,
+        "mean_ns": 5491.8,
+        "raw": "nr=29 count=5 err=1 total_ns=27459 hist=8:1,10:2,13:2"
+      },
+      {
+        "nr": 199,
+        "count": 1,
+        "err": 0,
+        "total_ns": 26458,
+        "mean_ns": 26458.0,
+        "raw": "nr=199 count=1 err=0 total_ns=26458 hist=14:1"
+      },
+      {
+        "nr": 435,
+        "count": 1,
+        "err": 0,
+        "total_ns": 25500,
+        "mean_ns": 25500.0,
+        "raw": "nr=435 count=1 err=0 total_ns=25500 hist=14:1"
+      },
+      {
+        "nr": 226,
+        "count": 7,
+        "err": 0,
+        "total_ns": 24249,
+        "mean_ns": 3464.1,
+        "raw": "nr=226 count=7 err=0 total_ns=24249 hist=10:3,11:2,12:1,13:1"
+      }
+    ],
+    "wakeup_deltas": {
+      "wake_irq": 3,
+      "wake_timer": 3,
+      "wake_ipi": 21,
+      "wake_futex": 1,
+      "wake_pipe_sock": 1,
+      "wake_signal": 0,
+      "wake_other": 0,
+      "nohz_stops": 27,
+      "timerslack_saved": 0,
+      "timerslack_coalesced_ns": 0
+    },
+    "lockstat_raw_sample": "# lockstat enabled=0 classes=290\nvdso_time_frame acq=5 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=2416 max_hold_ns=1041\nvdso_state acq=3 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=584 max_hold_ns=292\nwait_queue acq=17 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=8583 max_hold_ns=2750\nnamespace acq=1 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=2959 max_hold_ns=2959\ngic_handlers acq=3 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=2250 max_hold_ns=1750\ntask_thread acq=873 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=49463 max_hold_ns=500\nvirtio_blk_devs acq=3 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=1542 max_hold_ns=1125\nhrtimer_bases acq=1686 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=162383 max_hold_ns=3042\nvirtio_blk_slot_wq acq=6 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=833 max_hold_ns=208\npsi_state acq=3 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=3750 max_hold_ns=2542\next4_open_refs acq=52 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=19547 max_hold_ns=1667\ninit_nsproxy acq=3 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=750 max_hold_ns=375\nnet_all_ns acq=2 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=1500 max_hold_ns=1375\nnet_ifaces acq=5 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=3248 max_hold_ns=875\nsynthfs acq=28 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=36165 max_hold_ns=18375\nselinux_policy acq=1 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=208 max_hold_ns=208\nvfs_chrdevs acq=1 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=1250 max_hold_ns=1250\ndead_mm acq=1 contend=0 wait_ns=0 max_wait_ns=0 hold_ns=",
+    "syscalls_raw_sample": "# syscalls enabled=0\nnr=19 count=2 err=0 total_ns=1916 hist=8:1,10:1\nnr=20 count=2 err=0 total_ns=6751 hist=11:1,12:1\nnr=21 count=2 err=0 total_ns=12168 hist=12:2\nnr=22 count=841 err=0 total_ns=13747878 hist=12:822,13:5,14:3,17:4,18:3,19:1,20:2,21:1\nnr=24 count=5 err=0 total_ns=5334 hist=7:1,9:1,10:3\nnr=25 count=10 err=0 total_ns=3581 hist=6:3,7:3,8:2,9:1,10:1\nnr=29 count=5 err=1 total_ns=27459 hist=8:1,10:2,13:2\nnr=35 count=1 err=0 total_ns=67709 hist=16:1\nnr=46 count=1 err=0 total_ns=22959 hist=14:1\nnr=48 count=1 err=1 total_ns=4792 hist=12:1\nnr=56 count=16 err=0 total_ns=428750 hist=12:1,13:6,14:5,15:3,16:1\nnr=57 count=30 err=0 total_ns=69332 hist=6:1,7:1,8:2,9:5,10:11,11:6,12:2,13:2\nnr=59 count=1 err=0 total_ns=3083 hist=11:1\nnr=63 count=845 err=0 total_ns=1519494 hist=6:24,7:808,8:8,10:1,15:2,17:1,20:1\nnr=64 count=853 err=0 total_ns=730542 hist=8:1,9:828,10:7,11:6,12:1,13:9,14:1\nnr=78 count=1 err=0 total_ns=20750 hist=14:1\nnr=79 count=1 err=1 total_ns=90792 hist=16:1\nnr=80 count=3 err=0 total_ns=10207 hist=10:1,11:1,12:1\nnr=83 count=10 err=0 total_ns=8187749 hist=17:6,19:1,20:2,21:1\nnr=96 count=1 err=0 total_ns=84 hist=6:1\nnr=98 count=1 err=0 total_ns=489541 hist=18:1\nnr=99 count=3 err=0 total_ns=1042 hist=6:1,8:1,9:1\nnr=134 count=25 err=0 total_ns=14585 hist=8:19,9:4,10:2\nnr=135 count=22 err=0 total_ns=279628 hist=5:1,6:14,7:3,8:2,9:1,18:1\nnr=154 count=2 err=0 total_ns=2583 hist=10:2\nnr=172 count=1 err=0 total_ns=833 hist=9:1\nnr=199 count=1 err=0 total_ns=26458 hist=14:"
+  }
+}

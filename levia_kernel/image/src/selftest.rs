@@ -725,6 +725,7 @@ fn exit_and_join() {
     }
     vfs::vops::drop_val(ws);
     time::msleep(20); // let the last switches free the last stacks
+    crate::highmap::drain_kstack_caches();
     let (free1, _) = crate::memory::meminfo();
     let h = hits.load();
 

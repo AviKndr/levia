@@ -1,0 +1,3200 @@
+/* Regression probes for the defects the 2026-12-10 plan-progress check found
+ * after M1-M4a. Each case is written to FAIL on the image built before its
+ * fix (.build/a7-inherited-snapshot/Image.baseline-0637) and PASS after it.
+ * Cases whose expectation is a Linux behaviour can also be run on the stock
+ * kernel (tools/verify_remediation.py --kernel .build/vm/stock-linux-7.3-arm64.Image).
+ *
+ * Output: "RM_CASE <name> PASS|FAIL detail=<...>"
+ */
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/bpf.h>
+#include <linux/capability.h>
+#include <netinet/in.h>
+#include <netinet/ip.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <linux/filter.h>
+#include <linux/futex.h>
+#include <linux/netlink.h>
+#include <linux/seccomp.h>
+#include <linux/xfrm.h>
+#include <signal.h>
+#include <stddef.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#include <sys/auxv.h>
+#include <sys/prctl.h>
+#include <sys/ptrace.h>
+#include <sys/resource.h>
+#include <sys/mman.h>
+#include <net/if.h>
+#include <sys/mount.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef __NR_bpf
+#define __NR_bpf 280
+#endif
+#ifndef BPF_PROG_TYPE_CGROUP_SKB
+#define BPF_PROG_TYPE_CGROUP_SKB 8
+#endif
+#ifndef TIOCGPTN
+#define TIOCGPTN 0x80045430
+#endif
+#ifndef TIOCSPTLCK
+#define TIOCSPTLCK 0x40045431
+#endif
+
+#define IPT_SO_SET_REPLACE 64
+#define IPT_SO_GET_INFO 64
+#define IPT_SO_GET_ENTRIES 65
+#define IPT_ENTRY_HDR_LEN 112
+#define XT_STD_TARGET_LEN 40
+#define XT_ERR_TARGET_LEN 64
+
+#define INSN_RAW(c, d, s, o, i) \
+    ((struct bpf_insn){ .code = (c), .dst_reg = (d), .src_reg = (s), .off = (o), .imm = (i) })
+
+static int g_fail = 0;
+
+static void report_case(const char *name, int ok, const char *detail) {
+    printf("RM_CASE %s %s detail=%s\n", name, ok ? "PASS" : "FAIL", detail ? detail : "");
+    fflush(stdout);
+    if (!ok) g_fail = 1;
+}
+
+static uint64_t now_ns(clockid_t clk) {
+    struct timespec ts = {0, 0};
+    clock_gettime(clk, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int write_str_file(const char *path, const char *val) {
+    int fd = open(path, O_WRONLY | O_TRUNC);
+    if (fd < 0) fd = open(path, O_WRONLY);
+    if (fd < 0) return -errno;
+    size_t len = strlen(val);
+    ssize_t n = write(fd, val, len);
+    int err = (n < 0) ? -errno : 0;
+    close(fd);
+    if (err == 0 && (size_t)n != len) return -EIO;
+    return err;
+}
+
+static void put_u16_le(uint8_t *p, uint16_t v) { p[0] = v & 0xff; p[1] = v >> 8; }
+static void put_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = v & 0xff; p[1] = (v >> 8) & 0xff; p[2] = (v >> 16) & 0xff; p[3] = v >> 24;
+}
+static uint64_t get_u64_le(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) v = (v << 8) | p[i];
+    return v;
+}
+
+static void ensure_cgroup2(void) {
+    mkdir("/sys/fs/cgroup", 0755);
+    (void)mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0, NULL);
+}
+
+/* ------------------------------------------------------------------------ */
+/* iptables: a filter table with INPUT rules from `rules`, everything else ACCEPT */
+
+struct ipt_rule {
+    uint16_t proto;
+    const uint8_t *matches; /* concatenated xt_entry_match blobs */
+    uint32_t mlen;
+    int32_t verdict;        /* -1 DROP, -2 ACCEPT */
+};
+
+static uint8_t *g_ipt_orig_info;
+static uint8_t *g_ipt_orig_blob;
+static uint32_t g_ipt_orig_n, g_ipt_orig_sz;
+
+static int ipt_save(void) {
+    int rs = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+    if (rs < 0) return -errno;
+    g_ipt_orig_info = calloc(1, 84);
+    memcpy(g_ipt_orig_info, "filter", 6);
+    socklen_t ilen = 84;
+    if (getsockopt(rs, IPPROTO_IP, IPT_SO_GET_INFO, g_ipt_orig_info, &ilen) != 0) {
+        int e = errno;
+        close(rs);
+        return -e;
+    }
+    g_ipt_orig_n = g_ipt_orig_info[76] | (g_ipt_orig_info[77] << 8) | (g_ipt_orig_info[78] << 16) | ((uint32_t)g_ipt_orig_info[79] << 24);
+    g_ipt_orig_sz = g_ipt_orig_info[80] | (g_ipt_orig_info[81] << 8) | (g_ipt_orig_info[82] << 16) | ((uint32_t)g_ipt_orig_info[83] << 24);
+    g_ipt_orig_blob = calloc(1, 40 + g_ipt_orig_sz);
+    memcpy(g_ipt_orig_blob, "filter", 6);
+    put_u32_le(g_ipt_orig_blob + 32, g_ipt_orig_sz);
+    socklen_t elen = 40 + g_ipt_orig_sz;
+    int rc = getsockopt(rs, IPPROTO_IP, IPT_SO_GET_ENTRIES, g_ipt_orig_blob, &elen) == 0 ? 0 : -errno;
+    close(rs);
+    return rc;
+}
+
+static int ipt_restore(void) {
+    if (!g_ipt_orig_blob) return -EINVAL;
+    int rs = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+    if (rs < 0) return -errno;
+    uint8_t *rest = calloc(1, 96 + g_ipt_orig_sz);
+    memcpy(rest, "filter", 6);
+    put_u32_le(rest + 32, 0x0e);
+    put_u32_le(rest + 36, g_ipt_orig_n);
+    put_u32_le(rest + 40, g_ipt_orig_sz);
+    memcpy(rest + 44, g_ipt_orig_info + 36, 20);
+    memcpy(rest + 64, g_ipt_orig_info + 56, 20);
+    memcpy(rest + 96, g_ipt_orig_blob + 40, g_ipt_orig_sz);
+    int rc = setsockopt(rs, IPPROTO_IP, IPT_SO_SET_REPLACE, rest, 96 + g_ipt_orig_sz) == 0 ? 0 : -errno;
+    free(rest);
+    close(rs);
+    return rc;
+}
+
+/* Installs a filter table whose `hook` chain (1 INPUT, 3 OUTPUT) holds
+ * `rules`; every other chain is empty with an ACCEPT policy. Returns 0 or
+ * -errno. *esz_out gets the entries size. */
+static int ipt_install_hook(int hook, const struct ipt_rule *rules, int nrules, uint32_t *esz_out) {
+    const uint32_t std_sz = IPT_ENTRY_HDR_LEN + XT_STD_TARGET_LEN;
+    const uint32_t err_sz = IPT_ENTRY_HDR_LEN + XT_ERR_TARGET_LEN;
+    uint32_t rules_sz = 0;
+    for (int i = 0; i < nrules; i++) rules_sz += IPT_ENTRY_HDR_LEN + rules[i].mlen + XT_STD_TARGET_LEN;
+    uint32_t esz = rules_sz + 3 * std_sz + err_sz;
+    uint8_t *rep = calloc(1, 96 + esz);
+    memcpy(rep, "filter", 6);
+    put_u32_le(rep + 32, 0x0e);
+    put_u32_le(rep + 36, (uint32_t)nrules + 4);
+    put_u32_le(rep + 40, esz);
+    uint8_t *e = rep + 96;
+    uint32_t off = 0;
+    for (int h = 1; h <= 3; h++) {
+        put_u32_le(rep + 44 + h * 4, off); /* hook_entry */
+        if (h == hook) {
+            for (int i = 0; i < nrules; i++) {
+                uint8_t *b = e + off;
+                put_u16_le(b + 80, rules[i].proto);
+                put_u16_le(b + 88, (uint16_t)(IPT_ENTRY_HDR_LEN + rules[i].mlen));
+                put_u16_le(b + 90, (uint16_t)(IPT_ENTRY_HDR_LEN + rules[i].mlen + XT_STD_TARGET_LEN));
+                memcpy(b + IPT_ENTRY_HDR_LEN, rules[i].matches, rules[i].mlen);
+                uint8_t *t = b + IPT_ENTRY_HDR_LEN + rules[i].mlen;
+                put_u16_le(t, XT_STD_TARGET_LEN);
+                put_u32_le(t + 32, (uint32_t)rules[i].verdict);
+                off += IPT_ENTRY_HDR_LEN + rules[i].mlen + XT_STD_TARGET_LEN;
+            }
+        }
+        put_u32_le(rep + 64 + h * 4, off); /* underflow: the chain's ACCEPT policy */
+        uint8_t *b = e + off;
+        put_u16_le(b + 88, IPT_ENTRY_HDR_LEN);
+        put_u16_le(b + 90, IPT_ENTRY_HDR_LEN + XT_STD_TARGET_LEN);
+        put_u16_le(b + IPT_ENTRY_HDR_LEN, XT_STD_TARGET_LEN);
+        put_u32_le(b + IPT_ENTRY_HDR_LEN + 32, (uint32_t)-2);
+        off += std_sz;
+    }
+    uint8_t *b = e + off;
+    put_u16_le(b + 88, IPT_ENTRY_HDR_LEN);
+    put_u16_le(b + 90, IPT_ENTRY_HDR_LEN + XT_ERR_TARGET_LEN);
+    put_u16_le(b + IPT_ENTRY_HDR_LEN, XT_ERR_TARGET_LEN);
+    memcpy(b + IPT_ENTRY_HDR_LEN + 2, "ERROR", 5);
+    int rs = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+    if (rs < 0) { free(rep); return -errno; }
+    int rc = setsockopt(rs, IPPROTO_IP, IPT_SO_SET_REPLACE, rep, 96 + esz) == 0 ? 0 : -errno;
+    close(rs);
+    free(rep);
+    if (esz_out) *esz_out = esz;
+    return rc;
+}
+
+static int ipt_install(const struct ipt_rule *rules, int nrules, uint32_t *esz_out) {
+    return ipt_install_hook(1, rules, nrules, esz_out);
+}
+
+/* Packet counter of the INPUT rule at index `idx` (rules laid out as installed). */
+static int64_t ipt_rule_pcnt(const struct ipt_rule *rules, int idx, uint32_t esz) {
+    int rs = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+    if (rs < 0) return -1;
+    uint8_t *blob = calloc(1, 40 + esz);
+    memcpy(blob, "filter", 6);
+    put_u32_le(blob + 32, esz);
+    socklen_t len = 40 + esz;
+    int64_t r = -1;
+    if (getsockopt(rs, IPPROTO_IP, IPT_SO_GET_ENTRIES, blob, &len) == 0) {
+        uint32_t off = 0;
+        for (int i = 0; i < idx; i++) off += IPT_ENTRY_HDR_LEN + rules[i].mlen + XT_STD_TARGET_LEN;
+        r = (int64_t)get_u64_le(blob + 40 + off + 96);
+    }
+    free(blob);
+    close(rs);
+    return r;
+}
+
+static size_t xt_match(uint8_t *out, const char *name, uint8_t rev, const void *data, size_t dlen) {
+    size_t sz = (32 + dlen + 7) / 8 * 8;
+    memset(out, 0, sz);
+    put_u16_le(out, (uint16_t)sz);
+    memcpy(out + 2, name, strlen(name));
+    out[31] = rev;
+    memcpy(out + 32, data, dlen);
+    return sz;
+}
+
+static size_t xt_tcp_dport(uint8_t *out, uint16_t port) {
+    uint8_t d[12] = {0};
+    put_u16_le(d + 0, 0); put_u16_le(d + 2, 65535);
+    put_u16_le(d + 4, port); put_u16_le(d + 6, port);
+    return xt_match(out, "tcp", 0, d, sizeof(d));
+}
+
+static size_t xt_udp_dport(uint8_t *out, uint16_t port) {
+    uint8_t d[10] = {0};
+    put_u16_le(d + 0, 0); put_u16_le(d + 2, 65535);
+    put_u16_le(d + 4, port); put_u16_le(d + 6, port);
+    return xt_match(out, "udp", 0, d, sizeof(d));
+}
+
+static int udp_loopback_delivered(uint16_t port) {
+    int rx = socket(AF_INET, SOCK_DGRAM, 0);
+    int tx = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int got = -1;
+    if (rx >= 0 && tx >= 0 && bind(rx, (struct sockaddr *)&a, sizeof(a)) == 0) {
+        sendto(tx, "rmxt", 4, 0, (struct sockaddr *)&a, sizeof(a));
+        struct pollfd p = { .fd = rx, .events = POLLIN };
+        got = (poll(&p, 1, 100) > 0 && recv(rx, (char[8]){0}, 8, MSG_DONTWAIT) == 4) ? 1 : 0;
+    }
+    if (rx >= 0) close(rx);
+    if (tx >= 0) close(tx);
+    return got;
+}
+
+/* A drop rule for UDP over loopback must apply even when no raw socket is
+ * open (the M4 probe kept one open, which disabled the fast path that skipped
+ * the filter). */
+static void case_xt_udp_loopback_no_raw_socket(void) {
+    const uint16_t port = 18531;
+    uint8_t m[64];
+    struct ipt_rule r = { IPPROTO_UDP, m, (uint32_t)xt_udp_dport(m, port), -1 };
+    int set = ipt_install(&r, 1, NULL); /* the raw socket is closed again inside */
+    int drop = udp_loopback_delivered(port);
+    int pass = udp_loopback_delivered(port + 1);
+    char det[96];
+    snprintf(det, sizeof(det), "set=%d delivered_drop_port=%d delivered_other=%d", set, drop, pass);
+    report_case("xt_udp_loopback_no_raw_socket", set == 0 && drop == 0 && pass == 1, det);
+}
+
+/* `-m policy` (xt_policy). Android netd's startup iptables-restore installs
+ * `-m policy --pol ipsec --dir in|out -j RETURN`; refusing the match made
+ * netd exit and the boot stall. The match must load, honour its direction
+ * flags, and on plain loopback UDP (no sec path) `--pol ipsec` must not match
+ * while `--pol none` must. Linux policy_mt_check rejects a rule with neither
+ * --dir in nor --dir out, or more than 4 elements, with EINVAL. */
+static size_t xt_policy(uint8_t *out, uint16_t flags, uint16_t len) {
+    uint8_t d[308] = {0};
+    put_u16_le(d + 304, flags);
+    put_u16_le(d + 306, len);
+    return xt_match(out, "policy", 0, d, sizeof(d));
+}
+
+static void case_xt_policy_match(void) {
+    const uint16_t port = 18537;
+    uint8_t m[512];
+    size_t ul = xt_udp_dport(m, port);
+    struct ipt_rule r = { IPPROTO_UDP, m, 0, -1 };
+    r.mlen = (uint32_t)(ul + xt_policy(m + ul, 0x1 /* in */, 1));
+    int set_ipsec = ipt_install(&r, 1, NULL);
+    int got_ipsec = udp_loopback_delivered(port);
+    r.mlen = (uint32_t)(ul + xt_policy(m + ul, 0x1 | 0x4 /* in, none */, 0));
+    int set_none = ipt_install(&r, 1, NULL);
+    int got_none = udp_loopback_delivered(port);
+    r.mlen = (uint32_t)(ul + xt_policy(m + ul, 0, 1));
+    int set_nodir = ipt_install(&r, 1, NULL);
+    r.mlen = (uint32_t)(ul + xt_policy(m + ul, 0x1, 5));
+    int set_toolong = ipt_install(&r, 1, NULL);
+    char det[160];
+    snprintf(det, sizeof(det), "set_ipsec=%d delivered=%d set_none=%d delivered=%d set_nodir=%d set_5elem=%d",
+             set_ipsec, got_ipsec, set_none, got_none, set_nodir, set_toolong);
+    report_case("xt_policy_match", set_ipsec == 0 && got_ipsec == 1 && set_none == 0 && got_none == 0 &&
+                set_nodir == -EINVAL && set_toolong == -EINVAL, det);
+}
+
+/* One NETLINK_XFRM request; returns the kernel's ack (0 or -errno). */
+static int xfrm_req(uint16_t type, const void *payload, size_t plen) {
+    int sk = socket(AF_NETLINK, SOCK_RAW, NETLINK_XFRM);
+    if (sk < 0) return -errno;
+    uint8_t buf[1024];
+    memset(buf, 0, sizeof(buf));
+    struct nlmsghdr *nh = (struct nlmsghdr *)buf;
+    nh->nlmsg_len = NLMSG_LENGTH(plen);
+    nh->nlmsg_type = type;
+    nh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+    nh->nlmsg_seq = 1;
+    if (plen) memcpy(NLMSG_DATA(nh), payload, plen);
+    struct sockaddr_nl sa = { .nl_family = AF_NETLINK };
+    int rc = -EIO;
+    if (sendto(sk, buf, nh->nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        rc = -errno;
+    } else {
+        uint8_t r[512];
+        ssize_t n = recv(sk, r, sizeof(r), 0);
+        struct nlmsghdr *rh = (struct nlmsghdr *)r;
+        if (n >= (ssize_t)NLMSG_LENGTH(sizeof(int)) && rh->nlmsg_type == NLMSG_ERROR) rc = *(int *)NLMSG_DATA(rh);
+    }
+    close(sk);
+    return rc;
+}
+
+static size_t nla_put(uint8_t *p, uint16_t type, const void *data, size_t len) {
+    struct nlattr *a = (struct nlattr *)p;
+    a->nla_len = (uint16_t)(NLA_HDRLEN + len);
+    a->nla_type = type;
+    memcpy(p + NLA_HDRLEN, data, len);
+    return NLA_ALIGN(a->nla_len);
+}
+
+static void xfrm_lft_inf(struct xfrm_lifetime_cfg *l) {
+    l->soft_byte_limit = l->hard_byte_limit = XFRM_INF;
+    l->soft_packet_limit = l->hard_packet_limit = XFRM_INF;
+}
+
+/* Transport-mode ESP (rfc4106 AES-GCM) on 127.0.0.1 for UDP to `port`: one
+ * SA and an OUT and an IN policy. Returns 0 or the first -errno. */
+static int xfrm_lo_udp_setup(uint16_t port) {
+    uint8_t p[512];
+    memset(p, 0, sizeof(p));
+    struct xfrm_usersa_info *sa = (struct xfrm_usersa_info *)p;
+    sa->sel.family = AF_INET;
+    sa->id.daddr.a4 = htonl(INADDR_LOOPBACK);
+    sa->id.spi = htonl(0x7e570001);
+    sa->id.proto = IPPROTO_ESP;
+    sa->saddr.a4 = htonl(INADDR_LOOPBACK);
+    sa->family = AF_INET;
+    sa->mode = XFRM_MODE_TRANSPORT;
+    sa->reqid = 0x7e57;
+    sa->replay_window = 32;
+    xfrm_lft_inf(&sa->lft);
+    uint8_t aead[sizeof(struct xfrm_algo_aead) + 20];
+    memset(aead, 0x11, sizeof(aead));
+    struct xfrm_algo_aead *ag = (struct xfrm_algo_aead *)aead;
+    memset(ag->alg_name, 0, sizeof(ag->alg_name));
+    strcpy(ag->alg_name, "rfc4106(gcm(aes))");
+    ag->alg_key_len = 160; /* 128-bit key + 32-bit salt */
+    ag->alg_icv_len = 128;
+    size_t off = sizeof(*sa) + nla_put(p + sizeof(*sa), XFRMA_ALG_AEAD, aead, sizeof(aead));
+    int rc = xfrm_req(XFRM_MSG_NEWSA, p, off);
+    if (rc != 0) return rc;
+    for (int dir = XFRM_POLICY_IN; dir <= XFRM_POLICY_OUT; dir++) {
+        memset(p, 0, sizeof(p));
+        struct xfrm_userpolicy_info *pi = (struct xfrm_userpolicy_info *)p;
+        pi->sel.daddr.a4 = htonl(INADDR_LOOPBACK);
+        pi->sel.saddr.a4 = htonl(INADDR_LOOPBACK);
+        pi->sel.dport = htons(port);
+        pi->sel.dport_mask = 0xffff;
+        pi->sel.family = AF_INET;
+        pi->sel.prefixlen_d = 32;
+        pi->sel.prefixlen_s = 32;
+        pi->sel.proto = IPPROTO_UDP;
+        xfrm_lft_inf(&pi->lft);
+        pi->priority = 0x100;
+        pi->dir = (uint8_t)dir;
+        pi->action = XFRM_POLICY_ALLOW;
+        struct xfrm_user_tmpl tm;
+        memset(&tm, 0, sizeof(tm));
+        tm.id.daddr.a4 = htonl(INADDR_LOOPBACK);
+        tm.id.proto = IPPROTO_ESP;
+        tm.family = AF_INET;
+        tm.saddr.a4 = htonl(INADDR_LOOPBACK);
+        tm.reqid = 0x7e57;
+        tm.mode = XFRM_MODE_TRANSPORT;
+        tm.aalgos = tm.ealgos = tm.calgos = ~0u;
+        off = sizeof(*pi) + nla_put(p + sizeof(*pi), XFRMA_TMPL, &tm, sizeof(tm));
+        rc = xfrm_req(XFRM_MSG_NEWPOLICY, p, off);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+static void xfrm_flush_all(void) {
+    struct xfrm_usersa_flush f = { .proto = 255 /* IPSEC_PROTO_ANY */ };
+    (void)xfrm_req(XFRM_MSG_FLUSHSA, &f, sizeof(f));
+    (void)xfrm_req(XFRM_MSG_FLUSHPOLICY, NULL, 0);
+}
+
+/* `-m policy` against real IPsec traffic: UDP to `port` over loopback runs
+ * through a transport-mode ESP SA. The decapsulated packet carries a sec
+ * path, so INPUT `--dir in --pol ipsec` drops it and `--pol none` lets it
+ * through (the plain-UDP case in xt_policy_match shows the reverse); on
+ * OUTPUT the packet has an xfrm bundle, so `--dir out --pol ipsec` drops it
+ * and `--pol none` does not. */
+static void case_xt_policy_ipsec_loopback(void) {
+    const uint16_t port = 18539;
+    int xs = xfrm_lo_udp_setup(port);
+    int plain = udp_loopback_delivered(port); /* through ESP, no filter rules yet */
+    uint8_t m[512];
+    size_t ul = xt_udp_dport(m, port);
+    struct ipt_rule r = { IPPROTO_UDP, m, 0, -1 };
+    int got[4], set[4];
+    const uint16_t flags[4] = { 0x1, 0x1 | 0x4, 0x2, 0x2 | 0x4 }; /* in, in+none, out, out+none */
+    for (int k = 0; k < 4; k++) {
+        r.mlen = (uint32_t)(ul + xt_policy(m + ul, flags[k], (flags[k] & 0x4) ? 0 : 1));
+        set[k] = ipt_install_hook(k < 2 ? 1 : 3, &r, 1, NULL);
+        got[k] = udp_loopback_delivered(port);
+    }
+    xfrm_flush_all();
+    char det[200];
+    snprintf(det, sizeof(det),
+             "xfrm=%d delivered_no_rules=%d in_ipsec=%d/%d in_none=%d/%d out_ipsec=%d/%d out_none=%d/%d (set/delivered)",
+             xs, plain, set[0], got[0], set[1], got[1], set[2], got[2], set[3], got[3]);
+    report_case("xt_policy_ipsec_loopback",
+                xs == 0 && plain == 1 && set[0] == 0 && got[0] == 0 && set[1] == 0 && got[1] == 1 &&
+                set[2] == 0 && got[2] == 0 && set[3] == 0 && got[3] == 1, det);
+}
+
+/* systemd's per-unit keyring setup (setup_keyring) run by many processes at
+ * once: join a new anonymous session keyring, add "invocation_id" to it and
+ * restrict that key with KEYCTL_SETPERM. A session keyring belongs to the
+ * process's credentials, so one process joining a new one must never move
+ * another process's, whether or not they share a POSIX session. Levia kept
+ * them per session id, and NixOS boots failed now and then with
+ * "Failed to restrict invocation ID permission: Permission denied"
+ * (status=237/KEYRING). Child exit codes: step*50 + errno (step 1 join,
+ * 2 add_key, 3 setperm, 4 session keyring no longer the joined one). */
+static long keyctl5(int cmd, unsigned long a2, unsigned long a3, unsigned long a4, unsigned long a5) {
+    return syscall(__NR_keyctl, cmd, a2, a3, a4, a5);
+}
+
+/* exit-code histogram: "code:count,..." for the codes seen */
+static void keyring_hist(const int *hist, char *out, size_t cap) {
+    size_t n = 0;
+    out[0] = 0;
+    for (int c = 1; c < 256 && n + 12 < cap; c++)
+        if (hist[c]) n += (size_t)snprintf(out + n, cap - n, "%s%d:%d", n ? "," : "", c, hist[c]);
+    if (!n) snprintf(out, cap, "none");
+}
+
+static int keyring_setup_child(int own_session) {
+    if (own_session) setsid();
+    long ring = keyctl5(1 /* KEYCTL_JOIN_SESSION_KEYRING */, 0, 0, 0, 0);
+    if (ring < 0) return 50 + (errno < 50 ? errno : 49);
+    uint8_t id[16];
+    memset(id, (int)(getpid() & 0xff), sizeof(id));
+    long key = syscall(__NR_add_key, "user", "invocation_id", id, sizeof(id), -3 /* KEY_SPEC_SESSION_KEYRING */);
+    if (key < 0) return 100 + (errno < 50 ? errno : 49);
+    /* KEY_POS_VIEW|READ|SEARCH | KEY_USR_VIEW|READ|SEARCH, as systemd sets it */
+    if (keyctl5(5 /* KEYCTL_SETPERM */, (unsigned long)key, 0x0b0b0000, 0, 0) < 0) return 150 + (errno < 50 ? errno : 49);
+    usleep(2000);
+    long now_ring = keyctl5(0 /* KEYCTL_GET_KEYRING_ID */, (unsigned long)-3, 0, 0, 0);
+    if (now_ring != ring) return 200;
+    return 0;
+}
+
+static void case_keyring_join_session_parallel(void) {
+    enum { NPROC = 24, ROUNDS = 6 };
+    int fails[2] = { 0, 0 }, runs[2] = { 0, 0 };
+    static int hist[2][256];
+    memset(hist, 0, sizeof(hist));
+    for (int variant = 0; variant < 2; variant++) {
+        for (int r = 0; r < ROUNDS; r++) {
+            int gate[2];
+            if (pipe(gate) != 0) break;
+            pid_t kids[NPROC];
+            for (int i = 0; i < NPROC; i++) {
+                kids[i] = fork();
+                if (kids[i] == 0) {
+                    char c;
+                    close(gate[1]);
+                    (void)read(gate[0], &c, 1); /* start together */
+                    _exit(keyring_setup_child(variant == 0));
+                }
+            }
+            close(gate[0]);
+            close(gate[1]);
+            for (int i = 0; i < NPROC; i++) {
+                int st = 0;
+                if (kids[i] <= 0 || waitpid(kids[i], &st, 0) != kids[i]) { fails[variant]++; continue; }
+                runs[variant]++;
+                int code = WIFEXITED(st) ? WEXITSTATUS(st) : 255;
+                if (code != 0) {
+                    fails[variant]++;
+                    hist[variant][code & 0xff]++;
+                }
+            }
+        }
+    }
+    char h0[96], h1[96], det[260];
+    keyring_hist(hist[0], h0, sizeof(h0));
+    keyring_hist(hist[1], h1, sizeof(h1));
+    snprintf(det, sizeof(det), "own_session: %d/%d failed (codes %s); shared_session: %d/%d failed (codes %s)",
+             fails[0], runs[0], h0, fails[1], runs[1], h1);
+    report_case("keyring_join_session_parallel", fails[0] == 0 && fails[1] == 0 && runs[0] == NPROC * ROUNDS &&
+                runs[1] == NPROC * ROUNDS, det);
+}
+
+/* systemd's executor, step for step: pid 1 spawns each unit with vfork+exec
+ * and the executor runs setsid(), then setup_keyring(): (for User= units)
+ * setregid/setreuid of the real ids to the service user, JOIN, (KeyringMode=
+ * shared) LINK the user keyring into the new session keyring, back to root,
+ * add_key "invocation_id" to the session keyring, SETPERM it. Every exec'd
+ * child must get through. Exit code: step*40 + errno (1 setsid, 2 join,
+ * 3 link, 4 add_key, 5 setperm, 6 ids back). */
+static int keyring_exec_child(int dance, int shared) {
+    if (setsid() < 0) return 40 + (errno < 40 ? errno : 39);
+    if (dance) {
+        if (setregid(65534, (gid_t)-1) < 0 || setreuid(65534, (uid_t)-1) < 0) return 239;
+    }
+    long ring = keyctl5(1, 0, 0, 0, 0);
+    if (ring < 0) return 80 + (errno < 40 ? errno : 39);
+    if (shared && keyctl5(8 /* KEYCTL_LINK */, (unsigned long)-4, (unsigned long)-3, 0, 0) < 0)
+        return 120 + (errno < 40 ? errno : 39);
+    if (dance) {
+        if (setreuid(0, (uid_t)-1) < 0 || setregid(0, (gid_t)-1) < 0) return 240 + (errno < 15 ? errno : 14);
+    }
+    uint8_t id[16];
+    memset(id, (int)(getpid() & 0xff), sizeof(id));
+    long key = syscall(__NR_add_key, "user", "invocation_id", id, sizeof(id), -3);
+    if (key < 0) return 160 + (errno < 40 ? errno : 39);
+    if (keyctl5(5, (unsigned long)key, 0x0b0b0000, 0, 0) < 0) return 200 + (errno < 39 ? errno : 38);
+    return 0;
+}
+
+static void case_keyring_systemd_exec_flow(void) {
+    enum { NPROC = 24, ROUNDS = 6 };
+    static int hist[256];
+    memset(hist, 0, sizeof(hist));
+    int fails = 0, runs = 0;
+    for (int r = 0; r < ROUNDS; r++) {
+        pid_t kids[NPROC];
+        for (int i = 0; i < NPROC; i++) {
+            char a_dance[2] = { (char)('0' + (i % 3 == 1)), 0 };
+            char a_shared[2] = { (char)('0' + (i % 2)), 0 };
+            char *argv[] = { "test_remediation", "--keyring-exec-child", a_dance, a_shared, NULL };
+            kids[i] = vfork();
+            if (kids[i] == 0) {
+                execv("/proc/self/exe", argv);
+                _exit(255);
+            }
+        }
+        for (int i = 0; i < NPROC; i++) {
+            int st = 0;
+            if (kids[i] <= 0 || waitpid(kids[i], &st, 0) != kids[i]) { fails++; continue; }
+            runs++;
+            int code = WIFEXITED(st) ? WEXITSTATUS(st) : 254;
+            if (code != 0) { fails++; hist[code & 0xff]++; }
+        }
+    }
+    char h[96], det[200];
+    keyring_hist(hist, h, sizeof(h));
+    snprintf(det, sizeof(det), "%d/%d exec'd executors failed (codes %s)", fails, runs, h);
+    report_case("keyring_systemd_exec_flow", fails == 0 && runs == NPROC * ROUNDS, det);
+}
+
+/* The session keyring is inherited at fork and stays the child's across
+ * setsid(); a child joining a new one leaves the parent's alone. */
+static void case_keyring_session_inherited_at_fork(void) {
+    int pfd[2];
+    if (pipe(pfd) != 0) { report_case("keyring_session_inherited_at_fork", 0, "pipe failed"); return; }
+    pid_t helper = fork();
+    if (helper == 0) {
+        close(pfd[0]);
+        int res = 0;
+        long ring = keyctl5(1, 0, 0, 0, 0);
+        long key = ring < 0 ? -1 : syscall(__NR_add_key, "user", "inherit_probe", "x", 1, -3);
+        if (ring < 0 || key < 0) res = 1;
+        long child_ring = -1, child_found = -1, child_joined = -1;
+        if (!res) {
+            int cfd[2];
+            if (pipe(cfd) != 0) _exit(2);
+            pid_t c = fork();
+            if (c == 0) {
+                close(cfd[0]);
+                long v[3];
+                setsid();
+                v[0] = keyctl5(0, (unsigned long)-3, 0, 0, 0);
+                v[1] = keyctl5(10 /* KEYCTL_SEARCH */, (unsigned long)-3, (unsigned long)"user",
+                               (unsigned long)"inherit_probe", 0);
+                v[2] = keyctl5(1, 0, 0, 0, 0);
+                (void)!write(cfd[1], v, sizeof(v));
+                _exit(0);
+            }
+            close(cfd[1]);
+            long v[3] = { -1, -1, -1 };
+            (void)!read(cfd[0], v, sizeof(v));
+            waitpid(c, NULL, 0);
+            child_ring = v[0];
+            child_found = v[1];
+            child_joined = v[2];
+        }
+        long after = keyctl5(0, (unsigned long)-3, 0, 0, 0);
+        long out[6] = { ring, key, child_ring, child_found, child_joined, after };
+        (void)!write(pfd[1], out, sizeof(out));
+        _exit(res);
+    }
+    close(pfd[1]);
+    long o[6] = { -1, -1, -1, -1, -1, -1 };
+    ssize_t got = read(pfd[0], o, sizeof(o));
+    close(pfd[0]);
+    waitpid(helper, NULL, 0);
+    int ok = got == (ssize_t)sizeof(o) && o[0] > 0 && o[1] > 0 && o[2] == o[0] && o[3] == o[1] && o[4] > 0 &&
+             o[4] != o[0] && o[5] == o[0];
+    char det[200];
+    snprintf(det, sizeof(det), "ring=%ld key=%ld child_ring=%ld child_search=%ld child_join=%ld parent_after=%ld", o[0],
+             o[1], o[2], o[3], o[4], o[5]);
+    report_case("keyring_session_inherited_at_fork", ok, det);
+}
+
+/* kselftest openat2/rename_attack_test, condensed. A child swaps root/a/c and
+ * root/b with RENAME_EXCHANGE in a loop while we open paths under root/a with
+ * RESOLVE_BENEATH / RESOLVE_IN_ROOT. (1) "c" alone must always resolve: the
+ * exchange is atomic to lookups, so a/c always exists. (2)
+ * "c/../../c/../.." x18 must never leave a: Linux fails a ".." step with
+ * EAGAIN when a rename ran during the lookup (handle_dots, rename_lock);
+ * ENOENT or an fd other than a counts as an escape, as in the kselftest. */
+struct ra_open_how { uint64_t flags, mode, resolve; };
+static long ra_openat2(int dfd, const char *p, uint64_t resolve) {
+    struct ra_open_how how = { 0x200000 /* O_PATH */, 0, resolve };
+    long r = syscall(437 /* __NR_openat2 */, dfd, p, &how, sizeof(how));
+    return r < 0 ? -errno : r;
+}
+
+static int ra_same(int a, int b) {
+    struct stat sa, sb;
+    return fstat(a, &sa) == 0 && fstat(b, &sb) == 0 && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+static void case_openat2_rename_attack(void) {
+    enum { ROUNDS_C = 100000, ROUNDS_ATTACK = 200000 };
+    char dir[] = "/tmp/ra.XXXXXX";
+    if (!mkdtemp(dir)) { report_case("openat2_rename_attack", 0, "mkdtemp failed"); return; }
+    int dfd = open(dir, O_PATH | O_DIRECTORY);
+    mkdirat(dfd, "a", 0755);
+    mkdirat(dfd, "b", 0755);
+    mkdirat(dfd, "a/c", 0755);
+    int afd = openat(dfd, "a", O_PATH | O_DIRECTORY);
+    pid_t kid = fork();
+    if (kid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        for (;;) syscall(__NR_renameat2, dfd, "a/c", dfd, "b", 2 /* RENAME_EXCHANGE */);
+    }
+    const char *victim =
+        "c/../../c/../../c/../../c/../../c/../../c/../../c/../../c/../../c/../../c/../../c/../../c/../../"
+        "c/../../c/../../c/../../c/../../c/../../c/../..";
+    int c_enoent = 0, c_other = 0, c_retry = 0;
+    for (int i = 0; i < ROUNDS_C; i++) {
+        long fd = ra_openat2(afd, "c", 0x08 /* RESOLVE_BENEATH */);
+        if (fd >= 0) close((int)fd);
+        else if (fd == -ENOENT) c_enoent++;
+        /* EXDEV: Linux complete_walk() refuses a result that a racing rename
+         * moved outside the root; EAGAIN: retry. Neither is an escape. */
+        else if (fd == -EAGAIN || fd == -EXDEV) c_retry++;
+        else c_other++;
+    }
+    int esc[2] = { 0, 0 }, eagain[2] = { 0, 0 }, exdev[2] = { 0, 0 }, ok[2] = { 0, 0 }, other[2] = { 0, 0 };
+    for (int m = 0; m < 2; m++) {
+        uint64_t res = m == 0 ? 0x08 : 0x10;
+        for (int i = 0; i < ROUNDS_ATTACK; i++) {
+            long fd = ra_openat2(afd, victim, res);
+            if (fd >= 0) {
+                if (ra_same((int)fd, afd)) ok[m]++; else esc[m]++;
+                close((int)fd);
+            } else if (fd == -EAGAIN) eagain[m]++;
+            else if (fd == -EXDEV) exdev[m]++;
+            else if (fd == -ENOENT) esc[m]++;
+            else other[m]++;
+        }
+    }
+    kill(kid, SIGKILL);
+    waitpid(kid, NULL, 0);
+    char det[300];
+    snprintf(det, sizeof(det),
+             "c_alone: enoent=%d exdev_or_eagain=%d other=%d/%d; BENEATH: escapes=%d eagain=%d exdev=%d ok=%d other=%d; "
+             "IN_ROOT: escapes=%d eagain=%d exdev=%d ok=%d other=%d",
+             c_enoent, c_retry, c_other, ROUNDS_C, esc[0], eagain[0], exdev[0], ok[0], other[0], esc[1], eagain[1], exdev[1],
+             ok[1], other[1]);
+    report_case("openat2_rename_attack", c_enoent == 0 && c_other == 0 && esc[0] == 0 && esc[1] == 0 && other[0] == 0 &&
+                other[1] == 0, det);
+}
+
+static uint16_t csum16(const void *data, size_t len, uint32_t sum) {
+    const uint8_t *p = data;
+    while (len > 1) { sum += (p[0] << 8) | p[1]; p += 2; len -= 2; }
+    if (len) sum += p[0] << 8;
+    while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+/* An unsolicited TCP ACK (no SYN, no connection) is NEW to conntrack, so a
+ * `--state ESTABLISHED -j ACCEPT` rule must not count it. */
+static void case_xt_unsolicited_ack_not_established(void) {
+    const uint16_t port = 18533;
+    uint8_t m1[160], m2[64];
+    size_t l1 = xt_tcp_dport(m1, port);
+    uint32_t est = 2; /* XT_STATE_BIT(IP_CT_ESTABLISHED) */
+    l1 += xt_match(m1 + l1, "state", 0, &est, sizeof(est));
+    size_t l2 = xt_tcp_dport(m2, port);
+    struct ipt_rule rules[2] = {
+        { IPPROTO_TCP, m1, (uint32_t)l1, -2 },
+        { IPPROTO_TCP, m2, (uint32_t)l2, -1 },
+    };
+    uint32_t esz = 0;
+    int set = ipt_install(rules, 2, &esz);
+    int sent = -1;
+    int rs = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
+    if (rs >= 0) {
+        uint8_t seg[20] = {0};
+        put_u16_le(seg, htons(40001));
+        put_u16_le(seg + 2, htons(port));
+        uint32_t seq = htonl(0x12345678), ack = htonl(0x9abcdef0);
+        memcpy(seg + 4, &seq, 4);
+        memcpy(seg + 8, &ack, 4);
+        seg[12] = 5 << 4;
+        seg[13] = 0x10; /* ACK */
+        put_u16_le(seg + 14, htons(65535));
+        uint8_t ph[12] = { 127, 0, 0, 1, 127, 0, 0, 1, 0, IPPROTO_TCP, 0, 20 };
+        uint32_t s0 = 0;
+        for (int i = 0; i < 12; i += 2) s0 += (ph[i] << 8) | ph[i + 1];
+        uint16_t c = csum16(seg, 20, s0);
+        seg[16] = c >> 8;
+        seg[17] = c & 0xff;
+        struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = 0 };
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sent = (int)sendto(rs, seg, 20, 0, (struct sockaddr *)&a, sizeof(a));
+        close(rs);
+    }
+    usleep(50000);
+    int64_t acc = ipt_rule_pcnt(rules, 0, esz);
+    int64_t drp = ipt_rule_pcnt(rules, 1, esz);
+    char det[128];
+    snprintf(det, sizeof(det), "set=%d sent=%d est_accept_pcnt=%lld drop_pcnt=%lld",
+             set, sent, (long long)acc, (long long)drp);
+    report_case("xt_unsolicited_ack_not_established", set == 0 && sent == 20 && acc == 0 && drp >= 1, det);
+}
+
+/* ------------------------------------------------------------------------ */
+/* A cgroup INET_INGRESS program that denies everything must see TCP data
+ * before it reaches the reader's buffer (read() of more than 256 bytes used to
+ * copy first and filter afterwards). */
+static void case_tcp_ingress_filter_before_copy(void) {
+    ensure_cgroup2();
+    mkdir("/sys/fs/cgroup/rm_ingress", 0755);
+    /* Deny packets longer than 200 bytes: the handshake passes (Linux runs
+     * the program at arrival, so deny-all would also drop the SYN-ACK), the
+     * 1500-byte data does not. */
+    struct bpf_insn insns[] = {
+        INSN_RAW(BPF_LDX | BPF_MEM | BPF_W, BPF_REG_2, BPF_REG_1, 0, 0), /* skb->len */
+        INSN_RAW(BPF_ALU64 | BPF_MOV | BPF_K, BPF_REG_0, 0, 0, 1),
+        INSN_RAW(BPF_JMP | BPF_JLE | BPF_K, BPF_REG_2, 0, 1, 200),
+        INSN_RAW(BPF_ALU64 | BPF_MOV | BPF_K, BPF_REG_0, 0, 0, 0),
+        INSN_RAW(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    };
+    union bpf_attr pa;
+    memset(&pa, 0, sizeof(pa));
+    pa.prog_type = BPF_PROG_TYPE_CGROUP_SKB;
+    pa.expected_attach_type = BPF_CGROUP_INET_INGRESS;
+    pa.insn_cnt = sizeof(insns) / sizeof(insns[0]);
+    pa.insns = (uint64_t)(uintptr_t)insns;
+    pa.license = (uint64_t)(uintptr_t)"GPL";
+    int pfd = (int)syscall(__NR_bpf, BPF_PROG_LOAD, &pa, sizeof(pa));
+    int cgfd = open("/sys/fs/cgroup/rm_ingress", O_RDONLY | O_DIRECTORY);
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(18535) };
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int on = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    int lrc = (bind(lfd, (struct sockaddr *)&a, sizeof(a)) == 0 && listen(lfd, 4) == 0) ? 0 : -errno;
+
+    int go[2], res[2];
+    pipe(go);
+    pipe(res);
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(go[1]);
+        close(res[0]);
+        char c;
+        read(go[0], &c, 1); /* now in rm_ingress with the program attached */
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        printf("RM_DBG ingress: child connecting\n");
+        int cr = connect(s, (struct sockaddr *)&a, sizeof(a));
+        printf("RM_DBG ingress: connect=%d errno=%d\n", cr, cr ? errno : 0);
+        char *buf = calloc(1, 4096);
+        struct pollfd p = { .fd = s, .events = POLLIN };
+        int pr = poll(&p, 1, 1000);
+        fcntl(s, F_SETFL, O_NONBLOCK);
+        ssize_t n = read(s, buf, 2048);
+        int e = errno;
+        int leaked = 0;
+        for (int i = 0; i < 2048; i++) if (buf[i] == 'L') { leaked = 1; break; }
+        int out[5] = { cr, pr, (int)n, n < 0 ? e : 0, leaked };
+        write(res[1], out, sizeof(out));
+        _exit(0);
+    }
+    close(go[0]);
+    close(res[1]);
+    char pbuf[32];
+    snprintf(pbuf, sizeof(pbuf), "%d\n", (int)pid);
+    int mv = write_str_file("/sys/fs/cgroup/rm_ingress/cgroup.procs", pbuf);
+    int att = -1;
+    if (pfd >= 0 && cgfd >= 0) {
+        union bpf_attr aa;
+        memset(&aa, 0, sizeof(aa));
+        aa.target_fd = cgfd;
+        aa.attach_bpf_fd = pfd;
+        aa.attach_type = BPF_CGROUP_INET_INGRESS;
+        att = (int)syscall(__NR_bpf, BPF_PROG_ATTACH, &aa, sizeof(aa));
+    }
+    printf("RM_DBG ingress: pfd=%d att=%d mv=%d\n", pfd, att, mv);
+    write(go[1], "g", 1);
+    struct pollfd lp = { .fd = lfd, .events = POLLIN };
+    int as = poll(&lp, 1, 3000) > 0 ? accept(lfd, NULL, NULL) : -1;
+    printf("RM_DBG ingress: accept=%d\n", as);
+    char payload[1500];
+    memset(payload, 'L', sizeof(payload));
+    ssize_t w = as >= 0 ? write(as, payload, sizeof(payload)) : -1;
+    int out[5] = { -9, -9, -9, -9, -9 };
+    read(res[0], out, sizeof(out));
+    waitpid(pid, NULL, 0);
+    if (att == 0) {
+        union bpf_attr da;
+        memset(&da, 0, sizeof(da));
+        da.target_fd = cgfd;
+        da.attach_bpf_fd = pfd;
+        da.attach_type = BPF_CGROUP_INET_INGRESS;
+        syscall(__NR_bpf, BPF_PROG_DETACH, &da, sizeof(da));
+    }
+    if (as >= 0) close(as);
+    close(lfd);
+    close(go[1]);
+    close(res[0]);
+    if (cgfd >= 0) close(cgfd);
+    if (pfd >= 0) close(pfd);
+    rmdir("/sys/fs/cgroup/rm_ingress");
+    char det[160];
+    snprintf(det, sizeof(det), "pfd=%d att=%d mv=%d listen=%d sent=%zd connect=%d poll=%d read=%d errno=%d leaked=%d",
+             pfd, att, mv, lrc, w, out[0], out[1], out[2], out[3], out[4]);
+    int ok = pfd >= 0 && att == 0 && mv == 0 && lrc == 0 && w == (ssize_t)sizeof(payload) && out[0] == 0
+        && out[4] == 0 && out[2] <= 0;
+    report_case("tcp_ingress_filter_before_copy", ok, det);
+}
+
+/* ------------------------------------------------------------------------ */
+/* PTY slots: master close and last slave close race to free the slot. A
+ * double free makes a slot in use by another pty allocatable again, which
+ * shows up as two live ptys with the same number. */
+static atomic_int g_pty_gen, g_pty_done, g_pty_stop;
+static int g_pty_m, g_pty_s;
+static atomic_uchar g_pty_inuse[4096];
+static atomic_int g_pty_dups, g_pty_allocs;
+
+static void *pty_closer(void *arg) {
+    int which = (int)(intptr_t)arg;
+    int seen = 0;
+    while (!atomic_load(&g_pty_stop)) {
+        int g = atomic_load(&g_pty_gen);
+        if (g == seen) continue;
+        seen = g;
+        close(which == 0 ? g_pty_m : g_pty_s);
+        atomic_fetch_add(&g_pty_done, 1);
+    }
+    return NULL;
+}
+
+static int pty_claim(int fd) {
+    unsigned n = 0;
+    if (ioctl(fd, TIOCGPTN, &n) != 0 || n >= 4096) return -1;
+    if (atomic_exchange(&g_pty_inuse[n], 1)) atomic_fetch_add(&g_pty_dups, 1);
+    atomic_fetch_add(&g_pty_allocs, 1);
+    return (int)n;
+}
+
+static void *pty_churner(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_pty_stop)) {
+        int m = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+        if (m < 0) continue;
+        int n = pty_claim(m);
+        sched_yield();
+        if (n >= 0) atomic_store(&g_pty_inuse[n], 0);
+        close(m);
+    }
+    return NULL;
+}
+
+static void case_pty_slot_release_race(void) {
+    pthread_t a, b, c;
+    pthread_create(&a, NULL, pty_closer, (void *)(intptr_t)0);
+    pthread_create(&b, NULL, pty_closer, (void *)(intptr_t)1);
+    pthread_create(&c, NULL, pty_churner, NULL);
+    int iters = 0, opens = 0;
+    uint64_t end = now_ns(CLOCK_MONOTONIC) + 4000000000ULL;
+    while (now_ns(CLOCK_MONOTONIC) < end && iters < 20000) {
+        iters++;
+        int m = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+        if (m < 0) continue;
+        int zero = 0;
+        ioctl(m, TIOCSPTLCK, &zero);
+        int n = pty_claim(m);
+        char path[32];
+        snprintf(path, sizeof(path), "/dev/pts/%d", n);
+        int s = open(path, O_RDWR | O_NOCTTY);
+        if (s < 0) {
+            if (n >= 0) atomic_store(&g_pty_inuse[n], 0);
+            close(m);
+            continue;
+        }
+        opens++;
+        if (n >= 0) atomic_store(&g_pty_inuse[n], 0);
+        g_pty_m = m;
+        g_pty_s = s;
+        atomic_store(&g_pty_done, 0);
+        atomic_fetch_add(&g_pty_gen, 1);
+        while (atomic_load(&g_pty_done) < 2) { }
+    }
+    atomic_store(&g_pty_stop, 1);
+    atomic_fetch_add(&g_pty_gen, 1);
+    pthread_join(a, NULL);
+    pthread_join(b, NULL);
+    pthread_join(c, NULL);
+    char det[128];
+    snprintf(det, sizeof(det), "iters=%d pairs=%d allocs=%d dup_numbers=%d", iters, opens,
+             atomic_load(&g_pty_allocs), atomic_load(&g_pty_dups));
+    report_case("pty_slot_release_race", opens > 100 && atomic_load(&g_pty_dups) == 0, det);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Only a mount in the caller's own namespace makes rmdir/unlink fail with
+ * EBUSY (Linux is_local_mountpoint); mounts other namespaces placed on the
+ * removed inode are detached (Linux detach_mounts). */
+static int count_mounts_with(const char *needle) {
+    FILE *f = fopen("/proc/self/mounts", "r");
+    if (!f) return -1;
+    char line[512];
+    int n = 0;
+    while (fgets(line, sizeof(line), f)) if (strstr(line, needle)) n++;
+    fclose(f);
+    return n;
+}
+
+static void case_mountpoint_ebusy_is_namespace_local(void) {
+    mkdir("/tmp/rm_mnt", 0755);
+    mkdir("/tmp/rm_mnt/a", 0755);
+    mkdir("/tmp/rm_mnt/b", 0755);
+    close(open("/tmp/rm_mnt/f", O_CREAT | O_WRONLY, 0644));
+    close(open("/tmp/rm_mnt/g", O_CREAT | O_WRONLY, 0644));
+    int ready[2], go[2], res[2];
+    pipe(ready); pipe(go); pipe(res);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int r[6] = { -1, -1, -1, -1, -1, -1 };
+        r[0] = unshare(CLONE_NEWNS) == 0 ? 0 : errno;
+        mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
+        r[1] = mount("/tmp/rm_mnt/b", "/tmp/rm_mnt/a", NULL, MS_BIND, NULL) == 0 ? 0 : errno;
+        r[2] = mount("/tmp/rm_mnt/g", "/tmp/rm_mnt/f", NULL, MS_BIND, NULL) == 0 ? 0 : errno;
+        r[3] = rmdir("/tmp/rm_mnt/a") == 0 ? 0 : errno; /* local mountpoint: EBUSY */
+        write(ready[1], "r", 1);
+        char c;
+        read(go[0], &c, 1);
+        r[4] = count_mounts_with("/tmp/rm_mnt/a");
+        r[5] = count_mounts_with("/tmp/rm_mnt/f");
+        write(res[1], r, sizeof(r));
+        _exit(0);
+    }
+    char c;
+    read(ready[0], &c, 1);
+    int rm_dir = rmdir("/tmp/rm_mnt/a") == 0 ? 0 : errno;
+    int rm_file = unlink("/tmp/rm_mnt/f") == 0 ? 0 : errno;
+    write(go[1], "g", 1);
+    int r[6] = { -9, -9, -9, -9, -9, -9 };
+    read(res[0], r, sizeof(r));
+    waitpid(pid, NULL, 0);
+    char det[192];
+    snprintf(det, sizeof(det),
+             "unshare=%d bind_dir=%d bind_file=%d child_rmdir_own_mnt=%d host_rmdir=%d host_unlink=%d child_mnts_left=%d/%d",
+             r[0], r[1], r[2], r[3], rm_dir, rm_file, r[4], r[5]);
+    int ok = r[0] == 0 && r[1] == 0 && r[2] == 0 && r[3] == EBUSY && rm_dir == 0 && rm_file == 0
+        && r[4] == 0 && r[5] == 0;
+    report_case("mountpoint_ebusy_is_namespace_local", ok, det);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Sticky directory: euid 0 without CAP_FOWNER may not unlink another user's
+ * file in a directory owned by a third user (Linux check_sticky). */
+static int drop_cap_effective(int cap) {
+    struct __user_cap_header_struct h = { _LINUX_CAPABILITY_VERSION_3, 0 };
+    struct __user_cap_data_struct d[2];
+    if (syscall(SYS_capget, &h, d) != 0) return -errno;
+    d[cap / 32].effective &= ~(1u << (cap % 32));
+    if (syscall(SYS_capset, &h, d) != 0) return -errno;
+    return 0;
+}
+
+static void case_sticky_unlink_needs_cap_fowner(void) {
+    mkdir("/tmp/rm_sticky", 01777);
+    chmod("/tmp/rm_sticky", 01777);
+    chown("/tmp/rm_sticky", 2000, 2000);
+    close(open("/tmp/rm_sticky/victim", O_CREAT | O_WRONLY, 0644));
+    chown("/tmp/rm_sticky/victim", 1000, 1000);
+    close(open("/tmp/rm_sticky/control", O_CREAT | O_WRONLY, 0644));
+    chown("/tmp/rm_sticky/control", 1000, 1000);
+    int res[2];
+    pipe(res);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int out[2];
+        out[0] = drop_cap_effective(CAP_FOWNER);
+        out[1] = unlink("/tmp/rm_sticky/victim") == 0 ? 0 : errno;
+        write(res[1], out, sizeof(out));
+        _exit(0);
+    }
+    int out[2] = { -9, -9 };
+    read(res[0], out, sizeof(out));
+    waitpid(pid, NULL, 0);
+    int ctl = unlink("/tmp/rm_sticky/control") == 0 ? 0 : errno; /* with CAP_FOWNER */
+    struct stat st;
+    int still = stat("/tmp/rm_sticky/victim", &st) == 0;
+    char det[128];
+    snprintf(det, sizeof(det), "capset=%d unlink_without_fowner=%d victim_present=%d unlink_with_fowner=%d",
+             out[0], out[1], still, ctl);
+    report_case("sticky_unlink_needs_cap_fowner", out[0] == 0 && out[1] == EPERM && still && ctl == 0, det);
+}
+
+/* ------------------------------------------------------------------------ */
+/* io_uring NOP/READ batches behave the same with or without submit fast
+ * paths: 16 SQEs in one io_uring_enter (8 NOP, 8 sequential 4 KiB READs),
+ * three of them IOSQE_CQE_SKIP_SUCCESS, plus one READ of a bad fd that must
+ * still post -EBADF even with CQE_SKIP_SUCCESS. Checks the CQE count, every
+ * user_data/res pair and the bytes read. */
+struct rm_sqring_off { uint32_t head, tail, ring_mask, ring_entries, flags, dropped, array, resv1; uint64_t user_addr; };
+struct rm_cqring_off { uint32_t head, tail, ring_mask, ring_entries, overflow, cqes, flags, resv1; uint64_t user_addr; };
+struct rm_uring_params {
+    uint32_t sq_entries, cq_entries, flags, sq_thread_cpu, sq_thread_idle, features, wq_fd, resv[3];
+    struct rm_sqring_off sq_off;
+    struct rm_cqring_off cq_off;
+};
+struct rm_sqe {
+    uint8_t opcode, flags; uint16_t ioprio; int32_t fd; uint64_t off, addr; uint32_t len, rw_flags;
+    uint64_t user_data; uint16_t buf_index, personality; int32_t splice_fd_in; uint64_t addr3, pad2;
+};
+struct rm_cqe { uint64_t user_data; int32_t res; uint32_t flags; };
+#define RM_OP_NOP 0
+#define RM_OP_READ 22
+#define RM_SKIP_SUCCESS (1U << 6)
+
+static void case_iouring_nop_read_batch(void) {
+    char det[256] = "";
+    const int npages = 8;
+    int fd = open("/tmp/rm_uring_data", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    static uint8_t pat[8 * 4096];
+    for (size_t i = 0; i < sizeof(pat); i++) pat[i] = (uint8_t)(i * 7 + i / 4096);
+    int wok = fd >= 0 && write(fd, pat, sizeof(pat)) == (ssize_t)sizeof(pat);
+    struct rm_uring_params p;
+    memset(&p, 0, sizeof(p));
+    int ring = (int)syscall(__NR_io_uring_setup, 32, &p);
+    if (!wok || ring < 0) {
+        snprintf(det, sizeof(det), "setup: write_ok=%d ring=%d errno=%d", wok, ring, errno);
+        report_case("iouring_nop_read_batch", 0, det);
+        return;
+    }
+    size_t sq_sz = p.sq_off.array + p.sq_entries * 4;
+    size_t cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct rm_cqe);
+    uint8_t *sq = mmap(NULL, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring, 0);
+    uint8_t *cq = mmap(NULL, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring, 0x8000000ULL);
+    struct rm_sqe *sqes = mmap(NULL, p.sq_entries * sizeof(struct rm_sqe), PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_POPULATE, ring, 0x10000000ULL);
+    if (sq == MAP_FAILED || cq == MAP_FAILED || sqes == MAP_FAILED) {
+        snprintf(det, sizeof(det), "mmap errno=%d", errno);
+        report_case("iouring_nop_read_batch", 0, det);
+        return;
+    }
+    uint32_t sq_mask = *(uint32_t *)(sq + p.sq_off.ring_mask);
+    uint32_t cq_mask = *(uint32_t *)(cq + p.cq_off.ring_mask);
+    uint32_t *sq_tail = (uint32_t *)(sq + p.sq_off.tail);
+    uint32_t *sq_array = (uint32_t *)(sq + p.sq_off.array);
+    uint32_t *cq_head = (uint32_t *)(cq + p.cq_off.head);
+    uint32_t *cq_tail = (uint32_t *)(cq + p.cq_off.tail);
+    struct rm_cqe *cqes = (struct rm_cqe *)(cq + p.cq_off.cqes);
+    static uint8_t bufs[8][4096];
+    memset(bufs, 0, sizeof(bufs));
+    /* expected res per user_data (1..17); -1000 = must not post a CQE */
+    int expect[18];
+    for (int i = 0; i < 18; i++) expect[i] = -1000;
+    uint32_t t = __atomic_load_n(sq_tail, __ATOMIC_ACQUIRE);
+    int n = 0;
+    for (int i = 0; i < 17; i++) {
+        struct rm_sqe e;
+        memset(&e, 0, sizeof(e));
+        e.user_data = (uint64_t)(i + 1);
+        if (i < 8) {
+            e.opcode = RM_OP_NOP;
+            if (i == 2 || i == 5) e.flags = RM_SKIP_SUCCESS;
+            expect[i + 1] = (e.flags & RM_SKIP_SUCCESS) ? -1000 : 0;
+        } else if (i < 16) {
+            int pg = i - 8;
+            e.opcode = RM_OP_READ;
+            e.fd = fd;
+            e.off = (uint64_t)pg * 4096;
+            e.addr = (uint64_t)(uintptr_t)bufs[pg];
+            e.len = 4096;
+            if (pg == 3) e.flags = RM_SKIP_SUCCESS;
+            expect[i + 1] = (e.flags & RM_SKIP_SUCCESS) ? -1000 : 4096;
+        } else {
+            e.opcode = RM_OP_READ;
+            e.fd = 9999;
+            e.addr = (uint64_t)(uintptr_t)bufs[0];
+            e.len = 16;
+            e.flags = RM_SKIP_SUCCESS;
+            expect[i + 1] = -EBADF;
+        }
+        sqes[(t + n) & sq_mask] = e;
+        sq_array[(t + n) & sq_mask] = (t + n) & sq_mask;
+        n++;
+    }
+    __atomic_store_n(sq_tail, t + n, __ATOMIC_RELEASE);
+    /* 6 NOP + 7 READ completions, plus the failed READ: CQE_SKIP_SUCCESS
+     * never suppresses an error CQE. */
+    int want_cqes = 0;
+    for (int i = 1; i <= 17; i++) if (expect[i] != -1000) want_cqes++;
+    int sub = (int)syscall(__NR_io_uring_enter, ring, n, want_cqes, 1 /* GETEVENTS */, NULL, 0);
+    int sub_err = sub < 0 ? errno : 0;
+    usleep(50000);
+    int got[18];
+    for (int i = 0; i < 18; i++) got[i] = -1000;
+    int ncqe = 0, bad_ud = 0;
+    uint32_t h = __atomic_load_n(cq_head, __ATOMIC_ACQUIRE);
+    while (h != __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE)) {
+        struct rm_cqe c = cqes[h & cq_mask];
+        if (c.user_data >= 1 && c.user_data <= 17) got[c.user_data] = c.res; else bad_ud++;
+        ncqe++;
+        h++;
+    }
+    __atomic_store_n(cq_head, h, __ATOMIC_RELEASE);
+    int mism = 0, first_bad = 0;
+    for (int i = 1; i <= 17; i++) if (got[i] != expect[i]) { mism++; if (!first_bad) first_bad = i; }
+    int data_ok = memcmp(bufs, pat, sizeof(bufs)) == 0;
+    snprintf(det, sizeof(det), "submitted=%d(err %d) cqes=%d/%d mismatches=%d first_bad_ud=%d (got %d want %d) bad_ud=%d data_ok=%d",
+             sub, sub_err, ncqe, want_cqes, mism, first_bad, first_bad ? got[first_bad] : 0, first_bad ? expect[first_bad] : 0,
+             bad_ud, data_ok);
+    report_case("iouring_nop_read_batch", sub == n && ncqe == want_cqes && mism == 0 && bad_ud == 0 && data_ok, det);
+    close(ring);
+    close(fd);
+    unlink("/tmp/rm_uring_data");
+    (void)npages;
+}
+
+/* ------------------------------------------------------------------------ */
+/* fs.protected_hardlinks (Linux may_linkat): with the sysctl set, uid 1000
+ * may not hard-link a root file it cannot read+write, a setuid file or a
+ * fifo; it may link a world-rw regular file and its own file. With the
+ * sysctl at 0 (the stock default) the unreadable link is allowed again. */
+static int write_sysctl(const char *path, const char *val) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return errno;
+    int r = write(fd, val, strlen(val)) < 0 ? errno : 0;
+    close(fd);
+    return r;
+}
+
+static void hl_child(int out_fd, int nres, const char **srcs, const char *dst_pfx) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        int out[8] = {0};
+        if (setgid(1000) != 0 || setuid(1000) != 0) _exit(2);
+        for (int i = 0; i < nres; i++) {
+            char dst[96];
+            snprintf(dst, sizeof(dst), "%s%d", dst_pfx, i);
+            out[i] = link(srcs[i], dst) == 0 ? 0 : errno;
+        }
+        write(out_fd, out, sizeof(out));
+        _exit(0);
+    }
+    waitpid(pid, NULL, 0);
+}
+
+static void case_protected_hardlinks(void) {
+    mkdir("/tmp/rm_hl", 01777);
+    chmod("/tmp/rm_hl", 01777);
+    const char *files[] = { "/tmp/rm_hl/ro_root", "/tmp/rm_hl/suid_root", "/tmp/rm_hl/rw_root", "/tmp/rm_hl/own" };
+    const mode_t modes[] = { 0400, 04666, 0666, 0600 };
+    for (int i = 0; i < 4; i++) {
+        close(open(files[i], O_CREAT | O_WRONLY | O_TRUNC, 0600));
+        chmod(files[i], modes[i]);
+    }
+    chown("/tmp/rm_hl/own", 1000, 1000);
+    mkfifo("/tmp/rm_hl/fifo_root", 0666);
+    chmod("/tmp/rm_hl/fifo_root", 0666);
+    int res[2];
+    pipe(res);
+    int w1 = write_sysctl("/proc/sys/fs/protected_hardlinks", "1\n");
+    const char *on_srcs[] = { "/tmp/rm_hl/ro_root", "/tmp/rm_hl/suid_root", "/tmp/rm_hl/fifo_root",
+                              "/tmp/rm_hl/rw_root", "/tmp/rm_hl/own" };
+    hl_child(res[1], 5, on_srcs, "/tmp/rm_hl/on");
+    int on[8] = { -9, -9, -9, -9, -9 };
+    read(res[0], on, sizeof(on));
+    int w0 = write_sysctl("/proc/sys/fs/protected_hardlinks", "0\n");
+    const char *off_srcs[] = { "/tmp/rm_hl/ro_root" };
+    hl_child(res[1], 1, off_srcs, "/tmp/rm_hl/off");
+    int off[8] = { -9 };
+    read(res[0], off, sizeof(off));
+    char det[192];
+    snprintf(det, sizeof(det), "sysctl_w=%d/%d on: ro=%d suid=%d fifo=%d rw=%d own=%d off: ro=%d",
+             w1, w0, on[0], on[1], on[2], on[3], on[4], off[0]);
+    report_case("protected_hardlinks", w1 == 0 && w0 == 0 && on[0] == EPERM && on[1] == EPERM
+                && on[2] == EPERM && on[3] == 0 && on[4] == 0 && off[0] == 0, det);
+}
+
+/* ------------------------------------------------------------------------ */
+/* cpu.weight must work for cgroups whose id is past 256 (ids are never reused). */
+static void spin_for_wall_ms(uint64_t wall_ms) {
+    uint64_t end = now_ns(CLOCK_MONOTONIC) + wall_ms * 1000000ULL;
+    volatile uint64_t sink = 0;
+    while (now_ns(CLOCK_MONOTONIC) < end) for (int i = 0; i < 200; i++) sink += (uint64_t)i;
+    (void)sink;
+}
+
+static pid_t weight_spinner(int go_fd, int res_fd) {
+    pid_t p = fork();
+    if (p == 0) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(1, &set);
+        sched_setaffinity(0, sizeof(set), &set);
+        char ch = 0;
+        read(go_fd, &ch, 1);
+        uint64_t c0 = now_ns(CLOCK_THREAD_CPUTIME_ID);
+        spin_for_wall_ms(400);
+        uint64_t ms = (now_ns(CLOCK_THREAD_CPUTIME_ID) - c0) / 1000000ULL;
+        write(res_fd, &ms, sizeof(ms));
+        _exit(0);
+    }
+    return p;
+}
+
+static void case_cpu_weight_high_cgroup_ids(void) {
+    ensure_cgroup2();
+    char path[96];
+    for (int i = 0; i < 300; i++) {
+        snprintf(path, sizeof(path), "/sys/fs/cgroup/rm_burn%d", i);
+        mkdir(path, 0755);
+        rmdir(path);
+    }
+    mkdir("/sys/fs/cgroup/rm_whi", 0755);
+    mkdir("/sys/fs/cgroup/rm_wlo", 0755);
+    int e1 = write_str_file("/sys/fs/cgroup/rm_whi/cpu.weight", "400\n");
+    int e2 = write_str_file("/sys/fs/cgroup/rm_wlo/cpu.weight", "100\n");
+    int go[2], rh[2], rl[2];
+    pipe(go); pipe(rh); pipe(rl);
+    pid_t ph = weight_spinner(go[0], rh[1]);
+    pid_t pl = weight_spinner(go[0], rl[1]);
+    char pbuf[32];
+    snprintf(pbuf, sizeof(pbuf), "%d\n", (int)ph);
+    int m1 = write_str_file("/sys/fs/cgroup/rm_whi/cgroup.procs", pbuf);
+    snprintf(pbuf, sizeof(pbuf), "%d\n", (int)pl);
+    int m2 = write_str_file("/sys/fs/cgroup/rm_wlo/cgroup.procs", pbuf);
+    write(go[1], "12", 2);
+    uint64_t hi = 0, lo = 0;
+    read(rh[0], &hi, sizeof(hi));
+    read(rl[0], &lo, sizeof(lo));
+    waitpid(ph, NULL, 0);
+    waitpid(pl, NULL, 0);
+    rmdir("/sys/fs/cgroup/rm_whi");
+    rmdir("/sys/fs/cgroup/rm_wlo");
+    char det[128];
+    snprintf(det, sizeof(det), "w=%d/%d mv=%d/%d hi_ms=%llu lo_ms=%llu", e1, e2, m1, m2,
+             (unsigned long long)hi, (unsigned long long)lo);
+    report_case("cpu_weight_high_cgroup_ids", e1 == 0 && e2 == 0 && m1 == 0 && m2 == 0 && lo > 0 && hi * 10 > lo * 18, det);
+}
+
+/* Each case runs in its own process with a watchdog, so a hang in one case
+ * (or a kernel that lacks a feature) cannot stop the others. */
+/* ---- batch 7: diff-suites hang and errno regressions ------------------- */
+
+static volatile sig_atomic_t g_alarm_hit;
+static void rm_on_alarm(int s) { (void)s; g_alarm_hit = 1; }
+static void rm_arm_alarm(unsigned secs) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = rm_on_alarm; /* no SA_RESTART: a hung call returns EINTR */
+    sigaction(SIGALRM, &sa, NULL);
+    g_alarm_hit = 0;
+    alarm(secs);
+}
+
+/* Linux wait_consider_task(): without WEXITED a zombie child can never be
+ * reported, so waitid() is ECHILD -- immediately, or once the child exits. */
+static void case_waitid_nowexited_zombie(void) {
+    char det[200];
+    siginfo_t si;
+    pid_t c = fork();
+    if (c == 0) _exit(0);
+    usleep(200000);
+    memset(&si, 0, sizeof(si));
+    rm_arm_alarm(3);
+    errno = 0;
+    int r1 = waitid(P_PID, c, &si, WSTOPPED);
+    int e1 = errno, hang1 = g_alarm_hit;
+    alarm(0);
+    int reap1 = waitid(P_PID, c, &si, WEXITED);
+    c = fork();
+    if (c == 0) { usleep(300000); _exit(0); }
+    rm_arm_alarm(3);
+    errno = 0;
+    int r2 = waitid(P_PID, c, &si, WSTOPPED | WCONTINUED);
+    int e2 = errno, hang2 = g_alarm_hit;
+    alarm(0);
+    int reap2 = waitid(P_PID, c, &si, WEXITED);
+    snprintf(det, sizeof(det), "zombie: r=%d errno=%d hang=%d reap=%d; exits_while_waiting: r=%d errno=%d hang=%d reap=%d",
+             r1, e1, hang1, reap1, r2, e2, hang2, reap2);
+    report_case("waitid_nowexited_zombie",
+                r1 == -1 && e1 == ECHILD && !hang1 && reap1 == 0 && r2 == -1 && e2 == ECHILD && !hang2 && reap2 == 0, det);
+}
+
+/* check_kill_permission(): SIGCONT reaches a task in the caller's session
+ * whatever its credentials; other signals still need kill_ok_by_cred(). */
+static void case_kill_sigcont_same_session(void) {
+    char det[200];
+    int st = 0;
+    pid_t t = fork();
+    if (t == 0) { raise(SIGSTOP); _exit(0); }
+    waitpid(t, &st, WUNTRACED);
+    int stopped = WIFSTOPPED(st);
+    pid_t s = fork();
+    if (s == 0) {
+        if (setresgid(65534, 65534, 65534) != 0 || setresuid(65534, 65534, 65534) != 0) _exit(20);
+        int term = kill(t, SIGTERM);
+        int eterm = errno;
+        int cont = kill(t, SIGCONT);
+        _exit((term == -1 && eterm == EPERM ? 0 : 1) | (cont == 0 ? 0 : 2));
+    }
+    waitpid(s, &st, 0);
+    int s_code = WIFEXITED(st) ? WEXITSTATUS(st) : 100 + WTERMSIG(st);
+    int tst = 0;
+    rm_arm_alarm(3);
+    pid_t w = waitpid(t, &tst, 0);
+    alarm(0);
+    if (w != t) { kill(t, SIGKILL); waitpid(t, &tst, 0); }
+    snprintf(det, sizeof(det), "stopped=%d sender_code=%d (1=SIGTERM not EPERM, 2=SIGCONT refused) target_continued=%d",
+             stopped, s_code, w == t && WIFEXITED(tst) && WEXITSTATUS(tst) == 0);
+    report_case("kill_sigcont_same_session", stopped && s_code == 0 && w == t && WIFEXITED(tst) && WEXITSTATUS(tst) == 0, det);
+}
+
+struct rm_notif {
+    uint64_t id;
+    uint32_t pid, flags;
+    struct { int32_t nr; uint32_t arch; uint64_t ip; uint64_t args[6]; } data;
+};
+struct rm_notif_resp { uint64_t id; int64_t val; int32_t error; uint32_t flags; };
+#define RM_SECCOMP_SET_MODE_FILTER 1
+#define RM_FLAG_NEW_LISTENER (1U << 3)
+#define RM_FLAG_TSYNC_ESRCH (1U << 4)
+#define RM_FLAG_WAIT_KILLABLE_RECV (1U << 5)
+#define RM_RET_ALLOW 0x7fff0000U
+#define RM_RET_ERRNO 0x00050000U
+#define RM_RET_USER_NOTIF 0x7fc00000U
+#define RM_IOCTL_NOTIF_RECV _IOWR('!', 0, struct rm_notif)
+#define RM_IOCTL_NOTIF_SEND _IOWR('!', 1, struct rm_notif_resp)
+
+/* filter: getppid -> action, everything else allowed */
+static int rm_seccomp_install(unsigned flags, uint32_t action) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0 /* seccomp_data.nr */),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getppid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, action),
+        BPF_STMT(BPF_RET | BPF_K, RM_RET_ALLOW),
+    };
+    struct sock_fprog prog = { .len = 4, .filter = f };
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    return (int)syscall(__NR_seccomp, RM_SECCOMP_SET_MODE_FILTER, flags, &prog);
+}
+
+/* seccomp_notify_poll(): POLLIN while a notification waits, POLLOUT once it is
+ * received; seccomp_notify_recv(): a non-zeroed buffer is EINVAL. */
+static void case_seccomp_listener_recv_poll(void) {
+    char det[256];
+    int listener = rm_seccomp_install(RM_FLAG_NEW_LISTENER, RM_RET_USER_NOTIF);
+    if (listener < 0) {
+        snprintf(det, sizeof(det), "install errno=%d", errno);
+        report_case("seccomp_listener_recv_poll", 0, det);
+        return;
+    }
+    pid_t c = fork();
+    if (c == 0) {
+        long r = syscall(__NR_getppid);
+        _exit(r == 4242 ? 0 : 1);
+    }
+    struct pollfd pf = { .fd = listener, .events = POLLIN | POLLOUT };
+    int pr1 = poll(&pf, 1, 2000);
+    short rev1 = pf.revents;
+    struct rm_notif req;
+    memset(&req, 0, sizeof(req));
+    req.pid = (uint32_t)-1;
+    errno = 0;
+    int r_bad = ioctl(listener, RM_IOCTL_NOTIF_RECV, &req);
+    int e_bad = errno;
+    int r_ok = 0;
+    if (r_bad != 0) {
+        memset(&req, 0, sizeof(req));
+        r_ok = ioctl(listener, RM_IOCTL_NOTIF_RECV, &req);
+    }
+    pf.revents = 0;
+    int pr2 = poll(&pf, 1, 2000);
+    short rev2 = pf.revents;
+    struct rm_notif_resp resp = { .id = req.id, .val = 4242, .error = 0, .flags = 0 };
+    int r_send = ioctl(listener, RM_IOCTL_NOTIF_SEND, &resp);
+    if (r_send != 0) kill(c, SIGKILL);
+    int st = 0;
+    waitpid(c, &st, 0);
+    snprintf(det, sizeof(det),
+             "poll1=%d rev=0x%x recv_garbage=%d errno=%d recv=%d poll2=%d rev=0x%x send=%d child_ok=%d",
+             pr1, rev1, r_bad, e_bad, r_ok, pr2, rev2, r_send, WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    report_case("seccomp_listener_recv_poll",
+                pr1 == 1 && rev1 == POLLIN && r_bad == -1 && e_bad == EINVAL && r_ok == 0 && pr2 == 1 &&
+                    rev2 == POLLOUT && r_send == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+                det);
+}
+
+static void *rm_getppid_thread(void *arg) { (void)arg; syscall(__NR_getppid); return NULL; }
+
+/* __seccomp_filter(): RET_ERRNO data is capped at MAX_ERRNO; an unknown
+ * action kills the whole process; seccomp_set_mode_filter() flag rules. */
+static void case_seccomp_actions_and_flags(void) {
+    char det[200];
+    int st = 0;
+    pid_t c = fork();
+    if (c == 0) {
+        if (rm_seccomp_install(0, RM_RET_ERRNO | 4096) != 0) _exit(10);
+        errno = 0;
+        long r = syscall(__NR_getppid);
+        _exit(r == -1 && errno == 4095 ? 0 : 11);
+    }
+    waitpid(c, &st, 0);
+    int cap_ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    int cap_st = st;
+    c = fork();
+    if (c == 0) {
+        if (rm_seccomp_install(0, 0x10000000U) != 0) _exit(10);
+        pthread_t th;
+        pthread_create(&th, NULL, rm_getppid_thread, NULL);
+        pthread_join(th, NULL);
+        _exit(42);
+    }
+    waitpid(c, &st, 0);
+    int unk_ok = WIFSIGNALED(st) && WTERMSIG(st) == SIGSYS;
+    int unk_st = st;
+    errno = 0;
+    long f1 = syscall(__NR_seccomp, RM_SECCOMP_SET_MODE_FILTER, RM_FLAG_TSYNC_ESRCH, NULL);
+    int e1 = errno;
+    errno = 0;
+    long f2 = syscall(__NR_seccomp, RM_SECCOMP_SET_MODE_FILTER, RM_FLAG_WAIT_KILLABLE_RECV, NULL);
+    int e2 = errno;
+    int flags_ok = f1 == -1 && e1 == EFAULT && f2 == -1 && e2 == EINVAL;
+    snprintf(det, sizeof(det), "errno_cap=%d(st=0x%x) unknown_kills_process=%d(st=0x%x) tsync_esrch_errno=%d wait_killable_errno=%d",
+             cap_ok, cap_st, unk_ok, unk_st, e1, e2);
+    report_case("seccomp_actions_and_flags", cap_ok && unk_ok && flags_ok, det);
+}
+
+/* unix_poll(): POLLHUP once sk_shutdown == SHUTDOWN_MASK, which the peer's
+ * shutdown(SHUT_RDWR) sets; the peer's SHUT_WR alone is POLLIN|POLLRDHUP. */
+static void case_unix_shutdown_pollhup(void) {
+    char det[160];
+    int a[2], b[2];
+    socketpair(AF_UNIX, SOCK_STREAM, 0, a);
+    socketpair(AF_UNIX, SOCK_STREAM, 0, b);
+    shutdown(a[1], SHUT_RDWR);
+    shutdown(b[1], SHUT_WR);
+    struct pollfd pa = { .fd = a[0], .events = 0 };
+    struct pollfd pb = { .fd = b[0], .events = POLLIN | POLLRDHUP };
+    int ra = poll(&pa, 1, 1000);
+    int rb = poll(&pb, 1, 1000);
+    snprintf(det, sizeof(det), "rdwr: poll=%d revents=0x%x; wr_only: poll=%d revents=0x%x", ra, pa.revents, rb, pb.revents);
+    report_case("unix_shutdown_pollhup",
+                ra == 1 && (pa.revents & POLLHUP) && rb == 1 && pb.revents == (POLLIN | POLLRDHUP), det);
+}
+
+static char g_errtab[400];
+static void rm_check(const char *name, int ok) {
+    if (!ok && strlen(g_errtab) + strlen(name) + 2 < sizeof(g_errtab)) {
+        strcat(g_errtab, name);
+        strcat(g_errtab, " ");
+    }
+}
+static void *rm_kill_own_tid(void *arg) {
+    long r = syscall(SYS_kill, (pid_t)syscall(SYS_gettid), 0);
+    *(long *)arg = r == 0 ? 0 : errno;
+    return NULL;
+}
+
+/* Linux errno rules the batch-1 diff-suites run found broken. */
+static void case_errno_table(void) {
+    g_errtab[0] = 0;
+    char buf[64];
+    memset(buf, 'x', sizeof(buf));
+    long kres = -1;
+    pthread_t th;
+    pthread_create(&th, NULL, rm_kill_own_tid, &kres);
+    pthread_join(th, NULL);
+    rm_check("kill_tid", kres == 0);
+    int fds[2];
+    errno = 0;
+    rm_check("pipe2_flags", syscall(SYS_pipe2, fds, 0xDEAD) == -1 && errno == EINVAL);
+    int fd = open("/tmp/rm_errtab", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    rm_check("setup_write", write(fd, buf, 16) == 16);
+    errno = 0;
+    rm_check("pread_llong_max", pread(fd, buf, 16, 0x7fffffffffffffffLL) == -1 && errno == EINVAL);
+    errno = 0;
+    rm_check("pwrite_llong_max", pwrite(fd, buf, 16, 0x7fffffffffffffffLL) == -1 && errno == EINVAL);
+    errno = 0;
+    rm_check("symlink_empty", symlink("", "/tmp/rm_errtab_sl") == -1 && errno == ENOENT);
+    unlink("/tmp/rm_errtab_sl");
+    errno = 0;
+    int ur = unlink("/tmp/rm_errtab/");
+    int ue = errno;
+    struct stat stt;
+    rm_check("unlink_trailing_slash", ur == -1 && ue == ENOTDIR && stat("/tmp/rm_errtab", &stt) == 0);
+    errno = 0;
+    rm_check("rmdir_root", rmdir("/") == -1 && errno == EBUSY);
+    int efd = eventfd(0, 0);
+    uint64_t big[2] = {1, 1};
+    errno = 0;
+    rm_check("eventfd_write16", write(efd, big, sizeof(big)) == -1 && errno == EINVAL);
+    close(efd);
+    int ep = epoll_create1(0);
+    int pp[2];
+    rm_check("setup_pipe", pipe(pp) == 0);
+    errno = 0;
+    rm_check("epoll_null_event", epoll_ctl(ep, EPOLL_CTL_ADD, pp[0], NULL) == -1 && errno == EFAULT);
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    errno = 0;
+    rm_check("epoll_badfd_before_einval", epoll_ctl(pp[0], EPOLL_CTL_ADD, -1, &ev) == -1 && errno == EBADF);
+    symlink("/tmp/rm_errtab", "/tmp/rm_errtab_ln");
+    errno = 0;
+    int of = open("/tmp/rm_errtab_ln", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    rm_check("open_dir_nofollow", of == -1 && errno == ENOTDIR);
+    if (of >= 0) close(of);
+    unlink("/tmp/rm_errtab_ln");
+    int out = open("/tmp/rm_errtab2", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    int64_t oin = -1, oout = 0;
+    errno = 0;
+    rm_check("cfr_wrap_eoverflow", syscall(SYS_copy_file_range, fd, &oin, out, &oout, 1, 0) == -1 && errno == EOVERFLOW);
+    int mfd = (int)syscall(SYS_memfd_create, "rm", 2 /* MFD_ALLOW_SEALING */);
+    int w_setup = (int)write(mfd, "a", 1);
+    int sealr = fcntl(mfd, 1033 /* F_ADD_SEALS */, 0x0008 /* F_SEAL_WRITE */);
+    int w0 = (int)write(mfd, buf, 0);
+    errno = 0;
+    int w1 = (int)write(mfd, buf, 1);
+    int w1e = errno;
+    rm_check("memfd_sealed_zero_write", w_setup == 1 && sealr == 0 && w0 == 0 && w1 == -1 && w1e == EPERM);
+    int st = 0;
+    pid_t c = fork();
+    if (c == 0) {
+        sigset_t m;
+        sigemptyset(&m);
+        sigaddset(&m, SIGXFSZ);
+        sigprocmask(SIG_BLOCK, &m, NULL);
+        struct rlimit rl = {1024, 1024};
+        setrlimit(RLIMIT_FSIZE, &rl);
+        int f = open("/tmp/rm_errtab3", O_CREAT | O_RDWR | O_TRUNC, 0644);
+        char b[16] = {0};
+        errno = 0;
+        ssize_t w = pwrite(f, b, 16, 2048);
+        int we = errno;
+        siginfo_t si;
+        memset(&si, 0, sizeof(si));
+        struct timespec z = {0, 0};
+        int sg = sigtimedwait(&m, &si, &z);
+        _exit((w == -1 && we == EFBIG ? 0 : 1) | (sg == SIGXFSZ ? 0 : 2) | (si.si_code == SI_USER ? 0 : 4) |
+              (si.si_pid == getpid() ? 0 : 8));
+    }
+    waitpid(c, &st, 0);
+    rm_check("sigxfsz_si_user", WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    close(fd);
+    close(out);
+    close(mfd);
+    unlink("/tmp/rm_errtab");
+    unlink("/tmp/rm_errtab2");
+    unlink("/tmp/rm_errtab3");
+    report_case("errno_table", g_errtab[0] == 0, g_errtab[0] ? g_errtab : "all ok");
+}
+
+/* ------------------------------------------------------------------------ */
+/* rename of a file onto its own parent directory, without DAC capabilities
+ * and with the grandparent read-only: do_renameat2()'s ancestor check comes
+ * before any permission check, so RENAME_EXCHANGE is EINVAL and a plain
+ * rename ENOTEMPTY (b85: EACCES for both; the check named a file by a path
+ * walk that only works for directories). */
+static void case_rename_file_onto_own_ancestor(void) {
+    mkdir("/tmp/rm_ranc", 0755);
+    mkdir("/tmp/rm_ranc/sub", 0755);
+    close(open("/tmp/rm_ranc/sub/file", O_CREAT | O_WRONLY, 0644));
+    chmod("/tmp/rm_ranc", 0555);
+    int caps = drop_cap_effective(CAP_DAC_OVERRIDE);
+    if (caps == 0) caps = drop_cap_effective(CAP_DAC_READ_SEARCH);
+    long x = syscall(SYS_renameat2, AT_FDCWD, "/tmp/rm_ranc/sub/file", AT_FDCWD, "/tmp/rm_ranc/sub", 2 /* RENAME_EXCHANGE */);
+    int xe = x == 0 ? 0 : errno;
+    long r = syscall(SYS_renameat2, AT_FDCWD, "/tmp/rm_ranc/sub/file", AT_FDCWD, "/tmp/rm_ranc/sub", 0);
+    int re = r == 0 ? 0 : errno;
+    char det[128];
+    snprintf(det, sizeof(det), "capset=%d exchange_errno=%d plain_errno=%d", caps, xe, re);
+    report_case("rename_file_onto_own_ancestor", caps == 0 && xe == EINVAL && re == ENOTEMPTY, det);
+}
+
+/* security.capability is removed by a write, whoever writes (another uid or
+ * root), and by chown (file_remove_privs(), chown_common() ATTR_KILL_PRIV),
+ * on tmpfs, which keeps its xattrs itself. */
+struct rm_vfs_cap { uint32_t magic, plo, ilo, phi, ihi; };
+static int rm_setcap(const char *p) {
+    struct rm_vfs_cap c = { 0x02000000u | 1u /* REVISION_2 | EFFECTIVE */, 1u << CAP_SETUID, 0, 0, 0 };
+    return setxattr(p, "security.capability", &c, sizeof(c), 0) == 0 ? 0 : errno;
+}
+static int rm_getcap(const char *p) {
+    char b[64];
+    ssize_t n = getxattr(p, "security.capability", b, sizeof(b));
+    return n < 0 ? -errno : (int)n;
+}
+static void case_killpriv_write_and_chown(void) {
+    const char *f = "/tmp/rm_kp";
+    close(open(f, O_CREAT | O_WRONLY, 0666));
+    chmod(f, 0666);
+    int s1 = rm_setcap(f);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (syscall(SYS_setuid, 65534) != 0) _exit(1);
+        int fd = open(f, O_WRONLY);
+        if (fd < 0) _exit(2);
+        if (write(fd, "x", 1) != 1) _exit(3);
+        _exit(0);
+    }
+    int st = -1;
+    waitpid(pid, &st, 0);
+    int g1 = rm_getcap(f);
+    int s2 = rm_setcap(f);
+    int fd = open(f, O_WRONLY);
+    int w2 = fd >= 0 ? (int)write(fd, "y", 1) : -1;
+    if (fd >= 0) close(fd);
+    int g2 = rm_getcap(f);
+    int s3 = rm_setcap(f);
+    int c3 = chown(f, 65534, -1) == 0 ? 0 : errno;
+    int g3 = rm_getcap(f);
+    char det[192];
+    snprintf(det, sizeof(det), "set=%d/%d/%d nobody_write_status=%d get=%d root_write=%d get=%d chown=%d get=%d",
+             s1, s2, s3, st, g1, w2, g2, c3, g3);
+    report_case("killpriv_write_and_chown",
+                s1 == 0 && s2 == 0 && s3 == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 && g1 == -ENODATA &&
+                w2 == 1 && g2 == -ENODATA && c3 == 0 && g3 == -ENODATA, det);
+}
+
+/* Securebits belong to the task (struct cred): a thread's PR_SET_SECUREBITS
+ * does not change its process's other threads, and does not outlive it
+ * (b85 kept them in the process: the bit stayed after the thread exited). */
+static long rm_sb_seen[2];
+static void *rm_sb_thread(void *arg) {
+    (void)arg;
+    rm_sb_seen[0] = prctl(PR_SET_SECUREBITS, 1 << 2 /* SECBIT_NO_SETUID_FIXUP */, 0, 0, 0);
+    rm_sb_seen[1] = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+    return NULL;
+}
+static void case_securebits_per_thread(void) {
+    long before = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+    pthread_t t;
+    pthread_create(&t, NULL, rm_sb_thread, NULL);
+    pthread_join(t, NULL);
+    long after = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+    char det[128];
+    snprintf(det, sizeof(det), "before=%ld thread_set=%ld thread_get=%ld main_after=%ld",
+             before, rm_sb_seen[0], rm_sb_seen[1], after);
+    report_case("securebits_per_thread", before == 0 && rm_sb_seen[0] == 0 && rm_sb_seen[1] == 4 && after == 0, det);
+}
+
+/* linkat(fd, "", ..., AT_EMPTY_PATH) (Linux 6.10+, LOOKUP_LINKAT_EMPTY):
+ * allowed when the caller's struct cred is the file's f_cred, or with
+ * CAP_DAC_READ_SEARCH in f_cred's user namespace; else ENOENT. Stock 7.3:
+ * a CLONE_THREAD sibling shares the cred; a capset() that changes nothing,
+ * a forked child and a child in a new user namespace do not. */
+static int rm_lk(int fd, const char *name) {
+    unlink(name);
+    int r = linkat(fd, "", AT_FDCWD, name, AT_EMPTY_PATH);
+    int e = r == 0 ? 0 : errno;
+    unlink(name);
+    return e;
+}
+static int rm_lk_fd;
+static int rm_lk_thr_res = -9;
+static void *rm_lk_thr(void *a) { (void)a; rm_lk_thr_res = rm_lk(rm_lk_fd, "/tmp/rm_lk_thr"); return NULL; }
+static int rm_lk_child(int userns) {
+    int pfd[2];
+    if (pipe(pfd)) return -99;
+    pid_t c = fork();
+    if (c == 0) {
+        int r = (userns && syscall(SYS_unshare, CLONE_NEWUSER) != 0) ? -1000 - errno : rm_lk(rm_lk_fd, "/tmp/rm_lk_c");
+        write(pfd[1], &r, sizeof r);
+        _exit(0);
+    }
+    int r = -9;
+    read(pfd[0], &r, sizeof r);
+    waitpid(c, NULL, 0);
+    close(pfd[0]);
+    close(pfd[1]);
+    return r;
+}
+static void case_linkat_empty_path_opener_creds(void) {
+    close(open("/tmp/rm_lk_src", O_CREAT | O_WRONLY, 0644));
+    int drop = drop_cap_effective(CAP_DAC_READ_SEARCH);
+    rm_lk_fd = open("/tmp/rm_lk_src", O_RDONLY);
+    int same = rm_lk(rm_lk_fd, "/tmp/rm_lk_a");
+    pthread_t t;
+    pthread_create(&t, NULL, rm_lk_thr, NULL);
+    pthread_join(t, NULL);
+    int noop = drop_cap_effective(CAP_DAC_READ_SEARCH); /* a commit that changes no value */
+    int after_noop = rm_lk(rm_lk_fd, "/tmp/rm_lk_b");
+    int forked = rm_lk_child(0);
+    int userns = rm_lk_child(1);
+    char det[200];
+    snprintf(det, sizeof(det), "capset=%d/%d same_cred=%d clone_thread=%d after_noop_capset=%d forked=%d userns_child=%d",
+             drop, noop, same, rm_lk_thr_res, after_noop, forked, userns);
+    report_case("linkat_empty_path_opener_creds",
+                drop == 0 && noop == 0 && same == 0 && rm_lk_thr_res == 0 && after_noop == ENOENT &&
+                forked == ENOENT && userns == ENOENT, det);
+}
+
+/* setfsuid() from 0 drops CAP_FS_SET from the effective set and raises it
+ * back from the permitted set: stock 7.3 drops 0x10800021f from a full set
+ * (CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID, LINUX_IMMUTABLE,
+ * MKNOD, MAC_OVERRIDE). */
+static int rm_capeff(uint64_t *eff) {
+    struct __user_cap_header_struct h = { _LINUX_CAPABILITY_VERSION_3, 0 };
+    struct __user_cap_data_struct d[2];
+    if (syscall(SYS_capget, &h, d) != 0) return -errno;
+    *eff = d[0].effective | ((uint64_t)d[1].effective << 32);
+    return 0;
+}
+static void case_setfsuid_drops_cap_fs_set(void) {
+    uint64_t before = 0, mid = 0, after = 0;
+    rm_capeff(&before);
+    syscall(SYS_setfsuid, 1000);
+    rm_capeff(&mid);
+    syscall(SYS_setfsuid, 0);
+    rm_capeff(&after);
+    char det[160];
+    snprintf(det, sizeof(det), "before=%llx after_fsuid_1000=%llx dropped=%llx after_fsuid_0=%llx",
+             (unsigned long long)before, (unsigned long long)mid, (unsigned long long)(before & ~mid),
+             (unsigned long long)after);
+    report_case("setfsuid_drops_cap_fs_set",
+                before == 0x1ffffffffffULL && (before & ~mid) == 0x10800021fULL && after == before, det);
+}
+
+/* pidfs_exit(): a thread pidfd of a thread that is not the leader keeps the
+ * thread's exit record, so PIDFD_GET_INFO(PIDFD_INFO_EXIT) works on it after
+ * the thread group is SIGKILLed and reaped (b86: ESRCH). */
+static int rm_pf_pipe[2];
+static void *rm_pf_thread(void *a) {
+    (void)a;
+    pid_t tid = (pid_t)syscall(SYS_gettid);
+    write(rm_pf_pipe[1], &tid, sizeof tid);
+    for (;;) pause();
+    return NULL;
+}
+static void case_pidfd_thread_exit_record(void) {
+    if (pipe(rm_pf_pipe)) { report_case("pidfd_thread_exit_record", 0, "pipe failed"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        pthread_t th;
+        pthread_create(&th, NULL, rm_pf_thread, NULL);
+        for (;;) pause();
+    }
+    pid_t tid = 0;
+    read(rm_pf_pipe[0], &tid, sizeof tid);
+    int pfd = (int)syscall(SYS_pidfd_open, tid, 0x80 /* PIDFD_THREAD */);
+    int perr = pfd < 0 ? errno : 0;
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
+    struct { uint64_t mask, cgroupid; uint32_t ids[11]; int32_t exit_code; } info;
+    memset(&info, 0, sizeof(info));
+    info.mask = 4 | 8; /* PIDFD_INFO_CGROUPID | PIDFD_INFO_EXIT */
+    int r = pfd >= 0 ? ioctl(pfd, 0xC040FF0Bu /* PIDFD_GET_INFO, 64 bytes */, &info) : -1;
+    int e = r == 0 ? 0 : errno;
+    char det[160];
+    snprintf(det, sizeof(det), "open_errno=%d get_info=%d errno=%d mask=%llx exit_code=%x",
+             perr, r, e, (unsigned long long)info.mask, (unsigned)info.exit_code);
+    report_case("pidfd_thread_exit_record",
+                pfd >= 0 && r == 0 && (info.mask & 8) && WIFSIGNALED(info.exit_code) && WTERMSIG(info.exit_code) == SIGKILL, det);
+}
+
+/* linkat(dirfd, name, ..., AT_EMPTY_PATH): do_linkat() sets
+ * LOOKUP_LINKAT_EMPTY whenever the flag is given, and path_init() checks the
+ * dirfd's f_cred for any relative name, not only "". Stock 7.3, dirfd opened
+ * before a capset() commit: relative name ENOENT, absolute name and no flag
+ * both link. */
+static int rm_lk2(int dfd, const char *old, int flags, const char *name) {
+    unlink(name);
+    int r = linkat(dfd, old, AT_FDCWD, name, flags);
+    int e = r == 0 ? 0 : errno;
+    unlink(name);
+    return e;
+}
+static void case_linkat_empty_path_flag_relative_name(void) {
+    mkdir("/tmp/rm_lr_dir", 0755);
+    close(open("/tmp/rm_lr_dir/f", O_CREAT | O_WRONLY, 0644));
+    int drop = drop_cap_effective(CAP_DAC_READ_SEARCH);
+    int dfd = open("/tmp/rm_lr_dir", O_RDONLY | O_DIRECTORY);
+    int commit = drop_cap_effective(CAP_DAC_READ_SEARCH);
+    int rel = rm_lk2(dfd, "f", AT_EMPTY_PATH, "/tmp/rm_lr_a");
+    int abs_ = rm_lk2(dfd, "/tmp/rm_lr_dir/f", AT_EMPTY_PATH, "/tmp/rm_lr_b");
+    int noflag = rm_lk2(dfd, "f", 0, "/tmp/rm_lr_c");
+    int dfd2 = open("/tmp/rm_lr_dir", O_RDONLY | O_DIRECTORY); /* under the current cred */
+    int same = rm_lk2(dfd2, "f", AT_EMPTY_PATH, "/tmp/rm_lr_d");
+    char det[200];
+    snprintf(det, sizeof(det), "capset=%d/%d relative_with_flag=%d absolute_with_flag=%d relative_no_flag=%d same_cred_relative_with_flag=%d",
+             drop, commit, rel, abs_, noflag, same);
+    report_case("linkat_empty_path_flag_relative_name",
+                drop == 0 && commit == 0 && rel == ENOENT && abs_ == 0 && noflag == 0 && same == 0, det);
+}
+
+/* Each thread's credentials are its own struct cred (Linux compares f_cred
+ * with current_cred()). Stock 7.3: a sibling that existed before the
+ * leader's commit keeps the old cred (0) and the leader does not (ENOENT);
+ * a thread made by a thread with its own cred shares it (0); a thread's own
+ * commit makes a new one (ENOENT). */
+static int rm_lt_go[2], rm_lt_done[2], rm_lt_fd, rm_lt_sib = -9;
+static int rm_lt_fdn, rm_lt_child = -9, rm_lt_own = -9, rm_lt_commit = -9;
+static void *rm_lt_sibling(void *a) {
+    (void)a;
+    char c;
+    read(rm_lt_go[0], &c, 1);
+    rm_lt_sib = rm_lk(rm_lt_fd, "/tmp/rm_lt_sib");
+    write(rm_lt_done[1], "x", 1);
+    return NULL;
+}
+static void *rm_lt_grandchild(void *a) { (void)a; rm_lt_child = rm_lk(rm_lt_fdn, "/tmp/rm_lt_gc"); return NULL; }
+static void *rm_lt_nonleader(void *a) {
+    (void)a;
+    rm_lt_commit = drop_cap_effective(CAP_DAC_READ_SEARCH);
+    rm_lt_fdn = open("/tmp/rm_lk_src", O_RDONLY);
+    pthread_t g;
+    pthread_create(&g, NULL, rm_lt_grandchild, NULL);
+    pthread_join(g, NULL);
+    int f3 = open("/tmp/rm_lk_src", O_RDONLY);
+    drop_cap_effective(CAP_DAC_READ_SEARCH);
+    rm_lt_own = rm_lk(f3, "/tmp/rm_lt_own");
+    return NULL;
+}
+static void case_linkat_empty_path_thread_creds(void) {
+    close(open("/tmp/rm_lk_src", O_CREAT | O_WRONLY, 0644));
+    int drop = drop_cap_effective(CAP_DAC_READ_SEARCH);
+    if (pipe(rm_lt_go) || pipe(rm_lt_done)) { report_case("linkat_empty_path_thread_creds", 0, "pipe failed"); return; }
+    rm_lt_fd = open("/tmp/rm_lk_src", O_RDONLY);
+    pthread_t s;
+    pthread_create(&s, NULL, rm_lt_sibling, NULL);
+    usleep(20000);
+    drop_cap_effective(CAP_DAC_READ_SEARCH); /* the leader's commit */
+    write(rm_lt_go[1], "x", 1);
+    char c;
+    read(rm_lt_done[0], &c, 1);
+    pthread_join(s, NULL);
+    int leader = rm_lk(rm_lt_fd, "/tmp/rm_lt_leader");
+    pthread_t n;
+    pthread_create(&n, NULL, rm_lt_nonleader, NULL);
+    pthread_join(n, NULL);
+    char det[200];
+    snprintf(det, sizeof(det), "capset=%d/%d pinned_sibling=%d leader_after_commit=%d thread_of_nonleader=%d nonleader_after_own_commit=%d",
+             drop, rm_lt_commit, rm_lt_sib, leader, rm_lt_child, rm_lt_own);
+    report_case("linkat_empty_path_thread_creds",
+                drop == 0 && rm_lt_commit == 0 && rm_lt_sib == 0 && leader == ENOENT && rm_lt_child == 0 &&
+                rm_lt_own == ENOENT, det);
+}
+
+/* follow_dotdot(): ".." from a deleted directory reaches its old parent,
+ * deleted too (the child dentry holds d_parent); other names in a dead
+ * directory are ENOENT. gVisor UnlinkTest.ChdirProcSelfFdParentDeleted. */
+static void case_dotdot_from_deleted_dir(void) {
+    mkdir("/tmp/rm_dd", 0755);
+    mkdir("/tmp/rm_dd/i", 0755);
+    int fd = open("/tmp/rm_dd/i", O_RDONLY | O_DIRECTORY);
+    int r1 = rmdir("/tmp/rm_dd/i") == 0 ? 0 : errno;
+    int r2 = rmdir("/tmp/rm_dd") == 0 ? 0 : errno;
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/self/fd/%d/..", fd);
+    int cd = chdir(p) == 0 ? 0 : errno;
+    struct stat st;
+    int nl = stat(".", &st) == 0 ? (int)st.st_nlink : -errno;
+    int in_dead = openat(fd, "x", O_RDONLY) >= 0 ? 0 : errno;
+    chdir("/");
+    close(fd);
+    char det[160];
+    snprintf(det, sizeof(det), "fd=%d rmdir=%d/%d chdir_dotdot=%d dot_nlink=%d lookup_in_dead_dir=%d",
+             fd, r1, r2, cd, nl, in_dead);
+    report_case("dotdot_from_deleted_dir", fd >= 0 && r1 == 0 && r2 == 0 && cd == 0 && nl == 0 && in_dead == ENOENT, det);
+}
+
+/* pick_link() touches the link's atime (relatime: atime <= mtime), without
+ * a ctime change. gVisor SymlinkTest.FollowUpdatesATime. */
+static void case_symlink_follow_updates_atime(void) {
+    unlink("/tmp/rm_sa_l");
+    close(open("/tmp/rm_sa_f", O_CREAT | O_WRONLY, 0644));
+    int sl = symlink("/tmp/rm_sa_f", "/tmp/rm_sa_l") == 0 ? 0 : errno;
+    struct timespec ts[2] = { { 1000, 0 }, { 1000, 0 } };
+    int ut = utimensat(AT_FDCWD, "/tmp/rm_sa_l", ts, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : errno;
+    struct stat a, b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    lstat("/tmp/rm_sa_l", &a);
+    int fd = open("/tmp/rm_sa_l", O_RDONLY);
+    if (fd >= 0) close(fd);
+    lstat("/tmp/rm_sa_l", &b);
+    int ctime_same = a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
+    char det[160];
+    snprintf(det, sizeof(det), "symlink=%d utimensat=%d open_fd=%d atime_before=%ld atime_after=%ld ctime_same=%d",
+             sl, ut, fd, (long)a.st_atime, (long)b.st_atime, ctime_same);
+    report_case("symlink_follow_updates_atime",
+                sl == 0 && ut == 0 && fd >= 0 && a.st_atime == 1000 && b.st_atime > 1000 && ctime_same, det);
+}
+
+/* A shared anonymous mapping grown by mremap past its shmem object: the
+ * old pages keep their data, the new one is SIGBUS (shmem_fault() past
+ * i_size), read-write or read-only. gVisor MremapDeathTest.SharedAnon. */
+static int rm_mr_ro(long pg) {
+    pid_t c = fork();
+    if (c == 0) {
+        char *m = mmap(NULL, 2 * pg, PROT_READ, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) _exit(9);
+        char *n = mremap(m, 2 * pg, 3 * pg, MREMAP_MAYMOVE);
+        if (n == MAP_FAILED) _exit(11);
+        if (n[0] != 0 || n[pg] != 0) _exit(12);
+        volatile char x = n[2 * pg];
+        (void)x;
+        _exit(0);
+    }
+    int st = 0;
+    waitpid(c, &st, 0);
+    return st;
+}
+static void case_mremap_shared_anon_sigbus(void) {
+    long pg = sysconf(_SC_PAGESIZE);
+    int ro = rm_mr_ro(pg);
+    pid_t c = fork();
+    if (c == 0) {
+        char *res = mmap(NULL, 4 * pg, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        char *m = mmap(res, 2 * pg, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (m == MAP_FAILED) _exit(9);
+        memset(m, 'a', pg);
+        memset(m + pg, 'b', pg);
+        if (mremap(m, 2 * pg, pg, 0) != m) _exit(10);
+        char *n = mremap(m, pg, 3 * pg, MREMAP_MAYMOVE | MREMAP_FIXED, m + pg);
+        if (n != m + pg) _exit(11);
+        if (n[0] != 'a' || n[pg] != 'b') _exit(12);
+        volatile char x = n[2 * pg];
+        (void)x;
+        _exit(0);
+    }
+    int st = 0;
+    waitpid(c, &st, 0);
+    char det[128];
+    snprintf(det, sizeof(det), "rw_child_status=0x%x ro_child_status=0x%x (exit 9-12: mmap, mremap or data; SIGBUS=%d expected)",
+             st, ro, SIGBUS);
+    report_case("mremap_shared_anon_sigbus",
+                WIFSIGNALED(st) && WTERMSIG(st) == SIGBUS && WIFSIGNALED(ro) && WTERMSIG(ro) == SIGBUS, det);
+}
+
+/* seccomp state is per thread (struct seccomp in task_struct). Stock 7.3:
+ * a filter without TSYNC leaves a sibling unfiltered; TSYNC filters a
+ * sibling that existed before; TSYNC with a sibling running its own
+ * (diverged) filter returns that sibling's tid, or ESRCH with
+ * SECCOMP_FILTER_FLAG_TSYNC_ESRCH, and changes nothing; a thread or a
+ * child made by a filtered thread is filtered. The filters return
+ * ERRNO(EXDEV) for getppid(). */
+static int rm_ts_getppid_errno(void) {
+    long r = syscall(SYS_getppid);
+    return r >= 0 ? 0 : errno;
+}
+static int rm_ts_install(unsigned flags, int nr, int err) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)nr, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (unsigned)err),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = { .len = 4, .filter = f };
+    long r = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, &prog);
+    return r < 0 ? -errno : (int)r;
+}
+struct rm_ts_sib {
+    int go[2], ready[2];
+    int diverge;
+    volatile pid_t tid;
+    int seen;
+};
+static void *rm_ts_sibling(void *a) {
+    struct rm_ts_sib *s = a;
+    s->tid = (pid_t)syscall(SYS_gettid);
+    if (s->diverge) rm_ts_install(0, SYS_getuid, EXDEV);
+    write(s->ready[1], "x", 1);
+    char c;
+    read(s->go[0], &c, 1);
+    s->seen = rm_ts_getppid_errno();
+    return NULL;
+}
+static void rm_ts_start(struct rm_ts_sib *s, pthread_t *t, int diverge) {
+    memset(s, 0, sizeof(*s));
+    pipe(s->go);
+    pipe(s->ready);
+    s->diverge = diverge;
+    pthread_create(t, NULL, rm_ts_sibling, s);
+    char c;
+    read(s->ready[0], &c, 1);
+}
+static void rm_ts_finish(struct rm_ts_sib *s, pthread_t t) {
+    write(s->go[1], "x", 1);
+    pthread_join(t, NULL);
+}
+static int rm_ts_thr_res = -9;
+static void *rm_ts_thr(void *a) { (void)a; rm_ts_thr_res = rm_ts_getppid_errno(); return NULL; }
+static int rm_ts_nl_thread = -9, rm_ts_nl_child = -9, rm_ts_nl_install = -9;
+static void *rm_ts_nonleader(void *a) {
+    (void)a;
+    rm_ts_nl_install = rm_ts_install(0, SYS_getppid, EXDEV);
+    pthread_t t;
+    pthread_create(&t, NULL, rm_ts_thr, NULL);
+    pthread_join(t, NULL);
+    rm_ts_nl_thread = rm_ts_thr_res;
+    pid_t c = fork();
+    if (c == 0) _exit(rm_ts_getppid_errno());
+    int st = 0;
+    waitpid(c, &st, 0);
+    rm_ts_nl_child = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    return NULL;
+}
+/* seccomp survives exec, from the leader and from a non-leader (which
+ * becomes the leader): the exec'd image sees getppid() filtered. */
+static void *rm_ts_exec_thr(void *a) {
+    (void)a;
+    rm_ts_install(0, SYS_getppid, EXDEV);
+    char *av[] = { "test_remediation", "--seccomp-exec-child", NULL };
+    execv("/proc/self/exe", av);
+    _exit(99);
+    return NULL;
+}
+static int rm_ts_exec(int from_thread) {
+    pid_t c = fork();
+    if (c == 0) {
+        if (from_thread) {
+            pthread_t t;
+            pthread_create(&t, NULL, rm_ts_exec_thr, NULL);
+            pthread_join(t, NULL);
+            _exit(98);
+        }
+        rm_ts_install(0, SYS_getppid, EXDEV);
+        char *av[] = { "test_remediation", "--seccomp-exec-child", NULL };
+        execv("/proc/self/exe", av);
+        _exit(99);
+    }
+    int st = 0;
+    waitpid(c, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
+}
+static void case_seccomp_filters_per_thread(void) {
+    int nnp = prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    /* 1: no TSYNC leaves a sibling unfiltered (run in a child: filters stay) */
+    int plain_sib = -9, plain_self = -9;
+    {
+        int pfd[2];
+        pipe(pfd);
+        pid_t c = fork();
+        if (c == 0) {
+            struct rm_ts_sib s;
+            pthread_t t;
+            rm_ts_start(&s, &t, 0);
+            rm_ts_install(0, SYS_getppid, EXDEV);
+            int me = rm_ts_getppid_errno();
+            rm_ts_finish(&s, t);
+            int out[2] = { s.seen, me };
+            write(pfd[1], out, sizeof out);
+            _exit(0);
+        }
+        int in[2] = { -9, -9 };
+        read(pfd[0], in, sizeof in);
+        waitpid(c, NULL, 0);
+        plain_sib = in[0];
+        plain_self = in[1];
+    }
+    /* 2: TSYNC filters a sibling that existed before */
+    int tsync_ret = -9, tsync_sib = -9;
+    {
+        int pfd[2];
+        pipe(pfd);
+        pid_t c = fork();
+        if (c == 0) {
+            struct rm_ts_sib s;
+            pthread_t t;
+            rm_ts_start(&s, &t, 0);
+            int r = rm_ts_install(SECCOMP_FILTER_FLAG_TSYNC, SYS_getppid, EXDEV);
+            rm_ts_finish(&s, t);
+            int out[2] = { r, s.seen };
+            write(pfd[1], out, sizeof out);
+            _exit(0);
+        }
+        int in[2] = { -9, -9 };
+        read(pfd[0], in, sizeof in);
+        waitpid(c, NULL, 0);
+        tsync_ret = in[0];
+        tsync_sib = in[1];
+    }
+    /* 3: a diverged sibling blocks TSYNC: its tid, or ESRCH; nothing changes */
+    int div_ret = -9, div_tid_ok = 0, div_esrch = -9, div_self = -9;
+    {
+        int pfd[2];
+        pipe(pfd);
+        pid_t c = fork();
+        if (c == 0) {
+            struct rm_ts_sib s;
+            pthread_t t;
+            rm_ts_start(&s, &t, 1);
+            int r = rm_ts_install(SECCOMP_FILTER_FLAG_TSYNC, SYS_getppid, EXDEV);
+            int r2 = rm_ts_install(SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_TSYNC_ESRCH, SYS_getppid, EXDEV);
+            int me = rm_ts_getppid_errno();
+            rm_ts_finish(&s, t);
+            int out[4] = { r, r == s.tid, r2, me };
+            write(pfd[1], out, sizeof out);
+            _exit(0);
+        }
+        int in[4] = { -9, 0, -9, -9 };
+        read(pfd[0], in, sizeof in);
+        waitpid(c, NULL, 0);
+        div_ret = in[0];
+        div_tid_ok = in[1];
+        div_esrch = in[2];
+        div_self = in[3];
+    }
+    /* 4: a thread and a child made by a filtered non-leader are filtered */
+    {
+        pid_t c = fork();
+        if (c == 0) {
+            pthread_t n;
+            pthread_create(&n, NULL, rm_ts_nonleader, NULL);
+            pthread_join(n, NULL);
+            int leader = rm_ts_getppid_errno();
+            _exit(((rm_ts_nl_install == 0) << 0) | ((rm_ts_nl_thread == EXDEV) << 1) | ((rm_ts_nl_child == EXDEV) << 2) |
+                  ((leader == 0) << 3));
+        }
+        int st = 0;
+        waitpid(c, &st, 0);
+        rm_ts_nl_child = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    }
+    int exec_leader = rm_ts_exec(0);
+    int exec_thread = rm_ts_exec(1);
+    char det[340];
+    snprintf(det, sizeof(det),
+             "nnp=%d plain:self=%d sibling=%d tsync:ret=%d sibling=%d diverged:ret=%d is_sibling_tid=%d esrch_flag=%d self_after=%d nonleader_bits=0x%x exec_from_leader=%d exec_from_thread=%d",
+             nnp, plain_self, plain_sib, tsync_ret, tsync_sib, div_ret, div_tid_ok, div_esrch, div_self, rm_ts_nl_child,
+             exec_leader, exec_thread);
+    report_case("seccomp_filters_per_thread",
+                nnp == 0 && plain_self == EXDEV && plain_sib == 0 && tsync_ret == 0 && tsync_sib == EXDEV &&
+                div_ret > 0 && div_tid_ok && div_esrch == -ESRCH && div_self == 0 && rm_ts_nl_child == 0xf &&
+                exec_leader == EXDEV && exec_thread == EXDEV, det);
+}
+
+/* seccomp_notify_addfd() with SECCOMP_ADDFD_FLAG_SEND: the tracee installs
+ * the fd and returns it from the trapped syscall; a signal to the supervisor
+ * before the tracee takes the request withdraws it, so the ioctl is EINTR
+ * and a retry succeeds. kselftest user_notification_addfd_send_interrupted
+ * (supervisor SCHED_FIFO 99, signal helper SCHED_FIFO 50, tracee SCHED_IDLE,
+ * one CPU). */
+static void rm_af_usr1(int s) { (void)s; }
+static int rm_af_listener(void) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getppid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = { .len = 4, .filter = f };
+    return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &p);
+}
+/* one run in a child; writes "first errno retry tracee" to fd w */
+static void rm_af_run(int w) {
+    pid_t me = getpid();
+    int cpu = sched_getcpu();
+    if (cpu >= 0) {
+        cpu_set_t s;
+        CPU_ZERO(&s);
+        CPU_SET(cpu, &s);
+        sched_setaffinity(0, sizeof(s), &s);
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = rm_af_usr1;
+    sigaction(SIGUSR1, &sa, NULL);
+    int memfd = memfd_create("rm_af", 0);
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    int l = rm_af_listener();
+    pid_t t = fork();
+    if (t == 0) {
+        long r = syscall(SYS_getppid);
+        _exit(r != 42 ? 1 : fcntl(42, F_GETFD) < 0 ? 2 : 0);
+    }
+    struct seccomp_notif req;
+    memset(&req, 0, sizeof(req));
+    long r1 = -2, r2 = -2;
+    int e1 = 0, e2 = 0, st = -1;
+    if (l >= 0 && ioctl(l, SECCOMP_IOCTL_NOTIF_RECV, &req) == 0) {
+        struct sched_param z = { 0 }, hi = { 99 }, mid = { 50 };
+        sched_setscheduler(t, SCHED_IDLE, &z);
+        sched_setscheduler(0, SCHED_FIFO, &hi);
+        struct seccomp_notif_addfd a = { .id = req.id, .flags = SECCOMP_ADDFD_FLAG_SETFD | SECCOMP_ADDFD_FLAG_SEND,
+                                         .srcfd = memfd, .newfd = 42, .newfd_flags = O_CLOEXEC };
+        pid_t sg = fork();
+        if (sg == 0) {
+            if (sched_setscheduler(0, SCHED_FIFO, &mid) != 0) _exit(1);
+            kill(me, SIGUSR1);
+            _exit(0);
+        }
+        r1 = ioctl(l, SECCOMP_IOCTL_NOTIF_ADDFD, &a);
+        e1 = r1 < 0 ? errno : 0;
+        sched_setscheduler(0, SCHED_OTHER, &z);
+        sched_setscheduler(t, SCHED_OTHER, &z);
+        waitpid(sg, NULL, 0);
+        struct timespec d = { 0, 15000000 };
+        nanosleep(&d, NULL);
+        r2 = ioctl(l, SECCOMP_IOCTL_NOTIF_ADDFD, &a);
+        e2 = r2 < 0 ? errno : 0;
+    }
+    waitpid(t, &st, 0);
+    char b[96];
+    int n = snprintf(b, sizeof(b), "%ld %d %ld %d %d", r1, e1, r2, e2, st);
+    if (write(w, b, n) < 0) { }
+    _exit(0);
+}
+static void case_seccomp_addfd_send_interrupted(void) {
+    char det[300];
+    int off = 0, ok = 1;
+    for (int i = 0; i < 3; i++) {
+        int pp[2];
+        if (pipe(pp) != 0) { report_case("seccomp_addfd_send_interrupted", 0, "pipe"); return; }
+        pid_t c = fork();
+        if (c == 0) { close(pp[0]); rm_af_run(pp[1]); }
+        close(pp[1]);
+        char b[96] = { 0 };
+        ssize_t n = read(pp[0], b, sizeof(b) - 1);
+        close(pp[0]);
+        waitpid(c, NULL, 0);
+        long r1 = -9, r2 = -9;
+        int e1 = -1, e2 = -1, st = -1;
+        if (n <= 0 || sscanf(b, "%ld %d %ld %d %d", &r1, &e1, &r2, &e2, &st) != 5) ok = 0;
+        if (!(r1 == -1 && e1 == EINTR && r2 == 42 && st == 0)) ok = 0;
+        off += snprintf(det + off, sizeof(det) - off, "run%d:first=%ld/%d retry=%ld/%d tracee=0x%x ", i, r1, e1, r2, e2, st);
+    }
+    report_case("seccomp_addfd_send_interrupted", ok, det);
+}
+
+/* Batch 26: open_tree(pidfd, OPEN_TREE_CLONE) mounts the pidfd's pidfs inode,
+ * move_mount() puts it on a file, and opening the file gives a pidfd for the
+ * same task: same st_dev/st_ino, mode 0700, FS_IOC_GETVERSION 0, and it can
+ * signal. The mount holds the task: after the task is reaped the open still
+ * works and the new pidfd reports ESRCH (kselftest pidfd_bind_mount). */
+static void case_pidfd_bind_mount(void) {
+    char det[320];
+    if (unshare(CLONE_NEWNS) != 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+        snprintf(det, sizeof(det), "unshare/make-private errno=%d", errno);
+        report_case("pidfd_bind_mount", 0, det);
+        return;
+    }
+    char tmpl[] = "/tmp/rm_pidfd_bind_XXXXXX";
+    int ft = mkstemp(tmpl);
+    int pfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+    struct stat st1, st2, st3;
+    memset(&st1, 0, sizeof(st1)); memset(&st2, 0, sizeof(st2)); memset(&st3, 0, sizeof(st3));
+    int gen1 = -1, gen2 = -1;
+    fstat(pfd, &st1);
+    ioctl(pfd, 0x80087601 /* FS_IOC_GETVERSION */, &gen1);
+    int t = (int)syscall(SYS_open_tree, pfd, "", 1 /* OPEN_TREE_CLONE */ | O_CLOEXEC | AT_EMPTY_PATH);
+    int te = t < 0 ? errno : 0;
+    int mv = t < 0 ? -1 : (int)syscall(SYS_move_mount, t, "", ft, "", 0x4 | 0x40 /* F/T_EMPTY_PATH */);
+    int mve = mv < 0 ? errno : 0;
+    int o = mv == 0 ? openat(-EBADF, tmpl, O_RDONLY | O_NOCTTY | O_CLOEXEC) : -1;
+    int oe = o < 0 ? errno : 0;
+    int fs2 = t >= 0 ? fstat(t, &st2) : -1;
+    int fs3 = o >= 0 ? fstat(o, &st3) : -1;
+    int g2 = o >= 0 ? ioctl(o, 0x80087601, &gen2) : -1;
+    int sig = o >= 0 ? (int)syscall(SYS_pidfd_send_signal, o, 0, NULL, 0) : -1;
+    if (o >= 0) close(o);
+    if (t >= 0) close(t);
+    int um = mv == 0 ? (umount2(tmpl, 0) == 0 ? 0 : errno) : -1;
+    unlink(tmpl);
+    int live_ok = t >= 0 && mv == 0 && o >= 0 && fs2 == 0 && fs3 == 0 && g2 == 0 && gen2 == gen1 && gen1 == 0 &&
+                  st2.st_dev == st1.st_dev && st2.st_ino == st1.st_ino &&
+                  st3.st_dev == st1.st_dev && st3.st_ino == st1.st_ino &&
+                  st1.st_mode == 0700 && st3.st_mode == 0700 && sig == 0 && um == 0;
+    /* a child reaped while the mount holds its inode */
+    char tmpl2[] = "/tmp/rm_pidfd_dead_XXXXXX";
+    int ft2 = mkstemp(tmpl2);
+    pid_t c = fork();
+    if (c == 0) { pause(); _exit(0); }
+    int cfd = (int)syscall(SYS_pidfd_open, c, 0);
+    int t2 = (int)syscall(SYS_open_tree, cfd, "", 1 | O_CLOEXEC | AT_EMPTY_PATH);
+    int mv2 = t2 < 0 ? -1 : (int)syscall(SYS_move_mount, t2, "", ft2, "", 0x4 | 0x40);
+    if (t2 >= 0) close(t2);
+    close(cfd);
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
+    int o2 = mv2 == 0 ? open(tmpl2, O_RDONLY | O_CLOEXEC) : -1;
+    int o2e = o2 < 0 ? errno : 0;
+    int sig2 = o2 >= 0 ? (int)syscall(SYS_pidfd_send_signal, o2, 0, NULL, 0) : -1;
+    int sig2e = sig2 < 0 ? errno : 0;
+    if (o2 >= 0) close(o2);
+    if (mv2 == 0) umount2(tmpl2, 0);
+    unlink(tmpl2);
+    int dead_ok = mv2 == 0 && o2 >= 0 && sig2 == -1 && sig2e == ESRCH;
+    snprintf(det, sizeof(det),
+             "tree=%d/%d move=%d/%d open=%d/%d gen=%d,%d:%d mode=%o,%o same_tree=%d same_open=%d signal0=%d umount=%d "
+             "reaped: move=%d open=%d/%d signal0=%d/%d",
+             t >= 0, te, mv, mve, o >= 0, oe, gen1, g2, gen2, (unsigned)st1.st_mode, (unsigned)st3.st_mode,
+             fs2 == 0 && st2.st_dev == st1.st_dev && st2.st_ino == st1.st_ino,
+             fs3 == 0 && st3.st_dev == st1.st_dev && st3.st_ino == st1.st_ino, sig, um,
+             mv2, o2 >= 0, o2e, sig2, sig2e);
+    report_case("pidfd_bind_mount", live_ok && dead_ok, det);
+}
+
+/* Batch 25: root can raise fs.nr_open past its 1,048,576 default up to
+ * sysctl_nr_open_max (2,147,483,584), and descriptors follow it.
+ * gVisor RlimitTest.DupLimitedByNROpenSysctl and kselftest unshare_EMFILE. */
+static int rm_nro_write(int v) {
+    char b[32];
+    snprintf(b, sizeof(b), "%d\n", v);
+    return write_str_file("/proc/sys/fs/nr_open", b);
+}
+static void *rm_nro_park(void *arg) {
+    int *stop = (int *)arg;
+    while (!__atomic_load_n(stop, __ATOMIC_ACQUIRE)) usleep(1000);
+    return NULL;
+}
+static void case_nr_open_raised(void) {
+    char det[320];
+    const int base = 1048576;
+    /* the sysctl's range: BITS_PER_LONG .. INT_MAX & -64 */
+    int lo = rm_nro_write(63), hi = rm_nro_write(2147483584), over = rm_nro_write(2147483585);
+    int r0 = rm_nro_write(base);
+    /* gVisor: nr_open 2^22 */
+    int w = rm_nro_write(1 << 22);
+    struct rlimit rl = { (rlim_t)(1 << 22) + 1, (rlim_t)(1 << 22) + 1 };
+    int sr1 = setrlimit(RLIMIT_NOFILE, &rl) == 0 ? 0 : errno;
+    rl.rlim_cur = rl.rlim_max = 1 << 22;
+    int sr2 = setrlimit(RLIMIT_NOFILE, &rl) == 0 ? 0 : errno;
+    int d1 = dup3(2, 1 << 22, 0) >= 0 ? 0 : errno;
+    int d2 = dup3(2, (1 << 22) - 1, 0);
+    int d2e = d2 >= 0 ? 0 : errno;
+    if (d2 >= 0) close(d2);
+    /* kselftest: a descriptor past the old limit, then a shared table that
+     * cannot be copied once nr_open is lowered */
+    int w2 = rm_nro_write(base + 1024);
+    rl.rlim_cur = rl.rlim_max = base + 1024;
+    int sr3 = setrlimit(RLIMIT_NOFILE, &rl) == 0 ? 0 : errno;
+    int d3 = dup2(2, base + 64);
+    int d3e = d3 >= 0 ? 0 : errno;
+    int stop = 0;
+    pthread_t th;
+    int pc = pthread_create(&th, NULL, rm_nro_park, &stop);
+    int w3 = rm_nro_write(base);
+    int un = unshare(CLONE_FILES) == 0 ? 0 : errno;
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+    if (pc == 0) pthread_join(th, NULL);
+    if (d3 >= 0) close(d3);
+    rm_nro_write(base);
+    snprintf(det, sizeof(det),
+             "sysctl 63=%d max=%d max+1=%d restore=%d | 2^22: write=%d rlimit+1=%d rlimit=%d dup3(2^22)=%d dup3(2^22-1)=%d | "
+             "write=%d rlimit=%d dup2(%d)=%d thread=%d lower=%d unshare=%d",
+             lo, hi, over, r0, w, sr1, sr2, d1, d2e, w2, sr3, base + 64, d3e, pc, w3, un);
+    int ok = lo == -EINVAL && hi == 0 && over == -EINVAL && r0 == 0 &&
+             w == 0 && sr1 == EPERM && sr2 == 0 && d1 == EBADF && d2e == 0 &&
+             w2 == 0 && sr3 == 0 && d3e == 0 && pc == 0 && w3 == 0 && un == EMFILE;
+    report_case("nr_open_raised", ok, det);
+}
+
+/* Batch 25: ppoll() sets the caller's signal mask for the call and puts it
+ * back on every return, including EFAULT from an unreadable pollfd array
+ * (Linux restores it in poll_select_finish()). */
+static void case_ppoll_efault_restores_sigmask(void) {
+    char det[200];
+    sigset_t none, during, after;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+    sigemptyset(&during);
+    sigaddset(&during, SIGUSR1);
+    void *pg = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    struct timespec ts0 = { 0, 0 };
+    /* 100 entries: past the 64-entry path that copies onto the stack */
+    int r = (int)syscall(SYS_ppoll, pg, 100, &ts0, &during, 8);
+    int e = r < 0 ? errno : 0;
+    sigprocmask(SIG_SETMASK, NULL, &after);
+    int still = sigismember(&after, SIGUSR1);
+    munmap(pg, 4096);
+    snprintf(det, sizeof(det), "ppoll=%d errno=%d SIGUSR1_blocked_after=%d", r, e, still);
+    report_case("ppoll_efault_restores_sigmask", r == -1 && e == EFAULT && still == 0, det);
+}
+
+/* Batch 27: /proc/self/fd/N of a file is its resolved path, also for a name
+ * relative to the working directory or reached through a symlink, as on
+ * Linux (d_path of the opened file). */
+static void rm_fdp_check(const char *label, int fd, const char *want, int *pass, char *detail, size_t cap, size_t *dl) {
+    char p[64], got[300] = { 0 };
+    if (fd < 0) {
+        snprintf(got, sizeof(got), "open errno=%d", errno);
+    } else {
+        snprintf(p, sizeof(p), "/proc/self/fd/%d", fd);
+        if (readlink(p, got, sizeof(got) - 1) < 0) snprintf(got, sizeof(got), "readlink errno=%d", errno);
+        close(fd);
+    }
+    if (strcmp(got, want) != 0) {
+        *pass = 0;
+        if (*dl < cap) *dl += snprintf(detail + *dl, cap - *dl, "%s=%s ", label, got);
+    }
+}
+
+static void case_fd_path_resolved(void) {
+    char self[256] = { 0 }, detail[1200] = { 0 };
+    size_t dl = 0;
+    int pass = 1;
+    if (readlink("/proc/self/exe", self, sizeof(self) - 1) < 0) {
+        report_case("fd_path_resolved", 0, "readlink /proc/self/exe failed");
+        return;
+    }
+    mkdir("/tmp", 0777);
+    mkdir("/tmp/rm_fdp", 0755);
+    mkdir("/tmp/rm_fdp/real", 0755);
+    unlink("/tmp/rm_fdp/dl");
+    unlink("/tmp/rm_fdp/link");
+    unlink("/tmp/rm_fdp/real/g");
+    unlink("/tmp/rm_fdp/real/h");
+    int fc = open("/tmp/rm_fdp/real/f", O_CREAT | O_WRONLY, 0644);
+    if (fc < 0 || symlink("real", "/tmp/rm_fdp/dl") || symlink(self, "/tmp/rm_fdp/link") || chdir("/tmp/rm_fdp/real")) {
+        report_case("fd_path_resolved", 0, "setup failed");
+        return;
+    }
+    close(fc);
+    rm_fdp_check("cwd_relative", open("f", O_RDONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
+    rm_fdp_check("cwd_relative_wronly", open("f", O_WRONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
+    rm_fdp_check("cwd_relative_creat", open("g", O_CREAT | O_WRONLY, 0644), "/tmp/rm_fdp/real/g", &pass, detail, sizeof(detail), &dl);
+    int d = open("/tmp/rm_fdp", O_RDONLY | O_DIRECTORY);
+    rm_fdp_check("dirfd_relative", openat(d, "real/f", O_RDONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
+    rm_fdp_check("dirfd_symlinked_dir", openat(d, "dl/f", O_RDONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
+    if (d >= 0) close(d);
+    rm_fdp_check("creat_symlinked_dir", open("/tmp/rm_fdp/dl/h", O_CREAT | O_WRONLY, 0644), "/tmp/rm_fdp/real/h", &pass, detail, sizeof(detail), &dl);
+    rm_fdp_check("abs_symlink", open("/tmp/rm_fdp/link", O_RDONLY), self, &pass, detail, sizeof(detail), &dl);
+    rm_fdp_check("abs_double_slash", open("/tmp//rm_fdp/real/f", O_RDONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
+    if (chdir("/tmp/rm_fdp/dl") == 0)
+        rm_fdp_check("cwd_via_symlink", open("f", O_RDONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
+    if (chdir("/tmp/rm_fdp") == 0)
+        rm_fdp_check("relative_symlink", open("link", O_RDONLY), self, &pass, detail, sizeof(detail), &dl);
+    report_case("fd_path_resolved", pass, dl ? detail : "10 opens, each resolved");
+}
+
+/* Batch 28: the names execve gives a new image. comm, AT_EXECFN and a
+ * script's argv come from the name passed (or /dev/fd/N[/name]);
+ * /proc/self/exe is the resolved file. A child run with RM_EXEC_FD set
+ * reports what it got (rm_exec_report). */
+static int rm_exec_report(int argc, char **argv) {
+    int fd = atoi(getenv("RM_EXEC_FD"));
+    char out[1024], comm[32] = { 0 }, exe[256] = { 0 };
+    int cfd = open("/proc/self/comm", O_RDONLY);
+    if (cfd >= 0) {
+        if (read(cfd, comm, sizeof(comm) - 1) < 0) comm[0] = 0;
+        close(cfd);
+    }
+    comm[strcspn(comm, "\n")] = 0;
+    if (readlink("/proc/self/exe", exe, sizeof(exe) - 1) < 0) snprintf(exe, sizeof(exe), "errno%d", errno);
+    const char *fn = (const char *)getauxval(AT_EXECFN);
+    int n = snprintf(out, sizeof(out), "comm=%s execfn=%s exe=%s argv=", comm, fn ? fn : "(null)", exe);
+    for (int i = 0; i < argc && n < (int)sizeof(out) - 64; i++)
+        n += snprintf(out + n, sizeof(out) - n, "%s%s", i ? "," : "", argv[i]);
+    return write(fd, out, strlen(out)) < 0 ? 2 : 0;
+}
+
+static void rm_exec_check(const char *label, int dirfd, const char *path, char *const *av, int flags, const char *cwd,
+                          const char *want, int *pass, char *detail, size_t cap, size_t *dl) {
+    char got[1024] = { 0 };
+    int pp[2];
+    if (pipe(pp)) {
+        snprintf(got, sizeof(got), "pipe errno=%d", errno);
+    } else {
+        pid_t c = fork();
+        if (c == 0) {
+            close(pp[0]);
+            if (cwd && chdir(cwd)) _exit(4);
+            char e[32];
+            snprintf(e, sizeof(e), "RM_EXEC_FD=%d", pp[1]);
+            char *ev[] = { e, NULL };
+            syscall(SYS_execveat, dirfd, path, av, ev, flags);
+            dprintf(pp[1], "exec errno=%d", errno);
+            _exit(3);
+        }
+        close(pp[1]);
+        size_t t = 0;
+        ssize_t r;
+        while (t < sizeof(got) - 1 && (r = read(pp[0], got + t, sizeof(got) - 1 - t)) > 0) t += (size_t)r;
+        got[t] = 0;
+        close(pp[0]);
+        waitpid(c, NULL, 0);
+    }
+    if (strcmp(got, want) != 0) {
+        *pass = 0;
+        if (*dl < cap) *dl += snprintf(detail + *dl, cap - *dl, "%s: [%s] want [%s]; ", label, got, want);
+    }
+}
+
+static void case_exec_names(void) {
+    char self[200] = { 0 }, self15[16], w[600], detail[2400] = { 0 };
+    size_t dl = 0;
+    int pass = 1;
+    if (readlink("/proc/self/exe", self, sizeof(self) - 1) < 0) {
+        report_case("exec_names", 0, "readlink /proc/self/exe failed");
+        return;
+    }
+    const char *sb = strrchr(self, '/');
+    snprintf(self15, sizeof(self15), "%s", sb ? sb + 1 : self);
+    mkdir("/tmp", 0777);
+    mkdir("/tmp/rm_exec", 0755);
+    unlink("/tmp/rm_exec/link");
+    unlink("/tmp/rm_exec/scr");
+    unlink("/tmp/rm_exec/scr2");
+    unlink("/tmp/rm_exec/sl");
+    int ok = symlink(self, "/tmp/rm_exec/link") == 0 && symlink("scr", "/tmp/rm_exec/sl") == 0;
+    int sf = open("/tmp/rm_exec/scr", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    ok = ok && sf >= 0 && dprintf(sf, "#!/tmp/rm_exec/link -o\n") > 0;
+    if (sf >= 0) close(sf);
+    sf = open("/tmp/rm_exec/scr2", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    ok = ok && sf >= 0 && dprintf(sf, "#!/tmp/rm_exec/scr\n") > 0;
+    if (sf >= 0) close(sf);
+    int dfd = open("/tmp/rm_exec", O_PATH | O_DIRECTORY);
+    int ffd = open("/tmp/rm_exec/link", O_RDONLY);
+    if (!ok || dfd < 0 || ffd < 0) {
+        report_case("exec_names", 0, "setup failed");
+        return;
+    }
+    char *a1[] = { "link", NULL };
+    snprintf(w, sizeof(w), "comm=link execfn=/tmp/rm_exec/link exe=%s argv=link", self);
+    rm_exec_check("abs_symlink", AT_FDCWD, "/tmp/rm_exec/link", a1, 0, NULL, w, &pass, detail, sizeof(detail), &dl);
+    char *a2[] = { "x", NULL };
+    snprintf(w, sizeof(w), "comm=link execfn=./link exe=%s argv=x", self);
+    rm_exec_check("rel_symlink", AT_FDCWD, "./link", a2, 0, "/tmp/rm_exec", w, &pass, detail, sizeof(detail), &dl);
+    char *a3[] = { "scr", "a", NULL };
+    snprintf(w, sizeof(w), "comm=scr execfn=/tmp/rm_exec/scr exe=%s argv=/tmp/rm_exec/link,-o,/tmp/rm_exec/scr,a", self);
+    rm_exec_check("abs_script", AT_FDCWD, "/tmp/rm_exec/scr", a3, 0, NULL, w, &pass, detail, sizeof(detail), &dl);
+    char *a4[] = { "sl", NULL };
+    snprintf(w, sizeof(w), "comm=sl execfn=./sl exe=%s argv=/tmp/rm_exec/link,-o,./sl", self);
+    rm_exec_check("rel_symlinked_script", AT_FDCWD, "./sl", a4, 0, "/tmp/rm_exec", w, &pass, detail, sizeof(detail), &dl);
+    char *a5[] = { "scr2", "b", NULL };
+    snprintf(w, sizeof(w), "comm=scr2 execfn=/tmp/rm_exec/scr2 exe=%s argv=/tmp/rm_exec/link,-o,/tmp/rm_exec/scr,/tmp/rm_exec/scr2,b", self);
+    rm_exec_check("nested_script", AT_FDCWD, "/tmp/rm_exec/scr2", a5, 0, NULL, w, &pass, detail, sizeof(detail), &dl);
+    char *a6[] = { "l", NULL };
+    snprintf(w, sizeof(w), "comm=link execfn=/dev/fd/%d/link exe=%s argv=l", dfd, self);
+    rm_exec_check("dirfd_name", dfd, "link", a6, 0, NULL, w, &pass, detail, sizeof(detail), &dl);
+    char *a7[] = { "e", NULL };
+    snprintf(w, sizeof(w), "comm=%s execfn=/dev/fd/%d exe=%s argv=e", self15, ffd, self);
+    rm_exec_check("empty_path", ffd, "", a7, AT_EMPTY_PATH, NULL, w, &pass, detail, sizeof(detail), &dl);
+    char *a8[] = { "s", NULL };
+    snprintf(w, sizeof(w), "comm=scr execfn=/dev/fd/%d/scr exe=%s argv=/tmp/rm_exec/link,-o,/dev/fd/%d/scr", dfd, self, dfd);
+    rm_exec_check("dirfd_script", dfd, "scr", a8, 0, NULL, w, &pass, detail, sizeof(detail), &dl);
+    report_case("exec_names", pass, dl ? detail : "8 execs, each name as on Linux");
+}
+
+/* Batch 30: the RLIMIT_NOFILE hard limit a process starts with is within
+ * fs.nr_open, so setting the limits it already has succeeds (gVisor
+ * RlimitTest.SetRlimitHigher, DupTest.Rlimit, SelectTest.SetrlimitCallNOFILE;
+ * kselftest close_range_cloexec). */
+static void case_nofile_hard_within_nr_open(void) {
+    char det[200];
+    struct rlimit rl = { 0, 0 };
+    long nr_open = -1;
+    FILE *f = fopen("/proc/sys/fs/nr_open", "r");
+    if (f) {
+        if (fscanf(f, "%ld", &nr_open) != 1) nr_open = -1;
+        fclose(f);
+    }
+    int g = getrlimit(RLIMIT_NOFILE, &rl);
+    int s = setrlimit(RLIMIT_NOFILE, &rl);
+    int se = s ? errno : 0;
+    snprintf(det, sizeof(det), "nr_open=%ld cur=%llu max=%llu setrlimit_same=%d/%d", nr_open,
+             (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max, s, se);
+    report_case("nofile_hard_within_nr_open",
+                g == 0 && nr_open > 0 && rl.rlim_max <= (rlim_t)nr_open && s == 0, det);
+}
+
+/* Batch 31: an absolute CLOCK_TAI sleep wakes at its time (kselftest
+ * timers/nanosleep CLOCK_TAI). SIGALRM without SA_RESTART bounds a sleep that
+ * never wakes, so the case reports instead of hanging. */
+static void clock_tai_alarm(int s) { (void)s; }
+static long long ts_ns(struct timespec t) { return (long long)t.tv_sec * 1000000000LL + t.tv_nsec; }
+static void case_clock_tai_abs_sleep(void) {
+    char det[240];
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = clock_tai_alarm;
+    sigaction(SIGALRM, &sa, NULL);
+    struct timespec t, m0, m1, tgt;
+    long long slept[3];
+    int rc[3];
+    /* 0: 10 ms ahead, absolute; 1: 1 s in the past, absolute; 2: 10 ms, relative. */
+    for (int i = 0; i < 3; i++) {
+        alarm(2);
+        clock_gettime(CLOCK_TAI, &t);
+        long long target = ts_ns(t) + (i == 1 ? -1000000000LL : 10000000LL);
+        tgt.tv_sec = target / 1000000000LL;
+        tgt.tv_nsec = target % 1000000000LL;
+        struct timespec rel = { 0, 10000000 };
+        clock_gettime(CLOCK_MONOTONIC, &m0);
+        rc[i] = i == 2 ? clock_nanosleep(CLOCK_TAI, 0, &rel, NULL)
+                       : clock_nanosleep(CLOCK_TAI, TIMER_ABSTIME, &tgt, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &m1);
+        alarm(0);
+        slept[i] = (ts_ns(m1) - ts_ns(m0)) / 1000;
+    }
+    snprintf(det, sizeof(det), "abs+10ms rc=%d slept=%lldus | abs-1s rc=%d slept=%lldus | rel10ms rc=%d slept=%lldus",
+             rc[0], slept[0], rc[1], slept[1], rc[2], slept[2]);
+    report_case("clock_tai_abs_sleep",
+                rc[0] == 0 && slept[0] >= 9000 && slept[0] < 1000000
+                    && rc[1] == 0 && slept[1] < 1000000
+                    && rc[2] == 0 && slept[2] >= 9000 && slept[2] < 1000000,
+                det);
+}
+/* Batch 32: a tracer's wait() reports its tracee's exit, here a tracee that
+ * is the tracer's parent, as in seccomp_bpf's TRACE_syscall fixture. */
+static long long b32_now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000LL + t.tv_nsec / 1000000; }
+static int b32_round(int kill_it, char *out, size_t outn) {
+    int pf[2], rp[2];
+    if (pipe(pf) || pipe(rp)) { snprintf(out, outn, "pipe"); return 0; }
+    pid_t top = fork();
+    if (top == 0) {
+        pid_t tracee = getpid();
+        pid_t tr = fork();
+        if (tr == 0) {
+            char msg[96]; int n, st = 0, r;
+            close(pf[0]); close(rp[0]);
+            if (ptrace(PTRACE_ATTACH, tracee, 0, 0)) { n = snprintf(msg, sizeof msg, "attach errno=%d", errno); write(rp[1], msg, n); _exit(0); }
+            waitpid(tracee, &st, 0);
+            ptrace(PTRACE_CONT, tracee, 0, 0);
+            write(pf[1], "A", 1);
+            long long t0 = b32_now_ms();
+            for (;;) {
+                r = wait(&st);
+                if (r == tracee) { n = snprintf(msg, sizeof msg, "status=0x%x", st); break; }
+                if (b32_now_ms() - t0 > 2000) { n = snprintf(msg, sizeof msg, "none in 2s (wait=%d errno=%d)", r, errno); break; }
+                if (r > 0 && WIFSTOPPED(st)) ptrace(PTRACE_CONT, r, 0, 0);
+            }
+            write(rp[1], msg, n);
+            _exit(0);
+        }
+        prctl(PR_SET_PTRACER, tr, 0, 0, 0);
+        char c; close(pf[1]); read(pf[0], &c, 1);
+        if (kill_it) kill(getpid(), SIGKILL);
+        _exit(3);
+    }
+    close(pf[0]); close(pf[1]); close(rp[1]);
+    int st = 0; waitpid(top, &st, 0);
+    char buf[96] = { 0 };
+    int n = read(rp[0], buf, sizeof buf - 1);
+    close(rp[0]);
+    snprintf(out, outn, "%s", n > 0 ? buf : "no answer");
+    unsigned want = kill_it ? 0x9u : 0x300u;
+    char exp[24]; snprintf(exp, sizeof exp, "status=0x%x", want);
+    return n > 0 && strcmp(buf, exp) == 0;
+}
+static void case_ptrace_tracee_exit_reported(void) {
+    char a[96], b[96], det[220];
+    int ok_kill = b32_round(1, a, sizeof a);
+    int ok_exit = b32_round(0, b, sizeof b);
+    snprintf(det, sizeof(det), "SIGKILL: %s | exit(3): %s", a, b);
+    report_case("ptrace_tracee_exit_reported", ok_kill && ok_exit, det);
+}
+/* Batch 33: closing the last listener fd answers a pending notification
+ * ENOSYS (seccomp_bpf user_notification_closed_listener). */
+static int b33_install_notif(void) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getppid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = { 4, f };
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    return syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &p);
+}
+static void case_seccomp_notif_closed_listener(void) {
+    char det[200];
+    int answered = 0, rounds = 3;
+    long long worst = 0;
+    for (int i = 0; i < rounds; i++) {
+        int rp[2];
+        if (pipe(rp)) break;
+        pid_t w = fork();
+        if (w == 0) {
+            close(rp[0]);
+            int l = b33_install_notif();
+            pid_t c = fork();
+            if (c == 0) {
+                close(l);
+                long r = syscall(__NR_getppid);  /* queued while the parent holds the listener */
+                _exit(r == -1 && errno == ENOSYS ? 0 : 1);
+            }
+            usleep(100000);
+            close(l);
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            int st = 0; pid_t r = 0; long long ms = 0;
+            for (;;) {
+                r = waitpid(c, &st, WNOHANG);
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                ms = (t1.tv_sec - t0.tv_sec) * 1000LL + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+                if (r != 0 || ms > 2000) break;
+                usleep(5000);
+            }
+            if (r == 0) { kill(c, SIGKILL); waitpid(c, &st, 0); ms = -1; }
+            else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) ms = -2;
+            write(rp[1], &ms, sizeof ms);
+            _exit(0);
+        }
+        close(rp[1]);
+        long long ms = -3;
+        if (read(rp[0], &ms, sizeof ms) != sizeof ms) ms = -3;
+        close(rp[0]);
+        waitpid(w, NULL, 0);
+        if (ms >= 0) { answered++; if (ms > worst) worst = ms; }
+        else if (worst >= 0) worst = ms;
+    }
+    snprintf(det, sizeof(det), "%d/%d pending getppid() answered ENOSYS after close; worst=%lldms (-1: still blocked after 2s)",
+             answered, rounds, worst);
+    report_case("seccomp_notif_closed_listener", answered == rounds, det);
+}
+/* Batch 34: NOTIF_RECV gives the task's pid as the receiver sees it: the
+ * pid from the same namespace, 0 from a sibling namespace (seccomp_bpf
+ * user_notification_sibling_pid_ns). */
+static void case_seccomp_notif_recv_pid_ns(void) {
+    char det[200];
+    int l = b33_install_notif();
+    if (l < 0) { report_case("seccomp_notif_recv_pid_ns", 0, "no listener"); return; }
+    struct seccomp_notif req;
+    struct seccomp_notif_resp resp;
+    /* Same namespace: the receiver sees the task's pid. */
+    pid_t t1 = fork();
+    if (t1 == 0) _exit(syscall(__NR_getppid) == 42 ? 0 : 1);
+    alarm(5);
+    memset(&req, 0, sizeof req);
+    int r1 = ioctl(l, SECCOMP_IOCTL_NOTIF_RECV, &req);
+    pid_t seen1 = req.pid;
+    memset(&resp, 0, sizeof resp);
+    resp.id = req.id; resp.val = 42;
+    ioctl(l, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+    int st1 = -1; waitpid(t1, &st1, 0);
+    /* Sibling namespace: a receiver in a new pid namespace cannot see it. */
+    pid_t t2 = fork();
+    if (t2 == 0) _exit(syscall(__NR_getppid) == 42 ? 0 : 1);
+    int rp[2]; pipe(rp);
+    int u = unshare(CLONE_NEWPID);
+    pid_t rcv = fork();
+    if (rcv == 0) {
+        struct seccomp_notif q; struct seccomp_notif_resp a;
+        memset(&q, 0, sizeof q);
+        int r = ioctl(l, SECCOMP_IOCTL_NOTIF_RECV, &q);
+        long long out = r == 0 ? (long long)q.pid : -1000 - errno;
+        memset(&a, 0, sizeof a);
+        a.id = q.id; a.val = 42;
+        ioctl(l, SECCOMP_IOCTL_NOTIF_SEND, &a);
+        write(rp[1], &out, sizeof out);
+        _exit(0);
+    }
+    long long seen2 = -2;
+    if (read(rp[0], &seen2, sizeof seen2) != sizeof seen2) seen2 = -3;
+    int st2 = -1; waitpid(t2, &st2, 0);
+    waitpid(rcv, NULL, 0);
+    alarm(0);
+    snprintf(det, sizeof(det), "same ns: recv=%d pid=%d (task %d) exit=0x%x | sibling ns: unshare=%d pid=%lld exit=0x%x",
+             r1, seen1, t1, st1, u, seen2, st2);
+    report_case("seccomp_notif_recv_pid_ns", r1 == 0 && seen1 == t1 && st1 == 0 && u == 0 && seen2 == 0 && st2 == 0, det);
+}
+/* Batch 35: a supervisor that answers and then closes the listener at once
+ * leaves its task the answer (tools/debug-smoke.sh's user_notif check). */
+static void case_seccomp_notif_reply_then_close(void) {
+    char det[160];
+    int ok = 0, rounds = 5, last = -1;
+    for (int i = 0; i < rounds; i++) {
+        pid_t w = fork();
+        if (w == 0) {
+            int l = b33_install_notif();
+            if (l < 0) _exit(10);
+            pid_t c = fork();
+            if (c == 0) {
+                close(l);
+                _exit(syscall(__NR_getppid) == 0x1337 ? 0 : 20);
+            }
+            struct seccomp_notif req;
+            memset(&req, 0, sizeof req);
+            alarm(5);
+            if (ioctl(l, SECCOMP_IOCTL_NOTIF_RECV, &req) != 0) _exit(15);
+            struct seccomp_notif_resp resp;
+            memset(&resp, 0, sizeof resp);
+            resp.id = req.id; resp.val = 0x1337;
+            if (ioctl(l, SECCOMP_IOCTL_NOTIF_SEND, &resp) != 0) _exit(17);
+            close(l);
+            int st = 0;
+            if (waitpid(c, &st, 0) != c || !WIFEXITED(st)) _exit(18);
+            _exit(WEXITSTATUS(st));
+        }
+        int st = 0;
+        waitpid(w, &st, 0);
+        last = WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
+        if (last == 0) ok++;
+    }
+    snprintf(det, sizeof(det), "%d/%d tasks got the answer sent just before the close (last exit %d; 20: ENOSYS)", ok, rounds, last);
+    report_case("seccomp_notif_reply_then_close", ok == rounds, det);
+}
+/* Batch 36: a thread's exit follows do_exit()'s order: its PTRACE_EVENT_EXIT
+ * stop, then its robust list, then clear_child_tid and the joiner's wakeup.
+ * The dead thread holds many robust mutexes so that a joiner woken too early
+ * finds them before the kernel has marked them. */
+#define B36_NM 2000
+static pthread_mutex_t *b36_mx;
+static int b36_nlock;
+static void b36_init(void) {
+    b36_mx = calloc(B36_NM, sizeof *b36_mx);
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_setrobust(&a, PTHREAD_MUTEX_ROBUST);
+    for (int i = 0; i < B36_NM; i++) pthread_mutex_init(&b36_mx[i], &a);
+}
+static void *b36_locker(void *x) {
+    (void)x;
+    for (int i = 0; i < b36_nlock; i++) pthread_mutex_lock(&b36_mx[i]);
+    return NULL;
+}
+static void case_exit_robust_owner_died_at_join(void) {
+    char det[160];
+    int rounds = 20, owner_died = 0, last = 0;
+    b36_init();
+    b36_nlock = B36_NM;
+    for (int r = 0; r < rounds; r++) {
+        pthread_t t;
+        pthread_create(&t, NULL, b36_locker, NULL);
+        pthread_join(t, NULL);
+        /* The first mutex locked is the last on the robust list. */
+        last = pthread_mutex_trylock(&b36_mx[0]);
+        if (last == EOWNERDEAD) owner_died++;
+        for (int i = 0; i < B36_NM; i++) {
+            if (i > 0 || last == EBUSY) pthread_mutex_lock(&b36_mx[i]);
+            pthread_mutex_consistent(&b36_mx[i]);
+            pthread_mutex_unlock(&b36_mx[i]);
+        }
+    }
+    snprintf(det, sizeof(det), "trylock after pthread_join gave EOWNERDEAD %d/%d (last %d; %d is EBUSY)", owner_died, rounds, last, EBUSY);
+    report_case("exit_robust_owner_died_at_join", owner_died == rounds, det);
+}
+static struct sock_filter b36_allow_f[] = { BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW) };
+static struct sock_fprog b36_allow = { 1, b36_allow_f };
+/* The leader's clear_child_tid word: the sibling waits for the kernel to
+ * clear it, not for glibc's pthread_join, which can return before that. */
+static volatile int b36_leader_tid;
+static void *b36_tsync_sibling(void *x) {
+    (void)x;
+    int v;
+    while ((v = b36_leader_tid) != 0) syscall(SYS_futex, &b36_leader_tid, FUTEX_WAIT, v, NULL, NULL, 0);
+    long r = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &b36_allow);
+    _exit(r == 0 ? 0 : 3);
+}
+/* seccomp_bpf's tsync_vs_dead_thread_leader, with the leader holding many
+ * robust mutexes. */
+static void case_seccomp_tsync_after_leader_exit(void) {
+    char det[160];
+    int rounds = 20, ok = 0, last = 0;
+    b36_init();
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    for (int r = 0; r < rounds; r++) {
+        pid_t c = fork();
+        if (c == 0) {
+            b36_leader_tid = (int)syscall(SYS_gettid);
+            syscall(SYS_set_tid_address, &b36_leader_tid);
+            pthread_t t;
+            pthread_create(&t, NULL, b36_tsync_sibling, NULL);
+            syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &b36_allow);
+            for (int i = 0; i < B36_NM; i++) pthread_mutex_lock(&b36_mx[i]);
+            pthread_exit(NULL);
+        }
+        int st = 0;
+        waitpid(c, &st, 0);
+        last = WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
+        if (last == 0) ok++;
+    }
+    snprintf(det, sizeof(det), "TSYNC once the kernel cleared the exited leader's tid succeeded %d/%d (last exit %d; 3: blocked)", ok, rounds, last);
+    report_case("seccomp_tsync_after_leader_exit", ok == rounds, det);
+}
+static volatile int *b36_shm;
+static void *b36_exiter(void *x) {
+    (void)x;
+    b36_shm[0] = syscall(SYS_gettid);
+    while (!b36_shm[1]) usleep(1000);
+    return NULL;
+}
+static void case_ptrace_event_exit_before_join(void) {
+    char det[160];
+    b36_shm = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pid_t ch = fork();
+    if (ch == 0) {
+        pthread_t t;
+        pthread_create(&t, NULL, b36_exiter, NULL);
+        pthread_join(t, NULL);
+        b36_shm[2] = 1;
+        for (;;) pause();
+    }
+    while (!b36_shm[0]) usleep(1000);
+    pid_t tid = b36_shm[0];
+    if (ptrace(PTRACE_SEIZE, tid, 0, PTRACE_O_TRACEEXIT) != 0) {
+        snprintf(det, sizeof(det), "PTRACE_SEIZE errno=%d", errno);
+        kill(ch, SIGKILL); waitpid(ch, NULL, 0);
+        report_case("ptrace_event_exit_before_join", 0, det);
+        return;
+    }
+    b36_shm[1] = 1;
+    int st = 0;
+    pid_t w = waitpid(tid, &st, __WALL);
+    int stopped = w == tid && WIFSTOPPED(st) && (st >> 8) == (SIGTRAP | (PTRACE_EVENT_EXIT << 8));
+    usleep(300000);
+    int during = b36_shm[2];
+    ptrace(PTRACE_CONT, tid, 0, 0);
+    waitpid(tid, &st, __WALL);
+    for (int i = 0; i < 2000 && !b36_shm[2]; i++) usleep(1000);
+    int after = b36_shm[2];
+    kill(ch, SIGKILL); waitpid(ch, NULL, 0);
+    snprintf(det, sizeof(det), "event-exit stop=%d, joiner returned during the stop=%d, after it=%d", stopped, during, after);
+    report_case("ptrace_event_exit_before_join", stopped && !during && after, det);
+}
+/* Batch 37: NOTIF_RECV gives the id of the thread that made the call. */
+static volatile int b37_tid;
+static void *b37_caller(void *x) {
+    (void)x;
+    b37_tid = syscall(SYS_gettid);
+    return (void *)syscall(__NR_getppid);
+}
+static void case_seccomp_notif_recv_thread_id(void) {
+    char det[160];
+    int l = b33_install_notif();
+    if (l < 0) {
+        snprintf(det, sizeof(det), "install errno=%d", errno);
+        report_case("seccomp_notif_recv_thread_id", 0, det);
+        return;
+    }
+    pthread_t t;
+    pthread_create(&t, NULL, b37_caller, NULL);
+    struct seccomp_notif req;
+    memset(&req, 0, sizeof req);
+    alarm(5);
+    int rc = ioctl(l, SECCOMP_IOCTL_NOTIF_RECV, &req);
+    struct seccomp_notif_resp resp;
+    memset(&resp, 0, sizeof resp);
+    resp.id = req.id; resp.val = 0x1337;
+    ioctl(l, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+    void *rv;
+    pthread_join(t, &rv);
+    snprintf(det, sizeof(det), "recv=%d req.pid=%d caller tid=%d process pid=%d answer=0x%lx", rc, req.pid, b37_tid, getpid(), (long)rv);
+    report_case("seccomp_notif_recv_thread_id", rc == 0 && req.pid == b37_tid && (long)rv == 0x1337, det);
+}
+/* Batch 38: a task moved to another CPU runs as soon as it would have there.
+ * 7 busy loops on CPU0 and 5 on CPU1, so CPU1's vruntime clock runs ahead of
+ * CPU0's. A thread made by a creator pinned to CPU1 starts on CPU1; glibc
+ * then moves it to CPU0 (the affinity attribute) before it first runs. */
+static volatile uint64_t b38_ran_ns;
+static void *b38_thread(void *a) { b38_ran_ns = now_ns(CLOCK_MONOTONIC); return a; }
+static void b38_pin(pid_t p, int cpu) { cpu_set_t s; CPU_ZERO(&s); CPU_SET(cpu, &s); sched_setaffinity(p, sizeof s, &s); }
+static void case_sched_moved_task_runs(void) {
+    char det[200];
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2) { report_case("sched_moved_task_runs", 0, "fewer than 2 CPUs"); return; }
+    volatile uint64_t *res = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (res == MAP_FAILED) { report_case("sched_moved_task_runs", 0, "mmap"); return; }
+    res[0] = res[1] = res[2] = 0;
+    pid_t kid = fork();
+    if (kid == 0) {
+        pid_t sp[12];
+        for (int i = 0; i < 12; i++) { sp[i] = fork(); if (sp[i] == 0) { b38_pin(0, i < 7 ? 0 : 1); for (;;) ; } }
+        sleep(3);
+        uint64_t worst = 0, sum = 0; int rounds = 3;
+        for (int r = 0; r < rounds; r++) {
+            b38_pin(0, 1);
+            pthread_attr_t at; pthread_attr_init(&at);
+            cpu_set_t s; CPU_ZERO(&s); CPU_SET(0, &s);
+            pthread_attr_setaffinity_np(&at, sizeof s, &s);
+            b38_ran_ns = 0;
+            uint64_t t0 = now_ns(CLOCK_MONOTONIC);
+            pthread_t t; pthread_create(&t, &at, b38_thread, NULL); pthread_join(t, NULL);
+            uint64_t d = b38_ran_ns > t0 ? b38_ran_ns - t0 : 0;
+            sum += d; if (d > worst) worst = d;
+            pthread_attr_destroy(&at);
+        }
+        for (int i = 0; i < 12; i++) { kill(sp[i], SIGKILL); waitpid(sp[i], NULL, 0); }
+        res[0] = worst; res[1] = sum / rounds; res[2] = 1;
+        _exit(0);
+    }
+    waitpid(kid, NULL, 0);
+    snprintf(det, sizeof(det), "create to first run on the other CPU: worst %llu us, avg %llu us over 3 threads (limit 250000 us)",
+             (unsigned long long)(res[0] / 1000), (unsigned long long)(res[1] / 1000));
+    report_case("sched_moved_task_runs", res[2] == 1 && res[0] < 250000000ULL, det);
+    munmap((void *)res, 4096);
+}
+
+/* Batch 39: poll() sees a 1-byte pipe write made while it subscribes. The
+ * 1-byte write fast path checked for pollers before storing the byte and never
+ * notified them, so a poller that subscribed in between slept to its timeout. */
+static void case_pipe_poll_sees_1byte_write(void) {
+    char det[200];
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2) { report_case("pipe_poll_sees_1byte_write", 0, "fewer than 2 CPUs"); return; }
+    volatile long *res = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (res == MAP_FAILED) { report_case("pipe_poll_sees_1byte_write", 0, "mmap"); return; }
+    res[0] = res[1] = res[2] = 0;
+    pid_t kid = fork();
+    if (kid == 0) {
+        pid_t sp[12];
+        for (int i = 0; i < 12; i++) { sp[i] = fork(); if (sp[i] == 0) { int st; for (;;) wait(&st); } }
+        int a[2], b[2];
+        if (pipe(a) || pipe(b)) _exit(1);
+        int rounds = 600;
+        b38_pin(0, 1);
+        pid_t c = fork();
+        if (c == 0) {
+            char ch = 'a';
+            b38_pin(0, 0);
+            for (int i = 0; i < rounds; i++) { if (write(a[1], &ch, 1) != 1 || read(b[0], &ch, 1) != 1) _exit(2); }
+            _exit(0);
+        }
+        int late = 0; uint64_t worst = 0; char ch;
+        for (int i = 0; i < rounds; i++) {
+            uint64_t t0 = now_ns(CLOCK_MONOTONIC);
+            struct pollfd pf = { a[0], POLLIN, 0 };
+            poll(&pf, 1, 1000);
+            uint64_t d = now_ns(CLOCK_MONOTONIC) - t0;
+            if (d > worst) worst = d;
+            if (d >= 900000000ULL) late++;
+            if (read(a[0], &ch, 1) != 1 || write(b[1], &ch, 1) != 1) break;
+        }
+        waitpid(c, NULL, 0);
+        for (int i = 0; i < 12; i++) { kill(sp[i], SIGKILL); waitpid(sp[i], NULL, 0); }
+        res[0] = late; res[1] = (long)(worst / 1000); res[2] = 1;
+        _exit(0);
+    }
+    waitpid(kid, NULL, 0);
+    snprintf(det, sizeof(det), "polls that ran to their 1 s timeout although the byte was written: %ld of 600 (worst wait %ld us)", res[0], res[1]);
+    report_case("pipe_poll_sees_1byte_write", res[2] == 1 && res[0] == 0, det);
+    munmap((void *)res, 4096);
+}
+
+static void run_case(const char *name, void (*fn)(void)) {
+    pid_t p = fork();
+    if (p == 0) {
+        alarm(60);
+        fn();
+        _exit(g_fail ? 1 : 0);
+    }
+    int st = 0;
+    waitpid(p, &st, 0);
+    if (WIFSIGNALED(st)) {
+        char det[64];
+        snprintf(det, sizeof(det), "case process killed by signal %d (timeout?)", WTERMSIG(st));
+        report_case(name, 0, det);
+    } else if (WEXITSTATUS(st) != 0) {
+        g_fail = 1;
+    }
+}
+
+static void loopback_up(void) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strcpy(ifr.ifr_name, "lo");
+    if (fd >= 0 && ioctl(fd, SIOCGIFFLAGS, &ifr) == 0 && !(ifr.ifr_flags & IFF_UP)) {
+        ifr.ifr_flags |= IFF_UP;
+        ioctl(fd, SIOCSIFFLAGS, &ifr);
+    }
+    if (fd >= 0) close(fd);
+}
+
+int main(int argc, char **argv) {
+    if (getenv("RM_EXEC_FD")) return rm_exec_report(argc, argv);
+    if (argc == 2 && strcmp(argv[1], "--seccomp-exec-child") == 0) {
+        long r = syscall(SYS_getppid);
+        return r >= 0 ? 0 : errno;
+    }
+    if (argc == 4 && strcmp(argv[1], "--keyring-exec-child") == 0)
+        return keyring_exec_child(argv[2][0] == '1', argv[3][0] == '1');
+    const char *only = argc > 1 ? argv[1] : NULL;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    loopback_up();
+    int saved = ipt_save();
+    if (!only || strstr(only, "xt")) {
+        run_case("xt_udp_loopback_no_raw_socket", case_xt_udp_loopback_no_raw_socket);
+        if (saved == 0) ipt_restore();
+        run_case("xt_unsolicited_ack_not_established", case_xt_unsolicited_ack_not_established);
+        if (saved == 0) ipt_restore();
+        run_case("xt_policy_match", case_xt_policy_match);
+        if (saved == 0) ipt_restore();
+        run_case("xt_policy_ipsec_loopback", case_xt_policy_ipsec_loopback);
+        if (saved == 0) ipt_restore();
+    }
+    /* before any file bind mount: HAS_NONDIR_MOUNTS turns the unlink fast
+     * path off for the rest of the boot */
+    if (!only || strstr(only, "sticky")) run_case("sticky_unlink_needs_cap_fowner", case_sticky_unlink_needs_cap_fowner);
+    if (!only || strstr(only, "ingress")) run_case("tcp_ingress_filter_before_copy", case_tcp_ingress_filter_before_copy);
+    if (!only || strstr(only, "mount")) run_case("mountpoint_ebusy_is_namespace_local", case_mountpoint_ebusy_is_namespace_local);
+    if (!only || strstr(only, "weight")) run_case("cpu_weight_high_cgroup_ids", case_cpu_weight_high_cgroup_ids);
+    if (!only || strstr(only, "pty")) run_case("pty_slot_release_race", case_pty_slot_release_race);
+    if (!only || strstr(only, "hardlink")) run_case("protected_hardlinks", case_protected_hardlinks);
+    if (!only || strstr(only, "uring")) run_case("iouring_nop_read_batch", case_iouring_nop_read_batch);
+    if (!only || strstr(only, "waitid")) run_case("waitid_nowexited_zombie", case_waitid_nowexited_zombie);
+    if (!only || strstr(only, "sigcont")) run_case("kill_sigcont_same_session", case_kill_sigcont_same_session);
+    if (!only || strstr(only, "seccomp")) run_case("seccomp_listener_recv_poll", case_seccomp_listener_recv_poll);
+    if (!only || strstr(only, "seccomp")) run_case("seccomp_actions_and_flags", case_seccomp_actions_and_flags);
+    if (!only || strstr(only, "unixhup")) run_case("unix_shutdown_pollhup", case_unix_shutdown_pollhup);
+    if (!only || strstr(only, "errno")) run_case("errno_table", case_errno_table);
+    if (!only || strstr(only, "openat2")) run_case("openat2_rename_attack", case_openat2_rename_attack);
+    if (!only || strstr(only, "rename")) run_case("rename_file_onto_own_ancestor", case_rename_file_onto_own_ancestor);
+    if (!only || strstr(only, "killpriv")) run_case("killpriv_write_and_chown", case_killpriv_write_and_chown);
+    if (!only || strstr(only, "securebits")) run_case("securebits_per_thread", case_securebits_per_thread);
+    if (!only || strstr(only, "linkat")) run_case("linkat_empty_path_opener_creds", case_linkat_empty_path_opener_creds);
+    if (!only || strstr(only, "fsuid")) run_case("setfsuid_drops_cap_fs_set", case_setfsuid_drops_cap_fs_set);
+    if (!only || strstr(only, "pidfd")) run_case("pidfd_thread_exit_record", case_pidfd_thread_exit_record);
+    if (!only || strstr(only, "linkat")) run_case("linkat_empty_path_flag_relative_name", case_linkat_empty_path_flag_relative_name);
+    if (!only || strstr(only, "linkat")) run_case("linkat_empty_path_thread_creds", case_linkat_empty_path_thread_creds);
+    if (!only || strstr(only, "dotdot")) run_case("dotdot_from_deleted_dir", case_dotdot_from_deleted_dir);
+    if (!only || strstr(only, "atime")) run_case("symlink_follow_updates_atime", case_symlink_follow_updates_atime);
+    if (!only || strstr(only, "mremap")) run_case("mremap_shared_anon_sigbus", case_mremap_shared_anon_sigbus);
+    if (!only || strstr(only, "tsync")) run_case("seccomp_filters_per_thread", case_seccomp_filters_per_thread);
+    if (!only || strstr(only, "addfd")) run_case("seccomp_addfd_send_interrupted", case_seccomp_addfd_send_interrupted);
+    if (!only || strstr(only, "bind")) run_case("pidfd_bind_mount", case_pidfd_bind_mount);
+    if (!only || strstr(only, "nr_open")) run_case("nr_open_raised", case_nr_open_raised);
+    if (!only || strstr(only, "ppoll")) run_case("ppoll_efault_restores_sigmask", case_ppoll_efault_restores_sigmask);
+    if (!only || strstr(only, "exec_names")) run_case("exec_names", case_exec_names);
+    if (!only || strstr(only, "fd_path")) run_case("fd_path_resolved", case_fd_path_resolved);
+    if (!only || strstr(only, "nofile")) run_case("nofile_hard_within_nr_open", case_nofile_hard_within_nr_open);
+    if (!only || strstr(only, "clock_tai")) run_case("clock_tai_abs_sleep", case_clock_tai_abs_sleep);
+    if (!only || strstr(only, "ptrace_exit")) run_case("ptrace_tracee_exit_reported", case_ptrace_tracee_exit_reported);
+    if (!only || strstr(only, "closed_listener")) run_case("seccomp_notif_closed_listener", case_seccomp_notif_closed_listener);
+    if (!only || strstr(only, "recv_pid")) run_case("seccomp_notif_recv_pid_ns", case_seccomp_notif_recv_pid_ns);
+    if (!only || strstr(only, "reply_then_close")) run_case("seccomp_notif_reply_then_close", case_seccomp_notif_reply_then_close);
+    if (!only || strstr(only, "robust_owner_died")) run_case("exit_robust_owner_died_at_join", case_exit_robust_owner_died_at_join);
+    if (!only || strstr(only, "tsync_after_leader")) run_case("seccomp_tsync_after_leader_exit", case_seccomp_tsync_after_leader_exit);
+    if (!only || strstr(only, "event_exit_before_join")) run_case("ptrace_event_exit_before_join", case_ptrace_event_exit_before_join);
+    if (!only || strstr(only, "recv_thread_id")) run_case("seccomp_notif_recv_thread_id", case_seccomp_notif_recv_thread_id);
+    if (!only || strstr(only, "moved_task")) run_case("sched_moved_task_runs", case_sched_moved_task_runs);
+    if (!only || strstr(only, "1byte_write")) run_case("pipe_poll_sees_1byte_write", case_pipe_poll_sees_1byte_write);
+    if (!only || strstr(only, "keyring")) {
+        run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
+        run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);
+        run_case("keyring_join_session_parallel", case_keyring_join_session_parallel);
+    }
+    printf("RM_DONE fail=%d\n", g_fail);
+    return g_fail ? 1 : 0;
+}

@@ -258,7 +258,7 @@ fn current_tid() -> u32 {
 
 fn current_pid_uid() -> (u32, u32) {
     match current_process() {
-        Some(p) => (p.pid, p.cred().euid),
+        Some(p) => (p.pid, crate::perm::current_euid()),
         None => (0, 0),
     }
 }

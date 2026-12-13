@@ -72,7 +72,13 @@ pub struct File {
     pub owner_euid: AtomicU32Cell,
     pub owner_userns: AtomicU32Cell,
     pub owner_cred_set: AtomicBoolCell,
+    /// f_cred: the opener's credential generation (0: none) and user
+    /// namespace, for linkat(AT_EMPTY_PATH).
+    pub opener_cred_gen: u64,
+    pub opener_userns: u32,
     pub f_sig: AtomicU32Cell,
+    /// fasync's fa_fd: the fd F_SETFL used to turn O_ASYNC on, reported as si_fd.
+    pub async_fd: AtomicI32Cell,
     pub ll_trunc_denied: AtomicBoolCell,
     pub ll_ioctl_dev_denied: AtomicBoolCell,
     pub tmpfile_excl: AtomicBoolCell,
@@ -171,6 +177,7 @@ impl File {
         path: Option<String>,
         open_ref_done: bool,
         parent_inotify: Option<((usize, u64), String, bool)>,
+        created: bool,
     ) -> Shared<File> {
         if !open_ref_done {
             fs.open_ref(loc.ino);
@@ -190,6 +197,32 @@ impl File {
                 None => 0,
             },
         };
+        // The opener's credential identity (f_cred): its generation and user
+        // namespace. An override (kernel worker) has no generation.
+        let (opener_cred_gen, opener_userns) = {
+            let mut tk: Option<&'static sched::Task> = None;
+            let mut th: Option<&'static Thread> = None;
+            let _ = sched::arch_sched_op(sched::ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+            let ovr = match tk {
+                Some(t) => t.override_cred_active.load(),
+                None => false,
+            };
+            if ovr {
+                match tk {
+                    Some(t) => (0u64, t.override_cred_userns.load_relaxed()),
+                    None => (0u64, 0u32),
+                }
+            } else {
+                match th {
+                    Some(x) => if x.own_cred_active.load() {
+                        (x.own_cred_gen.load(), x.own_cred_userns.load_relaxed())
+                    } else {
+                        (x.process.cred_gen.load(), x.process.cred_userns.load_relaxed())
+                    },
+                    None => (0u64, 0u32),
+                }
+            }
+        };
         Shared::new(File {
             file_id: NEXT_FILE_ID.fetch_add(1),
             kind: Kind::Inode { ns, loc, fs },
@@ -199,14 +232,17 @@ impl File {
             dir: SpinLock::new(&DIR_CLASS, None),
             poll_gen: AtomicU64Cell::new(ev),
             path,
-            created: false,
+            created,
             owner_type: AtomicU32Cell::new(1),
             owner_pid: AtomicI32Cell::new(0),
             owner_uid: AtomicU32Cell::new(u32::MAX),
             owner_euid: AtomicU32Cell::new(u32::MAX),
             owner_userns: AtomicU32Cell::new(0),
             owner_cred_set: AtomicBoolCell::new(false),
+            opener_cred_gen,
+            opener_userns,
             f_sig: AtomicU32Cell::new(0),
+            async_fd: AtomicI32Cell::new(-1),
             ll_trunc_denied: AtomicBoolCell::new(false),
             ll_ioctl_dev_denied: AtomicBoolCell::new(false),
             tmpfile_excl: AtomicBoolCell::new(false),
@@ -314,6 +350,32 @@ impl File {
             Some(pns) => Some(pns),
             None => derived_pns,
         };
+        // The opener's credential identity (f_cred): its generation and user
+        // namespace. An override (kernel worker) has no generation.
+        let (opener_cred_gen, opener_userns) = {
+            let mut tk: Option<&'static sched::Task> = None;
+            let mut th: Option<&'static Thread> = None;
+            let _ = sched::arch_sched_op(sched::ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+            let ovr = match tk {
+                Some(t) => t.override_cred_active.load(),
+                None => false,
+            };
+            if ovr {
+                match tk {
+                    Some(t) => (0u64, t.override_cred_userns.load_relaxed()),
+                    None => (0u64, 0u32),
+                }
+            } else {
+                match th {
+                    Some(x) => if x.own_cred_active.load() {
+                        (x.own_cred_gen.load(), x.own_cred_userns.load_relaxed())
+                    } else {
+                        (x.process.cred_gen.load(), x.process.cred_userns.load_relaxed())
+                    },
+                    None => (0u64, 0u32),
+                }
+            }
+        };
         Shared::new(File {
             file_id: NEXT_FILE_ID.fetch_add(1),
             kind,
@@ -330,7 +392,10 @@ impl File {
             owner_euid: AtomicU32Cell::new(u32::MAX),
             owner_userns: AtomicU32Cell::new(0),
             owner_cred_set: AtomicBoolCell::new(false),
+            opener_cred_gen,
+            opener_userns,
             f_sig: AtomicU32Cell::new(0),
+            async_fd: AtomicI32Cell::new(-1),
             ll_trunc_denied: AtomicBoolCell::new(false),
             ll_ioctl_dev_denied: AtomicBoolCell::new(false),
             tmpfile_excl: AtomicBoolCell::new(false),
@@ -346,8 +411,8 @@ impl File {
         })
     }
     /// An O_PATH descriptor can be neither: it names a file, nothing more.
-    pub fn readable(&self) -> bool { let f = self.flags.load(); f & O_PATH == 0 && f & O_ACCMODE != O_WRONLY }
-    pub fn writable(&self) -> bool { let f = self.flags.load(); f & O_PATH == 0 && f & O_ACCMODE != O_RDONLY }
+    pub fn readable(&self) -> bool { let f = self.flags.load(); f & O_PATH == 0 && (f & O_ACCMODE == O_RDONLY || f & O_ACCMODE == O_RDWR) }
+    pub fn writable(&self) -> bool { let f = self.flags.load(); f & O_PATH == 0 && (f & O_ACCMODE == O_WRONLY || f & O_ACCMODE == O_RDWR) }
     pub fn is_path(&self) -> bool { self.flags.load() & O_PATH != 0 }
     pub fn nonblock(&self) -> bool { self.flags.load() & O_NONBLOCK != 0 }
     pub fn loc(&self) -> Option<(Arc<Vfs>, Loc)> {
@@ -936,6 +1001,9 @@ pub struct Pipe {
     pub async_files: SpinLock<Vec<WeakShared<File>>>,
     pub(crate) hub: crate::anon::PollHub,
     pub(crate) fifo_key: Option<(usize, u64)>,
+    /// The pipe inode's owner: its creator's fsuid and fsgid (get_pipe_inode()).
+    pub owner_uid: AtomicU32Cell,
+    pub owner_gid: AtomicU32Cell,
 }
 
 exec static PIPE_INO: AtomicU64Cell = AtomicU64Cell::new(0x1000_0000);
@@ -1016,6 +1084,8 @@ impl Pipe {
             async_files: SpinLock::new(&PIPE_ASYNC_CLASS, Vec::new()),
             hub: crate::anon::PollHub::new(),
             fifo_key,
+            owner_uid: AtomicU32Cell::new(crate::sched::current_cred_fsuid_fast()),
+            owner_gid: AtomicU32Cell::new(crate::sched::current_cred_fsgid_fast()),
         })
     }
 
@@ -1222,7 +1292,7 @@ impl Pipe {
                         let async_targets = collect_pipe_async_targets(&self.async_files);
                         let mut ti: usize = 0;
                         while ti < async_targets.len() {
-                            crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO);
+                            crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO, crate::signal::POLL_IN);
                             ti += 1;
                         }
                     }
@@ -1272,7 +1342,7 @@ impl Pipe {
                     let async_targets = collect_pipe_async_targets(&self.async_files);
                     let mut ti: usize = 0;
                     while ti < async_targets.len() {
-                        crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO);
+                        crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO, crate::signal::POLL_IN);
                         ti += 1;
                     }
                 }
@@ -1318,7 +1388,7 @@ impl Pipe {
                         let async_targets = collect_pipe_async_targets(&self.async_files);
                         let mut ti: usize = 0;
                         while ti < async_targets.len() {
-                            crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO);
+                            crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO, crate::signal::POLL_IN);
                             ti += 1;
                         }
                     }
@@ -1480,7 +1550,7 @@ impl Pipe {
                     let async_targets = collect_pipe_async_targets(&self.async_files);
                     let mut ti: usize = 0;
                     while ti < async_targets.len() {
-                        crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO);
+                        crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO, crate::signal::POLL_IN);
                         ti += 1;
                     }
                 }
@@ -1524,7 +1594,7 @@ impl Pipe {
                         let async_targets = collect_pipe_async_targets(&self.async_files);
                         let mut ti: usize = 0;
                         while ti < async_targets.len() {
-                            crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO);
+                            crate::locks::send_file_signal(&async_targets[ti], crate::signal::SIGIO, crate::signal::POLL_IN);
                             ti += 1;
                         }
                     }
@@ -1606,12 +1676,18 @@ impl FilesTable {
         self.owners.load() > 1
     }
 
-    fn stripe_swap(&self, idx: usize, val: Option<Shared<File>>) -> Option<Shared<File>> {
+    /// Puts `val` in slot `idx`, returning what was there. Making room that
+    /// cannot be had is ENOMEM, with nothing changed.
+    fn stripe_swap(&self, idx: usize, val: Option<Shared<File>>) -> Result<Option<Shared<File>>, i32> {
         let s = fd_stripe_idx(idx);
         let sub = idx >> 4usize;
         let mut g = self.stripes[s].slots.lock();
         let slots = &mut *g;
         if val.is_some() {
+            let cur = slots.len();
+            if cur <= sub && slots.try_reserve_exact((sub - cur).saturating_add(1)).is_err() {
+                return Err(ENOMEM);
+            }
             while slots.len() <= sub
                 decreases (sub as int) + 1 - slots@.len(),
             {
@@ -1622,16 +1698,16 @@ impl FilesTable {
                 None => None,
             };
             vops::vec_set(slots, sub, val);
-            prev
+            Ok(prev)
         } else if sub < slots.len() {
             let prev = match &slots[sub] {
                 Some(f) => Some(f.clone()),
                 None => None,
             };
             vops::vec_set(slots, sub, None);
-            prev
+            Ok(prev)
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -1692,7 +1768,8 @@ impl FilesTable {
         }
     }
 
-    /// Zero-clone 1-byte uncontended pipe write fast path (`pipe_pingpong` hot path).
+    /// Zero-clone fast path for a 1-byte write to an uncontended pipe (a
+    /// self-pipe wakeup), taken at syscall entry.
     pub fn try_pipe_write_1byte(&self, fd: i32, ch: u8) -> Option<Result<usize, i32>> {
         if fd < 0 {
             return None;
@@ -1701,6 +1778,7 @@ impl FilesTable {
         let s = fd_stripe_idx(idx);
         let sub = idx >> 4usize;
         let mut wake_pipe: Option<Arc<Pipe>> = None;
+        let mut notify_pipe: Option<Arc<Pipe>> = None;
         let mut did_write = false;
         {
             let g = self.stripes[s].slots.lock();
@@ -1733,8 +1811,16 @@ impl FilesTable {
                                 };
                                 if done_inner {
                                     did_write = true;
+                                    // The gate read `sub_count` before the byte was stored. A
+                                    // poller that subscribed since may have found the pipe
+                                    // empty: re-check after the store, ordered by a full fence
+                                    // against the one `PollHub::set_sub` issues, and notify it.
+                                    crate::sysreg::fence_seq_cst();
                                     if p.wq.has_waiters_seqcst() {
                                         wake_pipe = Some(p.clone());
+                                    }
+                                    if p.hub.sub_count.load_relaxed() != 0 {
+                                        notify_pipe = Some(p.clone());
                                     }
                                 }
                             }
@@ -1746,6 +1832,10 @@ impl FilesTable {
         if did_write {
             if let Some(pw) = wake_pipe {
                 pw.wq.wake_all_sync_nofence();
+            }
+            if let Some(pn) = notify_pipe {
+                pn.edge_gen.fetch_add(1);
+                pn.hub.notify_mask_nofence(1u32);
             }
             return Some(Ok(1));
         }
@@ -1909,7 +1999,13 @@ impl FilesTable {
             return Err(EMFILE);
         }
         let idx = gm.alloc_with_limit(from, FdEntry { file: (), cloexec: fd.cloexec }, nr_open, rlim)?;
-        let prev = self.stripe_swap(idx as usize, Some(fd.file));
+        let prev = match self.stripe_swap(idx as usize, Some(fd.file)) {
+            Ok(p) => p,
+            Err(e) => {
+                if gm.wf() { let _ = gm.close(idx); }
+                return Err(e);
+            }
+        };
         vops::drop_val(g);
         vops::drop_val(prev);
         Ok(idx)
@@ -1950,8 +2046,25 @@ impl FilesTable {
                 return Err(e);
             }
         };
-        let pa = self.stripe_swap(fa as usize, Some(a.file));
-        let pb = self.stripe_swap(fb as usize, Some(b.file));
+        let pa = match self.stripe_swap(fa as usize, Some(a.file)) {
+            Ok(p) => p,
+            Err(e) => {
+                if gm.wf() { let _ = gm.close(fa); }
+                if gm.wf() { let _ = gm.close(fb); }
+                return Err(e);
+            }
+        };
+        let pb = match self.stripe_swap(fb as usize, Some(b.file)) {
+            Ok(p) => p,
+            Err(e) => {
+                let undo = self.stripe_swap(fa as usize, None);
+                if gm.wf() { let _ = gm.close(fa); }
+                if gm.wf() { let _ = gm.close(fb); }
+                vops::drop_val(undo);
+                vops::drop_val(pa);
+                return Err(e);
+            }
+        };
         vops::drop_val(g);
         vops::drop_val(pa);
         vops::drop_val(pb);
@@ -1981,11 +2094,18 @@ impl FilesTable {
                 }
             };
             match res {
-                Ok(idx) => {
-                    let prev = self.stripe_swap(idx as usize, Some(files[i].clone()));
-                    vops::drop_val(prev);
-                    out.push(idx);
-                }
+                Ok(idx) => match self.stripe_swap(idx as usize, Some(files[i].clone())) {
+                    Ok(prev) => {
+                        vops::drop_val(prev);
+                        out.push(idx);
+                    }
+                    Err(e) => {
+                        let gm = &mut *g;
+                        if gm.wf() { let _ = gm.close(idx); }
+                        vops::drop_val(g);
+                        return Err(e);
+                    }
+                },
                 Err(e) => {
                     vops::drop_val(g);
                     return Err(e);
@@ -2004,7 +2124,10 @@ impl FilesTable {
             return Err(EBADF);
         }
         let _ = gm.close(fd)?;
-        let prev = self.stripe_swap(fd as usize, None);
+        let prev = match self.stripe_swap(fd as usize, None) {
+            Ok(p) => p,
+            Err(_) => None,
+        };
         vops::drop_val(g);
         match prev {
             Some(f) => Ok(f),
@@ -2012,16 +2135,39 @@ impl FilesTable {
         }
     }
 
-    pub fn set(&self, idx: usize, fd: Fd) -> Option<Shared<File>> {
+    /// Puts `fd` at `idx` (dup3(), SECCOMP_ADDFD_FLAG_SETFD), returning the
+    /// file it replaced. Making room that cannot be had is ENOMEM, with
+    /// nothing changed (expand_fdtable()).
+    pub fn set(&self, idx: usize, fd: Fd) -> Result<Option<Shared<File>>, i32> {
         let mut g = self.meta.lock();
         let gm = &mut *g;
-        if !gm.wf() || idx >= NR_OPEN_MAX {
-            return None;
+        if !gm.wf() {
+            return Err(EMFILE);
         }
-        let _ = gm.set(idx, FdEntry { file: (), cloexec: fd.cloexec });
-        let prev = self.stripe_swap(idx, Some(fd.file));
+        if idx >= NR_OPEN_MAX {
+            return Err(EBADF);
+        }
+        let mlen = gm.fds.len();
+        if idx >= mlen && gm.fds.try_reserve_exact(idx - mlen + 1).is_err() {
+            return Err(ENOMEM);
+        }
+        let prev_meta = gm.set(idx, FdEntry { file: (), cloexec: fd.cloexec });
+        let prev = match self.stripe_swap(idx, Some(fd.file)) {
+            Ok(p) => p,
+            Err(e) => {
+                match prev_meta {
+                    None => {
+                        if gm.wf() { let _ = gm.close(idx as i32); }
+                    }
+                    Some(pm) => {
+                        if gm.wf() { let _ = gm.set(idx, pm); }
+                    }
+                }
+                return Err(e);
+            }
+        };
         vops::drop_val(g);
-        prev
+        Ok(prev)
     }
 
     pub fn get_cloexec(&self, fd: i32) -> Result<bool, i32> {
@@ -2085,7 +2231,7 @@ impl FilesTable {
                 }
             };
             if did_close {
-                if let Some(f) = self.stripe_swap(i, None) {
+                if let Ok(Some(f)) = self.stripe_swap(i, None) {
                     closed.push(f);
                 }
             }
@@ -2149,7 +2295,7 @@ impl FilesTable {
                         false
                     };
                     if did_close {
-                        if let Some(f) = self.stripe_swap(i, None) {
+                        if let Ok(Some(f)) = self.stripe_swap(i, None) {
                             dropped.push(f);
                         }
                     }
@@ -2511,10 +2657,40 @@ pub struct Thread {
     pub ptrace_seized: AtomicBoolCell,
     pub files_override: SpinLock<Option<Shared<FilesTable>>>,
     pub has_files_override: AtomicBoolCell,
+    /// PF_EXITING: exit_thread() is past its PTRACE_EVENT_EXIT stop. TSYNC
+    /// skips such a thread.
+    pub exiting: AtomicBoolCell,
     pub rchar: AtomicU64Cell,
     pub wchar: AtomicU64Cell,
     pub syscr: AtomicU64Cell,
     pub syscw: AtomicU64Cell,
+    /// True while the thread sleeps TASK_KILLABLE (a seccomp notification the
+    /// supervisor has received under WAIT_KILLABLE_RECV): /proc shows it as 'D'.
+    pub killable_wait: AtomicBoolCell,
+    /// This thread's own credentials once they may differ from the thread group
+    /// leader's (`Process::cred`); None follows the leader. Linux keeps a cred
+    /// per task, and a raw set*id or capset changes the caller only. Written by
+    /// `Process::commit_cred_locked()` alone, under the process's cred lock.
+    pub own_cred: SpinLock<Option<crate::perm::Cred>>,
+    /// Lock-free mirrors of `own_cred` for the CurCred* fast paths; valid while
+    /// `own_cred_active`.
+    pub own_cred_active: AtomicBoolCell,
+    pub own_cred_uid: AtomicU32Cell,
+    pub own_cred_euid: AtomicU32Cell,
+    pub own_cred_fsuid: AtomicU32Cell,
+    pub own_cred_egid: AtomicU32Cell,
+    pub own_cred_fsgid: AtomicU32Cell,
+    pub own_cred_userns: AtomicU32Cell,
+    pub own_cred_cap_eff: AtomicU64Cell,
+    /// The generation of the thread's own credentials (see `Process::cred_gen`).
+    pub own_cred_gen: AtomicU64Cell,
+    /// struct seccomp: this thread's mode and filter chain. Each task has its
+    /// own; a new task takes its creator's (copy_seccomp()), TSYNC gives every
+    /// thread the caller's (seccomp_sync_threads()).
+    pub seccomp_mode: AtomicU32Cell,
+    pub seccomp_allow_bitmap: [AtomicU64Cell; 8],
+    pub seccomp_bitmap_ready: AtomicBoolCell,
+    pub seccomp_filters: SpinLock<Arc<Vec<Shared<Vec<crate::seccomp::SockFilter>>>>>,
 }
 
 pub struct Process {
@@ -2578,6 +2754,11 @@ pub struct Process {
     pub continued: AtomicBoolCell,
     pub stop_wq: WaitQueue,
     pub ptraced: SpinLock<Vec<u32>>,
+    /// Exits of tasks this process traced, for its wait() (exit_notify()).
+    pub ptrace_exits: SpinLock<Vec<PtraceExit>>,
+    /// The tracer to tell when this process is a zombie: its leader was
+    /// traced by a task other than its parent.
+    pub leader_tracer: AtomicU32Cell,
     pub cred: SpinLock<crate::perm::Cred>,
     /// setitimer(): per kind (real, virtual, prof) the expiry, interval and a
     /// generation that cancels timers already queued.
@@ -2589,14 +2770,16 @@ pub struct Process {
     pub sigq: SpinLock<Vec<(u32, crate::signal::Info)>>,
     /// POSIX timers (timer_create): id -> timer.
     pub timers: SpinLock<BTreeMap<i32, crate::signal::PTimer>>,
+    /// signal_struct.next_posix_timer_id: timer_create() takes IDs from this counter
+    /// (masked to 0..INT_MAX, skipping IDs in use). Read and written under `timers`.
+    pub timer_next_id: AtomicU32Cell,
+    /// signal_struct.timer_create_restore_ids (PR_TIMER_CREATE_RESTORE_IDS): timer_create()
+    /// creates the timer with the ID the caller passes in *created_timer_id.
+    pub timer_restore_ids: AtomicBoolCell,
     /// The namespaces it lives in (struct nsproxy, and cred->user_ns).
     pub ns: SpinLock<crate::nsproxy::NsProxy>,
     pub landlock: SpinLock<Vec<Arc<crate::landlock::LandlockLayer>>>,
     pub selinux: SpinLock<crate::selinux::ProcSecAttr>,
-    pub seccomp_mode: AtomicU32Cell,
-    pub seccomp_allow_bitmap: [AtomicU64Cell; 8],
-    pub seccomp_bitmap_ready: AtomicBoolCell,
-    pub seccomp_filters: SpinLock<Arc<Vec<Shared<Vec<crate::seccomp::SockFilter>>>>>,
     pub aio: SpinLock<BTreeMap<u64, Arc<crate::aio::AioCtx>>>,
     pub pidfd_id: u64,
     pub nice: AtomicI32Cell,
@@ -2612,6 +2795,10 @@ pub struct Process {
     pub cg_frozen: AtomicBoolCell,
     /// Lock-free mirror of raw cgroup v2 node id (`0` = root).
     pub cg_v2_raw: AtomicU64Cell,
+    /// `cpu.weight` of the cgroup v2 node in `cg_v2_raw` (0 = default 100).
+    /// Written only with `cgroup::CG_STATE` held, read lock-free by the
+    /// scheduler; unlike a table indexed by cgroup id it has no id limit.
+    pub cg_cpu_weight: AtomicU32Cell,
     /// Number of threads currently parked inside `cgroup::park_if_frozen()`.
     pub cg_parked_threads: AtomicU32Cell,
     /// Cgroup v2 `cpu.max` throttle deadline (monotonic ns, 0 if unthrottled).
@@ -2652,6 +2839,9 @@ pub struct Process {
     pub cred_fsgid: AtomicU32Cell,
     pub cred_userns: AtomicU32Cell,
     pub cred_cap_eff: AtomicU64Cell,
+    /// The identity of `cred` (Linux compares struct cred pointers): a new
+    /// generation from NEXT_CRED_GEN at fork and at every change.
+    pub cred_gen: AtomicU64Cell,
     /// Per-process mount-ns / pid-ns / chroot isolation state (avoids global distro fallback).
     pub ns_is_init_mnt: AtomicBoolCell,
     pub ns_is_init_pid: AtomicBoolCell,
@@ -2683,7 +2873,7 @@ exec static P_TIMERS: LockClass = LockClass::new("proc.timers");
 exec static P_NS: LockClass = LockClass::new("process_nsproxy");
 exec static P_LANDLOCK: LockClass = LockClass::new("proc.landlock");
 exec static P_SELINUX: LockClass = LockClass::new("proc.selinux");
-exec static P_SECCOMP: LockClass = LockClass::new("proc.seccomp");
+exec static T_SECCOMP: LockClass = LockClass::new("thread.seccomp");
 exec static P_AIO: LockClass = LockClass::new("proc.aio");
 exec static P_PRCTL: LockClass = LockClass::new("proc.prctl");
 exec static P_RLIMITS: LockClass = LockClass::new("proc.rlimits");
@@ -2705,11 +2895,25 @@ exec static P_VFORK_DONE: LockClass = LockClass::new("proc.vfork_done");
 exec static P_STOP_WQ: LockClass = LockClass::new("proc.stop_wq");
 exec static P_PTRACE_SI: LockClass = LockClass::new("proc.ptrace_siginfo");
 exec static P_PTRACED: LockClass = LockClass::new("proc.ptraced");
+exec static P_PTRACE_EXITS: LockClass = LockClass::new("proc.ptrace_exits");
+
+/// A traced task's exit, kept for its tracer's wait(): the task's host tid,
+/// its pid in the tracer's pid namespace, its process group, its wait status
+/// and its uid.
+#[derive(Clone, Copy)]
+pub struct PtraceExit {
+    pub tid: u32,
+    pub vpid: u32,
+    pub pgid: u32,
+    pub status: i32,
+    pub uid: u32,
+}
 exec static P_PTRACE_WQ: LockClass = LockClass::new("proc.ptrace_wq");
 exec static T_ALTSTACK: LockClass = LockClass::new("thread.altstack");
 exec static T_SIGQ: LockClass = LockClass::new("thread.sigq");
 exec static T_SAVED_MASK: LockClass = LockClass::new("thread.saved_mask");
 exec static T_COMM: LockClass = LockClass::new("thread.comm");
+exec static T_OWN_CRED: LockClass = LockClass::new("thread.own_cred");
 exec static T_FILES_OVR: LockClass = LockClass::new("thread.files_override");
 exec static PROCS_CLASS: LockClass = LockClass::new("proc_table");
 exec static TIDS_CLASS: LockClass = LockClass::new("tid_table");
@@ -2724,6 +2928,7 @@ pub exec static TIDS: SpinLock<BTreeMap<u32, Arc<Thread>>> = SpinLock::new(&TIDS
 exec static NEXT_PID_CLASS: LockClass = LockClass::new("next_pid");
 exec static NEXT_PID: SpinLock<u32> = SpinLock::new(&NEXT_PID_CLASS, 1);
 exec static NEXT_PIDFD_ID: AtomicU64Cell = AtomicU64Cell::new(1);
+exec static NEXT_CRED_GEN: AtomicU64Cell = AtomicU64Cell::new(1);
 pub exec static PID_MAX: AtomicU32Cell = AtomicU32Cell::new(32768);
 pub exec static TOTAL_FORKS: AtomicU64Cell = AtomicU64Cell::new(0);
 
@@ -2881,9 +3086,88 @@ impl Process {
         self.cred_fsgid.store_relaxed(c.fsgid);
         self.cred_userns.store(c.userns);
         self.cred_cap_eff.store_relaxed(c.cap_eff);
+        self.cred_gen.store(NEXT_CRED_GEN.fetch_add(1));
     }
 
     pub fn cred(&self) -> crate::perm::Cred { *self.cred.lock_irqsave() }
+
+    /// commit_creds() for thread `t` of this process (None: no thread, the
+    /// process itself), with `g`, this process's cred lock, held.
+    /// - The leader (or `force_leader`, for execve) changes `Process::cred`.
+    ///   First, every thread in `others` that still follows the leader is
+    ///   pinned to the old credentials, so only the caller changes.
+    /// - Any other thread changes its own.
+    /// `others` is a snapshot of `threads` taken before `g` (lock order); a
+    /// thread made after it by a non-leader already has its own copy.
+    pub fn commit_cred_locked(
+        &self,
+        g: &mut crate::perm::Cred,
+        t: &Option<Arc<Thread>>,
+        others: &Vec<Arc<Thread>>,
+        nc: crate::perm::Cred,
+        force_leader: bool,
+    ) -> (to_process: bool)
+        ensures
+            force_leader ==> to_process,
+            to_process ==> *final(g) == nc,
+            !to_process ==> *final(g) == *old(g),
+    {
+        let (leader, self_tid) = match t {
+            Some(th) => (force_leader || th.tid == self.pid, th.tid),
+            None => (true, 0u32),
+        };
+        if leader {
+            let old_c = *g;
+            let old_gen = self.cred_gen.load();
+            let mut i: usize = 0;
+            while i < others.len()
+                decreases others.len() - i,
+            {
+                let x = &others[i];
+                if x.tid != self_tid && x.tid != self.pid {
+                    let mut o = x.own_cred.lock_irqsave();
+                    if o.is_none() {
+                        x.own_cred_active.store(false);
+                        x.own_cred_uid.store_relaxed(old_c.uid);
+                        x.own_cred_euid.store_relaxed(old_c.euid);
+                        x.own_cred_fsuid.store_relaxed(old_c.fsuid);
+                        x.own_cred_egid.store_relaxed(old_c.egid);
+                        x.own_cred_fsgid.store_relaxed(old_c.fsgid);
+                        x.own_cred_userns.store_relaxed(old_c.userns);
+                        x.own_cred_cap_eff.store_relaxed(old_c.cap_eff);
+                        x.own_cred_gen.store(old_gen);
+                        *o = Some(old_c);
+                        x.own_cred_active.store(true);
+                    }
+                }
+                i += 1;
+            }
+            if let Some(th) = t {
+                let mut o = th.own_cred.lock_irqsave();
+                th.own_cred_active.store(false);
+                *o = None;
+            }
+            *g = nc;
+            self.sync_cred_mirrors(&nc);
+            true
+        } else {
+            if let Some(th) = t {
+                let mut o = th.own_cred.lock_irqsave();
+                th.own_cred_active.store(false);
+                th.own_cred_uid.store_relaxed(nc.uid);
+                th.own_cred_euid.store_relaxed(nc.euid);
+                th.own_cred_fsuid.store_relaxed(nc.fsuid);
+                th.own_cred_egid.store_relaxed(nc.egid);
+                th.own_cred_fsgid.store_relaxed(nc.fsgid);
+                th.own_cred_userns.store_relaxed(nc.userns);
+                th.own_cred_cap_eff.store_relaxed(nc.cap_eff);
+                th.own_cred_gen.store(NEXT_CRED_GEN.fetch_add(1));
+                *o = Some(nc);
+                th.own_cred_active.store(true);
+            }
+            false
+        }
+    }
 
     pub fn parent_proc(&self) -> Option<Arc<Process>> {
         let ppid = *self.parent.lock_irqsave();
@@ -3009,6 +3293,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         && ns.time_for_children.id == 0;
     let files_init = files.clone();
     let fs_umask = fs.umask;
+    let cred_gen0 = NEXT_CRED_GEN.fetch_add(1);
     Arc::new(Process {
         pid, mm: SpinLock::new(&P_MM, mm), mm_id: AtomicU64Cell::new(mm_id),
         mm_ttbr0: AtomicU64Cell::new(mm_ttbr0),
@@ -3047,6 +3332,8 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         stop_sig: AtomicU32Cell::new(0), stop_reported: AtomicBoolCell::new(false), continued: AtomicBoolCell::new(false),
         stop_wq: WaitQueue::with_class(&P_STOP_WQ),
         ptraced: SpinLock::new(&P_PTRACED, Vec::new()),
+        ptrace_exits: SpinLock::new(&P_PTRACE_EXITS, Vec::new()),
+        leader_tracer: AtomicU32Cell::new(0),
         cred: SpinLock::new(&P_CRED, cred),
         cred_uid: AtomicU32Cell::new(cred.uid),
         cred_euid: AtomicU32Cell::new(cred.euid),
@@ -3056,21 +3343,15 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         cred_fsgid: AtomicU32Cell::new(cred.fsgid),
         cred_userns: AtomicU32Cell::new(cred.userns),
         cred_cap_eff: AtomicU64Cell::new(cred.cap_eff),
+        cred_gen: AtomicU64Cell::new(cred_gen0),
         ns_is_init_mnt: AtomicBoolCell::new(ns_is_init_mnt),
         ns_is_init_pid: AtomicBoolCell::new(ns_is_init_pid),
         ns_is_all_init: AtomicBoolCell::new(ns_is_all_init),
         posix_lock_bloom: AtomicU64Cell::new(0),
-        has_chroot: AtomicBoolCell::new(false), umask: AtomicU32Cell::new(fs_umask), itimers: SpinLock::new(&P_ITIMER, [(0, 0, 0); 3]), oom_score_adj: AtomicI32Cell::new(0), prctl: SpinLock::new(&P_PRCTL, BTreeMap::new()), sigq: SpinLock::new(&P_SIGQ, Vec::new()), timers: SpinLock::new(&P_TIMERS, BTreeMap::new()),
+        has_chroot: AtomicBoolCell::new(false), umask: AtomicU32Cell::new(fs_umask), itimers: SpinLock::new(&P_ITIMER, [(0, 0, 0); 3]), oom_score_adj: AtomicI32Cell::new(0), prctl: SpinLock::new(&P_PRCTL, BTreeMap::new()), sigq: SpinLock::new(&P_SIGQ, Vec::new()), timers: SpinLock::new(&P_TIMERS, BTreeMap::new()), timer_next_id: AtomicU32Cell::new(0), timer_restore_ids: AtomicBoolCell::new(false),
         ns: SpinLock::new(&P_NS, ns),
         landlock: SpinLock::new(&P_LANDLOCK, Vec::new()),
         selinux: SpinLock::new(&P_SELINUX, crate::selinux::ProcSecAttr::new()),
-        seccomp_mode: AtomicU32Cell::new(0),
-        seccomp_allow_bitmap: [
-            AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-            AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-        ],
-        seccomp_bitmap_ready: AtomicBoolCell::new(false),
-        seccomp_filters: SpinLock::new(&P_SECCOMP, Arc::new(Vec::new())),
         aio: SpinLock::new(&P_AIO, BTreeMap::new()),
         pidfd_id: NEXT_PIDFD_ID.fetch_add(1),
         nice: AtomicI32Cell::new(0),
@@ -3084,6 +3365,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         ioprio: AtomicU16Cell::new(0),
         cg_frozen: AtomicBoolCell::new(false),
         cg_v2_raw: AtomicU64Cell::new(0),
+        cg_cpu_weight: AtomicU32Cell::new(0),
         cg_parked_threads: AtomicU32Cell::new(0),
         cg_cpu_throttle_until: AtomicU64Cell::new(0),
         cg_mem_high_over: AtomicU64Cell::new(0),
@@ -3161,10 +3443,29 @@ fn new_thread(tid: u32, p: Arc<Process>, sigmask: u64) -> Arc<Thread> {
         ptrace_seized: AtomicBoolCell::new(false),
         files_override: SpinLock::new(&T_FILES_OVR, None),
         has_files_override: AtomicBoolCell::new(false),
+        exiting: AtomicBoolCell::new(false),
         rchar: AtomicU64Cell::new(0),
         wchar: AtomicU64Cell::new(0),
         syscr: AtomicU64Cell::new(0),
         syscw: AtomicU64Cell::new(0),
+        killable_wait: AtomicBoolCell::new(false),
+        own_cred: SpinLock::new(&T_OWN_CRED, None),
+        own_cred_active: AtomicBoolCell::new(false),
+        own_cred_uid: AtomicU32Cell::new(0),
+        own_cred_euid: AtomicU32Cell::new(0),
+        own_cred_fsuid: AtomicU32Cell::new(0),
+        own_cred_egid: AtomicU32Cell::new(0),
+        own_cred_fsgid: AtomicU32Cell::new(0),
+        own_cred_userns: AtomicU32Cell::new(0),
+        own_cred_cap_eff: AtomicU64Cell::new(0),
+        own_cred_gen: AtomicU64Cell::new(0),
+        seccomp_mode: AtomicU32Cell::new(0),
+        seccomp_allow_bitmap: [
+            AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+            AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+        ],
+        seccomp_bitmap_ready: AtomicBoolCell::new(false),
+        seccomp_filters: SpinLock::new(&T_SECCOMP, Arc::new(Vec::new())),
     })
 }
 
@@ -3339,7 +3640,7 @@ pub fn clone(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tls: u64, c
 }
 
 pub fn clone_into(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64, target_cg: Option<u64>) -> Result<u32, i32> {
-    clone_into_tid(regs, flags, stack, ptid, tls, ctid, target_cg, None)
+    clone_into_tid(regs, flags, stack, ptid, tls, ctid, target_cg, Vec::new(), false, false)
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(never))]
@@ -3348,7 +3649,7 @@ fn clone_sighand(sh_ref: &Shared<SpinLock<[uapi::Sigaction; 65]>>) -> Shared<Spi
     Shared::new(SpinLock::new(&SIGHAND_CLASS, s))
 }
 
-pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64, target_cg: Option<u64>, req_tid: Option<u32>) -> Result<u32, i32> {
+pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64, target_cg: Option<u64>, req_tids: Vec<u32>, clear_sighand: bool, newtime: bool) -> Result<u32, i32> {
     let me = match current_thread() {
         Some(t) => t,
         None => return Err(EINVAL),
@@ -3358,24 +3659,35 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     if flags & (crate::nsproxy::CLONE_NEWNS | CLONE_FS) == (crate::nsproxy::CLONE_NEWNS | CLONE_FS) { return Err(EINVAL); }
     if flags & CLONE_THREAD != 0 && flags & CLONE_SIGHAND == 0 { return Err(EINVAL); }
     if flags & CLONE_SIGHAND != 0 && flags & CLONE_VM == 0 { return Err(EINVAL); }
+    // copy_process(): an init (SIGNAL_UNKILLABLE) may not make siblings; they would never be reaped
+    if flags & CLONE_PARENT != 0 {
+        let my_pns = p.ns.lock_irqsave().pid.clone();
+        if p.pid == 1 || my_pns.is_ns_init(p.pid) { return Err(EINVAL); }
+    }
     crate::nsproxy::check_clone(flags)?;
     // copy_namespaces(): the child's namespaces and credentials, before anything is made
     let parent_pns = p.ns.lock_irqsave().pid.clone();
     let parent_time_id = p.ns.lock_irqsave().time.id;
+    // copy_creds(): the new task starts with the calling thread's credentials.
+    let my_cred = {
+        let own = *me.own_cred.lock_irqsave();
+        crate::perm::pick_cred(own, p.cred())
+    };
     let (child_ns, child_cred) = if flags & CLONE_THREAD == 0 {
         // current_chrooted(): the VFS root outside the fs lock (it sleeps)
         let vroot = crate::storage::ns().root();
         let chrooted = p.fs.lock_irqsave().root != vroot;
         let old = p.ns.lock_irqsave().clone();
-        crate::nsproxy::copy(flags, &old, &p.cred(), chrooted, false)?
+        crate::nsproxy::copy(if newtime { flags | crate::nsproxy::CLONE_NEWTIME } else { flags }, &old, &my_cred, chrooted, false)?
     } else {
-        (p.ns.lock_irqsave().clone(), p.cred())
+        (p.ns.lock_irqsave().clone(), my_cred)
     };
     if child_ns.time.id != 0 {
         child_ns.time.freeze_and_init_vvar();
     }
     {
-        let ruid = p.cred_uid.load_relaxed();
+        // copy_process(): RLIMIT_NPROC counts against the new task's real uid.
+        let ruid = my_cred.uid;
         let nproc_lim = p.rlimits.lock_irqsave()[image_proc::process::RLIMIT_NPROC as usize][0];
         let is_priv = crate::perm::has(crate::perm::CAP_SYS_ADMIN)
             || crate::perm::has(crate::perm::CAP_SYS_RESOURCE);
@@ -3386,14 +3698,21 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
             }
         }
     }
+    // alloc_pid(): set_tid holds at most one number per pid namespace level
+    let tid_levels = (child_ns.pid.level as usize).saturating_add(1);
+    if req_tids.len() > tid_levels {
+        return Err(EINVAL);
+    }
     if flags & CLONE_THREAD == 0 {
         crate::cgroup::try_fork_admit(p.pid, target_cg)?;
     }
-    let tid = match req_tid {
-        Some(r) => alloc_specific_pid(r)?,
-        None => alloc_pid()?,
+    // a full list ends with the number in the root namespace, the host's
+    let tid = if req_tids.len() == tid_levels {
+        alloc_specific_pid(req_tids[tid_levels - 1])?
+    } else {
+        alloc_pid()?
     };
-    let child_vpid = child_ns.pid.register_host_id(tid)?;
+    let child_vpid = child_ns.pid.register_host_id(tid, req_tids.as_slice())?;
     let (proc_, new_proc) = if flags & CLONE_THREAD != 0 {
         (p.clone(), false)
     } else {
@@ -3447,6 +3766,24 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         let sighand = if flags & CLONE_SIGHAND != 0 {
             p.sighand_unshared.store(false);
             p.sighand.lock_irqsave().clone()
+        } else if clear_sighand {
+            let sh_ref = p.sighand.lock_irqsave().clone();
+            let mut acts = *sh_ref.lock_irqsave();
+            let mut si: usize = 0;
+            while si < 65
+                decreases 65 - si,
+            {
+                let mut a = acts[si];
+                if a.sa_handler != image_proc::signal::SIG_IGN {
+                    a.sa_handler = image_proc::signal::SIG_DFL;
+                }
+                a.sa_flags = 0;
+                a.sa_restorer = 0;
+                a.sa_mask = uapi::SigsetT { sig: [0u64; 1] };
+                acts[si] = a;
+                si += 1;
+            }
+            Shared::new(SpinLock::new(&SIGHAND_CLASS, acts))
         } else {
             let sh_ref = p.sighand.lock_irqsave().clone();
             clone_sighand(&sh_ref)
@@ -3457,7 +3794,7 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         if flags & CLONE_SIGHAND != 0 {
             np.sighand_unshared.store(false);
         }
-        np.sig_caught_mask.store_relaxed(p.sig_caught_mask.load_relaxed());
+        np.sig_caught_mask.store_relaxed(if clear_sighand { 0 } else { p.sig_caught_mask.load_relaxed() });
         np.vdso_base.store_relaxed(p.vdso_base.load_relaxed());
         np.exit_signal.store((flags & 0xff) as u32);
         np.has_chroot.store(p.has_chroot.load());
@@ -3533,23 +3870,6 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
             let ll = p.landlock.lock_irqsave().clone();
             *np.landlock.lock_irqsave() = ll;
         }
-        let smode = p.seccomp_mode.load();
-        np.seccomp_mode.store(smode);
-        if smode == 2 {
-            let mut sbi: usize = 0;
-            while sbi < 8
-                invariant 0 <= sbi <= 8,
-                decreases 8 - sbi,
-            {
-                np.seccomp_allow_bitmap[sbi].store(p.seccomp_allow_bitmap[sbi].load());
-                sbi += 1;
-            }
-            np.seccomp_bitmap_ready.store(p.seccomp_bitmap_ready.load());
-        }
-        if smode != 0 {
-            let sf = p.seccomp_filters.lock_irqsave().clone();
-            *np.seccomp_filters.lock_irqsave() = sf;
-        }
         if flags & CLONE_FS != 0 { np.fs_id.store(p.fs_id.load()); }
         if flags & 0x8000_0000 != 0 { np.io_id.store(p.io_id.load()); }
         if flags & crate::nsproxy::CLONE_SYSVSEM != 0 { np.sysvsem_id.store(p.sysvsem_id.load()); }
@@ -3567,6 +3887,20 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     let cur_comm = me.comm.lock_irqsave().clone();
     let t = new_thread(tid, proc_.clone(), me.sigmask.load());
     *t.comm.lock_irqsave() = cur_comm;
+    if !new_proc && me.tid != p.pid {
+        // A thread made by a non-leader keeps a copy of its creator's credentials,
+        // the same struct cred (copy_creds() with CLONE_THREAD): same generation.
+        let creator_gen = if me.own_cred_active.load() { me.own_cred_gen.load() } else { p.cred_gen.load() };
+        let mut g = proc_.cred.lock_irqsave();
+        let _ = proc_.commit_cred_locked(&mut *g, &Some(t.clone()), &Vec::new(), child_cred, false);
+        t.own_cred_gen.store(creator_gen);
+    }
+    crate::keys::on_clone(p.pid, proc_.pid, tid, new_proc);
+    if (flags & (CLONE_VM | CLONE_VFORK)) != CLONE_VM && me.has_altstack.load() {
+        let ss = *me.altstack.lock_irqsave();
+        *t.altstack.lock_irqsave() = ss;
+        t.has_altstack.store(true);
+    }
     if !new_proc {
         t.nice.store(me.nice.load());
         if (flags & CLONE_FILES) == 0 {
@@ -3586,12 +3920,54 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     t.tpidr.store(tpidr_val);
     t.copy_pac_keys_from(&me);
     if flags & CLONE_CHILD_CLEARTID != 0 { t.clear_child_tid.store(ctid); }
+    if new_proc {
+        // copy_seccomp() for a new process: under the creator's thread list
+        // lock, which a sibling's TSYNC holds, so the child gets the chain,
+        // bitmap and mode from before that sync or from after it, not a mix.
+        let pths = p.threads.lock_irqsave();
+        let smode = me.seccomp_mode.load();
+        if smode != 0 {
+            let sf = me.seccomp_filters.lock_irqsave().clone();
+            *t.seccomp_filters.lock_irqsave() = sf;
+            let mut sbi: usize = 0;
+            while sbi < 8
+                invariant 0 <= sbi <= 8,
+                decreases 8 - sbi,
+            {
+                t.seccomp_allow_bitmap[sbi].store(me.seccomp_allow_bitmap[sbi].load());
+                sbi += 1;
+            }
+            t.seccomp_bitmap_ready.store(me.seccomp_bitmap_ready.load());
+            t.seccomp_mode.store(smode);
+        }
+        vfs::vops::drop_val(pths);
+    }
     {
         let mut ths = proc_.threads.lock_irqsave();
         if !new_proc && proc_.exiting.load() {
             vfs::vops::drop_val(ths);
             proc_.ns.lock_irqsave().pid.clone().unregister_host_id(tid);
             return Err(crate::signal::ERESTARTNOINTR);
+        }
+        if !new_proc {
+            // copy_seccomp() for a thread: under the thread list lock, which
+            // TSYNC holds, so a thread made while a sibling syncs either is
+            // synced or copies the synced chain.
+            let smode = me.seccomp_mode.load();
+            if smode != 0 {
+                let sf = me.seccomp_filters.lock_irqsave().clone();
+                *t.seccomp_filters.lock_irqsave() = sf;
+                let mut sbi: usize = 0;
+                while sbi < 8
+                    invariant 0 <= sbi <= 8,
+                    decreases 8 - sbi,
+                {
+                    t.seccomp_allow_bitmap[sbi].store(me.seccomp_allow_bitmap[sbi].load());
+                    sbi += 1;
+                }
+                t.seccomp_bitmap_ready.store(me.seccomp_bitmap_ready.load());
+                t.seccomp_mode.store(smode);
+            }
         }
         ths.push(t.clone());
         proc_.thread_count.store(ths.len() as u32);
@@ -3711,6 +4087,7 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
             }
             proc_.ns.lock_irqsave().pid.clone().unregister_host_id(tid);
             crate::cgroup::on_thread_exit(tid);
+            crate::keys::drop_task_bindings(proc_.pid, tid, new_proc, new_proc);
             if new_proc {
                 let parent_pid = *proc_.parent.lock_irqsave();
                 if parent_pid != 0 {
@@ -3760,12 +4137,34 @@ pub fn promote_to_leader(p: &Arc<Process>, me: &Arc<Thread>) -> Arc<Thread> {
     }
     let old_tid = me.tid;
     let leader = new_thread(p.pid, p.clone(), me.sigmask.load());
+    let me_own = *me.own_cred.lock_irqsave();
+    if let Some(c) = me_own {
+        let mut g = p.cred.lock_irqsave();
+        let _ = p.commit_cred_locked(&mut *g, &Some(leader.clone()), &Vec::new(), c, true);
+    }
     leader.task_id.store(me.task_id.load());
     leader.pending.store(me.pending.load());
     let sigq = me.sigq.lock_irqsave().clone();
     *leader.sigq.lock_irqsave() = sigq;
     leader.nice.store(me.nice.load());
     leader.ioprio.store(me.ioprio.load());
+    // seccomp survives exec: the thread that becomes the leader keeps its mode
+    // and filters.
+    let smode = me.seccomp_mode.load();
+    if smode != 0 {
+        let sf = me.seccomp_filters.lock_irqsave().clone();
+        *leader.seccomp_filters.lock_irqsave() = sf;
+        let mut sbi: usize = 0;
+        while sbi < 8
+            invariant 0 <= sbi <= 8,
+            decreases 8 - sbi,
+        {
+            leader.seccomp_allow_bitmap[sbi].store(me.seccomp_allow_bitmap[sbi].load());
+            sbi += 1;
+        }
+        leader.seccomp_bitmap_ready.store(me.seccomp_bitmap_ready.load());
+        leader.seccomp_mode.store(smode);
+    }
     let tpid = me.ptracer_pid.swap(0);
     if tpid != 0 {
         leader.ptracer_pid.store(tpid);
@@ -3911,16 +4310,20 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
         crate::signal::send_thread(&kill_peers[ki], crate::signal::SIGKILL);
         ki += 1;
     }
+    // do_exit()'s order: the PTRACE_EVENT_EXIT stop, PF_EXITING, the robust
+    // list (futex_exit_release()), then clear_child_tid (mm_release()). A
+    // joiner that returns finds the thread past all of them.
+    crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_EXIT, code as u64, None);
+    t.exiting.store(true);
+    let rhead = t.robust_list_head.swap(0);
+    let rlen = t.robust_list_len.swap(0);
+    crate::futex::exit_robust_list(t.tid, rhead, rlen);
     // clear_child_tid: zero it and wake a futex waiter (pthread_join)
     let ctid = t.clear_child_tid.swap(0);
     if ctid != 0 {
         let _ = crate::uaccess::write_val(ctid, &0u32);
         crate::futex::wake_unverified(ctid, 1, false);
     }
-    crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_EXIT, code as u64, None);
-    let rhead = t.robust_list_head.swap(0);
-    let rlen = t.robust_list_len.swap(0);
-    crate::futex::exit_robust_list(t.tid, rhead, rlen);
     p.mm_exiting.fetch_add(1);
     let tr = t.rchar.load_relaxed();
     if tr != 0 { let _ = p.rchar.fetch_add(tr); }
@@ -3959,10 +4362,32 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
         }
     };
     TIDS.lock_irqsave().remove(&t.tid);
+    // pidfs_exit(): a thread that is not the leader leaves its exit record on
+    // its thread pidfds (the leader's comes with the process's). A thread
+    // killed by a group exit reports the group's code.
+    if t.tid != p.pid {
+        crate::anon::record_pidfd_exit(&p, Some((&*t, if group { p.exit_status.load() } else { code })));
+    }
+    // seccomp_filter_release(): the thread is done with its filters.
+    crate::seccomp::release_filters(&*t);
     let old_tracer = t.ptracer_pid.swap(0);
     t.ptrace_opts.store(0);
     if old_tracer != 0 {
         if let Some(tracer) = find_process(old_tracer) {
+            // exit_notify(): the tracer hears of the exit first. The report
+            // goes on its list before the thread leaves `ptraced`, so its
+            // wait() never sees neither.
+            let real_parent = *p.parent.lock_irqsave();
+            let how = crate::ptrace::ptrace_exit_report(t.tid == p.pid, real_parent == old_tracer);
+            if how == crate::ptrace::PTRACE_EXIT_NOW {
+                let status = if group || p.exiting.load() { p.exit_status.load() } else { code };
+                let uid = p.cred().uid;
+                let vpid = tracer.ns.lock_irqsave().pid.vpid_of(t.tid);
+                tracer.ptrace_exits.lock_irqsave().push(PtraceExit { tid: t.tid, vpid, pgid: p.pgid.load(), status, uid });
+                crate::signal::send_process_info(&tracer, crate::signal::SIGCHLD, crate::signal::chld_info(t.tid, uid, status, 0));
+            } else if how == crate::ptrace::PTRACE_EXIT_AT_ZOMBIE {
+                p.leader_tracer.store(old_tracer);
+            }
             vec_remove_u32(&mut *tracer.ptraced.lock_irqsave(), t.tid);
             tracer.child_wq.wake_all();
         }
@@ -3982,12 +4407,14 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             pns.unregister_host_id(t.tid);
         }
         crate::cgroup::on_thread_exit(t.tid);
+        crate::keys::drop_task_bindings(p.pid, t.tid, false, false);
     } else {
         crate::tty::disassociate_ctty(&p);
         crate::ipc::exit(p.pid);
         crate::binder::on_process_exit(p.pid);
         crate::numa_mm::on_process_exit(p.pid);
         crate::cgroup::on_exit(p.pid);
+        crate::keys::drop_task_bindings(p.pid, t.tid, true, true);
         if pns.is_ns_init(p.pid) {
             let victim_pids = pns.mark_init_dead();
             let mut vi: usize = 0;
@@ -4079,6 +4506,7 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             }
         }
         // Release any tracees if this exiting process was tracing others.
+        let _ = vops::mem_replace(&mut *p.ptrace_exits.lock_irqsave(), Vec::new());
         let to_release: Vec<Arc<Thread>> = {
             let pt_tids: Vec<u32> = {
                 let mut pt = p.ptraced.lock_irqsave();
@@ -4232,8 +4660,19 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             crate::psci::system_off(true);
         }
         p.zombie.store(true);
-        crate::anon::record_pidfd_exit(&p);
+        crate::anon::record_pidfd_exit(&p, None);
         crate::anon::wake_pidfds(p.pid);
+        let lt = p.leader_tracer.swap(0);
+        if lt != 0 {
+            if let Some(tracer) = find_process(lt) {
+                let status = p.exit_status.load();
+                let uid = p.cred().uid;
+                let vpid = tracer.ns.lock_irqsave().pid.vpid_of(p.pid);
+                tracer.ptrace_exits.lock_irqsave().push(PtraceExit { tid: p.pid, vpid, pgid: p.pgid.load(), status, uid });
+                crate::signal::send_process_info(&tracer, crate::signal::SIGCHLD, crate::signal::chld_info(p.pid, uid, status, p.utime_ns.load()));
+                tracer.child_wq.wake_all();
+            }
+        }
         let parent = p.parent_proc(); // guard dropped before the wakeups
         if let Some(parent) = parent {
             let status = p.exit_status.load();
@@ -4322,6 +4761,7 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
             && (options & (WSTOPPED | WCONTINUED)) == 0
             && (pid == -1 || pid > 0)
             && me.ptraced.lock_irqsave().borrow().is_empty()
+            && me.ptrace_exits.lock_irqsave().borrow().is_empty()
         {
             let mut ch = me.children.lock_irqsave();
             let ch_len: usize;
@@ -4406,6 +4846,7 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                     false
                 } else {
                     !me.ptraced.lock_irqsave().borrow().is_empty()
+                        || !me.ptrace_exits.lock_irqsave().borrow().is_empty()
                 };
                 ch_hit || pt_hit || crate::signal::pending_for_current()
             });
@@ -4475,7 +4916,43 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
             }
             pmi += 1;
         }
-        if matching.is_empty() && matching_pt.is_empty() { return Err(ECHILD); }
+        // The tracer's reports of traced tasks that exited: how many, and
+        // the first this wait() asks for.
+        let (pe_len, pe_hit): (usize, Option<PtraceExit>) = {
+            let pe = me.ptrace_exits.lock_irqsave();
+            let pv = &*pe;
+            let mut hit: Option<PtraceExit> = None;
+            let mut pei: usize = 0;
+            while pei < pv.len()
+                invariant 0 <= pei <= pv@.len(),
+                decreases pv@.len() - pei,
+            {
+                if wait_pid_matches(pid, pv[pei].tid, pv[pei].pgid, me_pgid) {
+                    hit = Some(pv[pei]);
+                    break;
+                }
+                pei += 1;
+            }
+            (pv.len(), hit)
+        };
+        if matching.is_empty() && matching_pt.is_empty() && pe_hit.is_none() { return Err(ECHILD); }
+        // Linux wait_consider_task(): a reapable zombie only satisfies
+        // WEXITED; without it the zombie leaves notask_error (ECHILD) set, so
+        // when every candidate is a zombie nothing can ever be reported.
+        if options & WEXITED == 0 && matching_pt.is_empty() {
+            let mut all_zombie = true;
+            let mut azi: usize = 0;
+            while azi < matching.len()
+                invariant 0 <= azi <= matching@.len(),
+                decreases matching@.len() - azi,
+            {
+                if !matching[azi].zombie.load() {
+                    all_zombie = false;
+                }
+                azi += 1;
+            }
+            if all_zombie { return Err(ECHILD); }
+        }
         if options & WEXITED != 0 {
             let mut zi: usize = 0;
             while zi < matching.len()
@@ -4507,6 +4984,24 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                     return Ok((vpid, z.exit_status.load(), z_ut, z_st, z.cred().uid, z_ru));
                 }
                 zi += 1;
+            }
+            if let Some(e) = pe_hit {
+                if !nowait {
+                    let mut pe = me.ptrace_exits.lock_irqsave();
+                    let pv = &mut *pe;
+                    let mut ri: usize = 0;
+                    while ri < pv.len()
+                        invariant 0 <= ri <= pv@.len(),
+                        decreases pv@.len() - ri,
+                    {
+                        if pv[ri].tid == e.tid {
+                            let _ = pv.remove(ri);
+                            break;
+                        }
+                        ri += 1;
+                    }
+                }
+                return Ok((e.vpid, e.status, 0, 0, e.uid, ChildRusage::zero()));
             }
         }
         let mut si: usize = 0;
@@ -4599,7 +5094,36 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                 }
                 hit
             };
-            let pt_hit = if ch_hit {
+            // Without WEXITED, children that have all become zombies can never
+            // be reported: wake so the rescan above returns ECHILD.
+            let zombie_hit = if ch_hit || options & WEXITED != 0 {
+                false
+            } else {
+                let all_z = {
+                    let ch = me.children.lock_irqsave();
+                    let chr = ch.borrow();
+                    let mut any_match = false;
+                    let mut any_live = false;
+                    let mut q: usize = 0;
+                    while q < chr.len()
+                        invariant
+                            0 <= q <= chr@.len(),
+                        decreases chr@.len() - q,
+                    {
+                        let k = &chr[q];
+                        if wait_pid_matches(pid, k.pid, k.pgid.load(), me_pgid) {
+                            any_match = true;
+                            if !k.zombie.load() {
+                                any_live = true;
+                            }
+                        }
+                        q += 1;
+                    }
+                    any_match && !any_live
+                };
+                all_z && me.ptraced.lock_irqsave().borrow().is_empty()
+            };
+            let pt_hit = if ch_hit || zombie_hit {
                 false
             } else {
                 let pt_snap: Vec<u32> = me.ptraced.lock_irqsave().clone();
@@ -4625,7 +5149,9 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                 }
                 hit
             };
-            ch_hit || pt_hit || crate::signal::pending_for_current()
+            ch_hit || zombie_hit || pt_hit
+                || me.ptrace_exits.lock_irqsave().borrow().len() != pe_len
+                || crate::signal::pending_for_current()
         });
     }
 }

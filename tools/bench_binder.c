@@ -24,8 +24,8 @@
 #define BC_FREE_BUFFER          0x40086303U
 #define BC_INCREFS              0x40046304U
 #define BC_ACQUIRE              0x40046305U
-#define BC_INCREFS_DONE         0x40106306U
-#define BC_ACQUIRE_DONE         0x40106307U
+#define BC_INCREFS_DONE         0x40106308U  /* _IOW('c', 8, struct binder_ptr_cookie) */
+#define BC_ACQUIRE_DONE         0x40106309U  /* _IOW('c', 9, struct binder_ptr_cookie) */
 #define BC_ENTER_LOOPER         0x0000630cU
 
 #define BR_ERROR                0x80047200U
@@ -129,7 +129,13 @@ static void ack_refcmd(int fd, uint32_t cmd, const struct k_ptr_cookie *pc) {
     memcpy(wb, &cmd, 4);
     memcpy(wb + 4, pc, sizeof(*pc));
     struct k_binder_wr wr = { sizeof(wb), 0, (uint64_t)(uintptr_t)wb, 0, 0, 0 };
-    (void)ioctl(fd, BINDER_WRITE_READ, &wr);
+    /* A rejected ack (e.g. a wrong command number) must stop the benchmark,
+     * not leave the node's reference counts unacknowledged. */
+    if (ioctl(fd, BINDER_WRITE_READ, &wr) != 0 || (size_t)wr.write_consumed != sizeof(wb)) {
+        fprintf(stderr, "BINDER_BENCH_ACK_FAILED cmd=0x%08x errno=%d consumed=%llu\n",
+                cmd, errno, (unsigned long long)wr.write_consumed);
+        _exit(5);
+    }
 }
 
 int main(void) {

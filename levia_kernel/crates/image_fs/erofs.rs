@@ -1134,23 +1134,35 @@ impl ErofsFs {
             let k1 = (lo1 >> 12) & 0x3;
             let v1 = lo1 & 0x0fff;
             let h1 = k1 != Z_EROFS_LCLUSTER_TYPE_NONHEAD;
-            if !h0 && big_pc && (v0 & 0x0800) != 0 {
-                let c0 = (v0 & 0x07ff) as u32;
-                if c0 > 0 {
-                    cur_blk = cur_blk.saturating_add(c0);
-                }
-            }
-            let b0 = cur_blk;
-            if h0 {
-                let mut step: u32 = 1;
-                if i + 1 < n_lclusters && big_pc && !h1 && (v1 & 0x0800) != 0 {
-                    let c1 = (v1 & 0x07ff) as u32;
-                    if c1 > 0 {
-                        step = c1;
+            let b0 = if big_pc {
+                if !h0 && (v0 & 0x0800) != 0 {
+                    let c0 = (v0 & 0x07ff) as u32;
+                    if c0 > 0 {
+                        cur_blk = cur_blk.saturating_add(c0);
                     }
                 }
-                cur_blk = cur_blk.saturating_add(step);
-            }
+                let blk0 = cur_blk;
+                if h0 {
+                    let mut step: u32 = 1;
+                    if i + 1 < n_lclusters && !h1 && (v1 & 0x0800) != 0 {
+                        let c1 = (v1 & 0x07ff) as u32;
+                        if c1 > 0 {
+                            step = c1;
+                        }
+                    }
+                    cur_blk = cur_blk.saturating_add(step);
+                }
+                blk0
+            } else {
+                if h0 {
+                    cur_blk = cur_blk.saturating_add(1);
+                }
+                let blk0 = cur_blk;
+                if i + 1 < n_lclusters && h1 {
+                    cur_blk = cur_blk.saturating_add(1);
+                }
+                blk0
+            };
             out.push(LclusterInfo {
                 kind: k0,
                 clusterofs: v0,
@@ -1196,28 +1208,36 @@ impl ErofsFs {
                     let k = (lo >> 12) & 0x3;
                     let v = lo & 0x0fff;
                     let is_head = k != Z_EROFS_LCLUSTER_TYPE_NONHEAD;
-                    if sub == 0 && !is_head && big_pc && (v & 0x0800) != 0 {
-                        let c0 = (v & 0x07ff) as u32;
-                        if c0 > 0 {
-                            cur_blk = cur_blk.saturating_add(c0);
-                        }
-                    }
-                    let blk_here = cur_blk;
-                    if is_head {
-                        let mut step: u32 = 1;
-                        if big_pc && sub + 1 < 16 {
-                            let nlo = read_bits_le(pk, (sub + 1) * 14, 14);
-                            let nk = (nlo >> 12) & 0x3;
-                            let nv = nlo & 0x0fff;
-                            if nk == Z_EROFS_LCLUSTER_TYPE_NONHEAD && (nv & 0x0800) != 0 {
-                                let cn = (nv & 0x07ff) as u32;
-                                if cn > 0 {
-                                    step = cn;
-                                }
+                    let blk_here = if big_pc {
+                        if sub == 0 && !is_head && (v & 0x0800) != 0 {
+                            let c0 = (v & 0x07ff) as u32;
+                            if c0 > 0 {
+                                cur_blk = cur_blk.saturating_add(c0);
                             }
                         }
-                        cur_blk = cur_blk.saturating_add(step);
-                    }
+                        let bh = cur_blk;
+                        if is_head {
+                            let mut step: u32 = 1;
+                            if sub + 1 < 16 {
+                                let nlo = read_bits_le(pk, (sub + 1) * 14, 14);
+                                let nk = (nlo >> 12) & 0x3;
+                                let nv = nlo & 0x0fff;
+                                if nk == Z_EROFS_LCLUSTER_TYPE_NONHEAD && (nv & 0x0800) != 0 {
+                                    let cn = (nv & 0x07ff) as u32;
+                                    if cn > 0 {
+                                        step = cn;
+                                    }
+                                }
+                            }
+                            cur_blk = cur_blk.saturating_add(step);
+                        }
+                        bh
+                    } else {
+                        if is_head {
+                            cur_blk = cur_blk.saturating_add(1);
+                        }
+                        cur_blk
+                    };
                     out.push(LclusterInfo {
                         kind: k,
                         clusterofs: v,
@@ -1251,23 +1271,35 @@ impl ErofsFs {
             let k1 = (lo1 >> 12) & 0x3;
             let v1 = lo1 & 0x0fff;
             let h1 = k1 != Z_EROFS_LCLUSTER_TYPE_NONHEAD;
-            if !h0 && big_pc && (v0 & 0x0800) != 0 {
-                let c0 = (v0 & 0x07ff) as u32;
-                if c0 > 0 {
-                    cur_blk = cur_blk.saturating_add(c0);
-                }
-            }
-            let b0 = cur_blk;
-            if h0 {
-                let mut step: u32 = 1;
-                if i + 1 < n_lclusters && big_pc && !h1 && (v1 & 0x0800) != 0 {
-                    let c1 = (v1 & 0x07ff) as u32;
-                    if c1 > 0 {
-                        step = c1;
+            let b0 = if big_pc {
+                if !h0 && (v0 & 0x0800) != 0 {
+                    let c0 = (v0 & 0x07ff) as u32;
+                    if c0 > 0 {
+                        cur_blk = cur_blk.saturating_add(c0);
                     }
                 }
-                cur_blk = cur_blk.saturating_add(step);
-            }
+                let blk0 = cur_blk;
+                if h0 {
+                    let mut step: u32 = 1;
+                    if i + 1 < n_lclusters && !h1 && (v1 & 0x0800) != 0 {
+                        let c1 = (v1 & 0x07ff) as u32;
+                        if c1 > 0 {
+                            step = c1;
+                        }
+                    }
+                    cur_blk = cur_blk.saturating_add(step);
+                }
+                blk0
+            } else {
+                if h0 {
+                    cur_blk = cur_blk.saturating_add(1);
+                }
+                let blk0 = cur_blk;
+                if i + 1 < n_lclusters && h1 {
+                    cur_blk = cur_blk.saturating_add(1);
+                }
+                blk0
+            };
             out.push(LclusterInfo {
                 kind: k0,
                 clusterofs: v0,

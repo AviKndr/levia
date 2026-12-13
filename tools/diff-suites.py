@@ -2,7 +2,7 @@
 """Differential HVF QEMU runner for upstream gVisor syscall tests and arm64 kselftests.
 
 Executes identical compiled binaries from suites-arm64.ext4 side-by-side on:
-  - stock-linux-6.18-arm64.Image (differential oracle)
+  - stock-linux-7.3-arm64.Image (differential oracle; 6.18 if 7.3 is absent)
   - bazel-bin/levia_kernel/image/Image (levia_kernel)
 """
 import argparse
@@ -17,16 +17,41 @@ import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VM_OUT = os.environ.get("LEVIA_OUT_DIR", os.path.join(REPO_ROOT, ".build", "vm"))
-DANGER_RE = re.compile(r"Kernel panic|Oops:|Internal error:|Unable to handle kernel|BUG:|avos-rust: PANIC")
+sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+from console_health import DANGER_RE, format_findings, scan_text  # noqa: E402
 BEGIN_RE = re.compile(r"^=== SUITE_BEGIN (\S+) ===$")
 END_RE = re.compile(r"^=== SUITE_END (\S+) rc=(-?\d+) ===$")
 GTEST_OK_RE = re.compile(r"^\[\s+OK\s+\]\s+(\S+)")
 GTEST_FAIL_RE = re.compile(r"^\[\s+FAILED\s+\]\s+(\S+)")
 GTEST_SKIP_RE = re.compile(r"^\[\s+SKIPPED\s+\]\s+(\S+)")
 KTAP_OK_RE = re.compile(r"^(not )?ok\s+\d+\s+(.*)$")
+# A kernel log line can land on the same console line as a TAP result
+# ("ok 17 global.KILL_one[   81.145088] audit: ..."). The printk timestamp
+# and what follows it are not part of the case name.
+KLOG_TAIL_RE = re.compile(r"\[\s*\d+\.\d{6}\]\s.*$")
+# A pid in a /proc path ("... gives path '/proc/2477/exe'") differs between
+# the two kernels' runs; the case is the same.
+PROC_PID_RE = re.compile(r"/proc/\d+/")
+# gtest's closing "[  FAILED  ] 2 tests, listed below:" is not a test case.
+GTEST_FAIL_SUMMARY_RE = re.compile(r"^\[\s+FAILED\s+\]\s+\d+ tests?, listed below")
 
 
-def make_shard_initrd(base_initrd, tests, per_test_timeout, out_initrd):
+# Binaries that get more than --per-test-timeout seconds (owner decision,
+# 2026-12-12). gvisor:alarm runs AlarmTest.Interrupt and the other alarm cases
+# in one binary; together they can pass 20 s on a correct kernel (it failed on
+# b84 and b85 at the limit and passed in both b86 runs). A slower limit does
+# not pass a wrong answer: a case that fails still fails.
+BINARY_TIMEOUT_S = {
+    "gvisor:alarm": 60,
+}
+
+
+def binary_timeout(tid, per_test_timeout):
+    """The timeout(1) limit for one binary: its override, if larger."""
+    return max(per_test_timeout, BINARY_TIMEOUT_S.get(tid, 0))
+
+
+def shard_script(tests, per_test_timeout):
     lines = [
         "#!/bin/sh",
         "mkdir -p /mnt/suites /tmp/test_tmp",
@@ -42,10 +67,14 @@ def make_shard_initrd(base_initrd, tests, per_test_timeout, out_initrd):
         lines.append(f'echo "=== SUITE_BEGIN {tid} ==="')
         extra_arg = " --gtest_color=no" if tid.startswith("gvisor:") else ""
         lines.append(
-            f'rc=0; timeout {per_test_timeout} "/mnt/suites/{rel_path}"{extra_arg} 2>&1 || rc=$?'
+            f'rc=0; timeout {binary_timeout(tid, per_test_timeout)} "/mnt/suites/{rel_path}"{extra_arg} 2>&1 || rc=$?'
         )
         lines.append(f'echo "=== SUITE_END {tid} rc=$rc ==="')
-    autorun = "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n"
+
+
+def make_shard_initrd(base_initrd, tests, per_test_timeout, out_initrd):
+    autorun = shard_script(tests, per_test_timeout)
 
     with tempfile.TemporaryDirectory(prefix="levia_ds_ovl_") as td:
         ap = os.path.join(td, "autorun.sh")
@@ -89,7 +118,10 @@ def run_shard(kernel_img, initrd, suites_disk, timeout_s, log_path):
             p.wait()
             rc = -99
     txt = open(log_path, encoding="utf-8", errors="replace").read()
-    return rc, bool(DANGER_RE.search(txt)), txt
+    findings = scan_text(txt)
+    if findings:
+        print(format_findings(findings, label=log_path), file=sys.stderr, flush=True)
+    return rc, bool(findings), txt
 
 
 def parse_shard_log(txt):
@@ -112,7 +144,7 @@ def parse_shard_log(txt):
             for cl in cur_lines:
                 if suite_kind == "gvisor":
                     m_ok = GTEST_OK_RE.match(cl)
-                    m_fl = GTEST_FAIL_RE.match(cl)
+                    m_fl = None if GTEST_FAIL_SUMMARY_RE.match(cl) else GTEST_FAIL_RE.match(cl)
                     m_sk = GTEST_SKIP_RE.match(cl)
                     if m_ok:
                         subcases[f"{cur_tid}::{m_ok.group(1)}"] = "PASS"
@@ -124,7 +156,7 @@ def parse_shard_log(txt):
                     mk = KTAP_OK_RE.match(cl)
                     if mk:
                         is_not = bool(mk.group(1))
-                        desc = mk.group(2).strip()
+                        desc = PROC_PID_RE.sub("/proc/N/", KLOG_TAIL_RE.sub("", mk.group(2)).strip())
                         if "# SKIP" in desc or "# skip" in desc:
                             st = "SKIP"
                         elif is_not:
@@ -163,7 +195,12 @@ def main():
     ap.add_argument("--manifest", default=os.path.join(VM_OUT, "suites-manifest.json"))
     ap.add_argument("--initrd", default=os.path.join(VM_OUT, "test-initramfs.cpio.gz"))
     ap.add_argument("--out-dir", default=os.path.join(VM_OUT, "diff-suites"))
-    ap.add_argument("--strict", action="store_true")
+    ap.add_argument("--strict", dest="strict", action="store_true", default=True,
+                    help="Fail (exit 1) on any unexpected Stock-PASS / Levia-not-PASS regression (default)")
+    ap.add_argument("--no-strict", "--allow-regressions", dest="strict", action="store_false",
+                    help="Report regressions without failing exit code")
+    ap.add_argument("--xfail", default="",
+                    help="Optional JSON allowlist of documented expected regressions")
     args = ap.parse_args()
 
     for p in (args.stock_image, args.rust_image, args.suites_disk, args.manifest, args.initrd):
@@ -200,7 +237,7 @@ def main():
     for si, sh in enumerate(shards):
         initrd_p = os.path.join(args.out_dir, f"shard_{si}.cpio.gz")
         make_shard_initrd(args.initrd, sh, args.per_test_timeout, initrd_p)
-        vm_timeout = max(60, len(sh) * args.per_test_timeout + 45)
+        vm_timeout = max(60, sum(binary_timeout(tid, args.per_test_timeout) for tid, _ in sh) + 45)
         shard_tasks.append(("stock", si, args.stock_image, initrd_p, vm_timeout))
         shard_tasks.append(("levia", si, args.rust_image, initrd_p, vm_timeout))
 
@@ -248,10 +285,44 @@ def main():
         else:
             both_fail.append((cid, ss, ls))
 
-    reg_by_bin = {}
+    xfail_cases: dict[str, str] = {}
+    xfail_prefixes: dict[str, str] = {}
+    if args.xfail:
+        with open(args.xfail, "r", encoding="utf-8") as xf:
+            xdata = json.load(xf)
+        if isinstance(xdata, dict):
+            if "cases" in xdata or "prefixes" in xdata:
+                xfail_cases = {str(k): str(v) for k, v in xdata.get("cases", {}).items()}
+                xfail_prefixes = {str(k): str(v) for k, v in xdata.get("prefixes", {}).items()}
+            else:
+                xfail_cases = {str(k): str(v) for k, v in xdata.items()}
+
+    def xfail_reason(cid: str) -> str | None:
+        if cid in xfail_cases:
+            return xfail_cases[cid]
+        for pref, rsn in xfail_prefixes.items():
+            if cid.startswith(pref):
+                return rsn
+        return None
+
+    unexpected_regressions = []
+    documented_xfails = []
     for cid, ls in stock_only_pass:
+        rsn = xfail_reason(cid)
+        if rsn is not None:
+            documented_xfails.append((cid, ls, rsn))
+        else:
+            unexpected_regressions.append((cid, ls))
+
+    reg_by_bin = {}
+    for cid, ls in unexpected_regressions:
         bid = cid.split("::", 1)[0]
         reg_by_bin.setdefault(bid, []).append((cid.split("::", 1)[1], ls))
+
+    raw_by_bin = {}
+    for cid, ls in stock_only_pass:
+        bid = cid.split("::", 1)[0]
+        raw_by_bin.setdefault(bid, []).append((cid.split("::", 1)[1], ls))
 
     stock_label = os.path.basename(args.stock_image)
     summary_lines = [
@@ -262,17 +333,24 @@ def main():
         f"- Stock PASS: `{sum(1 for v in stock_cases.values() if v == 'PASS')}`",
         f"- Levia PASS: `{sum(1 for v in levia_cases.values() if v == 'PASS')}`",
         f"- Parity PASS (both PASS): `{parity_pass}`",
-        f"- Regressions (Stock PASS, Levia != PASS): `{len(stock_only_pass)}`",
+        f"- Raw Regressions (Stock PASS, Levia != PASS): `{len(stock_only_pass)}`",
+        f"- Documented XFAILs matched: `{len(documented_xfails)}`",
+        f"- Unexpected Regressions: `{len(unexpected_regressions)}`",
         f"- Levia-only PASS: `{len(levia_only_pass)}`",
         f"- Both SKIP: `{len(both_skip)}`",
         f"- Both FAIL/Other: `{len(both_fail)}`",
-        f"- Kernel panics: `{panics}`",
+        f"- Kernel console dangers: `{panics}`",
         "",
-        "## Regressions by Binary",
+        "## Unexpected Regressions by Binary",
     ]
     for bid in sorted(reg_by_bin):
         items = reg_by_bin[bid]
         summary_lines.append(f"- `{bid}` ({len(items)}): " + ", ".join(f"{c}({st})" for c, st in items[:8]))
+    if documented_xfails:
+        summary_lines += ["", "## Raw Regressions by Binary (All Stock-Only Pass)"]
+        for bid in sorted(raw_by_bin):
+            items = raw_by_bin[bid]
+            summary_lines.append(f"- `{bid}` ({len(items)}): " + ", ".join(f"{c}({st})" for c, st in items[:8]))
     summary_md = "\n".join(summary_lines) + "\n"
 
     sum_path = os.path.join(VM_OUT, "diff-suites-summary.md")
@@ -286,6 +364,8 @@ def main():
                 "total_cases": len(all_case_ids),
                 "parity_pass": parity_pass,
                 "stock_only_pass": stock_only_pass,
+                "unexpected_regressions": unexpected_regressions,
+                "documented_xfails": len(documented_xfails),
                 "levia_only_pass": levia_only_pass,
                 "both_skip": len(both_skip),
                 "both_fail": len(both_fail),
@@ -301,7 +381,7 @@ def main():
     print(f"[diff-suites] Report: {rep_path}")
     if panics:
         return 1
-    if args.strict and stock_only_pass:
+    if args.strict and unexpected_regressions:
         return 1
     return 0
 

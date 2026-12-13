@@ -2924,7 +2924,9 @@ fn ashmem_ensure_pages(state: &Shared<AshmemState>) -> Result<Arc<Vec<Shared<Fra
     Ok(pages)
 }
 
-fn ashmem_ranges_overlap(a0: u32, a1: u32, b0: u32, b1: u32) -> bool {
+fn ashmem_ranges_overlap(a0: u32, a1: u32, b0: u32, b1: u32) -> (r: bool)
+    ensures r <==> (a0 < b1 && b0 < a1),
+{
     a0 < b1 && b0 < a1
 }
 
@@ -4115,7 +4117,7 @@ impl DrmFile {
     fn new(card: Shared<DrmCard>, is_render: bool, lessee_id: u32) -> Shared<Self> {
         let cid = alloc_global_nonzero_id(&NEXT_CLIENT_ID, 1);
         let (pid, uid) = match crate::process::current_process() {
-            Some(p) => (p.pid as u64, p.cred.lock_irqsave().euid as u64),
+            Some(p) => (p.pid as u64, crate::perm::current_euid() as u64),
             None => (0u64, 0u64),
         };
         let mut is_master_auth = is_render || lessee_id != 0;

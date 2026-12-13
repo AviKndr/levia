@@ -23,6 +23,7 @@
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef __NR_setxattr
@@ -259,6 +260,8 @@ static int run_unpriv(int (*fn)(char *errbuf, size_t errsz), char *errbuf, size_
             dprintf(pfd[1], "setuid:%d", errno);
             _exit(2);
         }
+        (void)prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+        alarm(30);
         char local[256] = "ok";
         int ok = fn(local, sizeof(local));
         (void)write(pfd[1], local, strlen(local) + 1);
@@ -540,6 +543,166 @@ static int check_a0_iouring_shared(char *err, size_t esz) {
     return (cqe_res == -EACCES || cqe_res == -EPERM);
 }
 
+/* ---- A0.2: credential checks that must run inside the async workers ---- */
+#define K_IOSQE_ASYNC (1U << 4)
+#define K_IORING_SETUP_SQPOLL (1U << 1)
+#define K_IORING_ENTER_GETEVENTS 1U
+#define K_IORING_ENTER_SQ_WAKEUP 2U
+#define K_IORING_SQ_NEED_WAKEUP 1U
+#define K_IORING_OP_OPENAT 18
+#define K_IORING_OP_UNLINKAT 36
+
+/* Submit one SQE on a fresh ring and return its CQE res. Returns INT32_MIN on
+ * a setup failure or when no CQE arrives within ~3 s (described in err). */
+static int uring_one(unsigned setup_flags, const struct k_io_uring_sqe *tmpl, char *err, size_t esz) {
+    struct k_io_uring_params p;
+    memset(&p, 0, sizeof(p));
+    p.flags = setup_flags;
+    if (setup_flags & K_IORING_SETUP_SQPOLL) p.sq_thread_idle = 2000;
+    int ring = (int)syscall(__NR_io_uring_setup, 4, &p);
+    if (ring < 0) { snprintf(err, esz, "uring_setup(flags=%#x):%d", setup_flags, errno); return INT32_MIN; }
+    size_t sq_sz = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
+    size_t cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct k_io_uring_cqe);
+    size_t sqe_sz = p.sq_entries * sizeof(struct k_io_uring_sqe);
+    uint8_t *sq = mmap(NULL, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring, 0);
+    uint8_t *cq = mmap(NULL, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring, 0x8000000ULL);
+    struct k_io_uring_sqe *sqes = mmap(NULL, sqe_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, ring, 0x10000000ULL);
+    if (sq == MAP_FAILED || cq == MAP_FAILED || sqes == MAP_FAILED) {
+        snprintf(err, esz, "uring mmap:%d", errno);
+        close(ring);
+        return INT32_MIN;
+    }
+    uint32_t sq_mask = *(uint32_t *)(sq + p.sq_off.ring_mask);
+    uint32_t cq_mask = *(uint32_t *)(cq + p.cq_off.ring_mask);
+    uint32_t *sq_tail = (uint32_t *)(sq + p.sq_off.tail);
+    uint32_t *sq_flags = (uint32_t *)(sq + p.sq_off.flags);
+    uint32_t *sq_array = (uint32_t *)(sq + p.sq_off.array);
+    uint32_t *cq_head = (uint32_t *)(cq + p.cq_off.head);
+    uint32_t *cq_tail = (uint32_t *)(cq + p.cq_off.tail);
+    struct k_io_uring_cqe *cqes = (struct k_io_uring_cqe *)(cq + p.cq_off.cqes);
+
+    uint32_t t = __atomic_load_n(sq_tail, __ATOMIC_ACQUIRE);
+    sqes[t & sq_mask] = *tmpl;
+    sq_array[t & sq_mask] = t & sq_mask;
+    __atomic_store_n(sq_tail, t + 1, __ATOMIC_RELEASE);
+
+    int sqpoll = (setup_flags & K_IORING_SETUP_SQPOLL) != 0;
+    int res = INT32_MIN;
+    for (int tries = 0; tries < 150 && res == INT32_MIN; tries++) {
+        unsigned to_submit = (!sqpoll && tries == 0) ? 1 : 0;
+        unsigned fl = 0;
+        if (!sqpoll) fl |= K_IORING_ENTER_GETEVENTS;
+        if (sqpoll && (__atomic_load_n(sq_flags, __ATOMIC_ACQUIRE) & K_IORING_SQ_NEED_WAKEUP)) fl |= K_IORING_ENTER_SQ_WAKEUP;
+        if (to_submit || fl) {
+            if (syscall(__NR_io_uring_enter, ring, to_submit, sqpoll ? 0 : 1, fl, NULL, 0) < 0 && errno != EINTR) {
+                snprintf(err, esz, "uring_enter:%d", errno);
+                break;
+            }
+        }
+        uint32_t h = __atomic_load_n(cq_head, __ATOMIC_ACQUIRE);
+        if (h != __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE)) {
+            res = cqes[h & cq_mask].res;
+            __atomic_store_n(cq_head, h + 1, __ATOMIC_RELEASE);
+            break;
+        }
+        usleep(20000);
+    }
+    if (res == INT32_MIN && err[0] == '\0') snprintf(err, esz, "no CQE within 3s");
+    munmap(sqes, sqe_sz);
+    munmap(cq, cq_sz);
+    munmap(sq, sq_sz);
+    close(ring);
+    return res;
+}
+
+static int uring_cred_pair(unsigned setup_flags, uint8_t sqe_flags, const char *what, char *err, size_t esz) {
+    struct k_io_uring_sqe s;
+    char e1[96] = "", e2[96] = "";
+    memset(&s, 0, sizeof(s));
+    s.opcode = K_IORING_OP_OPENAT;
+    s.flags = sqe_flags;
+    s.fd = AT_FDCWD;
+    s.addr = (uint64_t)(uintptr_t)"/tmp/m1_root_secret";
+    s.rw_flags = O_RDONLY;
+    s.user_data = 1;
+    int r_open = uring_one(setup_flags, &s, e1, sizeof(e1));
+    memset(&s, 0, sizeof(s));
+    s.opcode = K_IORING_OP_UNLINKAT;
+    s.flags = sqe_flags;
+    s.fd = AT_FDCWD;
+    s.addr = (uint64_t)(uintptr_t)"/tmp/m1_root_dir/victim";
+    s.user_data = 2;
+    int r_unlink = uring_one(setup_flags, &s, e2, sizeof(e2));
+    struct stat st;
+    int victim_present = stat("/tmp/m1_root_dir/victim", &st) == 0;
+    snprintf(err, esz, "%s openat(root 0600)=%d unlinkat(root dir)=%d victim_present=%d %s%s",
+             what, r_open, r_unlink, victim_present, e1, e2);
+    return r_open == -EACCES && r_unlink == -EACCES && victim_present;
+}
+
+/* IOSQE_ASYNC forces the request onto the io-wq worker (Linux io_uring/io_uring.c
+ * io_queue_sqe_fallback -> io_queue_iowq), which must carry the submitter's creds. */
+static int check_a0_iouring_async_worker_creds(char *err, size_t esz) {
+    return uring_cred_pair(0, K_IOSQE_ASYNC, "IOSQE_ASYNC", err, esz);
+}
+
+/* With SQPOLL the SQ thread issues the request; it too must use the ring owner's creds. */
+static int check_a0_iouring_sqpoll_creds(char *err, size_t esz) {
+    return uring_cred_pair(K_IORING_SETUP_SQPOLL, 0, "SQPOLL", err, esz);
+}
+
+/* A write by a caller without CAP_FSETID clears S_ISUID, and S_ISGID when group
+ * exec is set (Linux fs/inode.c file_remove_privs / should_remove_suid). Done
+ * through AIO, the clearing is decided under the creds the I/O runs with: a
+ * worker running as root (CAP_FSETID) would leave the bits set. */
+static int suid_write_case(int use_aio, char *err, size_t esz) {
+    const char *path = use_aio ? "/tmp/m1_aio_suid" : "/tmp/m1_write_suid";
+    unlink(path);
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0755);
+    if (fd < 0) { snprintf(err, esz, "create:%d", errno); return 0; }
+    if (fchmod(fd, 06755) != 0) { snprintf(err, esz, "fchmod 06755:%d", errno); close(fd); return 0; }
+    struct stat st0;
+    fstat(fd, &st0);
+    if ((st0.st_mode & 06000) != 06000) { snprintf(err, esz, "setup mode=%o", st0.st_mode & 07777); close(fd); return 0; }
+    long long res = -1;
+    if (use_aio) {
+        uint64_t ctx = 0;
+        if (syscall(__NR_io_setup, 8, &ctx) != 0) { snprintf(err, esz, "io_setup:%d", errno); close(fd); return 0; }
+        char wbuf[8] = "x";
+        struct k_iocb cb;
+        memset(&cb, 0, sizeof(cb));
+        cb.aio_lio_opcode = 1; // IOCB_CMD_PWRITE
+        cb.aio_fildes = (uint32_t)fd;
+        cb.aio_buf = (uint64_t)(uintptr_t)wbuf;
+        cb.aio_nbytes = 1;
+        struct k_iocb *cbs[1] = { &cb };
+        if (syscall(__NR_io_submit, ctx, 1L, cbs) != 1) {
+            snprintf(err, esz, "io_submit:%d", errno);
+            syscall(__NR_io_destroy, ctx);
+            close(fd);
+            return 0;
+        }
+        struct k_io_event ev;
+        memset(&ev, 0, sizeof(ev));
+        struct timespec to = { 5, 0 };
+        int got = (int)syscall(__NR_io_getevents, ctx, 1L, 1L, &ev, &to);
+        syscall(__NR_io_destroy, ctx);
+        res = got == 1 ? (long long)ev.res : -1000 - got;
+    } else {
+        res = write(fd, "x", 1);
+    }
+    struct stat st1;
+    fstat(fd, &st1);
+    close(fd);
+    unlink(path);
+    snprintf(err, esz, "%s res=%lld mode %o -> %o", use_aio ? "aio pwrite" : "write", res,
+             st0.st_mode & 07777, st1.st_mode & 07777);
+    return res == 1 && (st1.st_mode & 06000) == 0;
+}
+
+static int check_a1_write_kills_suid(char *err, size_t esz) { return suid_write_case(0, err, esz); }
+static int check_a0_aio_worker_kills_suid(char *err, size_t esz) { return suid_write_case(1, err, esz); }
+
 static int check_a1_xattr(char *err, size_t esz) {
     const char *tgt = "/tmp/m1_root_ro";
     uint8_t acl[28] = {2, 0, 0, 0};
@@ -623,6 +786,10 @@ static int check_a1_devtmpfs_unpriv(char *err, size_t esz) {
             snprintf(err, esz, "unpriv opened %s", devs[i]);
             return 0;
         }
+        if (errno != EACCES && errno != EPERM) {
+            snprintf(err, esz, "%s: errno %d (want EACCES/EPERM; missing fixture?)", devs[i], errno);
+            return 0;
+        }
     }
     snprintf(err, esz, "console/kmsg/loop-control/tracefs/debugfs all denied to uid 1000");
     return 1;
@@ -652,10 +819,14 @@ static int check_a1_ptrace_suspend(char *err, size_t esz) {
 }
 
 static int check_a1_binder_selinux(char *err, size_t esz) {
-    int e_binder = ENOENT;
+    int e_binder = 0;
     int bfd = open("/dev/binderfs/binder", O_RDWR);
     if (bfd < 0) bfd = open("/dev/binder", O_RDWR);
-    if (bfd >= 0) {
+    if (bfd < 0) {
+        snprintf(err, esz, "binder device missing or unopenable: errno %d", errno);
+        return 0;
+    }
+    {
         errno = 0;
         if (ioctl(bfd, BINDER_SET_CONTEXT_MGR, 0) == 0) {
             close(bfd);
@@ -680,7 +851,7 @@ static int check_a1_binder_selinux(char *err, size_t esz) {
         e_se = errno;
     }
     snprintf(err, esz, "binder=%d selinux_attr=%d", e_binder, e_se);
-    return (e_binder == EPERM || e_binder == ENOENT) && (e_se == EACCES || e_se == EPERM);
+    return e_binder == EPERM && (e_se == EACCES || e_se == EPERM);
 }
 
 static int check_a1_procfs(char *err, size_t esz) {
@@ -692,12 +863,20 @@ static int check_a1_procfs(char *err, size_t esz) {
             snprintf(err, esz, "unpriv opened %s", reads[i]);
             return 0;
         }
+        if (errno != EACCES && errno != EPERM) {
+            snprintf(err, esz, "%s: errno %d (want EACCES/EPERM)", reads[i], errno);
+            return 0;
+        }
     }
     const char *links[] = { "/proc/1/cwd", "/proc/1/root", "/proc/1/exe" };
     char buf[128];
     for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++) {
         if (readlink(links[i], buf, sizeof(buf)) >= 0) {
             snprintf(err, esz, "unpriv readlink %s", links[i]);
+            return 0;
+        }
+        if (errno != EACCES && errno != EPERM) {
+            snprintf(err, esz, "readlink %s: errno %d (want EACCES/EPERM)", links[i], errno);
             return 0;
         }
     }
@@ -780,9 +959,13 @@ static int check_a1_netlink_xfrm(char *err, size_t esz) {
 }
 
 static int check_a1_tty_fsetown_child(char *err, size_t esz) {
-    int pty = open("/dev/ptmx", O_RDWR);
-    int e_tty = ENOTTY;
-    if (pty >= 0) {
+    int pty = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+    int e_tty = 0;
+    if (pty < 0) {
+        snprintf(err, esz, "open /dev/ptmx:%d", errno);
+        return 0;
+    }
+    {
         int pg = 1;
         errno = 0;
         if (ioctl(pty, 0x5410 /* TIOCSPGRP */, &pg) == 0) {
@@ -817,11 +1000,34 @@ int main(void) {
     if (fd >= 0) { (void)write(fd, "SECRET", 6); close(fd); }
     fd = open("/tmp/m1_root_ro", O_CREAT | O_RDWR | O_TRUNC, 0644);
     if (fd >= 0) { (void)write(fd, "READONLY_BACKING_DATA", 21); close(fd); }
+    mkdir("/tmp/m1_root_dir", 0755);
+    chmod("/tmp/m1_root_dir", 0755);
+    fd = open("/tmp/m1_root_dir/victim", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+    (void)chmod("/dev/binderfs/binder", 0666);
+    (void)write_str_file("/proc/sys/kernel/core_pattern", "core\n");
+
+    // Dropping euid root -> 1000 must reset dumpable (suid_dumpable defaults to 0).
+    {
+        pid_t dp = fork();
+        if (dp == 0) {
+            if (setgid(1000) != 0 || setuid(1000) != 0) _exit(3);
+            _exit(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 0 ? 0 : 1);
+        }
+        int dst = 0;
+        waitpid(dp, &dst, 0);
+        int d_ok = WIFEXITED(dst) && WEXITSTATUS(dst) == 0;
+        report("a1_setuid_clears_dumpable", d_ok, d_ok ? "dumpable=0 after setuid(1000)" : "dumpable stayed set after setuid(1000)");
+    }
 
     report("a0_userns_priv_blocked", run_unpriv(check_a0_userns_priv_blocked, err, sizeof(err)), err);
     report("a0_userns_seccomp_landlock_allowed", run_unpriv(check_a0_userns_seccomp_landlock_allowed, err, sizeof(err)), err);
     report("a0_aio_creds", run_unpriv(check_a0_aio_creds, err, sizeof(err)), err);
     report("a0_iouring_shared_checks", run_unpriv(check_a0_iouring_shared, err, sizeof(err)), err);
+    report("a1_write_kills_suid", run_unpriv(check_a1_write_kills_suid, err, sizeof(err)), err);
+    report("a0_aio_worker_kills_suid", run_unpriv(check_a0_aio_worker_kills_suid, err, sizeof(err)), err);
+    report("a0_iouring_async_worker_creds", run_unpriv(check_a0_iouring_async_worker_creds, err, sizeof(err)), err);
+    report("a0_iouring_sqpoll_creds", run_unpriv(check_a0_iouring_sqpoll_creds, err, sizeof(err)), err);
     report("a1_xattr_inode_perm", run_unpriv(check_a1_xattr, err, sizeof(err)), err);
 
     // Core dump symlink truncation check (uid 1000 crashes in /tmp/m1_core_dir with symlink core -> /tmp/m1_root_secret)
@@ -829,23 +1035,36 @@ int main(void) {
     chmod("/tmp/m1_core_dir", 0777);
     symlink("/tmp/m1_root_secret", "/tmp/m1_core_dir/core");
     chmod("/tmp/m1_core_dir/core", 0777);
-    pid_t cp = fork();
-    if (cp == 0) {
-        setgid(1000);
-        setuid(1000);
-        chdir("/tmp/m1_core_dir");
-        struct rlimit rl = { 64 * 1024 * 1024, 64 * 1024 * 1024 };
-        setrlimit(RLIMIT_CORE, &rl);
-        raise(SIGABRT);
-        _exit(0);
+    mkdir("/tmp/m1_core_ok", 0755);
+    chown("/tmp/m1_core_ok", 1000, 1000);
+    unlink("/tmp/m1_core_ok/core");
+    const char *core_dirs[2] = { "/tmp/m1_core_dir", "/tmp/m1_core_ok" };
+    int core_sig[2] = { 0, 0 };
+    for (int ci = 0; ci < 2; ci++) {
+        pid_t cp = fork();
+        if (cp == 0) {
+            if (setgid(1000) != 0 || setuid(1000) != 0) _exit(3);
+            (void)prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+            if (chdir(core_dirs[ci]) != 0) _exit(4);
+            struct rlimit rl = { 64 * 1024 * 1024, 64 * 1024 * 1024 };
+            setrlimit(RLIMIT_CORE, &rl);
+            raise(SIGABRT);
+            _exit(0);
+        }
+        int cst = 0;
+        waitpid(cp, &cst, 0);
+        core_sig[ci] = WIFSIGNALED(cst) ? (WCOREDUMP(cst) ? 2 : 1) : 0;
     }
-    waitpid(cp, NULL, 0);
     char sec[16] = {0};
     fd = open("/tmp/m1_root_secret", O_RDONLY);
     ssize_t sn = (fd >= 0) ? read(fd, sec, sizeof(sec) - 1) : -1;
     if (fd >= 0) close(fd);
-    int core_ok = (sn == 6 && strcmp(sec, "SECRET") == 0);
-    report("a1_coredump_no_symlink_trunc", core_ok, core_ok ? "secret intact after SIGABRT core" : sec);
+    struct stat cst_ok;
+    int dumped = stat("/tmp/m1_core_ok/core", &cst_ok) == 0 && S_ISREG(cst_ok.st_mode) && cst_ok.st_size > 0 && cst_ok.st_uid == 1000;
+    int core_ok = (sn == 6 && strcmp(sec, "SECRET") == 0) && dumped && core_sig[1] == 2;
+    snprintf(err, sizeof(err), "secret=%.8s symlink_sig=%d clean_sig=%d clean_core=%d size=%lld uid=%d",
+             sec, core_sig[0], core_sig[1], dumped, dumped ? (long long)cst_ok.st_size : -1LL, dumped ? (int)cst_ok.st_uid : -1);
+    report("a1_coredump_no_symlink_trunc", core_ok, err);
 
     report("a1_mounts_lock_and_nodev", run_unpriv(check_a1_mounts, err, sizeof(err)), err);
 

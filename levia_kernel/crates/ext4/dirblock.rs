@@ -750,7 +750,15 @@ pub fn dir_inc_links_val(cur: u16, ro_compat: u32) -> (res: Result<u16>) {
     }
 }
 
-pub fn dir_dec_links_val(cur: u16, ro_compat: u32) -> (next: u16) {
+/// Directory link count after losing a subdirectory: saturates at 0, and with
+/// DIR_NLINK a count of 1 ("too many to count") stays 1.
+pub fn dir_dec_links_val(cur: u16, ro_compat: u32) -> (next: u16)
+    ensures
+        cur > 1u16 ==> next == cur - 1,
+        cur == 0u16 ==> next == 0u16,
+        cur == 1u16 ==> (next == 1u16 <==> (ro_compat & RO_COMPAT_DIR_NLINK) != 0u32),
+        next <= cur,
+{
     if cur == 1 && (ro_compat & RO_COMPAT_DIR_NLINK) != 0 {
         1
     } else if cur > 0 {
@@ -760,7 +768,14 @@ pub fn dir_dec_links_val(cur: u16, ro_compat: u32) -> (next: u16) {
     }
 }
 
-pub fn nondir_inc_links_val(cur: u16) -> (res: Result<u16>) {
+/// Non-directory link count after link(): EXT4_LINK_MAX is the ceiling.
+pub fn nondir_inc_links_val(cur: u16) -> (res: Result<u16>)
+    ensures
+        match res {
+            Ok(v) => cur < EXT4_LINK_MAX && v == cur + 1,
+            Err(_) => cur >= EXT4_LINK_MAX,
+        },
+{
     if cur >= EXT4_LINK_MAX {
         Err(Error::Invalid)
     } else {
