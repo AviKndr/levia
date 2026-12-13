@@ -7838,7 +7838,23 @@ pub(crate) fn sys_name_to_handle_at(dirfd: i32, path: u64, handle_ptr: u64, mnt_
     const AT_HANDLE_FID: u32 = 0x200;
     const AT_HANDLE_CONNECTABLE: u32 = 0x002;
     if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH | AT_HANDLE_FID | AT_HANDLE_CONNECTABLE) != 0 { return Err(EINVAL); }
-    if (flags & AT_HANDLE_FID != 0) && (flags & AT_HANDLE_CONNECTABLE != 0) { return Err(EINVAL); }
+    // AT_HANDLE_CONNECTABLE conflicts with AT_HANDLE_FID, and with AT_EMPTY_PATH
+    // (the fd may be a disconnected non-directory whose parent is unknown).
+    if (flags & AT_HANDLE_CONNECTABLE != 0) && (flags & (AT_HANDLE_FID | AT_EMPTY_PATH) != 0) { return Err(EINVAL); }
+    // pidfs: a pidfd with an empty path encodes as FILEID_KERNFS with the pidfs
+    // inode number (pidfs_encode_fh()); pidfs has no lookup.
+    if flags & AT_EMPTY_PATH != 0 {
+        if let Some(pino) = crate::anon::pidfd_handle_ino(dirfd) {
+            let mut b0 = [0u8; 1];
+            match copy_from_user(&mut b0, path) {
+                Ok(_) => {}
+                Err(e) => return Err(efault(e)),
+            }
+            if b0[0] == 0u8 {
+                return pidfs_encode_handle(pino, handle_ptr, mnt_id_ptr);
+            }
+        }
+    }
     let lk_flags = if flags & AT_SYMLINK_FOLLOW != 0 { 0 } else { AT_SYMLINK_NOFOLLOW } | (flags & AT_EMPTY_PATH);
     let (l, _, par) = lookup_at_with_parent(dirfd, path, lk_flags)?;
     let bytes: u32 = match read_val(handle_ptr) {
@@ -7903,9 +7919,78 @@ pub(crate) fn sys_name_to_handle_at(dirfd: i32, path: u64, handle_ptr: u64, mnt_
     }
 }
 
+/// The handle name_to_handle_at() writes for a pidfd: handle_bytes 8,
+/// handle_type FILEID_KERNFS (0xfe), then the u64 pidfs inode number.
+fn pidfs_encode_handle(pino: u64, handle_ptr: u64, mnt_id_ptr: u64) -> (r: R)
+    ensures
+        r.is_ok() ==> r.unwrap() == 0i64,
+{
+    let bytes: u32 = match read_val(handle_ptr) {
+        Ok(v) => v,
+        Err(e) => return Err(efault(e)),
+    };
+    if bytes > 128 { return Err(EINVAL); }
+    // stat_of_file() puts pidfds on mount 0x100004; mount ids are index + 1.
+    let mnt_out: i32 = 0x100005;
+    if bytes < 8 {
+        match write_val(handle_ptr, &8u32) {
+            Ok(_) => {}
+            Err(e) => return Err(efault(e)),
+        }
+        match write_val(mnt_id_ptr, &mnt_out) {
+            Ok(_) => {}
+            Err(e) => return Err(efault(e)),
+        }
+        return Err(EOVERFLOW);
+    }
+    let fh_type: i32 = 0xfe;
+    match write_val(handle_ptr, &8u32) {
+        Ok(_) => {}
+        Err(e) => return Err(efault(e)),
+    }
+    match write_val(handle_ptr.saturating_add(4), &fh_type) {
+        Ok(_) => {}
+        Err(e) => return Err(efault(e)),
+    }
+    let ino_bytes = vfs::vops::u64_to_le(pino);
+    match copy_to_user(handle_ptr.saturating_add(8), &ino_bytes) {
+        Ok(_) => {}
+        Err(e) => return Err(efault(e)),
+    }
+    match write_val(mnt_id_ptr, &mnt_out) {
+        Ok(_) => Ok(0),
+        Err(e) => Err(efault(e)),
+    }
+}
+
 pub(crate) fn sys_open_by_handle_at(mount_fd: i32, handle_ptr: u64, flags: i32) -> R {
     const CAP_DAC_READ_SEARCH: u32 = 2;
     const ESTALE: i32 = 116;
+    // pidfs (FD_PIDFS_ROOT, or a pidfd as the mount fd): its export ops decide
+    // permission (pidfs_export_permission()), not CAP_DAC_READ_SEARCH.
+    const FD_PIDFS_ROOT: i32 = -10002;
+    if mount_fd == FD_PIDFS_ROOT || crate::anon::pidfd_handle_ino(mount_fd).is_some() {
+        // open_by_handle_at() forces O_LARGEFILE on 64-bit.
+        let oflags = (flags as u32) | 0o400000u32;
+        if oflags & !0o2404203u32 != 0 { return Err(EINVAL); }
+        let hbytes: u32 = match read_val(handle_ptr) {
+            Ok(x) => x,
+            Err(e) => return Err(efault(e)),
+        };
+        let htype: i32 = match read_val(handle_ptr.saturating_add(4)) {
+            Ok(x) => x,
+            Err(e) => return Err(efault(e)),
+        };
+        if hbytes == 0 || hbytes > 128 { return Err(EINVAL); }
+        // FILEID_USER_FLAGS: only FILEID_IS_CONNECTABLE | FILEID_IS_DIR.
+        if htype < 0 || ((htype as u32) & 0xfffc_0000u32) != 0 { return Err(EINVAL); }
+        if hbytes != 8 || ((htype as u32) & 0xffffu32) != 0xfeu32 { return Err(ESTALE); }
+        let pino: u64 = match read_val(handle_ptr.saturating_add(8)) {
+            Ok(x) => x,
+            Err(e) => return Err(efault(e)),
+        };
+        return crate::anon::open_pidfd_by_handle(pino, oflags);
+    }
     if !crate::perm::has(CAP_DAC_READ_SEARCH) { return Err(EPERM); }
     let flags = flags as u32;
     if flags & 0o2000_0000 != 0 { return Err(EOPNOTSUPP); }
