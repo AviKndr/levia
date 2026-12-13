@@ -79,6 +79,7 @@ EXPECTED_CASES = [
     "exit_robust_owner_died_at_join",
     "seccomp_tsync_after_leader_exit",
     "ptrace_event_exit_before_join",
+    "seccomp_notif_recv_thread_id",
 ]
 
 

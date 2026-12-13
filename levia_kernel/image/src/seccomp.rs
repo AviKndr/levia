@@ -1364,8 +1364,10 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize, recheck_after_trace: bo
                     regs.user_regs.regs[5],
                 ],
             };
+            // seccomp_notify_recv() reports the calling task (thread), not
+            // its thread group.
             let entry = Shared::new(PendingNotif {
-                notif: SeccompNotif { id, pid: p.pid, flags: 0, data: sdata },
+                notif: SeccompNotif { id, pid: cur_th.tid, flags: 0, data: sdata },
                 state: AtomicU8Cell::new(NOTIF_INIT),
                 resp: SpinLock::new(&NOTIF_CLASS, SeccompNotifResp { id, val: 0, error: 0, flags: 0 }),
                 target_pid: p.pid,

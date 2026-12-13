@@ -2971,6 +2971,36 @@ static void case_ptrace_event_exit_before_join(void) {
     snprintf(det, sizeof(det), "event-exit stop=%d, joiner returned during the stop=%d, after it=%d", stopped, during, after);
     report_case("ptrace_event_exit_before_join", stopped && !during && after, det);
 }
+/* Batch 37: NOTIF_RECV gives the id of the thread that made the call. */
+static volatile int b37_tid;
+static void *b37_caller(void *x) {
+    (void)x;
+    b37_tid = syscall(SYS_gettid);
+    return (void *)syscall(__NR_getppid);
+}
+static void case_seccomp_notif_recv_thread_id(void) {
+    char det[160];
+    int l = b33_install_notif();
+    if (l < 0) {
+        snprintf(det, sizeof(det), "install errno=%d", errno);
+        report_case("seccomp_notif_recv_thread_id", 0, det);
+        return;
+    }
+    pthread_t t;
+    pthread_create(&t, NULL, b37_caller, NULL);
+    struct seccomp_notif req;
+    memset(&req, 0, sizeof req);
+    alarm(5);
+    int rc = ioctl(l, SECCOMP_IOCTL_NOTIF_RECV, &req);
+    struct seccomp_notif_resp resp;
+    memset(&resp, 0, sizeof resp);
+    resp.id = req.id; resp.val = 0x1337;
+    ioctl(l, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+    void *rv;
+    pthread_join(t, &rv);
+    snprintf(det, sizeof(det), "recv=%d req.pid=%d caller tid=%d process pid=%d answer=0x%lx", rc, req.pid, b37_tid, getpid(), (long)rv);
+    report_case("seccomp_notif_recv_thread_id", rc == 0 && req.pid == b37_tid && (long)rv == 0x1337, det);
+}
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -3066,6 +3096,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "robust_owner_died")) run_case("exit_robust_owner_died_at_join", case_exit_robust_owner_died_at_join);
     if (!only || strstr(only, "tsync_after_leader")) run_case("seccomp_tsync_after_leader_exit", case_seccomp_tsync_after_leader_exit);
     if (!only || strstr(only, "event_exit_before_join")) run_case("ptrace_event_exit_before_join", case_ptrace_event_exit_before_join);
+    if (!only || strstr(only, "recv_thread_id")) run_case("seccomp_notif_recv_thread_id", case_seccomp_notif_recv_thread_id);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);
