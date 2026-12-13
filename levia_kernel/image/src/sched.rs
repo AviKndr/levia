@@ -740,8 +740,6 @@ pub(crate) enum ArchSchedOp<'a> {
     CurPipeWrite1 { fd: i32, ch: u8, out: &'a mut Option<Result<usize, i32>> },
     CurPipeRead1 { fd: i32, ubuf: u64, out: &'a mut (Option<Result<usize, i32>>, Option<(Arc<crate::process::Pipe>, bool)>) },
     CurFilesFast { out: &'a mut Option<sync::shared::Shared<crate::process::FilesTable>> },
-    CurSeccompSnapshot { out: &'a mut Option<Arc<Vec<sync::shared::Shared<Vec<crate::seccomp::SockFilter>>>>> },
-    CurSeccompFastAllow { nr: usize },
     CurCwd { out: &'a mut Option<vfs::Loc> },
     CurRlimitAs,
     CurRlimitFsize,
@@ -1583,51 +1581,6 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 }
                 0
             }
-            ArchSchedOp::CurSeccompSnapshot { out } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        let mode = pr.seccomp_mode.load_relaxed();
-                        if mode == 0 {
-                            return 0;
-                        }
-                        if mode == 1 {
-                            return 1;
-                        }
-                        if ((*tp).ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) != 0 {
-                            return 0;
-                        }
-                        *out = Some(pr.seccomp_filters.lock_irqsave().clone());
-                        return 2;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurSeccompFastAllow { nr } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        if pr.seccomp_mode.load_relaxed() == 2
-                            && pr.seccomp_bitmap_ready.load()
-                            && ((*tp).ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) == 0
-                            && nr < 512usize
-                        {
-                            let wi = nr >> 6usize;
-                            let bi = nr & 63usize;
-                            if wi < 8usize && bi < 64usize {
-                                if (pr.seccomp_allow_bitmap[wi].load() & (1u64 << bi)) != 0 {
-                                    return 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                0
-            }
             ArchSchedOp::CurCwd { out } => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 if !p.is_null() {
@@ -1705,7 +1658,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                         if th.ptracer_pid.load_relaxed() != 0 {
                             bits |= SFLAG_PTRACED;
                         }
-                        if pr.seccomp_mode.load_relaxed() != 0 {
+                        if th.seccomp_mode.load_relaxed() != 0 {
                             bits |= SFLAG_SECCOMP;
                         }
                         let own_p = th.pending.load_relaxed();
@@ -2798,14 +2751,48 @@ pub fn current_pipe_read_1byte(fd: i32, ubuf: u64) -> (Option<Result<usize, i32>
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_seccomp_snapshot() -> (u64, Option<Arc<Vec<sync::shared::Shared<Vec<crate::seccomp::SockFilter>>>>>) {
-    let mut out: Option<Arc<Vec<sync::shared::Shared<Vec<crate::seccomp::SockFilter>>>>> = None;
-    let mode = arch_sched_op(ArchSchedOp::CurSeccompSnapshot { out: &mut out });
-    (mode, out)
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    match th {
+        Some(t) => {
+            let mode = t.seccomp_mode.load_relaxed();
+            if mode == 0 {
+                return (0, None);
+            }
+            if mode == 1 {
+                return (1, None);
+            }
+            if (t.ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) != 0 {
+                return (0, None);
+            }
+            (2, Some(t.seccomp_filters.lock_irqsave().clone()))
+        }
+        None => (0, None),
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_seccomp_fast_allow(nr: usize) -> bool {
-    arch_sched_op(ArchSchedOp::CurSeccompFastAllow { nr }) != 0
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    match th {
+        Some(t) => {
+            if t.seccomp_mode.load_relaxed() == 2
+                && t.seccomp_bitmap_ready.load()
+                && (t.ptrace_opts.load_relaxed() & crate::ptrace::PTRACE_O_SUSPEND_SECCOMP) == 0
+                && nr < 512usize
+            {
+                let wi = nr >> 6usize;
+                let bi = nr & 63usize;
+                wi < 8usize && bi < 64usize && (t.seccomp_allow_bitmap[wi].load() & (1u64 << bi)) != 0
+            } else {
+                false
+            }
+        }
+        None => false,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]

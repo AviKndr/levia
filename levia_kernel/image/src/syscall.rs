@@ -8734,7 +8734,7 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
             Ok(0)
         }
         PR_GET_KEEPCAPS => Ok(prctl_get_keepcaps(crate::perm::current().securebits as u64) as i64),
-        PR_GET_SECCOMP => Ok(p.seccomp_mode.load() as i64),
+        PR_GET_SECCOMP => Ok((match crate::process::current_thread() { Some(ct) => ct.seccomp_mode.load(), None => 0u32 }) as i64),
         PR_SET_SECCOMP => match arg {
             1 => crate::seccomp::set_mode_strict(),
             2 => crate::seccomp::set_mode_filter(0, arg3),

@@ -25,6 +25,7 @@
 #include <string.h>
 #include <linux/filter.h>
 #include <linux/netlink.h>
+#include <linux/seccomp.h>
 #include <linux/xfrm.h>
 #include <signal.h>
 #include <stddef.h>
@@ -2004,6 +2005,203 @@ static void case_mremap_shared_anon_sigbus(void) {
                 WIFSIGNALED(st) && WTERMSIG(st) == SIGBUS && WIFSIGNALED(ro) && WTERMSIG(ro) == SIGBUS, det);
 }
 
+/* seccomp state is per thread (struct seccomp in task_struct). Stock 7.3:
+ * a filter without TSYNC leaves a sibling unfiltered; TSYNC filters a
+ * sibling that existed before; TSYNC with a sibling running its own
+ * (diverged) filter returns that sibling's tid, or ESRCH with
+ * SECCOMP_FILTER_FLAG_TSYNC_ESRCH, and changes nothing; a thread or a
+ * child made by a filtered thread is filtered. The filters return
+ * ERRNO(EXDEV) for getppid(). */
+static int rm_ts_getppid_errno(void) {
+    long r = syscall(SYS_getppid);
+    return r >= 0 ? 0 : errno;
+}
+static int rm_ts_install(unsigned flags, int nr, int err) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)nr, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (unsigned)err),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = { .len = 4, .filter = f };
+    long r = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, &prog);
+    return r < 0 ? -errno : (int)r;
+}
+struct rm_ts_sib {
+    int go[2], ready[2];
+    int diverge;
+    volatile pid_t tid;
+    int seen;
+};
+static void *rm_ts_sibling(void *a) {
+    struct rm_ts_sib *s = a;
+    s->tid = (pid_t)syscall(SYS_gettid);
+    if (s->diverge) rm_ts_install(0, SYS_getuid, EXDEV);
+    write(s->ready[1], "x", 1);
+    char c;
+    read(s->go[0], &c, 1);
+    s->seen = rm_ts_getppid_errno();
+    return NULL;
+}
+static void rm_ts_start(struct rm_ts_sib *s, pthread_t *t, int diverge) {
+    memset(s, 0, sizeof(*s));
+    pipe(s->go);
+    pipe(s->ready);
+    s->diverge = diverge;
+    pthread_create(t, NULL, rm_ts_sibling, s);
+    char c;
+    read(s->ready[0], &c, 1);
+}
+static void rm_ts_finish(struct rm_ts_sib *s, pthread_t t) {
+    write(s->go[1], "x", 1);
+    pthread_join(t, NULL);
+}
+static int rm_ts_thr_res = -9;
+static void *rm_ts_thr(void *a) { (void)a; rm_ts_thr_res = rm_ts_getppid_errno(); return NULL; }
+static int rm_ts_nl_thread = -9, rm_ts_nl_child = -9, rm_ts_nl_install = -9;
+static void *rm_ts_nonleader(void *a) {
+    (void)a;
+    rm_ts_nl_install = rm_ts_install(0, SYS_getppid, EXDEV);
+    pthread_t t;
+    pthread_create(&t, NULL, rm_ts_thr, NULL);
+    pthread_join(t, NULL);
+    rm_ts_nl_thread = rm_ts_thr_res;
+    pid_t c = fork();
+    if (c == 0) _exit(rm_ts_getppid_errno());
+    int st = 0;
+    waitpid(c, &st, 0);
+    rm_ts_nl_child = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    return NULL;
+}
+/* seccomp survives exec, from the leader and from a non-leader (which
+ * becomes the leader): the exec'd image sees getppid() filtered. */
+static void *rm_ts_exec_thr(void *a) {
+    (void)a;
+    rm_ts_install(0, SYS_getppid, EXDEV);
+    char *av[] = { "test_remediation", "--seccomp-exec-child", NULL };
+    execv("/proc/self/exe", av);
+    _exit(99);
+    return NULL;
+}
+static int rm_ts_exec(int from_thread) {
+    pid_t c = fork();
+    if (c == 0) {
+        if (from_thread) {
+            pthread_t t;
+            pthread_create(&t, NULL, rm_ts_exec_thr, NULL);
+            pthread_join(t, NULL);
+            _exit(98);
+        }
+        rm_ts_install(0, SYS_getppid, EXDEV);
+        char *av[] = { "test_remediation", "--seccomp-exec-child", NULL };
+        execv("/proc/self/exe", av);
+        _exit(99);
+    }
+    int st = 0;
+    waitpid(c, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
+}
+static void case_seccomp_filters_per_thread(void) {
+    int nnp = prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    /* 1: no TSYNC leaves a sibling unfiltered (run in a child: filters stay) */
+    int plain_sib = -9, plain_self = -9;
+    {
+        int pfd[2];
+        pipe(pfd);
+        pid_t c = fork();
+        if (c == 0) {
+            struct rm_ts_sib s;
+            pthread_t t;
+            rm_ts_start(&s, &t, 0);
+            rm_ts_install(0, SYS_getppid, EXDEV);
+            int me = rm_ts_getppid_errno();
+            rm_ts_finish(&s, t);
+            int out[2] = { s.seen, me };
+            write(pfd[1], out, sizeof out);
+            _exit(0);
+        }
+        int in[2] = { -9, -9 };
+        read(pfd[0], in, sizeof in);
+        waitpid(c, NULL, 0);
+        plain_sib = in[0];
+        plain_self = in[1];
+    }
+    /* 2: TSYNC filters a sibling that existed before */
+    int tsync_ret = -9, tsync_sib = -9;
+    {
+        int pfd[2];
+        pipe(pfd);
+        pid_t c = fork();
+        if (c == 0) {
+            struct rm_ts_sib s;
+            pthread_t t;
+            rm_ts_start(&s, &t, 0);
+            int r = rm_ts_install(SECCOMP_FILTER_FLAG_TSYNC, SYS_getppid, EXDEV);
+            rm_ts_finish(&s, t);
+            int out[2] = { r, s.seen };
+            write(pfd[1], out, sizeof out);
+            _exit(0);
+        }
+        int in[2] = { -9, -9 };
+        read(pfd[0], in, sizeof in);
+        waitpid(c, NULL, 0);
+        tsync_ret = in[0];
+        tsync_sib = in[1];
+    }
+    /* 3: a diverged sibling blocks TSYNC: its tid, or ESRCH; nothing changes */
+    int div_ret = -9, div_tid_ok = 0, div_esrch = -9, div_self = -9;
+    {
+        int pfd[2];
+        pipe(pfd);
+        pid_t c = fork();
+        if (c == 0) {
+            struct rm_ts_sib s;
+            pthread_t t;
+            rm_ts_start(&s, &t, 1);
+            int r = rm_ts_install(SECCOMP_FILTER_FLAG_TSYNC, SYS_getppid, EXDEV);
+            int r2 = rm_ts_install(SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_TSYNC_ESRCH, SYS_getppid, EXDEV);
+            int me = rm_ts_getppid_errno();
+            rm_ts_finish(&s, t);
+            int out[4] = { r, r == s.tid, r2, me };
+            write(pfd[1], out, sizeof out);
+            _exit(0);
+        }
+        int in[4] = { -9, 0, -9, -9 };
+        read(pfd[0], in, sizeof in);
+        waitpid(c, NULL, 0);
+        div_ret = in[0];
+        div_tid_ok = in[1];
+        div_esrch = in[2];
+        div_self = in[3];
+    }
+    /* 4: a thread and a child made by a filtered non-leader are filtered */
+    {
+        pid_t c = fork();
+        if (c == 0) {
+            pthread_t n;
+            pthread_create(&n, NULL, rm_ts_nonleader, NULL);
+            pthread_join(n, NULL);
+            int leader = rm_ts_getppid_errno();
+            _exit(((rm_ts_nl_install == 0) << 0) | ((rm_ts_nl_thread == EXDEV) << 1) | ((rm_ts_nl_child == EXDEV) << 2) |
+                  ((leader == 0) << 3));
+        }
+        int st = 0;
+        waitpid(c, &st, 0);
+        rm_ts_nl_child = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    }
+    int exec_leader = rm_ts_exec(0);
+    int exec_thread = rm_ts_exec(1);
+    char det[340];
+    snprintf(det, sizeof(det),
+             "nnp=%d plain:self=%d sibling=%d tsync:ret=%d sibling=%d diverged:ret=%d is_sibling_tid=%d esrch_flag=%d self_after=%d nonleader_bits=0x%x exec_from_leader=%d exec_from_thread=%d",
+             nnp, plain_self, plain_sib, tsync_ret, tsync_sib, div_ret, div_tid_ok, div_esrch, div_self, rm_ts_nl_child,
+             exec_leader, exec_thread);
+    report_case("seccomp_filters_per_thread",
+                nnp == 0 && plain_self == EXDEV && plain_sib == 0 && tsync_ret == 0 && tsync_sib == EXDEV &&
+                div_ret > 0 && div_tid_ok && div_esrch == -ESRCH && div_self == 0 && rm_ts_nl_child == 0xf &&
+                exec_leader == EXDEV && exec_thread == EXDEV, det);
+}
+
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -2035,6 +2233,10 @@ static void loopback_up(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--seccomp-exec-child") == 0) {
+        long r = syscall(SYS_getppid);
+        return r >= 0 ? 0 : errno;
+    }
     if (argc == 4 && strcmp(argv[1], "--keyring-exec-child") == 0)
         return keyring_exec_child(argv[2][0] == '1', argv[3][0] == '1');
     const char *only = argc > 1 ? argv[1] : NULL;
@@ -2078,6 +2280,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "dotdot")) run_case("dotdot_from_deleted_dir", case_dotdot_from_deleted_dir);
     if (!only || strstr(only, "atime")) run_case("symlink_follow_updates_atime", case_symlink_follow_updates_atime);
     if (!only || strstr(only, "mremap")) run_case("mremap_shared_anon_sigbus", case_mremap_shared_anon_sigbus);
+    if (!only || strstr(only, "tsync")) run_case("seccomp_filters_per_thread", case_seccomp_filters_per_thread);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

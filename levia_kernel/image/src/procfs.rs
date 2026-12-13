@@ -1827,7 +1827,11 @@ impl ProcFs {
                     let nnp = match g.get(&38) { Some(&v) => v, None => 0 };
                     (ca, nnp)
                 };
-                let seccomp_mode = p.seccomp_mode.load();
+                // the thread's own (the leader's for /proc/PID/status)
+                let seccomp_mode = match crate::process::find_thread(if idx != 0 { idx } else { pid }) {
+                    Some(st) => st.seccomp_mode.load(),
+                    None => 0,
+                };
                 let vtgid = self.pid_ns.vpid_of(pid);
                 let vpid = self.pid_ns.vpid_of(if idx != 0 { idx } else { pid });
                 let vppid = self.pid_ns.vpid_of(ppid);

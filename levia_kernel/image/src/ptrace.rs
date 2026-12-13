@@ -367,7 +367,7 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
             0
         };
         if (seize_opts & PTRACE_O_SUSPEND_SECCOMP) != 0
-            && (!crate::perm::has(crate::perm::CAP_SYS_ADMIN) || me.seccomp_mode.load_relaxed() != 0)
+            && (!crate::perm::has(crate::perm::CAP_SYS_ADMIN) || (match crate::process::current_thread() { Some(ct) => ct.seccomp_mode.load_relaxed(), None => 0u32 }) != 0)
         {
             return Err(EPERM);
         }
@@ -592,7 +592,7 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
         PTRACE_SETOPTIONS => {
             let opts = ptrace_validate_options(data)?;
             if (opts & PTRACE_O_SUSPEND_SECCOMP) != 0
-                && (!crate::perm::has(crate::perm::CAP_SYS_ADMIN) || me.seccomp_mode.load_relaxed() != 0)
+                && (!crate::perm::has(crate::perm::CAP_SYS_ADMIN) || (match crate::process::current_thread() { Some(ct) => ct.seccomp_mode.load_relaxed(), None => 0u32 }) != 0)
             {
                 return Err(EPERM);
             }
@@ -602,7 +602,7 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
         PTRACE_SECCOMP_GET_METADATA => {
             // seccomp_get_metadata(): CAP_SYS_ADMIN and no seccomp of the caller's own;
             // addr is the size of struct seccomp_metadata { filter_off, flags }.
-            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) || me.seccomp_mode.load_relaxed() != 0 {
+            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) || (match crate::process::current_thread() { Some(ct) => ct.seccomp_mode.load_relaxed(), None => 0u32 }) != 0 {
                 return Err(EACCES);
             }
             let size: usize = if addr < 16 { addr as usize } else { 16usize };
@@ -610,7 +610,7 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
                 return Err(EINVAL);
             }
             let off: u64 = read_val(data).map_err(|_| EFAULT)?;
-            let flags = crate::seccomp::filter_log_flag_nth(&*target, off)?;
+            let flags = crate::seccomp::filter_log_flag_nth(&*target_th, off)?;
             let mut md = [0u8; 16];
             let offb = vfs::vops::u64_to_le(off);
             let flb = vfs::vops::u64_to_le(flags as u64);

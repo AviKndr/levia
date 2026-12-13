@@ -511,12 +511,17 @@ struct FilterExtra {
     listener: WeakShared<SeccompNotifInner>,
 }
 
+/// SECCOMP_SET_MODE_STRICT: the calling thread only, under the thread list
+/// lock so a sibling's TSYNC sees it or runs before it.
 pub fn set_mode_strict() -> Result<i64, i32> {
     let Some(p) = current_process() else { return Err(EINVAL) };
+    let Some(me) = current_thread() else { return Err(EINVAL) };
+    let ths = p.threads.lock_irqsave();
     let mut sc = Seccomp::new();
-    sc.mode = p.seccomp_mode.load();
+    sc.mode = me.seccomp_mode.load();
     sc.set_strict()?;
-    p.seccomp_mode.store(sc.mode);
+    me.seccomp_mode.store(sc.mode);
+    vfs::vops::drop_val(ths);
     Ok(0)
 }
 
@@ -705,10 +710,121 @@ fn compute_filter_allow_bitmap(insns: &[SockFilter]) -> [u64; 8] {
     bm
 }
 
+/// seccomp_can_sync_threads(): the first thread in `ths` other than `me_tid`
+/// that has filters (or strict mode) not an ancestor of `chain`, as its tid.
+/// An ancestor chain is a prefix of `chain`: the same filters, in order.
+fn tsync_blocker(ths: &Vec<Arc<crate::process::Thread>>, me_tid: u32, chain: &Vec<Shared<Vec<SockFilter>>>) -> (r: Option<u32>)
+    ensures
+        r.is_some() ==> r.unwrap() != me_tid,
+{
+    let mut i: usize = 0;
+    while i < ths.len()
+        invariant
+            0 <= i <= ths@.len(),
+        decreases ths@.len() - i,
+    {
+        let t: &crate::process::Thread = &*ths[i];
+        if t.tid != me_tid {
+            let mode = t.seccomp_mode.load();
+            if mode != 0 {
+                if mode != 2 {
+                    return Some(t.tid);
+                }
+                let tc = t.seccomp_filters.lock_irqsave().clone();
+                let tv: &Vec<Shared<Vec<SockFilter>>> = &*tc;
+                if tv.len() > chain.len() {
+                    return Some(t.tid);
+                }
+                let mut k: usize = 0;
+                while k < tv.len()
+                    invariant
+                        0 <= k <= tv@.len(),
+                        tv@.len() <= chain@.len(),
+                        t.tid != me_tid,
+                    decreases tv@.len() - k,
+                {
+                    if Shared::id(&tv[k]) != Shared::id(&chain[k]) {
+                        return Some(t.tid);
+                    }
+                    k += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The syscalls (by number, below 512) a filter chain allows outright.
+pub type SeccompAllowBitmap = [u64; 8];
+
+/// seccomp_attach_filter() on `t`: its chain with `f` appended, within the
+/// instruction budget, its allow bitmap narrowed by `filter_bm`, then the
+/// mode. Returns the new chain.
+fn attach_to_thread(
+    t: &crate::process::Thread,
+    f: Shared<Vec<SockFilter>>,
+    filter_bm: &SeccompAllowBitmap,
+    new_mode: u32,
+) -> (r: Result<Arc<Vec<Shared<Vec<SockFilter>>>>, i32>)
+    ensures
+        match r { Err(e) => e == ENOMEM, Ok(_) => true },
+{
+    let mut g = t.seccomp_filters.lock_irqsave();
+    let old: &Vec<Shared<Vec<SockFilter>>> = &**g;
+    let mut total_insns: usize = 0;
+    let mut ti: usize = 0;
+    while ti < old.len()
+        invariant
+            0 <= ti <= old@.len(),
+        decreases old@.len() - ti,
+    {
+        let of: &Vec<SockFilter> = &*old[ti];
+        total_insns = total_insns.saturating_add(of.len().saturating_add(SECCOMP_FILTER_PENALTY));
+        ti += 1;
+    }
+    let f_insns: &Vec<SockFilter> = &*f;
+    let _ = check_filter_chain_budget(total_insns, f_insns.len())?;
+    let mut next: Vec<Shared<Vec<SockFilter>>> = Vec::with_capacity(old.len().saturating_add(1));
+    let mut oi: usize = 0;
+    while oi < old.len()
+        invariant 0 <= oi <= old@.len(),
+        decreases old@.len() - oi,
+    {
+        next.push(old[oi].clone());
+        oi += 1;
+    }
+    next.push(f);
+    let chain = alloc::sync::Arc::new(next);
+    *g = chain.clone();
+    if new_mode == 2 {
+        let had_bm = t.seccomp_bitmap_ready.load();
+        let mut bi: usize = 0;
+        while bi < 8usize
+            invariant 0 <= bi <= 8usize,
+            decreases 8usize - bi,
+        {
+            let v = if had_bm {
+                t.seccomp_allow_bitmap[bi].load() & filter_bm[bi]
+            } else {
+                filter_bm[bi]
+            };
+            t.seccomp_allow_bitmap[bi].store(v);
+            bi += 1;
+        }
+        if !had_bm {
+            t.seccomp_bitmap_ready.store(true);
+        }
+    }
+    t.seccomp_mode.store(new_mode);
+    Ok(chain)
+}
+
 pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
     validate_filter_flags(flags)?;
     let insns = read_sock_fprog_insns(uargs)?;
     let Some(p) = current_process() else { return Err(EINVAL) };
+    let Some(me) = current_thread() else { return Err(EINVAL) };
     let no_new_privs = {
         let pg = p.prctl.lock_irqsave();
         match pg.get(&38) {
@@ -719,15 +835,28 @@ pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
     let uns = p.ns.lock_irqsave().user.clone();
     let has_cap_sys_admin = crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SYS_ADMIN);
     let mut sc = Seccomp::new();
-    sc.mode = p.seccomp_mode.load();
+    sc.mode = me.seccomp_mode.load();
     sc.apply_filter(flags, insns, no_new_privs, has_cap_sys_admin)?;
     let new_mode = sc.mode;
     let Some(verified_insns) = sc.filters.pop() else {
         return Err(EINVAL);
     };
+    let tsync = (flags & SECCOMP_FILTER_FLAG_TSYNC) != 0;
+    if tsync {
+        // seccomp_can_sync_threads(), before anything is made.
+        let ths = p.threads.lock_irqsave();
+        let cur = me.seccomp_filters.lock_irqsave().clone();
+        if let Some(tid) = tsync_blocker(&*ths, me.tid, &*cur) {
+            return if (flags & SECCOMP_FILTER_FLAG_TSYNC_ESRCH) != 0 {
+                Err(ESRCH)
+            } else {
+                Ok(crate::nsproxy::vpid_for_current(tid) as i64)
+            };
+        }
+    }
     let mut existing_keys: Vec<u64> = Vec::new();
     {
-        let g = p.seccomp_filters.lock_irqsave();
+        let g = me.seccomp_filters.lock_irqsave();
         let existing: &Vec<Shared<Vec<SockFilter>>> = &**g;
         let mut total_insns: usize = 0;
         let mut ei: usize = 0;
@@ -816,58 +945,63 @@ pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
             },
         ));
     }
-    {
-        let mut g = p.seccomp_filters.lock_irqsave();
-        let old: &Vec<Shared<Vec<SockFilter>>> = &**g;
-        let mut total_insns: usize = 0;
+    if tsync {
+        // seccomp_attach_filter() and seccomp_sync_threads() under the thread
+        // list lock: check again (a sibling may have changed since), attach,
+        // then every other thread takes the new chain, bitmap and mode.
+        let ths = p.threads.lock_irqsave();
+        let cur = me.seccomp_filters.lock_irqsave().clone();
+        if let Some(tid) = tsync_blocker(&*ths, me.tid, &*cur) {
+            vfs::vops::drop_val(ths);
+            if (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0 {
+                if let Some(ft) = crate::sched::current_files_fast() {
+                    if let Ok(lf) = ft.close(ret_fd as i32) {
+                        vfs::vops::drop_val(lf);
+                    }
+                }
+            }
+            return if (flags & SECCOMP_FILTER_FLAG_TSYNC_ESRCH) != 0 {
+                Err(ESRCH)
+            } else {
+                Ok(crate::nsproxy::vpid_for_current(tid) as i64)
+            };
+        }
+        let chain = attach_to_thread(&*me, shared_filter, &filter_bm, new_mode)?;
+        let my_ready = me.seccomp_bitmap_ready.load();
+        let tl: &Vec<Arc<crate::process::Thread>> = &*ths;
         let mut ti: usize = 0;
-        while ti < old.len()
+        while ti < tl.len()
             invariant
-                0 <= ti <= old@.len(),
-            decreases old@.len() - ti,
+                0 <= ti <= tl@.len(),
+            decreases tl@.len() - ti,
         {
-            let f: &Vec<SockFilter> = &*old[ti];
-            total_insns = total_insns.saturating_add(f.len().saturating_add(SECCOMP_FILTER_PENALTY));
+            let t: &crate::process::Thread = &*tl[ti];
+            if t.tid != me.tid {
+                *t.seccomp_filters.lock_irqsave() = chain.clone();
+                let mut bi: usize = 0;
+                while bi < 8usize
+                    invariant 0 <= bi <= 8usize,
+                    decreases 8usize - bi,
+                {
+                    t.seccomp_allow_bitmap[bi].store(me.seccomp_allow_bitmap[bi].load());
+                    bi += 1;
+                }
+                t.seccomp_bitmap_ready.store(my_ready);
+                t.seccomp_mode.store(new_mode);
+            }
             ti += 1;
         }
-        let sf_insns: &Vec<SockFilter> = &*shared_filter;
-        let _ = check_filter_chain_budget(total_insns, sf_insns.len())?;
-        let mut next: Vec<Shared<Vec<SockFilter>>> = Vec::with_capacity(old.len().saturating_add(1));
-        let mut oi: usize = 0;
-        while oi < old.len()
-            invariant 0 <= oi <= old@.len(),
-            decreases old@.len() - oi,
-        {
-            next.push(old[oi].clone());
-            oi += 1;
-        }
-        next.push(shared_filter);
-        *g = alloc::sync::Arc::new(next);
-        if new_mode == 2 {
-            let had_bm = p.seccomp_bitmap_ready.load();
-            let mut bi: usize = 0;
-            while bi < 8usize
-                invariant 0 <= bi <= 8usize,
-                decreases 8usize - bi,
-            {
-                let v = if had_bm {
-                    p.seccomp_allow_bitmap[bi].load() & filter_bm[bi]
-                } else {
-                    filter_bm[bi]
-                };
-                p.seccomp_allow_bitmap[bi].store(v);
-                bi += 1;
-            }
-            if !had_bm {
-                p.seccomp_bitmap_ready.store(true);
-            }
-        }
+    } else {
+        // under the thread list lock too, so a sibling's TSYNC cannot replace
+        // this chain between its check and its sync
+        let ths = p.threads.lock_irqsave();
+        let _ = attach_to_thread(&*me, shared_filter, &filter_bm, new_mode)?;
+        vfs::vops::drop_val(ths);
     }
-    if (flags & SECCOMP_FILTER_FLAG_TSYNC) != 0 && !no_new_privs {
+    if tsync && !no_new_privs {
         let mut pg = p.prctl.lock_irqsave();
         (&mut *pg).insert(38, 1);
     }
-    p.seccomp_mode.store(new_mode);
     Ok(ret_fd)
 }
 
@@ -888,16 +1022,16 @@ pub fn sys_seccomp(op: u32, flags: u32, uargs: u64) -> Result<i64, i32> {
 
 /// Evaluate seccomp policy before dispatching `nr`. Returns `true` to run the syscall,
 /// `false` if seccomp already set `x0` / queued a trap signal; never returns on KILL.
-/// seccomp_filter_release(), which release_task() runs when a process is reaped: it no
-/// longer uses its filters. Listeners whose filter no process uses any more are woken,
-/// so poll() reports POLLHUP and a blocked NOTIF_RECV returns ENOENT
+/// seccomp_filter_release(): a thread that exits no longer uses its filters.
+/// Listeners whose filter no thread uses any more are woken, so poll()
+/// reports POLLHUP and a blocked NOTIF_RECV returns ENOENT
 /// (__seccomp_filter_orphan()).
-pub fn release_filters(p: &crate::process::Process) {
-    if p.seccomp_mode.load() != 2 {
+pub fn release_filters(t: &crate::process::Thread) {
+    if t.seccomp_mode.load() != 2 {
         return;
     }
     let old = {
-        let mut g = p.seccomp_filters.lock_irqsave();
+        let mut g = t.seccomp_filters.lock_irqsave();
         let o = (*g).clone();
         *g = alloc::sync::Arc::new(Vec::new());
         o
@@ -935,17 +1069,17 @@ pub fn release_filters(p: &crate::process::Process) {
     }
 }
 
-/// get_nth_filter() + seccomp_get_metadata(): the flags of `p`'s filter number `off`,
+/// get_nth_filter() + seccomp_get_metadata(): the flags of `t`'s filter number `off`,
 /// counting from the first one installed. Only SECCOMP_FILTER_FLAG_LOG is reported.
-pub fn filter_log_flag_nth(p: &crate::process::Process, off: u64) -> (res: Result<u32, i32>)
+pub fn filter_log_flag_nth(t: &crate::process::Thread, off: u64) -> (res: Result<u32, i32>)
     ensures
         res.is_ok() ==> (res.unwrap() == 0u32 || res.unwrap() == SECCOMP_FILTER_FLAG_LOG),
         res.is_err() ==> (res.unwrap_err() == EINVAL || res.unwrap_err() == ENOENT),
 {
-    if p.seccomp_mode.load() != 2 {
+    if t.seccomp_mode.load() != 2 {
         return Err(EINVAL);
     }
-    let chain = p.seccomp_filters.lock_irqsave().clone();
+    let chain = t.seccomp_filters.lock_irqsave().clone();
     let v: &Vec<Shared<Vec<SockFilter>>> = &*chain;
     if off >= v.len() as u64 {
         return Err(ENOENT);

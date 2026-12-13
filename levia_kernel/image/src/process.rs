@@ -2605,6 +2605,13 @@ pub struct Thread {
     pub own_cred_cap_eff: AtomicU64Cell,
     /// The generation of the thread's own credentials (see `Process::cred_gen`).
     pub own_cred_gen: AtomicU64Cell,
+    /// struct seccomp: this thread's mode and filter chain. Each task has its
+    /// own; a new task takes its creator's (copy_seccomp()), TSYNC gives every
+    /// thread the caller's (seccomp_sync_threads()).
+    pub seccomp_mode: AtomicU32Cell,
+    pub seccomp_allow_bitmap: [AtomicU64Cell; 8],
+    pub seccomp_bitmap_ready: AtomicBoolCell,
+    pub seccomp_filters: SpinLock<Arc<Vec<Shared<Vec<crate::seccomp::SockFilter>>>>>,
 }
 
 pub struct Process {
@@ -2689,10 +2696,6 @@ pub struct Process {
     pub ns: SpinLock<crate::nsproxy::NsProxy>,
     pub landlock: SpinLock<Vec<Arc<crate::landlock::LandlockLayer>>>,
     pub selinux: SpinLock<crate::selinux::ProcSecAttr>,
-    pub seccomp_mode: AtomicU32Cell,
-    pub seccomp_allow_bitmap: [AtomicU64Cell; 8],
-    pub seccomp_bitmap_ready: AtomicBoolCell,
-    pub seccomp_filters: SpinLock<Arc<Vec<Shared<Vec<crate::seccomp::SockFilter>>>>>,
     pub aio: SpinLock<BTreeMap<u64, Arc<crate::aio::AioCtx>>>,
     pub pidfd_id: u64,
     pub nice: AtomicI32Cell,
@@ -2786,7 +2789,7 @@ exec static P_TIMERS: LockClass = LockClass::new("proc.timers");
 exec static P_NS: LockClass = LockClass::new("process_nsproxy");
 exec static P_LANDLOCK: LockClass = LockClass::new("proc.landlock");
 exec static P_SELINUX: LockClass = LockClass::new("proc.selinux");
-exec static P_SECCOMP: LockClass = LockClass::new("proc.seccomp");
+exec static T_SECCOMP: LockClass = LockClass::new("thread.seccomp");
 exec static P_AIO: LockClass = LockClass::new("proc.aio");
 exec static P_PRCTL: LockClass = LockClass::new("proc.prctl");
 exec static P_RLIMITS: LockClass = LockClass::new("proc.rlimits");
@@ -3250,13 +3253,6 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         ns: SpinLock::new(&P_NS, ns),
         landlock: SpinLock::new(&P_LANDLOCK, Vec::new()),
         selinux: SpinLock::new(&P_SELINUX, crate::selinux::ProcSecAttr::new()),
-        seccomp_mode: AtomicU32Cell::new(0),
-        seccomp_allow_bitmap: [
-            AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-            AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
-        ],
-        seccomp_bitmap_ready: AtomicBoolCell::new(false),
-        seccomp_filters: SpinLock::new(&P_SECCOMP, Arc::new(Vec::new())),
         aio: SpinLock::new(&P_AIO, BTreeMap::new()),
         pidfd_id: NEXT_PIDFD_ID.fetch_add(1),
         nice: AtomicI32Cell::new(0),
@@ -3363,6 +3359,13 @@ fn new_thread(tid: u32, p: Arc<Process>, sigmask: u64) -> Arc<Thread> {
         own_cred_userns: AtomicU32Cell::new(0),
         own_cred_cap_eff: AtomicU64Cell::new(0),
         own_cred_gen: AtomicU64Cell::new(0),
+        seccomp_mode: AtomicU32Cell::new(0),
+        seccomp_allow_bitmap: [
+            AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+            AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0),
+        ],
+        seccomp_bitmap_ready: AtomicBoolCell::new(false),
+        seccomp_filters: SpinLock::new(&T_SECCOMP, Arc::new(Vec::new())),
     })
 }
 
@@ -3767,23 +3770,6 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
             let ll = p.landlock.lock_irqsave().clone();
             *np.landlock.lock_irqsave() = ll;
         }
-        let smode = p.seccomp_mode.load();
-        np.seccomp_mode.store(smode);
-        if smode == 2 {
-            let mut sbi: usize = 0;
-            while sbi < 8
-                invariant 0 <= sbi <= 8,
-                decreases 8 - sbi,
-            {
-                np.seccomp_allow_bitmap[sbi].store(p.seccomp_allow_bitmap[sbi].load());
-                sbi += 1;
-            }
-            np.seccomp_bitmap_ready.store(p.seccomp_bitmap_ready.load());
-        }
-        if smode != 0 {
-            let sf = p.seccomp_filters.lock_irqsave().clone();
-            *np.seccomp_filters.lock_irqsave() = sf;
-        }
         if flags & CLONE_FS != 0 { np.fs_id.store(p.fs_id.load()); }
         if flags & 0x8000_0000 != 0 { np.io_id.store(p.io_id.load()); }
         if flags & crate::nsproxy::CLONE_SYSVSEM != 0 { np.sysvsem_id.store(p.sysvsem_id.load()); }
@@ -3834,12 +3820,54 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     t.tpidr.store(tpidr_val);
     t.copy_pac_keys_from(&me);
     if flags & CLONE_CHILD_CLEARTID != 0 { t.clear_child_tid.store(ctid); }
+    if new_proc {
+        // copy_seccomp() for a new process: under the creator's thread list
+        // lock, which a sibling's TSYNC holds, so the child gets the chain,
+        // bitmap and mode from before that sync or from after it, not a mix.
+        let pths = p.threads.lock_irqsave();
+        let smode = me.seccomp_mode.load();
+        if smode != 0 {
+            let sf = me.seccomp_filters.lock_irqsave().clone();
+            *t.seccomp_filters.lock_irqsave() = sf;
+            let mut sbi: usize = 0;
+            while sbi < 8
+                invariant 0 <= sbi <= 8,
+                decreases 8 - sbi,
+            {
+                t.seccomp_allow_bitmap[sbi].store(me.seccomp_allow_bitmap[sbi].load());
+                sbi += 1;
+            }
+            t.seccomp_bitmap_ready.store(me.seccomp_bitmap_ready.load());
+            t.seccomp_mode.store(smode);
+        }
+        vfs::vops::drop_val(pths);
+    }
     {
         let mut ths = proc_.threads.lock_irqsave();
         if !new_proc && proc_.exiting.load() {
             vfs::vops::drop_val(ths);
             proc_.ns.lock_irqsave().pid.clone().unregister_host_id(tid);
             return Err(crate::signal::ERESTARTNOINTR);
+        }
+        if !new_proc {
+            // copy_seccomp() for a thread: under the thread list lock, which
+            // TSYNC holds, so a thread made while a sibling syncs either is
+            // synced or copies the synced chain.
+            let smode = me.seccomp_mode.load();
+            if smode != 0 {
+                let sf = me.seccomp_filters.lock_irqsave().clone();
+                *t.seccomp_filters.lock_irqsave() = sf;
+                let mut sbi: usize = 0;
+                while sbi < 8
+                    invariant 0 <= sbi <= 8,
+                    decreases 8 - sbi,
+                {
+                    t.seccomp_allow_bitmap[sbi].store(me.seccomp_allow_bitmap[sbi].load());
+                    sbi += 1;
+                }
+                t.seccomp_bitmap_ready.store(me.seccomp_bitmap_ready.load());
+                t.seccomp_mode.store(smode);
+            }
         }
         ths.push(t.clone());
         proc_.thread_count.store(ths.len() as u32);
@@ -4020,6 +4048,23 @@ pub fn promote_to_leader(p: &Arc<Process>, me: &Arc<Thread>) -> Arc<Thread> {
     *leader.sigq.lock_irqsave() = sigq;
     leader.nice.store(me.nice.load());
     leader.ioprio.store(me.ioprio.load());
+    // seccomp survives exec: the thread that becomes the leader keeps its mode
+    // and filters.
+    let smode = me.seccomp_mode.load();
+    if smode != 0 {
+        let sf = me.seccomp_filters.lock_irqsave().clone();
+        *leader.seccomp_filters.lock_irqsave() = sf;
+        let mut sbi: usize = 0;
+        while sbi < 8
+            invariant 0 <= sbi <= 8,
+            decreases 8 - sbi,
+        {
+            leader.seccomp_allow_bitmap[sbi].store(me.seccomp_allow_bitmap[sbi].load());
+            sbi += 1;
+        }
+        leader.seccomp_bitmap_ready.store(me.seccomp_bitmap_ready.load());
+        leader.seccomp_mode.store(smode);
+    }
     let tpid = me.ptracer_pid.swap(0);
     if tpid != 0 {
         leader.ptracer_pid.store(tpid);
@@ -4219,6 +4264,8 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
     if t.tid != p.pid {
         crate::anon::record_pidfd_exit(&p, Some((&*t, if group { p.exit_status.load() } else { code })));
     }
+    // seccomp_filter_release(): the thread is done with its filters.
+    crate::seccomp::release_filters(&*t);
     let old_tracer = t.ptracer_pid.swap(0);
     t.ptrace_opts.store(0);
     if old_tracer != 0 {
@@ -4493,7 +4540,6 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             kl.print_line();
             crate::psci::system_off(true);
         }
-        crate::seccomp::release_filters(&*p);
         p.zombie.store(true);
         crate::anon::record_pidfd_exit(&p, None);
         crate::anon::wake_pidfds(p.pid);
@@ -4514,7 +4560,6 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             }
             if ign_chld || nocldwait {
                 vec_remove_proc_by_pid(&mut *parent.children.lock_irqsave(), p.pid);
-                crate::seccomp::release_filters(&*p);
                 PROCS.lock_irqsave().remove(&p.pid);
                 pns.unregister_host_id(p.pid);
             }
@@ -4622,7 +4667,6 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                 let z_st_raw = z.stime_ns.load();
                 let z_st = if z_st_raw < z_ut { z_st_raw } else { z_ut };
                 let z_ru = proc_child_rusage(&z);
-                crate::seccomp::release_filters(&*z);
                 PROCS.lock_irqsave().remove(&z.pid);
                 z.ns.lock_irqsave().pid.clone().unregister_host_id(z.pid);
                 me.cutime_ns.fetch_add(z_ut.saturating_add(z.cutime_ns.load()));
@@ -4774,7 +4818,6 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                     let z_ru = proc_child_rusage(&z);
                     if !nowait {
                         vec_remove_proc_by_pid(&mut *me.children.lock_irqsave(), z.pid);
-                        crate::seccomp::release_filters(&*z);
                         PROCS.lock_irqsave().remove(&z.pid);
                         z.ns.lock_irqsave().pid.clone().unregister_host_id(z.pid);
                         me.cutime_ns.fetch_add(z_ut.saturating_add(z.cutime_ns.load()));

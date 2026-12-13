@@ -63,6 +63,7 @@ EXPECTED_CASES = [
     "dotdot_from_deleted_dir",
     "symlink_follow_updates_atime",
     "mremap_shared_anon_sigbus",
+    "seccomp_filters_per_thread",
 ]
 
 
