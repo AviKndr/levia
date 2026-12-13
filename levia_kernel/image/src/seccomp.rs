@@ -175,7 +175,9 @@ impl SeccompNotifInner {
             decreases items@.len() - i,
         {
             let item = &items[i];
-            {
+            // seccomp_notify_detach() skips a notification already answered:
+            // its task takes the answer.
+            if item.state.load() != NOTIF_REPLIED {
                 let mut q = item.addfd.lock_irqsave();
                 item.state.store(NOTIF_CANCELLED);
                 let reqs = mem_replace(&mut *q, Vec::new());

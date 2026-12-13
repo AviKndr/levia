@@ -2820,6 +2820,42 @@ static void case_seccomp_notif_recv_pid_ns(void) {
              r1, seen1, t1, st1, u, seen2, st2);
     report_case("seccomp_notif_recv_pid_ns", r1 == 0 && seen1 == t1 && st1 == 0 && u == 0 && seen2 == 0 && st2 == 0, det);
 }
+/* Batch 35: a supervisor that answers and then closes the listener at once
+ * leaves its task the answer (tools/debug-smoke.sh's user_notif check). */
+static void case_seccomp_notif_reply_then_close(void) {
+    char det[160];
+    int ok = 0, rounds = 5, last = -1;
+    for (int i = 0; i < rounds; i++) {
+        pid_t w = fork();
+        if (w == 0) {
+            int l = b33_install_notif();
+            if (l < 0) _exit(10);
+            pid_t c = fork();
+            if (c == 0) {
+                close(l);
+                _exit(syscall(__NR_getppid) == 0x1337 ? 0 : 20);
+            }
+            struct seccomp_notif req;
+            memset(&req, 0, sizeof req);
+            alarm(5);
+            if (ioctl(l, SECCOMP_IOCTL_NOTIF_RECV, &req) != 0) _exit(15);
+            struct seccomp_notif_resp resp;
+            memset(&resp, 0, sizeof resp);
+            resp.id = req.id; resp.val = 0x1337;
+            if (ioctl(l, SECCOMP_IOCTL_NOTIF_SEND, &resp) != 0) _exit(17);
+            close(l);
+            int st = 0;
+            if (waitpid(c, &st, 0) != c || !WIFEXITED(st)) _exit(18);
+            _exit(WEXITSTATUS(st));
+        }
+        int st = 0;
+        waitpid(w, &st, 0);
+        last = WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
+        if (last == 0) ok++;
+    }
+    snprintf(det, sizeof(det), "%d/%d tasks got the answer sent just before the close (last exit %d; 20: ENOSYS)", ok, rounds, last);
+    report_case("seccomp_notif_reply_then_close", ok == rounds, det);
+}
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -2911,6 +2947,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "ptrace_exit")) run_case("ptrace_tracee_exit_reported", case_ptrace_tracee_exit_reported);
     if (!only || strstr(only, "closed_listener")) run_case("seccomp_notif_closed_listener", case_seccomp_notif_closed_listener);
     if (!only || strstr(only, "recv_pid")) run_case("seccomp_notif_recv_pid_ns", case_seccomp_notif_recv_pid_ns);
+    if (!only || strstr(only, "reply_then_close")) run_case("seccomp_notif_reply_then_close", case_seccomp_notif_reply_then_close);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

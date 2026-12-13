@@ -75,6 +75,7 @@ EXPECTED_CASES = [
     "ptrace_tracee_exit_reported",
     "seccomp_notif_closed_listener",
     "seccomp_notif_recv_pid_ns",
+    "seccomp_notif_reply_then_close",
 ]
 
 
