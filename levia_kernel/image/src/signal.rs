@@ -1320,10 +1320,7 @@ pub fn clock_now_for(p: &Process, c: u32, creator_tid: u32) -> u64 {
             }
         };
     }
-    match c {
-        0 | 8 | 11 => crate::time::realtime_ns(),
-        _ => crate::time::now_ns(),
-    }
+    if clock_is_wall_time(c) { crate::time::realtime_ns() } else { crate::time::now_ns() }
 }
 
 #[verifier::exec_allows_no_decreases_clause]

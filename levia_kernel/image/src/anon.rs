@@ -986,7 +986,7 @@ pub(crate) fn timerfd_fire_cb(w: WeakShared<TimerFdCore>, gen: u64, clock: u32) 
         if s.gen != gen || s.expiry == 0 { return; }
         s.armed_seq = 0;
         let now = if s.interval > 0 {
-            if clock == 0 || clock == 8 { crate::time::realtime_ns() } else { crate::time::now_ns() }
+            if crate::signal::clock_is_wall_time(clock) { crate::time::realtime_ns() } else { crate::time::now_ns() }
         } else {
             0
         };

@@ -13,6 +13,18 @@ fn call_mask_outlives_return_only_for_interruptions() {
 }
 
 #[test]
+fn clock_is_wall_time_names_realtime_realtime_alarm_and_tai() {
+    // CLOCK_REALTIME, CLOCK_REALTIME_ALARM and CLOCK_TAI count from the epoch;
+    // an absolute CLOCK_TAI sleep needs the same conversion as REALTIME.
+    for c in [0u32, 8, 11] {
+        assert!(signal::clock_is_wall_time(c), "clock {c}");
+    }
+    for c in [1u32, 2, 3, 4, 5, 6, 7, 9, 10, 12, u32::MAX] {
+        assert!(!signal::clock_is_wall_time(c), "clock {c}");
+    }
+}
+
+#[test]
 fn nsproxy_pid_map_and_extents() {
     let ext = nsproxy::validate_extent(0, 1000, 65536).expect("valid extent");
     assert_eq!(ext.first, 0);

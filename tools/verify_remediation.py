@@ -71,6 +71,7 @@ EXPECTED_CASES = [
     "exec_names",
     "fd_path_resolved",
     "nofile_hard_within_nr_open",
+    "clock_tai_abs_sleep",
 ]
 
 

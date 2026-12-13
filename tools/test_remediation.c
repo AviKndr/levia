@@ -2628,6 +2628,43 @@ static void case_nofile_hard_within_nr_open(void) {
                 g == 0 && nr_open > 0 && rl.rlim_max <= (rlim_t)nr_open && s == 0, det);
 }
 
+/* Batch 31: an absolute CLOCK_TAI sleep wakes at its time (kselftest
+ * timers/nanosleep CLOCK_TAI). SIGALRM without SA_RESTART bounds a sleep that
+ * never wakes, so the case reports instead of hanging. */
+static void clock_tai_alarm(int s) { (void)s; }
+static long long ts_ns(struct timespec t) { return (long long)t.tv_sec * 1000000000LL + t.tv_nsec; }
+static void case_clock_tai_abs_sleep(void) {
+    char det[240];
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = clock_tai_alarm;
+    sigaction(SIGALRM, &sa, NULL);
+    struct timespec t, m0, m1, tgt;
+    long long slept[3];
+    int rc[3];
+    /* 0: 10 ms ahead, absolute; 1: 1 s in the past, absolute; 2: 10 ms, relative. */
+    for (int i = 0; i < 3; i++) {
+        alarm(2);
+        clock_gettime(CLOCK_TAI, &t);
+        long long target = ts_ns(t) + (i == 1 ? -1000000000LL : 10000000LL);
+        tgt.tv_sec = target / 1000000000LL;
+        tgt.tv_nsec = target % 1000000000LL;
+        struct timespec rel = { 0, 10000000 };
+        clock_gettime(CLOCK_MONOTONIC, &m0);
+        rc[i] = i == 2 ? clock_nanosleep(CLOCK_TAI, 0, &rel, NULL)
+                       : clock_nanosleep(CLOCK_TAI, TIMER_ABSTIME, &tgt, NULL);
+        clock_gettime(CLOCK_MONOTONIC, &m1);
+        alarm(0);
+        slept[i] = (ts_ns(m1) - ts_ns(m0)) / 1000;
+    }
+    snprintf(det, sizeof(det), "abs+10ms rc=%d slept=%lldus | abs-1s rc=%d slept=%lldus | rel10ms rc=%d slept=%lldus",
+             rc[0], slept[0], rc[1], slept[1], rc[2], slept[2]);
+    report_case("clock_tai_abs_sleep",
+                rc[0] == 0 && slept[0] >= 9000 && slept[0] < 1000000
+                    && rc[1] == 0 && slept[1] < 1000000
+                    && rc[2] == 0 && slept[2] >= 9000 && slept[2] < 1000000,
+                det);
+}
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -2715,6 +2752,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "exec_names")) run_case("exec_names", case_exec_names);
     if (!only || strstr(only, "fd_path")) run_case("fd_path_resolved", case_fd_path_resolved);
     if (!only || strstr(only, "nofile")) run_case("nofile_hard_within_nr_open", case_nofile_hard_within_nr_open);
+    if (!only || strstr(only, "clock_tai")) run_case("clock_tai_abs_sleep", case_clock_tai_abs_sleep);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

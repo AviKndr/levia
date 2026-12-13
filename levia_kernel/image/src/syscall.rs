@@ -5010,8 +5010,10 @@ fn clock_ns_signed(id: u32) -> Result<i128, i32> {
     } else {
         0
     };
+    if signal::clock_is_wall_time(id) {
+        return Ok(crate::time::realtime_ns() as i128); // REALTIME, _ALARM, TAI (offset 0)
+    }
     match id {
-        0 | 8 | 11 => Ok(crate::time::realtime_ns() as i128),    // REALTIME, _ALARM, TAI (offset 0)
         1 | 4 | 7 | 9 => Ok(i128_sat_add(crate::time::now_ns() as i128, off)), // MONOTONIC, _RAW, BOOTTIME, _ALARM
         // the coarse clocks: read the published vDSO seqlock snapshot so syscall
         // and vDSO coarse readers never skew across an in-flight tick update.
@@ -5100,7 +5102,7 @@ fn sys_clock_nanosleep(id: u32, flags: u32, req: u64, rem: u64) -> R {
         let off = if id == 1 || id == 7 || id == 9 { crate::nsproxy::timens_offset_ns(id) } else { 0 };
         let diff = i128_sat_sub(d as i128, off);
         let host_d = if diff > 0 { if diff > u64::MAX as i128 { u64::MAX } else { diff as u64 } } else { 0 };
-        if id == 0 || id == 8 {
+        if signal::clock_is_wall_time(id) {
             deadline_after(crate::time::now_ns(), host_d.saturating_sub(crate::time::realtime_ns()))
         } else {
             host_d

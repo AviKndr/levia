@@ -798,6 +798,18 @@ pub const fn is_restart_errno(ret: i64) -> (yes: bool) {
         || ret == -(ERESTART_RESTARTBLOCK as i64)
 }
 
+/// Whether a clock's time is wall-clock time, counted from the Unix epoch:
+/// CLOCK_REALTIME (0), CLOCK_REALTIME_ALARM (8) and CLOCK_TAI (11). TAI is
+/// REALTIME plus the kernel's TAI offset, which is 0 here (adjtimex reports
+/// `tai` 0). An absolute deadline on such a clock has to be converted to the
+/// monotonic clock that kernel deadlines are kept in.
+pub const fn clock_is_wall_time(clk: u32) -> (res: bool)
+    ensures
+        res <==> (clk == 0u32 || clk == 8u32 || clk == 11u32),
+{
+    clk == 0 || clk == 8 || clk == 11
+}
+
 /// Decode static (`2`, `3`) or dynamic (`clk < 0`) POSIX CPU clock IDs into
 /// `Some((per_thread, dynamic_pid, pid))`.
 pub const fn decode_cpu_clock_id(clk: i32) -> (out: Option<(bool, bool, u32)>) {
