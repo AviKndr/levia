@@ -2202,6 +2202,99 @@ static void case_seccomp_filters_per_thread(void) {
                 exec_leader == EXDEV && exec_thread == EXDEV, det);
 }
 
+/* seccomp_notify_addfd() with SECCOMP_ADDFD_FLAG_SEND: the tracee installs
+ * the fd and returns it from the trapped syscall; a signal to the supervisor
+ * before the tracee takes the request withdraws it, so the ioctl is EINTR
+ * and a retry succeeds. kselftest user_notification_addfd_send_interrupted
+ * (supervisor SCHED_FIFO 99, signal helper SCHED_FIFO 50, tracee SCHED_IDLE,
+ * one CPU). */
+static void rm_af_usr1(int s) { (void)s; }
+static int rm_af_listener(void) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getppid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = { .len = 4, .filter = f };
+    return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &p);
+}
+/* one run in a child; writes "first errno retry tracee" to fd w */
+static void rm_af_run(int w) {
+    pid_t me = getpid();
+    int cpu = sched_getcpu();
+    if (cpu >= 0) {
+        cpu_set_t s;
+        CPU_ZERO(&s);
+        CPU_SET(cpu, &s);
+        sched_setaffinity(0, sizeof(s), &s);
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = rm_af_usr1;
+    sigaction(SIGUSR1, &sa, NULL);
+    int memfd = memfd_create("rm_af", 0);
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    int l = rm_af_listener();
+    pid_t t = fork();
+    if (t == 0) {
+        long r = syscall(SYS_getppid);
+        _exit(r != 42 ? 1 : fcntl(42, F_GETFD) < 0 ? 2 : 0);
+    }
+    struct seccomp_notif req;
+    memset(&req, 0, sizeof(req));
+    long r1 = -2, r2 = -2;
+    int e1 = 0, e2 = 0, st = -1;
+    if (l >= 0 && ioctl(l, SECCOMP_IOCTL_NOTIF_RECV, &req) == 0) {
+        struct sched_param z = { 0 }, hi = { 99 }, mid = { 50 };
+        sched_setscheduler(t, SCHED_IDLE, &z);
+        sched_setscheduler(0, SCHED_FIFO, &hi);
+        struct seccomp_notif_addfd a = { .id = req.id, .flags = SECCOMP_ADDFD_FLAG_SETFD | SECCOMP_ADDFD_FLAG_SEND,
+                                         .srcfd = memfd, .newfd = 42, .newfd_flags = O_CLOEXEC };
+        pid_t sg = fork();
+        if (sg == 0) {
+            if (sched_setscheduler(0, SCHED_FIFO, &mid) != 0) _exit(1);
+            kill(me, SIGUSR1);
+            _exit(0);
+        }
+        r1 = ioctl(l, SECCOMP_IOCTL_NOTIF_ADDFD, &a);
+        e1 = r1 < 0 ? errno : 0;
+        sched_setscheduler(0, SCHED_OTHER, &z);
+        sched_setscheduler(t, SCHED_OTHER, &z);
+        waitpid(sg, NULL, 0);
+        struct timespec d = { 0, 15000000 };
+        nanosleep(&d, NULL);
+        r2 = ioctl(l, SECCOMP_IOCTL_NOTIF_ADDFD, &a);
+        e2 = r2 < 0 ? errno : 0;
+    }
+    waitpid(t, &st, 0);
+    char b[96];
+    int n = snprintf(b, sizeof(b), "%ld %d %ld %d %d", r1, e1, r2, e2, st);
+    if (write(w, b, n) < 0) { }
+    _exit(0);
+}
+static void case_seccomp_addfd_send_interrupted(void) {
+    char det[300];
+    int off = 0, ok = 1;
+    for (int i = 0; i < 3; i++) {
+        int pp[2];
+        if (pipe(pp) != 0) { report_case("seccomp_addfd_send_interrupted", 0, "pipe"); return; }
+        pid_t c = fork();
+        if (c == 0) { close(pp[0]); rm_af_run(pp[1]); }
+        close(pp[1]);
+        char b[96] = { 0 };
+        ssize_t n = read(pp[0], b, sizeof(b) - 1);
+        close(pp[0]);
+        waitpid(c, NULL, 0);
+        long r1 = -9, r2 = -9;
+        int e1 = -1, e2 = -1, st = -1;
+        if (n <= 0 || sscanf(b, "%ld %d %ld %d %d", &r1, &e1, &r2, &e2, &st) != 5) ok = 0;
+        if (!(r1 == -1 && e1 == EINTR && r2 == 42 && st == 0)) ok = 0;
+        off += snprintf(det + off, sizeof(det) - off, "run%d:first=%ld/%d retry=%ld/%d tracee=0x%x ", i, r1, e1, r2, e2, st);
+    }
+    report_case("seccomp_addfd_send_interrupted", ok, det);
+}
+
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -2281,6 +2374,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "atime")) run_case("symlink_follow_updates_atime", case_symlink_follow_updates_atime);
     if (!only || strstr(only, "mremap")) run_case("mremap_shared_anon_sigbus", case_mremap_shared_anon_sigbus);
     if (!only || strstr(only, "tsync")) run_case("seccomp_filters_per_thread", case_seccomp_filters_per_thread);
+    if (!only || strstr(only, "addfd")) run_case("seccomp_addfd_send_interrupted", case_seccomp_addfd_send_interrupted);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

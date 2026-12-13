@@ -9,7 +9,7 @@ use crate::signal::ERESTARTSYS;
 use crate::uaccess::{copy_from_user, copy_to_user};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use sync::hooks::{AtomicBoolCell, AtomicU64Cell, AtomicU8Cell};
+use sync::hooks::{AtomicBoolCell, AtomicI64Cell, AtomicU64Cell, AtomicU8Cell};
 use sync::lockdep::LockClass;
 use sync::shared::{Shared, WeakShared};
 use sync::spin::SpinLock;
@@ -115,6 +115,7 @@ fn handle_get_notif_sizes(flags: u32, uargs: u64) -> (res: Result<i64, i32>)
 
 exec static NOTIF_SEQ: AtomicU64Cell = AtomicU64Cell::new(1);
 exec static NOTIF_CLASS: LockClass = LockClass::new("seccomp_notif");
+exec static ADDFD_CLASS: LockClass = LockClass::new("seccomp_notif_addfd");
 exec static EXTRA_CLASS: LockClass = LockClass::new("seccomp_filter_extra");
 exec static FILTER_EXTRAS: SpinLock<Vec<(u64, FilterExtra)>> =
     SpinLock::new(&EXTRA_CLASS, Vec::new());
@@ -129,6 +130,21 @@ struct PendingNotif {
     state: AtomicU8Cell,
     resp: SpinLock<SeccompNotifResp>,
     target_pid: u32,
+    done_wq: WaitQueue,
+    /// knotif->addfd: requests for the tracee to install an fd. Its lock is
+    /// notify_lock for the queue and for state changes that go with it.
+    addfd: SpinLock<Vec<Shared<KAddfd>>>,
+}
+
+/// struct seccomp_kaddfd: an fd the supervisor asks the tracee to install.
+struct KAddfd {
+    fd: Fd,
+    setfd: bool,
+    newfd: u32,
+    send: bool,
+    /// The installed fd, or a negative errno.
+    ret: AtomicI64Cell,
+    done: AtomicBoolCell,
     done_wq: WaitQueue,
 }
 
@@ -156,7 +172,24 @@ impl SeccompNotifInner {
             decreases items@.len() - i,
         {
             let item = &items[i];
-            item.state.store(NOTIF_CANCELLED);
+            {
+                let mut q = item.addfd.lock_irqsave();
+                item.state.store(NOTIF_CANCELLED);
+                let reqs = mem_replace(&mut *q, Vec::new());
+                vfs::vops::drop_val(q);
+                // requests the tracee will not run end with ESRCH
+                let mut ri: usize = 0;
+                while ri < reqs.len()
+                    invariant
+                        0 <= ri <= reqs@.len(),
+                    decreases reqs@.len() - ri,
+                {
+                    reqs[ri].ret.store(-(ESRCH as i64));
+                    reqs[ri].done.store(true);
+                    reqs[ri].done_wq.wake_all();
+                    ri += 1;
+                }
+            }
             item.done_wq.wake_all();
             i += 1;
         }
@@ -466,41 +499,82 @@ impl SeccompNotifListener {
         if n.target_pid == 0 {
             return Err(ESRCH);
         }
-        let Some(target) = crate::process::find_process(n.target_pid) else {
-            return Err(ESRCH);
-        };
-        let fd_entry = Fd {
-            file: src_file,
-            cloexec: (addfd.newfd_flags & SECCOMP_O_CLOEXEC) != 0,
-        };
-        let target_files = target.files.lock_irqsave().clone();
-        let new_fd = if (addfd.flags & SECCOMP_ADDFD_FLAG_SETFD) != 0 {
-            // replace_fd(), run by the target: an fd at or past its RLIMIT_NOFILE is EBADF.
-            if (addfd.newfd as u64) >= target.rlimit_nofile.load_relaxed() {
-                return Err(EBADF);
+        let send = (addfd.flags & SECCOMP_ADDFD_FLAG_SEND) != 0;
+        let ka = Shared::new(KAddfd {
+            fd: Fd {
+                file: src_file,
+                cloexec: (addfd.newfd_flags & SECCOMP_O_CLOEXEC) != 0,
+            },
+            setfd: (addfd.flags & SECCOMP_ADDFD_FLAG_SETFD) != 0,
+            newfd: addfd.newfd,
+            send,
+            ret: AtomicI64Cell::new(0),
+            done: AtomicBoolCell::new(false),
+            done_wq: WaitQueue::new(),
+        });
+        {
+            let mut q = n.addfd.lock_irqsave();
+            let st_now = n.state.load();
+            if st_now == NOTIF_CANCELLED {
+                return Err(ENOENT);
             }
-            let prev = target_files.set(addfd.newfd as usize, fd_entry);
-            vfs::vops::drop_val(prev);
-            #[verifier::truncate]
-            let newfd_i32 = addfd.newfd as i32;
-            newfd_i32
-        } else {
-            target_files.alloc_for_proc(&target, 0, fd_entry)?
-        };
-        if (addfd.flags & SECCOMP_ADDFD_FLAG_SEND) != 0 {
-            {
-                let mut rg = n.resp.lock_irqsave();
-                *rg = SeccompNotifResp {
-                    id: addfd.id,
-                    val: new_fd as i64,
-                    error: 0,
-                    flags: 0,
-                };
+            if st_now != NOTIF_SENT {
+                return Err(EINPROGRESS);
             }
-            n.state.store(NOTIF_REPLIED);
-            n.done_wq.wake_all();
+            if send {
+                // One SEND at a time; with it queued the notification counts as
+                // answered (SECCOMP_NOTIFY_REPLIED).
+                if (&*q).len() > 0 {
+                    return Err(EBUSY);
+                }
+                n.state.store(NOTIF_REPLIED);
+            }
+            (&mut *q).push(ka.clone());
         }
-        Ok(new_fd as i64)
+        n.done_wq.wake_all();
+        // wait_for_completion_interruptible(&kaddfd.completion)
+        ka.done_wq.wait_until_interruptible(|| ka.done.load() || crate::signal::pending_for_current());
+        if !ka.done.load() {
+            // Interrupted. Withdraw the request unless the tracee has taken it,
+            // and put a SEND's notification back to SENT so a retry works.
+            let withdrawn = {
+                let mut q = n.addfd.lock_irqsave();
+                let v = &mut *q;
+                let mut found = false;
+                let mut qi: usize = 0;
+                while qi < v.len()
+                    invariant
+                        0 <= qi <= v@.len(),
+                    decreases v@.len() - qi,
+                {
+                    if Shared::id(&v[qi]) == Shared::id(&ka) {
+                        let _ = v.remove(qi);
+                        found = true;
+                        break;
+                    }
+                    qi += 1;
+                }
+                if found && send && n.state.load() == NOTIF_REPLIED {
+                    n.state.store(NOTIF_SENT);
+                }
+                found
+            };
+            if withdrawn {
+                return Err(ERESTARTSYS);
+            }
+            // The tracee is installing it now.
+            let _ = ka.done_wq.wait_until_deadline(|| ka.done.load(), None, false);
+        }
+        let r = ka.ret.load();
+        if r < 0 {
+            if r >= -4096 {
+                Err((0 - r) as i32)
+            } else {
+                Err(EINVAL)
+            }
+        } else {
+            Ok(r)
+        }
     }
 }
 
@@ -1283,6 +1357,7 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize, recheck_after_trace: bo
                 resp: SpinLock::new(&NOTIF_CLASS, SeccompNotifResp { id, val: 0, error: 0, flags: 0 }),
                 target_pid: p.pid,
                 done_wq: WaitQueue::new(),
+                addfd: SpinLock::new(&ADDFD_CLASS, Vec::new()),
             });
             {
                 let mut g = listener.queue.lock_irqsave();
@@ -1294,7 +1369,53 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize, recheck_after_trace: bo
             let killable = (fflags & SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV) != 0;
             let mut interrupted = false;
             loop {
-                let st = entry.state.load();
+                // seccomp_handle_addfd(): take the next request, or read the
+                // state with none queued (both under notify_lock).
+                let (next_addfd, st) = {
+                    let mut q = entry.addfd.lock_irqsave();
+                    let v = &mut *q;
+                    if v.len() > 0 {
+                        (Some(v.remove(0)), NOTIF_SENT)
+                    } else {
+                        (None, entry.state.load())
+                    }
+                };
+                if let Some(ka) = next_addfd {
+                    let files = p.files.lock_irqsave().clone();
+                    let res: Result<i32, i32> = if ka.setfd {
+                        // replace_fd(): an fd at or past RLIMIT_NOFILE is EBADF.
+                        if (ka.newfd as u64) >= p.rlimit_nofile.load_relaxed() {
+                            Err(EBADF)
+                        } else {
+                            let prev = files.set(ka.newfd as usize, ka.fd.clone());
+                            vfs::vops::drop_val(prev);
+                            #[verifier::truncate]
+                            let nfd = ka.newfd as i32;
+                            Ok(nfd)
+                        }
+                    } else {
+                        files.alloc_for_proc(&p, 0, ka.fd.clone())
+                    };
+                    let ret: i64 = match res {
+                        Ok(fd) => fd as i64,
+                        Err(e) => -(e as i64),
+                    };
+                    if ka.send {
+                        let q = entry.addfd.lock_irqsave();
+                        if ret < 0 {
+                            // the supervisor may answer again
+                            entry.state.store(NOTIF_SENT);
+                        } else {
+                            let mut rg = entry.resp.lock_irqsave();
+                            *rg = SeccompNotifResp { id: entry.notif.id, val: ret, error: 0, flags: 0 };
+                        }
+                        vfs::vops::drop_val(q);
+                    }
+                    ka.ret.store(ret);
+                    ka.done.store(true);
+                    ka.done_wq.wake_all();
+                    continue;
+                }
                 if st == NOTIF_REPLIED || st == NOTIF_CANCELLED {
                     break;
                 }
@@ -1312,8 +1433,12 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize, recheck_after_trace: bo
                     }
                 }
                 if killed || (!killable_now && crate::signal::pending_for_current()) {
-                    // A reply that raced in wins.
-                    if entry.state.compare_exchange(st, NOTIF_CANCELLED).is_ok() {
+                    // A reply or a request that raced in wins. Cancelling ends
+                    // any request queued since (none can be: they need SENT).
+                    let q = entry.addfd.lock_irqsave();
+                    let cancelled = (&*q).len() == 0 && entry.state.compare_exchange(st, NOTIF_CANCELLED).is_ok();
+                    vfs::vops::drop_val(q);
+                    if cancelled {
                         interrupted = true;
                         break;
                     }
@@ -1327,6 +1452,12 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize, recheck_after_trace: bo
                     th_ref.killable_wait.store(true);
                     let _ = entry.done_wq.wait_until_deadline(|| {
                         entry.state.load() != NOTIF_SENT
+                            || {
+                                let aq = entry.addfd.lock_irqsave();
+                                let queued = (&*aq).len() > 0;
+                                vfs::vops::drop_val(aq);
+                                queued
+                            }
                             || (p.pending.load() & kill_mask) != 0
                             || crate::signal::fatal_pending_for_current()
                             || (crate::signal::deliverable_bits(th_ref.pending.load(), p.pending.load(), th_ref.sigmask.load()) & !seen) != 0
@@ -1336,6 +1467,12 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize, recheck_after_trace: bo
                     entry.done_wq.wait_until_interruptible(|| {
                         let s = entry.state.load();
                         s == NOTIF_REPLIED || s == NOTIF_CANCELLED
+                            || {
+                                let aq = entry.addfd.lock_irqsave();
+                                let queued = (&*aq).len() > 0;
+                                vfs::vops::drop_val(aq);
+                                queued
+                            }
                             || (p.pending.load() & kill_mask) != 0
                             || crate::signal::pending_for_current()
                     });
