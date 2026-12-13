@@ -2856,6 +2856,121 @@ static void case_seccomp_notif_reply_then_close(void) {
     snprintf(det, sizeof(det), "%d/%d tasks got the answer sent just before the close (last exit %d; 20: ENOSYS)", ok, rounds, last);
     report_case("seccomp_notif_reply_then_close", ok == rounds, det);
 }
+/* Batch 36: a thread's exit follows do_exit()'s order: its PTRACE_EVENT_EXIT
+ * stop, then its robust list, then clear_child_tid and the joiner's wakeup.
+ * The dead thread holds many robust mutexes so that a joiner woken too early
+ * finds them before the kernel has marked them. */
+#define B36_NM 2000
+static pthread_mutex_t *b36_mx;
+static int b36_nlock;
+static void b36_init(void) {
+    b36_mx = calloc(B36_NM, sizeof *b36_mx);
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_setrobust(&a, PTHREAD_MUTEX_ROBUST);
+    for (int i = 0; i < B36_NM; i++) pthread_mutex_init(&b36_mx[i], &a);
+}
+static void *b36_locker(void *x) {
+    (void)x;
+    for (int i = 0; i < b36_nlock; i++) pthread_mutex_lock(&b36_mx[i]);
+    return NULL;
+}
+static void case_exit_robust_owner_died_at_join(void) {
+    char det[160];
+    int rounds = 20, owner_died = 0, last = 0;
+    b36_init();
+    b36_nlock = B36_NM;
+    for (int r = 0; r < rounds; r++) {
+        pthread_t t;
+        pthread_create(&t, NULL, b36_locker, NULL);
+        pthread_join(t, NULL);
+        /* The first mutex locked is the last on the robust list. */
+        last = pthread_mutex_trylock(&b36_mx[0]);
+        if (last == EOWNERDEAD) owner_died++;
+        for (int i = 0; i < B36_NM; i++) {
+            if (i > 0 || last == EBUSY) pthread_mutex_lock(&b36_mx[i]);
+            pthread_mutex_consistent(&b36_mx[i]);
+            pthread_mutex_unlock(&b36_mx[i]);
+        }
+    }
+    snprintf(det, sizeof(det), "trylock after pthread_join gave EOWNERDEAD %d/%d (last %d; %d is EBUSY)", owner_died, rounds, last, EBUSY);
+    report_case("exit_robust_owner_died_at_join", owner_died == rounds, det);
+}
+static struct sock_filter b36_allow_f[] = { BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW) };
+static struct sock_fprog b36_allow = { 1, b36_allow_f };
+static pthread_t b36_leader;
+static void *b36_tsync_sibling(void *x) {
+    (void)x;
+    void *rv;
+    pthread_join(b36_leader, &rv);
+    long r = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &b36_allow);
+    _exit(r == 0 ? 0 : 3);
+}
+/* seccomp_bpf's tsync_vs_dead_thread_leader, with the leader holding many
+ * robust mutexes. */
+static void case_seccomp_tsync_after_leader_exit(void) {
+    char det[160];
+    int rounds = 20, ok = 0, last = 0;
+    b36_init();
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    for (int r = 0; r < rounds; r++) {
+        pid_t c = fork();
+        if (c == 0) {
+            b36_leader = pthread_self();
+            pthread_t t;
+            pthread_create(&t, NULL, b36_tsync_sibling, NULL);
+            syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &b36_allow);
+            for (int i = 0; i < B36_NM; i++) pthread_mutex_lock(&b36_mx[i]);
+            pthread_exit(NULL);
+        }
+        int st = 0;
+        waitpid(c, &st, 0);
+        last = WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
+        if (last == 0) ok++;
+    }
+    snprintf(det, sizeof(det), "TSYNC right after the leader's pthread_exit succeeded %d/%d (last exit %d; 3: blocked)", ok, rounds, last);
+    report_case("seccomp_tsync_after_leader_exit", ok == rounds, det);
+}
+static volatile int *b36_shm;
+static void *b36_exiter(void *x) {
+    (void)x;
+    b36_shm[0] = syscall(SYS_gettid);
+    while (!b36_shm[1]) usleep(1000);
+    return NULL;
+}
+static void case_ptrace_event_exit_before_join(void) {
+    char det[160];
+    b36_shm = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    pid_t ch = fork();
+    if (ch == 0) {
+        pthread_t t;
+        pthread_create(&t, NULL, b36_exiter, NULL);
+        pthread_join(t, NULL);
+        b36_shm[2] = 1;
+        for (;;) pause();
+    }
+    while (!b36_shm[0]) usleep(1000);
+    pid_t tid = b36_shm[0];
+    if (ptrace(PTRACE_SEIZE, tid, 0, PTRACE_O_TRACEEXIT) != 0) {
+        snprintf(det, sizeof(det), "PTRACE_SEIZE errno=%d", errno);
+        kill(ch, SIGKILL); waitpid(ch, NULL, 0);
+        report_case("ptrace_event_exit_before_join", 0, det);
+        return;
+    }
+    b36_shm[1] = 1;
+    int st = 0;
+    pid_t w = waitpid(tid, &st, __WALL);
+    int stopped = w == tid && WIFSTOPPED(st) && (st >> 8) == (SIGTRAP | (PTRACE_EVENT_EXIT << 8));
+    usleep(300000);
+    int during = b36_shm[2];
+    ptrace(PTRACE_CONT, tid, 0, 0);
+    waitpid(tid, &st, __WALL);
+    for (int i = 0; i < 2000 && !b36_shm[2]; i++) usleep(1000);
+    int after = b36_shm[2];
+    kill(ch, SIGKILL); waitpid(ch, NULL, 0);
+    snprintf(det, sizeof(det), "event-exit stop=%d, joiner returned during the stop=%d, after it=%d", stopped, during, after);
+    report_case("ptrace_event_exit_before_join", stopped && !during && after, det);
+}
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -2948,6 +3063,9 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "closed_listener")) run_case("seccomp_notif_closed_listener", case_seccomp_notif_closed_listener);
     if (!only || strstr(only, "recv_pid")) run_case("seccomp_notif_recv_pid_ns", case_seccomp_notif_recv_pid_ns);
     if (!only || strstr(only, "reply_then_close")) run_case("seccomp_notif_reply_then_close", case_seccomp_notif_reply_then_close);
+    if (!only || strstr(only, "robust_owner_died")) run_case("exit_robust_owner_died_at_join", case_exit_robust_owner_died_at_join);
+    if (!only || strstr(only, "tsync_after_leader")) run_case("seccomp_tsync_after_leader_exit", case_seccomp_tsync_after_leader_exit);
+    if (!only || strstr(only, "event_exit_before_join")) run_case("ptrace_event_exit_before_join", case_ptrace_event_exit_before_join);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

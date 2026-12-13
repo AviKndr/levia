@@ -795,9 +795,10 @@ fn compute_filter_allow_bitmap(insns: &[SockFilter]) -> [u64; 8] {
     bm
 }
 
-/// seccomp_can_sync_threads(): the first thread in `ths` other than `me_tid`
-/// that has filters (or strict mode) not an ancestor of `chain`, as its tid.
-/// An ancestor chain is a prefix of `chain`: the same filters, in order.
+/// seccomp_can_sync_threads(): the first thread in `ths` other than `me_tid`,
+/// and not exiting, that has filters (or strict mode) not an ancestor of
+/// `chain`, as its tid. An ancestor chain is a prefix of `chain`: the same
+/// filters, in order.
 fn tsync_blocker(ths: &Vec<Arc<crate::process::Thread>>, me_tid: u32, chain: &Vec<Shared<Vec<SockFilter>>>) -> (r: Option<u32>)
     ensures
         r.is_some() ==> r.unwrap() != me_tid,
@@ -809,7 +810,7 @@ fn tsync_blocker(ths: &Vec<Arc<crate::process::Thread>>, me_tid: u32, chain: &Ve
         decreases ths@.len() - i,
     {
         let t: &crate::process::Thread = &*ths[i];
-        if t.tid != me_tid {
+        if t.tid != me_tid && !t.exiting.load() {
             let mode = t.seccomp_mode.load();
             if mode != 0 {
                 if mode != 2 {
@@ -1033,7 +1034,8 @@ pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
     if tsync {
         // seccomp_attach_filter() and seccomp_sync_threads() under the thread
         // list lock: check again (a sibling may have changed since), attach,
-        // then every other thread takes the new chain, bitmap and mode.
+        // then every other thread takes the new chain, bitmap and mode. A
+        // thread that is exiting is skipped, as seccomp_sync_threads() does.
         let ths = p.threads.lock_irqsave();
         let cur = me.seccomp_filters.lock_irqsave().clone();
         if let Some(tid) = tsync_blocker(&*ths, me.tid, &*cur) {
@@ -1061,7 +1063,7 @@ pub fn set_mode_filter(flags: u32, uargs: u64) -> Result<i64, i32> {
             decreases tl@.len() - ti,
         {
             let t: &crate::process::Thread = &*tl[ti];
-            if t.tid != me.tid {
+            if t.tid != me.tid && !t.exiting.load() {
                 *t.seccomp_filters.lock_irqsave() = chain.clone();
                 let mut bi: usize = 0;
                 while bi < 8usize

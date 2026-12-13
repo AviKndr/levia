@@ -2644,6 +2644,9 @@ pub struct Thread {
     pub ptrace_seized: AtomicBoolCell,
     pub files_override: SpinLock<Option<Shared<FilesTable>>>,
     pub has_files_override: AtomicBoolCell,
+    /// PF_EXITING: exit_thread() is past its PTRACE_EVENT_EXIT stop. TSYNC
+    /// skips such a thread.
+    pub exiting: AtomicBoolCell,
     pub rchar: AtomicU64Cell,
     pub wchar: AtomicU64Cell,
     pub syscr: AtomicU64Cell,
@@ -3427,6 +3430,7 @@ fn new_thread(tid: u32, p: Arc<Process>, sigmask: u64) -> Arc<Thread> {
         ptrace_seized: AtomicBoolCell::new(false),
         files_override: SpinLock::new(&T_FILES_OVR, None),
         has_files_override: AtomicBoolCell::new(false),
+        exiting: AtomicBoolCell::new(false),
         rchar: AtomicU64Cell::new(0),
         wchar: AtomicU64Cell::new(0),
         syscr: AtomicU64Cell::new(0),
@@ -4293,16 +4297,20 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
         crate::signal::send_thread(&kill_peers[ki], crate::signal::SIGKILL);
         ki += 1;
     }
+    // do_exit()'s order: the PTRACE_EVENT_EXIT stop, PF_EXITING, the robust
+    // list (futex_exit_release()), then clear_child_tid (mm_release()). A
+    // joiner that returns finds the thread past all of them.
+    crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_EXIT, code as u64, None);
+    t.exiting.store(true);
+    let rhead = t.robust_list_head.swap(0);
+    let rlen = t.robust_list_len.swap(0);
+    crate::futex::exit_robust_list(t.tid, rhead, rlen);
     // clear_child_tid: zero it and wake a futex waiter (pthread_join)
     let ctid = t.clear_child_tid.swap(0);
     if ctid != 0 {
         let _ = crate::uaccess::write_val(ctid, &0u32);
         crate::futex::wake_unverified(ctid, 1, false);
     }
-    crate::ptrace::ptrace_notify_event(crate::ptrace::PTRACE_EVENT_EXIT, code as u64, None);
-    let rhead = t.robust_list_head.swap(0);
-    let rlen = t.robust_list_len.swap(0);
-    crate::futex::exit_robust_list(t.tid, rhead, rlen);
     p.mm_exiting.fetch_add(1);
     let tr = t.rchar.load_relaxed();
     if tr != 0 { let _ = p.rchar.fetch_add(tr); }

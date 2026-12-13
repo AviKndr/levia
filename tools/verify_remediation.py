@@ -76,6 +76,9 @@ EXPECTED_CASES = [
     "seccomp_notif_closed_listener",
     "seccomp_notif_recv_pid_ns",
     "seccomp_notif_reply_then_close",
+    "exit_robust_owner_died_at_join",
+    "seccomp_tsync_after_leader_exit",
+    "ptrace_event_exit_before_join",
 ]
 
 
