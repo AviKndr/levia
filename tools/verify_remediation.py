@@ -55,6 +55,9 @@ EXPECTED_CASES = [
     "rename_file_onto_own_ancestor",
     "killpriv_write_and_chown",
     "securebits_per_thread",
+    "linkat_empty_path_opener_creds",
+    "setfsuid_drops_cap_fs_set",
+    "pidfd_thread_exit_record",
 ]
 
 

@@ -51,8 +51,10 @@ pub const CAP_PERFMON: u32 = 38;
 pub const CAP_CHECKPOINT_RESTORE: u32 = 40;
 pub const CAP_LAST_CAP: u32 = 40;
 pub const CAP_FULL: u64 = 0x1ff_ffff_ffff;
-/// The capabilities an fs uid of 0 carries (CAP_FS_MASK).
+/// The capabilities an fs uid of 0 carries: Linux's CAP_FS_SET, what
+/// setfsuid() drops and raises (cap_drop_fs_set(), cap_raise_fs_set()).
 pub const CAP_FS_MASK: u64 = (1u64 << CAP_CHOWN)
+    | (1u64 << CAP_MKNOD)
     | (1u64 << CAP_DAC_OVERRIDE)
     | (1u64 << CAP_DAC_READ_SEARCH)
     | (1u64 << CAP_FOWNER)

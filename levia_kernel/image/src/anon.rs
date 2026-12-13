@@ -3560,7 +3560,9 @@ impl Drop for PidFd {
     }
 }
 
-pub fn record_pidfd_exit(p: &crate::process::Process) {
+/// pidfs_exit(): the exit record on every pidfd of `p`, or with `th`, on
+/// the thread pidfds of that exiting thread (status: its exit code).
+pub fn record_pidfd_exit(p: &crate::process::Process, th: Option<(&crate::process::Thread, i32)>) {
     if !PIDFD_ACTIVE.load_relaxed() {
         return;
     }
@@ -3568,9 +3570,19 @@ pub fn record_pidfd_exit(p: &crate::process::Process) {
         Some(x) => x.pid,
         None => 0,
     };
+    let is_thread = th.is_some();
+    let (key_pid, key_id, status, cred) = match th {
+        Some((t, st)) => {
+            // Copy the thread's own credentials out before p.cred(): the lock
+            // order is proc.cred, then thread.own_cred.
+            let own = *t.own_cred.lock_irqsave();
+            (t.tid, t.tid as u64, st, crate::perm::pick_cred(own, p.cred()))
+        }
+        None => (p.pid, p.pidfd_id, p.exit_status.load(), p.cred()),
+    };
     let info = PidExitInfo {
-        exit_status: p.exit_status.load(),
-        cred: p.cred(),
+        exit_status: status,
+        cred,
         ppid,
         cgroup_id: crate::cgroup::cgroup_id_of_pid(p.pid),
     };
@@ -3586,7 +3598,7 @@ pub fn record_pidfd_exit(p: &crate::process::Process) {
                 let _ = g_v.remove(i);
             } else {
                 if let Some(pf) = g_v[i].upgrade() {
-                    if pf.pid == p.pid && pf.pidfd_id == p.pidfd_id {
+                    if pf.pid == key_pid && pf.pidfd_id == key_id {
                         list.push(pf);
                     }
                 }
@@ -3598,7 +3610,14 @@ pub fn record_pidfd_exit(p: &crate::process::Process) {
     while li < list.len()
         decreases list.len() - li,
     {
-        *list[li].exit_cache.lock_irqsave() = Some(info.clone_info());
+        {
+            // A thread pidfd that already has a record belongs to an earlier
+            // thread with the same tid.
+            let mut ec = list[li].exit_cache.lock_irqsave();
+            if !is_thread || ec.is_none() {
+                *ec = Some(info.clone_info());
+            }
+        }
         li += 1;
     }
 }

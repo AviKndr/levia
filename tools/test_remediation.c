@@ -1715,6 +1715,120 @@ static void case_securebits_per_thread(void) {
     report_case("securebits_per_thread", before == 0 && rm_sb_seen[0] == 0 && rm_sb_seen[1] == 4 && after == 0, det);
 }
 
+/* linkat(fd, "", ..., AT_EMPTY_PATH) (Linux 6.10+, LOOKUP_LINKAT_EMPTY):
+ * allowed when the caller's struct cred is the file's f_cred, or with
+ * CAP_DAC_READ_SEARCH in f_cred's user namespace; else ENOENT. Stock 7.3:
+ * a CLONE_THREAD sibling shares the cred; a capset() that changes nothing,
+ * a forked child and a child in a new user namespace do not. */
+static int rm_lk(int fd, const char *name) {
+    unlink(name);
+    int r = linkat(fd, "", AT_FDCWD, name, AT_EMPTY_PATH);
+    int e = r == 0 ? 0 : errno;
+    unlink(name);
+    return e;
+}
+static int rm_lk_fd;
+static int rm_lk_thr_res = -9;
+static void *rm_lk_thr(void *a) { (void)a; rm_lk_thr_res = rm_lk(rm_lk_fd, "/tmp/rm_lk_thr"); return NULL; }
+static int rm_lk_child(int userns) {
+    int pfd[2];
+    if (pipe(pfd)) return -99;
+    pid_t c = fork();
+    if (c == 0) {
+        int r = (userns && syscall(SYS_unshare, CLONE_NEWUSER) != 0) ? -1000 - errno : rm_lk(rm_lk_fd, "/tmp/rm_lk_c");
+        write(pfd[1], &r, sizeof r);
+        _exit(0);
+    }
+    int r = -9;
+    read(pfd[0], &r, sizeof r);
+    waitpid(c, NULL, 0);
+    close(pfd[0]);
+    close(pfd[1]);
+    return r;
+}
+static void case_linkat_empty_path_opener_creds(void) {
+    close(open("/tmp/rm_lk_src", O_CREAT | O_WRONLY, 0644));
+    int drop = drop_cap_effective(CAP_DAC_READ_SEARCH);
+    rm_lk_fd = open("/tmp/rm_lk_src", O_RDONLY);
+    int same = rm_lk(rm_lk_fd, "/tmp/rm_lk_a");
+    pthread_t t;
+    pthread_create(&t, NULL, rm_lk_thr, NULL);
+    pthread_join(t, NULL);
+    int noop = drop_cap_effective(CAP_DAC_READ_SEARCH); /* a commit that changes no value */
+    int after_noop = rm_lk(rm_lk_fd, "/tmp/rm_lk_b");
+    int forked = rm_lk_child(0);
+    int userns = rm_lk_child(1);
+    char det[200];
+    snprintf(det, sizeof(det), "capset=%d/%d same_cred=%d clone_thread=%d after_noop_capset=%d forked=%d userns_child=%d",
+             drop, noop, same, rm_lk_thr_res, after_noop, forked, userns);
+    report_case("linkat_empty_path_opener_creds",
+                drop == 0 && noop == 0 && same == 0 && rm_lk_thr_res == 0 && after_noop == ENOENT &&
+                forked == ENOENT && userns == ENOENT, det);
+}
+
+/* setfsuid() from 0 drops CAP_FS_SET from the effective set and raises it
+ * back from the permitted set: stock 7.3 drops 0x10800021f from a full set
+ * (CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID, LINUX_IMMUTABLE,
+ * MKNOD, MAC_OVERRIDE). */
+static int rm_capeff(uint64_t *eff) {
+    struct __user_cap_header_struct h = { _LINUX_CAPABILITY_VERSION_3, 0 };
+    struct __user_cap_data_struct d[2];
+    if (syscall(SYS_capget, &h, d) != 0) return -errno;
+    *eff = d[0].effective | ((uint64_t)d[1].effective << 32);
+    return 0;
+}
+static void case_setfsuid_drops_cap_fs_set(void) {
+    uint64_t before = 0, mid = 0, after = 0;
+    rm_capeff(&before);
+    syscall(SYS_setfsuid, 1000);
+    rm_capeff(&mid);
+    syscall(SYS_setfsuid, 0);
+    rm_capeff(&after);
+    char det[160];
+    snprintf(det, sizeof(det), "before=%llx after_fsuid_1000=%llx dropped=%llx after_fsuid_0=%llx",
+             (unsigned long long)before, (unsigned long long)mid, (unsigned long long)(before & ~mid),
+             (unsigned long long)after);
+    report_case("setfsuid_drops_cap_fs_set",
+                before == 0x1ffffffffffULL && (before & ~mid) == 0x10800021fULL && after == before, det);
+}
+
+/* pidfs_exit(): a thread pidfd of a thread that is not the leader keeps the
+ * thread's exit record, so PIDFD_GET_INFO(PIDFD_INFO_EXIT) works on it after
+ * the thread group is SIGKILLed and reaped (b86: ESRCH). */
+static int rm_pf_pipe[2];
+static void *rm_pf_thread(void *a) {
+    (void)a;
+    pid_t tid = (pid_t)syscall(SYS_gettid);
+    write(rm_pf_pipe[1], &tid, sizeof tid);
+    for (;;) pause();
+    return NULL;
+}
+static void case_pidfd_thread_exit_record(void) {
+    if (pipe(rm_pf_pipe)) { report_case("pidfd_thread_exit_record", 0, "pipe failed"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        pthread_t th;
+        pthread_create(&th, NULL, rm_pf_thread, NULL);
+        for (;;) pause();
+    }
+    pid_t tid = 0;
+    read(rm_pf_pipe[0], &tid, sizeof tid);
+    int pfd = (int)syscall(SYS_pidfd_open, tid, 0x80 /* PIDFD_THREAD */);
+    int perr = pfd < 0 ? errno : 0;
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
+    struct { uint64_t mask, cgroupid; uint32_t ids[11]; int32_t exit_code; } info;
+    memset(&info, 0, sizeof(info));
+    info.mask = 4 | 8; /* PIDFD_INFO_CGROUPID | PIDFD_INFO_EXIT */
+    int r = pfd >= 0 ? ioctl(pfd, 0xC040FF0Bu /* PIDFD_GET_INFO, 64 bytes */, &info) : -1;
+    int e = r == 0 ? 0 : errno;
+    char det[160];
+    snprintf(det, sizeof(det), "open_errno=%d get_info=%d errno=%d mask=%llx exit_code=%x",
+             perr, r, e, (unsigned long long)info.mask, (unsigned)info.exit_code);
+    report_case("pidfd_thread_exit_record",
+                pfd >= 0 && r == 0 && (info.mask & 8) && WIFSIGNALED(info.exit_code) && WTERMSIG(info.exit_code) == SIGKILL, det);
+}
+
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -1781,6 +1895,9 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "rename")) run_case("rename_file_onto_own_ancestor", case_rename_file_onto_own_ancestor);
     if (!only || strstr(only, "killpriv")) run_case("killpriv_write_and_chown", case_killpriv_write_and_chown);
     if (!only || strstr(only, "securebits")) run_case("securebits_per_thread", case_securebits_per_thread);
+    if (!only || strstr(only, "linkat")) run_case("linkat_empty_path_opener_creds", case_linkat_empty_path_opener_creds);
+    if (!only || strstr(only, "fsuid")) run_case("setfsuid_drops_cap_fs_set", case_setfsuid_drops_cap_fs_set);
+    if (!only || strstr(only, "pidfd")) run_case("pidfd_thread_exit_record", case_pidfd_thread_exit_record);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

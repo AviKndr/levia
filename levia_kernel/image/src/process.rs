@@ -72,6 +72,10 @@ pub struct File {
     pub owner_euid: AtomicU32Cell,
     pub owner_userns: AtomicU32Cell,
     pub owner_cred_set: AtomicBoolCell,
+    /// f_cred: the opener's credential generation (0: none) and user
+    /// namespace, for linkat(AT_EMPTY_PATH).
+    pub opener_cred_gen: u64,
+    pub opener_userns: u32,
     pub f_sig: AtomicU32Cell,
     /// fasync's fa_fd: the fd F_SETFL used to turn O_ASYNC on, reported as si_fd.
     pub async_fd: AtomicI32Cell,
@@ -193,6 +197,32 @@ impl File {
                 None => 0,
             },
         };
+        // The opener's credential identity (f_cred): its generation and user
+        // namespace. An override (kernel worker) has no generation.
+        let (opener_cred_gen, opener_userns) = {
+            let mut tk: Option<&'static sched::Task> = None;
+            let mut th: Option<&'static Thread> = None;
+            let _ = sched::arch_sched_op(sched::ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+            let ovr = match tk {
+                Some(t) => t.override_cred_active.load(),
+                None => false,
+            };
+            if ovr {
+                match tk {
+                    Some(t) => (0u64, t.override_cred_userns.load_relaxed()),
+                    None => (0u64, 0u32),
+                }
+            } else {
+                match th {
+                    Some(x) => if x.own_cred_active.load() {
+                        (x.own_cred_gen.load(), x.own_cred_userns.load_relaxed())
+                    } else {
+                        (x.process.cred_gen.load(), x.process.cred_userns.load_relaxed())
+                    },
+                    None => (0u64, 0u32),
+                }
+            }
+        };
         Shared::new(File {
             file_id: NEXT_FILE_ID.fetch_add(1),
             kind: Kind::Inode { ns, loc, fs },
@@ -209,6 +239,8 @@ impl File {
             owner_euid: AtomicU32Cell::new(u32::MAX),
             owner_userns: AtomicU32Cell::new(0),
             owner_cred_set: AtomicBoolCell::new(false),
+            opener_cred_gen,
+            opener_userns,
             f_sig: AtomicU32Cell::new(0),
             async_fd: AtomicI32Cell::new(-1),
             ll_trunc_denied: AtomicBoolCell::new(false),
@@ -318,6 +350,32 @@ impl File {
             Some(pns) => Some(pns),
             None => derived_pns,
         };
+        // The opener's credential identity (f_cred): its generation and user
+        // namespace. An override (kernel worker) has no generation.
+        let (opener_cred_gen, opener_userns) = {
+            let mut tk: Option<&'static sched::Task> = None;
+            let mut th: Option<&'static Thread> = None;
+            let _ = sched::arch_sched_op(sched::ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+            let ovr = match tk {
+                Some(t) => t.override_cred_active.load(),
+                None => false,
+            };
+            if ovr {
+                match tk {
+                    Some(t) => (0u64, t.override_cred_userns.load_relaxed()),
+                    None => (0u64, 0u32),
+                }
+            } else {
+                match th {
+                    Some(x) => if x.own_cred_active.load() {
+                        (x.own_cred_gen.load(), x.own_cred_userns.load_relaxed())
+                    } else {
+                        (x.process.cred_gen.load(), x.process.cred_userns.load_relaxed())
+                    },
+                    None => (0u64, 0u32),
+                }
+            }
+        };
         Shared::new(File {
             file_id: NEXT_FILE_ID.fetch_add(1),
             kind,
@@ -334,6 +392,8 @@ impl File {
             owner_euid: AtomicU32Cell::new(u32::MAX),
             owner_userns: AtomicU32Cell::new(0),
             owner_cred_set: AtomicBoolCell::new(false),
+            opener_cred_gen,
+            opener_userns,
             f_sig: AtomicU32Cell::new(0),
             async_fd: AtomicI32Cell::new(-1),
             ll_trunc_denied: AtomicBoolCell::new(false),
@@ -2543,6 +2603,8 @@ pub struct Thread {
     pub own_cred_fsgid: AtomicU32Cell,
     pub own_cred_userns: AtomicU32Cell,
     pub own_cred_cap_eff: AtomicU64Cell,
+    /// The generation of the thread's own credentials (see `Process::cred_gen`).
+    pub own_cred_gen: AtomicU64Cell,
 }
 
 pub struct Process {
@@ -2690,6 +2752,9 @@ pub struct Process {
     pub cred_fsgid: AtomicU32Cell,
     pub cred_userns: AtomicU32Cell,
     pub cred_cap_eff: AtomicU64Cell,
+    /// The identity of `cred` (Linux compares struct cred pointers): a new
+    /// generation from NEXT_CRED_GEN at fork and at every change.
+    pub cred_gen: AtomicU64Cell,
     /// Per-process mount-ns / pid-ns / chroot isolation state (avoids global distro fallback).
     pub ns_is_init_mnt: AtomicBoolCell,
     pub ns_is_init_pid: AtomicBoolCell,
@@ -2763,6 +2828,7 @@ pub exec static TIDS: SpinLock<BTreeMap<u32, Arc<Thread>>> = SpinLock::new(&TIDS
 exec static NEXT_PID_CLASS: LockClass = LockClass::new("next_pid");
 exec static NEXT_PID: SpinLock<u32> = SpinLock::new(&NEXT_PID_CLASS, 1);
 exec static NEXT_PIDFD_ID: AtomicU64Cell = AtomicU64Cell::new(1);
+exec static NEXT_CRED_GEN: AtomicU64Cell = AtomicU64Cell::new(1);
 pub exec static PID_MAX: AtomicU32Cell = AtomicU32Cell::new(32768);
 pub exec static TOTAL_FORKS: AtomicU64Cell = AtomicU64Cell::new(0);
 
@@ -2920,6 +2986,7 @@ impl Process {
         self.cred_fsgid.store_relaxed(c.fsgid);
         self.cred_userns.store(c.userns);
         self.cred_cap_eff.store_relaxed(c.cap_eff);
+        self.cred_gen.store(NEXT_CRED_GEN.fetch_add(1));
     }
 
     pub fn cred(&self) -> crate::perm::Cred { *self.cred.lock_irqsave() }
@@ -2951,6 +3018,7 @@ impl Process {
         };
         if leader {
             let old_c = *g;
+            let old_gen = self.cred_gen.load();
             let mut i: usize = 0;
             while i < others.len()
                 decreases others.len() - i,
@@ -2967,6 +3035,7 @@ impl Process {
                         x.own_cred_fsgid.store_relaxed(old_c.fsgid);
                         x.own_cred_userns.store_relaxed(old_c.userns);
                         x.own_cred_cap_eff.store_relaxed(old_c.cap_eff);
+                        x.own_cred_gen.store(old_gen);
                         *o = Some(old_c);
                         x.own_cred_active.store(true);
                     }
@@ -2992,6 +3061,7 @@ impl Process {
                 th.own_cred_fsgid.store_relaxed(nc.fsgid);
                 th.own_cred_userns.store_relaxed(nc.userns);
                 th.own_cred_cap_eff.store_relaxed(nc.cap_eff);
+                th.own_cred_gen.store(NEXT_CRED_GEN.fetch_add(1));
                 *o = Some(nc);
                 th.own_cred_active.store(true);
             }
@@ -3123,6 +3193,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         && ns.time_for_children.id == 0;
     let files_init = files.clone();
     let fs_umask = fs.umask;
+    let cred_gen0 = NEXT_CRED_GEN.fetch_add(1);
     Arc::new(Process {
         pid, mm: SpinLock::new(&P_MM, mm), mm_id: AtomicU64Cell::new(mm_id),
         mm_ttbr0: AtomicU64Cell::new(mm_ttbr0),
@@ -3170,6 +3241,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         cred_fsgid: AtomicU32Cell::new(cred.fsgid),
         cred_userns: AtomicU32Cell::new(cred.userns),
         cred_cap_eff: AtomicU64Cell::new(cred.cap_eff),
+        cred_gen: AtomicU64Cell::new(cred_gen0),
         ns_is_init_mnt: AtomicBoolCell::new(ns_is_init_mnt),
         ns_is_init_pid: AtomicBoolCell::new(ns_is_init_pid),
         ns_is_all_init: AtomicBoolCell::new(ns_is_all_init),
@@ -3290,6 +3362,7 @@ fn new_thread(tid: u32, p: Arc<Process>, sigmask: u64) -> Arc<Thread> {
         own_cred_fsgid: AtomicU32Cell::new(0),
         own_cred_userns: AtomicU32Cell::new(0),
         own_cred_cap_eff: AtomicU64Cell::new(0),
+        own_cred_gen: AtomicU64Cell::new(0),
     })
 }
 
@@ -3729,9 +3802,12 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     let t = new_thread(tid, proc_.clone(), me.sigmask.load());
     *t.comm.lock_irqsave() = cur_comm;
     if !new_proc && me.tid != p.pid {
-        // A thread made by a non-leader keeps a copy of its creator's credentials.
+        // A thread made by a non-leader keeps a copy of its creator's credentials,
+        // the same struct cred (copy_creds() with CLONE_THREAD): same generation.
+        let creator_gen = if me.own_cred_active.load() { me.own_cred_gen.load() } else { p.cred_gen.load() };
         let mut g = proc_.cred.lock_irqsave();
         let _ = proc_.commit_cred_locked(&mut *g, &Some(t.clone()), &Vec::new(), child_cred, false);
+        t.own_cred_gen.store(creator_gen);
     }
     crate::keys::on_clone(p.pid, proc_.pid, tid, new_proc);
     if (flags & (CLONE_VM | CLONE_VFORK)) != CLONE_VM && me.has_altstack.load() {
@@ -4137,6 +4213,12 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
         }
     };
     TIDS.lock_irqsave().remove(&t.tid);
+    // pidfs_exit(): a thread that is not the leader leaves its exit record on
+    // its thread pidfds (the leader's comes with the process's). A thread
+    // killed by a group exit reports the group's code.
+    if t.tid != p.pid {
+        crate::anon::record_pidfd_exit(&p, Some((&*t, if group { p.exit_status.load() } else { code })));
+    }
     let old_tracer = t.ptracer_pid.swap(0);
     t.ptrace_opts.store(0);
     if old_tracer != 0 {
@@ -4413,7 +4495,7 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
         }
         crate::seccomp::release_filters(&*p);
         p.zombie.store(true);
-        crate::anon::record_pidfd_exit(&p);
+        crate::anon::record_pidfd_exit(&p, None);
         crate::anon::wake_pidfds(p.pid);
         let parent = p.parent_proc(); // guard dropped before the wakeups
         if let Some(parent) = parent {

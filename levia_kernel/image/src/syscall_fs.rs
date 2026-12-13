@@ -5209,6 +5209,39 @@ pub(crate) fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> R {
         return Err(ENOENT);
     }
     let n = path_arg(np)?;
+    if o.is_empty() {
+        // do_linkat() with AT_EMPTY_PATH (LOOKUP_LINKAT_EMPTY, Linux 6.10+): a
+        // caller whose credentials are not the opener's (another struct cred:
+        // after any commit, in a forked child) needs CAP_DAC_READ_SEARCH in
+        // the opener's user namespace, else ENOENT.
+        let f = file(od)?;
+        let mut tk: Option<&'static crate::sched::Task> = None;
+        let mut th: Option<&'static crate::process::Thread> = None;
+        let _ = crate::sched::arch_sched_op(crate::sched::ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+        let ovr = match tk {
+            Some(t) => t.override_cred_active.load(),
+            None => false,
+        };
+        let my_gen = if ovr {
+            0u64
+        } else {
+            match th {
+                Some(x) => if x.own_cred_active.load() { x.own_cred_gen.load() } else { x.process.cred_gen.load() },
+                None => 0u64,
+            }
+        };
+        if f.opener_cred_gen == 0 || f.opener_cred_gen != my_gen {
+            let capable = match crate::nsproxy::find_user_ns(f.opener_userns) {
+                Some(u) => crate::nsproxy::ns_capable(&u, crate::perm::CAP_DAC_READ_SEARCH),
+                // No task is left in it: an init-namespace caller still holds
+                // its capabilities over every namespace below.
+                None => crate::sched::current_cred_userns_fast() == 0 && crate::perm::has(crate::perm::CAP_DAC_READ_SEARCH),
+            };
+            if !capable {
+                return Err(ENOENT);
+            }
+        }
+    }
     let v = ns();
     let nb = base_for(nd, &n)?;
     if n.as_str().as_bytes().len() > 1 && vfs::vops::str_ends_with(&n, "/") {

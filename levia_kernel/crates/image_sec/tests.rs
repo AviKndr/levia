@@ -1327,3 +1327,13 @@ fn test_check_real_cred_at_eaccess_uses_fsuid() {
     other.fsuid = 2000;
     assert_eq!(perm::check_real_cred(&other, &file, vfs::MAY_READ, true), Err(vfs::errno::EACCES));
 }
+
+
+#[test]
+fn test_cap_fs_mask_is_linux_cap_fs_set() {
+    // Stock 7.3: setfsuid(1000) as root with a full set drops exactly these
+    // bits from CapEff (CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID,
+    // LINUX_IMMUTABLE, MKNOD, MAC_OVERRIDE).
+    assert_eq!(perm::CAP_FS_MASK, 0x1_0800_021f);
+    assert_ne!(perm::CAP_FS_MASK & (1u64 << perm::CAP_MKNOD), 0);
+}
