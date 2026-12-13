@@ -81,5 +81,18 @@ class NamesAcrossRuns(unittest.TestCase):
         self.assertEqual(cases, {f"{gbin}::ChownTest.A": "PASS", f"{gbin}::ChownTest.B": "FAIL"})
 
 
+
+class PerBinaryTimeout(unittest.TestCase):
+    def test_alarm_gets_sixty_seconds_others_keep_the_default(self):
+        script = diff_suites.shard_script(
+            [("gvisor:alarm", "gvisor/alarm_test"), ("gvisor:dup", "gvisor/dup_test")], 20)
+        self.assertIn('timeout 60 "/mnt/suites/gvisor/alarm_test" --gtest_color=no', script)
+        self.assertIn('timeout 20 "/mnt/suites/gvisor/dup_test" --gtest_color=no', script)
+
+    def test_an_override_never_shortens_a_longer_default(self):
+        self.assertEqual(diff_suites.binary_timeout("gvisor:alarm", 90), 90)
+        self.assertEqual(diff_suites.binary_timeout("kselftest:x", 20), 20)
+
+
 if __name__ == "__main__":
     unittest.main()

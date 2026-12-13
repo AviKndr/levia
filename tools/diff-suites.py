@@ -36,7 +36,22 @@ PROC_PID_RE = re.compile(r"/proc/\d+/")
 GTEST_FAIL_SUMMARY_RE = re.compile(r"^\[\s+FAILED\s+\]\s+\d+ tests?, listed below")
 
 
-def make_shard_initrd(base_initrd, tests, per_test_timeout, out_initrd):
+# Binaries that get more than --per-test-timeout seconds (owner decision,
+# 2026-12-12). gvisor:alarm runs AlarmTest.Interrupt and the other alarm cases
+# in one binary; together they can pass 20 s on a correct kernel (it failed on
+# b84 and b85 at the limit and passed in both b86 runs). A slower limit does
+# not pass a wrong answer: a case that fails still fails.
+BINARY_TIMEOUT_S = {
+    "gvisor:alarm": 60,
+}
+
+
+def binary_timeout(tid, per_test_timeout):
+    """The timeout(1) limit for one binary: its override, if larger."""
+    return max(per_test_timeout, BINARY_TIMEOUT_S.get(tid, 0))
+
+
+def shard_script(tests, per_test_timeout):
     lines = [
         "#!/bin/sh",
         "mkdir -p /mnt/suites /tmp/test_tmp",
@@ -52,10 +67,14 @@ def make_shard_initrd(base_initrd, tests, per_test_timeout, out_initrd):
         lines.append(f'echo "=== SUITE_BEGIN {tid} ==="')
         extra_arg = " --gtest_color=no" if tid.startswith("gvisor:") else ""
         lines.append(
-            f'rc=0; timeout {per_test_timeout} "/mnt/suites/{rel_path}"{extra_arg} 2>&1 || rc=$?'
+            f'rc=0; timeout {binary_timeout(tid, per_test_timeout)} "/mnt/suites/{rel_path}"{extra_arg} 2>&1 || rc=$?'
         )
         lines.append(f'echo "=== SUITE_END {tid} rc=$rc ==="')
-    autorun = "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n"
+
+
+def make_shard_initrd(base_initrd, tests, per_test_timeout, out_initrd):
+    autorun = shard_script(tests, per_test_timeout)
 
     with tempfile.TemporaryDirectory(prefix="levia_ds_ovl_") as td:
         ap = os.path.join(td, "autorun.sh")
@@ -218,7 +237,7 @@ def main():
     for si, sh in enumerate(shards):
         initrd_p = os.path.join(args.out_dir, f"shard_{si}.cpio.gz")
         make_shard_initrd(args.initrd, sh, args.per_test_timeout, initrd_p)
-        vm_timeout = max(60, len(sh) * args.per_test_timeout + 45)
+        vm_timeout = max(60, sum(binary_timeout(tid, args.per_test_timeout) for tid, _ in sh) + 45)
         shard_tasks.append(("stock", si, args.stock_image, initrd_p, vm_timeout))
         shard_tasks.append(("levia", si, args.rust_image, initrd_p, vm_timeout))
 

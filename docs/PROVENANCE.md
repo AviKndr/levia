@@ -38,11 +38,11 @@ initial import commit `e85514d` (2026-12-05, 360 files, 359,765 lines).
    for ghost code only; the `levia_kernel/verus/erase` macro removes it from
    the kernel build.
 
-## Open items (need the owner, not code)
+## Owner decisions (2026-12-12)
 
 - **avos lineage.** The initial import (`e85514d`) came from the author's
-  `avos` tree ("Lane B"). That tree has no `LICENSE` file. Before publishing
-  under Apache-2.0, the owner should confirm that they hold the rights to
-  everything in that import (no contributions from others under other terms).
-- **Copyright holder.** `NOTICE` uses "The Levia Authors". Replace it with the
-  legal copyright holder before an external release.
+  `avos` tree ("Lane B"), which had no `LICENSE` file. The owner confirmed
+  that the import is theirs to license and that it is licensed under
+  Apache-2.0 with the rest of the repository.
+- **Copyright holder.** `NOTICE` keeps "The Levia Authors", the usual
+  Apache-style label; `AUTHORS` names the holders.
