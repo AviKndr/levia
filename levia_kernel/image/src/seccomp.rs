@@ -1387,11 +1387,15 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize, recheck_after_trace: bo
                         if (ka.newfd as u64) >= p.rlimit_nofile.load_relaxed() {
                             Err(EBADF)
                         } else {
-                            let prev = files.set(ka.newfd as usize, ka.fd.clone());
-                            vfs::vops::drop_val(prev);
-                            #[verifier::truncate]
-                            let nfd = ka.newfd as i32;
-                            Ok(nfd)
+                            match files.set(ka.newfd as usize, ka.fd.clone()) {
+                                Ok(prev) => {
+                                    vfs::vops::drop_val(prev);
+                                    #[verifier::truncate]
+                                    let nfd = ka.newfd as i32;
+                                    Ok(nfd)
+                                }
+                                Err(e) => Err(e),
+                            }
                         }
                     } else {
                         files.alloc_for_proc(&p, 0, ka.fd.clone())

@@ -214,6 +214,16 @@ fn ptrace_nt_arm_system_call_regset() {
 }
 
 #[test]
+fn fd_limit_follows_a_raised_nr_open() {
+    // fs.nr_open raised past its 1,048,576 default (gVisor
+    // DupLimitedByNROpenSysctl: 2^22; unshare_EMFILE: default + 1024)
+    assert_eq!(process::effective_fd_limit(1 << 22, 1 << 22), 1 << 22);
+    assert_eq!(process::effective_fd_limit(1_048_576 + 1024, u64::MAX), 1_048_576 + 1024);
+    assert_eq!(process::effective_fd_limit(1_048_576, 1 << 22), 1_048_576);
+    assert_eq!(process::NR_OPEN_MAX, 2_147_483_584);
+}
+
+#[test]
 fn signal_kills_by_default_and_deliverable_bits() {
     for sig in 1..=64u32 {
         let expect = matches!(signal::default_action(sig), signal::Default::Term | signal::Default::Core);

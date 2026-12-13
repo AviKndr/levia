@@ -38,7 +38,10 @@ pub const O_CLOEXEC: u32 = 0o2000000;
 pub const O_PATH: u32 = 0o10000000;
 
 pub const NOFILE: usize = 1024;
-pub const NR_OPEN_MAX: usize = 1_048_576;
+/// sysctl_nr_open_max: the most fs.nr_open can be raised to, INT_MAX rounded
+/// down to a multiple of BITS_PER_LONG. fs.nr_open itself defaults to
+/// 1,048,576 (storage::NR_OPEN).
+pub const NR_OPEN_MAX: usize = 2_147_483_584;
 #[allow(dead_code)]
 pub const CLOSE_RANGE_UNSHARE: u32 = 2;
 #[allow(dead_code)]
@@ -295,7 +298,7 @@ impl<F: Clone> FdTableBase<F> {
                     && (old(self).spec_bounded(nr_open, rlim_nofile) ==> final(self).spec_bounded(nr_open, rlim_nofile))
             }),
             res.is_err() ==> (
-                (match res { Err(e) => e == EMFILE, Ok(_) => false })
+                (match res { Err(e) => e == EMFILE || e == ENOMEM, Ok(_) => false })
                     && final(self).fds@ =~= old(self).fds@
             ),
     {
@@ -331,6 +334,10 @@ impl<F: Clone> FdTableBase<F> {
             return Err(EMFILE);
         }
         let target = if from > old_len { from } else { old_len };
+        // expand_fdtable(): growth that cannot be had is ENOMEM.
+        if self.fds.try_reserve_exact(target - old_len + 1).is_err() {
+            return Err(ENOMEM);
+        }
         while self.fds.len() < target
             invariant
                 old_len == old(self).fds@.len(),

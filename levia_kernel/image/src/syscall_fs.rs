@@ -3895,7 +3895,7 @@ pub(crate) fn sys_dup3(old: i32, new: i32, flags: u32) -> R {
     let new_idx = validate_dup3_newfd(new, lim)?;
     let t = files()?;
     let f = t.get_fd(old)?;
-    let prev = t.set(new_idx, Fd { file: f, cloexec });
+    let prev = t.set(new_idx, Fd { file: f, cloexec })?;
     if let Some(pfile) = prev {
         if let Some(proc_) = current_process() {
             if proc_.posix_lock_bloom.load_relaxed() != 0 && crate::locks::has_any_locks() {

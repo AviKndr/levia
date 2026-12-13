@@ -3688,7 +3688,13 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
              move |b: &[u8]| write_u32_sysctl(&crate::usermm::MAX_MAP_COUNT, i32::MAX as u32, b));
     proc_.text("sys/fs/file-max", || String::from("9223372036854775807\n"));
     proc_.rw("sys/fs/nr_open", || fmt_u64_nl(NR_OPEN.load() as u64),
-             move |b: &[u8]| write_u32_sysctl(&NR_OPEN, 0x4000_0000, b));
+             |b: &[u8]| -> vfs::Result<usize> {
+                 if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) { return Err(vfs::errno::EPERM); }
+                 let x = parse_trimmed_u32(b)?;
+                 if !validate_nr_open(x) { return Err(vfs::errno::EINVAL); }
+                 NR_OPEN.store(x);
+                 Ok(b.len())
+             });
     proc_.rw("sys/fs/aio-max-nr", || fmt_u64_nl(crate::aio::AIO_MAX_NR.load() as u64),
              move |b: &[u8]| write_u32_sysctl(&crate::aio::AIO_MAX_NR, i32::MAX as u32, b));
     proc_.text("sys/fs/aio-nr", || fmt_u64_nl(crate::aio::AIO_NR.load() as u64));

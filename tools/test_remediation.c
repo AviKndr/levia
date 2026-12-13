@@ -2295,6 +2295,83 @@ static void case_seccomp_addfd_send_interrupted(void) {
     report_case("seccomp_addfd_send_interrupted", ok, det);
 }
 
+/* Batch 25: root can raise fs.nr_open past its 1,048,576 default up to
+ * sysctl_nr_open_max (2,147,483,584), and descriptors follow it.
+ * gVisor RlimitTest.DupLimitedByNROpenSysctl and kselftest unshare_EMFILE. */
+static int rm_nro_write(int v) {
+    char b[32];
+    snprintf(b, sizeof(b), "%d\n", v);
+    return write_str_file("/proc/sys/fs/nr_open", b);
+}
+static void *rm_nro_park(void *arg) {
+    int *stop = (int *)arg;
+    while (!__atomic_load_n(stop, __ATOMIC_ACQUIRE)) usleep(1000);
+    return NULL;
+}
+static void case_nr_open_raised(void) {
+    char det[320];
+    const int base = 1048576;
+    /* the sysctl's range: BITS_PER_LONG .. INT_MAX & -64 */
+    int lo = rm_nro_write(63), hi = rm_nro_write(2147483584), over = rm_nro_write(2147483585);
+    int r0 = rm_nro_write(base);
+    /* gVisor: nr_open 2^22 */
+    int w = rm_nro_write(1 << 22);
+    struct rlimit rl = { (rlim_t)(1 << 22) + 1, (rlim_t)(1 << 22) + 1 };
+    int sr1 = setrlimit(RLIMIT_NOFILE, &rl) == 0 ? 0 : errno;
+    rl.rlim_cur = rl.rlim_max = 1 << 22;
+    int sr2 = setrlimit(RLIMIT_NOFILE, &rl) == 0 ? 0 : errno;
+    int d1 = dup3(2, 1 << 22, 0) >= 0 ? 0 : errno;
+    int d2 = dup3(2, (1 << 22) - 1, 0);
+    int d2e = d2 >= 0 ? 0 : errno;
+    if (d2 >= 0) close(d2);
+    /* kselftest: a descriptor past the old limit, then a shared table that
+     * cannot be copied once nr_open is lowered */
+    int w2 = rm_nro_write(base + 1024);
+    rl.rlim_cur = rl.rlim_max = base + 1024;
+    int sr3 = setrlimit(RLIMIT_NOFILE, &rl) == 0 ? 0 : errno;
+    int d3 = dup2(2, base + 64);
+    int d3e = d3 >= 0 ? 0 : errno;
+    int stop = 0;
+    pthread_t th;
+    int pc = pthread_create(&th, NULL, rm_nro_park, &stop);
+    int w3 = rm_nro_write(base);
+    int un = unshare(CLONE_FILES) == 0 ? 0 : errno;
+    __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
+    if (pc == 0) pthread_join(th, NULL);
+    if (d3 >= 0) close(d3);
+    rm_nro_write(base);
+    snprintf(det, sizeof(det),
+             "sysctl 63=%d max=%d max+1=%d restore=%d | 2^22: write=%d rlimit+1=%d rlimit=%d dup3(2^22)=%d dup3(2^22-1)=%d | "
+             "write=%d rlimit=%d dup2(%d)=%d thread=%d lower=%d unshare=%d",
+             lo, hi, over, r0, w, sr1, sr2, d1, d2e, w2, sr3, base + 64, d3e, pc, w3, un);
+    int ok = lo == -EINVAL && hi == 0 && over == -EINVAL && r0 == 0 &&
+             w == 0 && sr1 == EPERM && sr2 == 0 && d1 == EBADF && d2e == 0 &&
+             w2 == 0 && sr3 == 0 && d3e == 0 && pc == 0 && w3 == 0 && un == EMFILE;
+    report_case("nr_open_raised", ok, det);
+}
+
+/* Batch 25: ppoll() sets the caller's signal mask for the call and puts it
+ * back on every return, including EFAULT from an unreadable pollfd array
+ * (Linux restores it in poll_select_finish()). */
+static void case_ppoll_efault_restores_sigmask(void) {
+    char det[200];
+    sigset_t none, during, after;
+    sigemptyset(&none);
+    sigprocmask(SIG_SETMASK, &none, NULL);
+    sigemptyset(&during);
+    sigaddset(&during, SIGUSR1);
+    void *pg = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    struct timespec ts0 = { 0, 0 };
+    /* 100 entries: past the 64-entry path that copies onto the stack */
+    int r = (int)syscall(SYS_ppoll, pg, 100, &ts0, &during, 8);
+    int e = r < 0 ? errno : 0;
+    sigprocmask(SIG_SETMASK, NULL, &after);
+    int still = sigismember(&after, SIGUSR1);
+    munmap(pg, 4096);
+    snprintf(det, sizeof(det), "ppoll=%d errno=%d SIGUSR1_blocked_after=%d", r, e, still);
+    report_case("ppoll_efault_restores_sigmask", r == -1 && e == EFAULT && still == 0, det);
+}
+
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -2375,6 +2452,8 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "mremap")) run_case("mremap_shared_anon_sigbus", case_mremap_shared_anon_sigbus);
     if (!only || strstr(only, "tsync")) run_case("seccomp_filters_per_thread", case_seccomp_filters_per_thread);
     if (!only || strstr(only, "addfd")) run_case("seccomp_addfd_send_interrupted", case_seccomp_addfd_send_interrupted);
+    if (!only || strstr(only, "nr_open")) run_case("nr_open_raised", case_nr_open_raised);
+    if (!only || strstr(only, "ppoll")) run_case("ppoll_efault_restores_sigmask", case_ppoll_efault_restores_sigmask);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

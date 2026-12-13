@@ -143,7 +143,9 @@ pub const MS_SYNC_FLAG: u32 = 4;
 
 // FD table & poll ABI constants
 pub const FD_CLOEXEC: u32 = 1;
-pub const NOFILE_MAX_CAP: usize = 1_048_576;
+/// The highest RLIMIT_NOFILE that can take effect: sysctl_nr_open_max, as
+/// process::NR_OPEN_MAX.
+pub const NOFILE_MAX_CAP: usize = 2_147_483_584;
 pub const POLL_MIN_NFDS_LIMIT: usize = 1024;
 pub const FCNTL_SETFL_MASK: u32 = ABI_O_APPEND | ABI_O_NONBLOCK | ABI_O_ASYNC | ABI_O_DIRECT;
 pub const CLOSE_RANGE_UNSHARE: u32 = 2;
@@ -5484,10 +5486,22 @@ fn sys_ppoll(fds: u64, nfds: usize, tmo: u64, sigmask: u64) -> R {
             }
         }
     }
-    let mut buf = vfs::vops::vec_zeroed(buf_len);
+    let mut buf = match vfs::vops::try_vec_zeroed(buf_len) {
+        Some(b) => b,
+        None => {
+            let err_r: R = Err(ENOMEM);
+            restore_mask(old, &err_r);
+            return Err(ENOMEM);
+        }
+    };
     match copy_from_user(&mut buf, fds) {
         Ok(_) => {}
-        Err(e) => return Err(efault(e)),
+        Err(e) => {
+            // The mask set for the call is undone on this error too.
+            let err_r: R = Err(efault(e));
+            restore_mask(old, &err_r);
+            return err_r;
+        }
     }
     let single_sock = if nfds == 1 && buf.len() >= 6 {
         let fd = read_i32_le_at(&buf, 0);
@@ -5545,8 +5559,22 @@ fn sys_ppoll(fds: u64, nfds: usize, tmo: u64, sigmask: u64) -> R {
     } else {
         let in_buf = buf;
         let ft_opt = files().ok();
-        let mut resolved: Vec<Option<Shared<File>>> = Vec::with_capacity(nfds);
-        let mut watch_files: Vec<Shared<File>> = Vec::with_capacity(nfds);
+        let mut resolved: Vec<Option<Shared<File>>> = match vfs::vops::try_vec_with_capacity(nfds) {
+            Some(v) => v,
+            None => {
+                let err_r: R = Err(ENOMEM);
+                restore_mask(old, &err_r);
+                return Err(ENOMEM);
+            }
+        };
+        let mut watch_files: Vec<Shared<File>> = match vfs::vops::try_vec_with_capacity(nfds) {
+            Some(v) => v,
+            None => {
+                let err_r: R = Err(ENOMEM);
+                restore_mask(old, &err_r);
+                return Err(ENOMEM);
+            }
+        };
         let mut ri: usize = 0;
         let max_slots = in_buf.len() / 8;
         while ri < nfds && ri < max_slots
@@ -5762,8 +5790,28 @@ fn pselect_store_mask(p: u64, v: &Vec<u64>, words: usize) -> Result<(), i32> {
 }
 
 fn sys_pselect6(nfds: usize, rd: u64, wr: u64, ex: u64, tmo: u64, sig: u64) -> R {
-    let words = validate_pselect6_nfds(nfds, rlimit_nofile())?;
+    let _ = validate_pselect6_nfds(nfds, rlimit_nofile())?;
     if nfds > usize::MAX / 2 { return Err(EINVAL); }
+    // core_sys_select(): n is cut to the fd table's size, max_fds, and bits
+    // past it are neither read nor written back. Linux's table holds 64 fds,
+    // then 128 << k (alloc_fdtable()); the masks stay proportional to it.
+    let nfds = {
+        let tlen = match files() {
+            Ok(ft) => ft.fds_len(),
+            Err(_) => 0,
+        };
+        let mut max_fds: usize = 64;
+        while max_fds < tlen && max_fds < nfds
+            invariant
+                64 <= max_fds,
+                nfds <= usize::MAX / 2,
+            decreases usize::MAX - max_fds,
+        {
+            max_fds = if max_fds == 64 { 128 } else { max_fds * 2 };
+        }
+        if nfds > max_fds { max_fds } else { nfds }
+    };
+    let words = validate_pselect6_nfds(nfds, rlimit_nofile())?;
     // Fast scalar path for nfds <= 64 and no sigmask swap (zero 640B array init,
     // grouped per-stripe FD lock).
     if words == 1 && sig == 0 {
@@ -7184,12 +7232,22 @@ pub fn dispatch(regs: &mut PtRegs) {
     {
         let off_raw = regs.user_regs.regs[3] as i64;
         if off_raw >= 0 {
-            match sys_read(
+            // It can wait for the disk: /proc/<pid>/syscall shows it meanwhile.
+            sched::current_syscall_enter(
+                nr as u64,
+                regs.user_regs.regs[0],
+                regs.user_regs.regs[1],
+                regs.user_regs.sp,
+                regs.user_regs.pc,
+            );
+            let res = sys_read(
                 regs.user_regs.regs[0] as i32,
                 regs.user_regs.regs[1],
                 regs.user_regs.regs[2] as usize,
                 Some(off_raw as u64),
-            ) {
+            );
+            sched::current_syscall_exit();
+            match res {
                 Ok(n) => {
                     regs.user_regs.regs[0] = n as u64;
                     regs.syscallno = -1;
@@ -7208,12 +7266,22 @@ pub fn dispatch(regs: &mut PtRegs) {
     {
         let off_raw = regs.user_regs.regs[3] as i64;
         if off_raw >= 0 {
-            match sys_write(
+            // It can wait for the disk: /proc/<pid>/syscall shows it meanwhile.
+            sched::current_syscall_enter(
+                nr as u64,
+                regs.user_regs.regs[0],
+                regs.user_regs.regs[1],
+                regs.user_regs.sp,
+                regs.user_regs.pc,
+            );
+            let res = sys_write(
                 regs.user_regs.regs[0] as i32,
                 regs.user_regs.regs[1],
                 regs.user_regs.regs[2] as usize,
                 Some(off_raw as u64),
-            ) {
+            );
+            sched::current_syscall_exit();
+            match res {
                 Ok(n) => {
                     regs.user_regs.regs[0] = n as u64;
                     regs.syscallno = -1;

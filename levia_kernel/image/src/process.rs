@@ -1676,12 +1676,18 @@ impl FilesTable {
         self.owners.load() > 1
     }
 
-    fn stripe_swap(&self, idx: usize, val: Option<Shared<File>>) -> Option<Shared<File>> {
+    /// Puts `val` in slot `idx`, returning what was there. Making room that
+    /// cannot be had is ENOMEM, with nothing changed.
+    fn stripe_swap(&self, idx: usize, val: Option<Shared<File>>) -> Result<Option<Shared<File>>, i32> {
         let s = fd_stripe_idx(idx);
         let sub = idx >> 4usize;
         let mut g = self.stripes[s].slots.lock();
         let slots = &mut *g;
         if val.is_some() {
+            let cur = slots.len();
+            if cur <= sub && slots.try_reserve_exact((sub - cur).saturating_add(1)).is_err() {
+                return Err(ENOMEM);
+            }
             while slots.len() <= sub
                 decreases (sub as int) + 1 - slots@.len(),
             {
@@ -1692,16 +1698,16 @@ impl FilesTable {
                 None => None,
             };
             vops::vec_set(slots, sub, val);
-            prev
+            Ok(prev)
         } else if sub < slots.len() {
             let prev = match &slots[sub] {
                 Some(f) => Some(f.clone()),
                 None => None,
             };
             vops::vec_set(slots, sub, None);
-            prev
+            Ok(prev)
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -1762,7 +1768,8 @@ impl FilesTable {
         }
     }
 
-    /// Zero-clone 1-byte uncontended pipe write fast path (`pipe_pingpong` hot path).
+    /// Zero-clone fast path for a 1-byte write to an uncontended pipe (a
+    /// self-pipe wakeup), taken at syscall entry.
     pub fn try_pipe_write_1byte(&self, fd: i32, ch: u8) -> Option<Result<usize, i32>> {
         if fd < 0 {
             return None;
@@ -1979,7 +1986,13 @@ impl FilesTable {
             return Err(EMFILE);
         }
         let idx = gm.alloc_with_limit(from, FdEntry { file: (), cloexec: fd.cloexec }, nr_open, rlim)?;
-        let prev = self.stripe_swap(idx as usize, Some(fd.file));
+        let prev = match self.stripe_swap(idx as usize, Some(fd.file)) {
+            Ok(p) => p,
+            Err(e) => {
+                if gm.wf() { let _ = gm.close(idx); }
+                return Err(e);
+            }
+        };
         vops::drop_val(g);
         vops::drop_val(prev);
         Ok(idx)
@@ -2020,8 +2033,25 @@ impl FilesTable {
                 return Err(e);
             }
         };
-        let pa = self.stripe_swap(fa as usize, Some(a.file));
-        let pb = self.stripe_swap(fb as usize, Some(b.file));
+        let pa = match self.stripe_swap(fa as usize, Some(a.file)) {
+            Ok(p) => p,
+            Err(e) => {
+                if gm.wf() { let _ = gm.close(fa); }
+                if gm.wf() { let _ = gm.close(fb); }
+                return Err(e);
+            }
+        };
+        let pb = match self.stripe_swap(fb as usize, Some(b.file)) {
+            Ok(p) => p,
+            Err(e) => {
+                let undo = self.stripe_swap(fa as usize, None);
+                if gm.wf() { let _ = gm.close(fa); }
+                if gm.wf() { let _ = gm.close(fb); }
+                vops::drop_val(undo);
+                vops::drop_val(pa);
+                return Err(e);
+            }
+        };
         vops::drop_val(g);
         vops::drop_val(pa);
         vops::drop_val(pb);
@@ -2051,11 +2081,18 @@ impl FilesTable {
                 }
             };
             match res {
-                Ok(idx) => {
-                    let prev = self.stripe_swap(idx as usize, Some(files[i].clone()));
-                    vops::drop_val(prev);
-                    out.push(idx);
-                }
+                Ok(idx) => match self.stripe_swap(idx as usize, Some(files[i].clone())) {
+                    Ok(prev) => {
+                        vops::drop_val(prev);
+                        out.push(idx);
+                    }
+                    Err(e) => {
+                        let gm = &mut *g;
+                        if gm.wf() { let _ = gm.close(idx); }
+                        vops::drop_val(g);
+                        return Err(e);
+                    }
+                },
                 Err(e) => {
                     vops::drop_val(g);
                     return Err(e);
@@ -2074,7 +2111,10 @@ impl FilesTable {
             return Err(EBADF);
         }
         let _ = gm.close(fd)?;
-        let prev = self.stripe_swap(fd as usize, None);
+        let prev = match self.stripe_swap(fd as usize, None) {
+            Ok(p) => p,
+            Err(_) => None,
+        };
         vops::drop_val(g);
         match prev {
             Some(f) => Ok(f),
@@ -2082,16 +2122,39 @@ impl FilesTable {
         }
     }
 
-    pub fn set(&self, idx: usize, fd: Fd) -> Option<Shared<File>> {
+    /// Puts `fd` at `idx` (dup3(), SECCOMP_ADDFD_FLAG_SETFD), returning the
+    /// file it replaced. Making room that cannot be had is ENOMEM, with
+    /// nothing changed (expand_fdtable()).
+    pub fn set(&self, idx: usize, fd: Fd) -> Result<Option<Shared<File>>, i32> {
         let mut g = self.meta.lock();
         let gm = &mut *g;
-        if !gm.wf() || idx >= NR_OPEN_MAX {
-            return None;
+        if !gm.wf() {
+            return Err(EMFILE);
         }
-        let _ = gm.set(idx, FdEntry { file: (), cloexec: fd.cloexec });
-        let prev = self.stripe_swap(idx, Some(fd.file));
+        if idx >= NR_OPEN_MAX {
+            return Err(EBADF);
+        }
+        let mlen = gm.fds.len();
+        if idx >= mlen && gm.fds.try_reserve_exact(idx - mlen + 1).is_err() {
+            return Err(ENOMEM);
+        }
+        let prev_meta = gm.set(idx, FdEntry { file: (), cloexec: fd.cloexec });
+        let prev = match self.stripe_swap(idx, Some(fd.file)) {
+            Ok(p) => p,
+            Err(e) => {
+                match prev_meta {
+                    None => {
+                        if gm.wf() { let _ = gm.close(idx as i32); }
+                    }
+                    Some(pm) => {
+                        if gm.wf() { let _ = gm.set(idx, pm); }
+                    }
+                }
+                return Err(e);
+            }
+        };
         vops::drop_val(g);
-        prev
+        Ok(prev)
     }
 
     pub fn get_cloexec(&self, fd: i32) -> Result<bool, i32> {
@@ -2155,7 +2218,7 @@ impl FilesTable {
                 }
             };
             if did_close {
-                if let Some(f) = self.stripe_swap(i, None) {
+                if let Ok(Some(f)) = self.stripe_swap(i, None) {
                     closed.push(f);
                 }
             }
@@ -2219,7 +2282,7 @@ impl FilesTable {
                         false
                     };
                     if did_close {
-                        if let Some(f) = self.stripe_swap(i, None) {
+                        if let Ok(Some(f)) = self.stripe_swap(i, None) {
                             dropped.push(f);
                         }
                     }
