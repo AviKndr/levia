@@ -3625,6 +3625,47 @@ impl AnonFile for PidFd {
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> R {
         const EREMOTE: i32 = 66;
+        // PIDFD_GET_*_NAMESPACE, _IO(0xFF, 1..10): the task's namespace as a new
+        // nsfs fd (pidfd_ioctl() -> open_namespace(), always O_CLOEXEC).
+        if (cmd >> 8) == 0xff && (cmd & 0xff) >= 1 && (cmd & 0xff) <= 10 {
+            // procfs ns order: cgroup, ipc, mnt, net, pid, pid_for_children,
+            // time, time_for_children, user, uts.
+            let kind: &str = match cmd & 0xff {
+                1 => "cgroup",
+                2 => "ipc",
+                3 => "mnt",
+                4 => "net",
+                5 => "pid",
+                6 => "pid_for_children",
+                7 => "time",
+                8 => "time_for_children",
+                9 => "user",
+                _ => "uts",
+            };
+            let caller_pns = crate::nsproxy::current().pid;
+            if !self.pid_ns.descends_from(&caller_pns) { return Err(ESRCH); }
+            match crate::process::find_process(self.pid) {
+                Some(p) if p.pidfd_id == self.pidfd_id && !p.zombie.load_relaxed() => {}
+                _ => return Err(ESRCH),
+            }
+            let vpid = caller_pns.vpid_of(self.pid);
+            if vpid == 0 { return Err(ESRCH); }
+            let me = match crate::process::current_process() {
+                Some(x) => x,
+                None => return Err(ESRCH),
+            };
+            let root = me.fs.lock_irqsave().root;
+            let mut path = String::from("/proc/");
+            vfs::vops::push_dec_u64(&mut path, vpid as u64);
+            path.push_str("/ns/");
+            path.push_str(kind);
+            let v = crate::storage::ns();
+            let f = match crate::syscall_fs::do_open_path_file(&v, root, &path, crate::process::O_CLOEXEC, 0, 0, 0) {
+                Ok(f) => f,
+                Err(e) => return Err(if e == ENOENT { EOPNOTSUPP } else { e }),
+            };
+            return crate::syscall::install(f, true);
+        }
         if (cmd >> 30) != 3 || ((cmd >> 8) & 0xff) != 0xff || (cmd & 0xff) != 11 {
             return Err(ENOTTY);
         }

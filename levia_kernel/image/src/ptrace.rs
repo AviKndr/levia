@@ -470,6 +470,50 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
             Ok(0)
         }
         PTRACE_PEEKUSR | PTRACE_POKEUSR => Err(EIO),
+        0x4209 => {
+            // PTRACE_PEEKSIGINFO, ptrace_peek_siginfo(): struct
+            // ptrace_peeksiginfo_args { u64 off; u32 flags; s32 nr; } at addr.
+            let mut a = [0u8; 16];
+            copy_from_user(&mut a, addr).map_err(|_| EFAULT)?;
+            let off = vfs::vops::u64_from_le([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+            let flags = (a[8] as u32) | ((a[9] as u32) << 8u32) | ((a[10] as u32) << 16u32) | ((a[11] as u32) << 24u32);
+            let nr_raw = (a[12] as u32) | ((a[13] as u32) << 8u32) | ((a[14] as u32) << 16u32) | ((a[15] as u32) << 24u32);
+            // PTRACE_PEEKSIGINFO_SHARED is the only flag; nr is signed.
+            if flags & !1u32 != 0 { return Err(EINVAL); }
+            if nr_raw > 0x7fff_ffffu32 { return Err(EINVAL); }
+            let q: alloc::vec::Vec<(u32, crate::signal::Info)> = if flags & 1u32 != 0 {
+                target.sigq.lock_irqsave().clone()
+            } else {
+                target_th.sigq.lock_irqsave().clone()
+            };
+            let nr_u = nr_raw as usize;
+            let mut i: usize = 0;
+            while i < nr_u
+                invariant i <= nr_u,
+                decreases nr_u - i,
+            {
+                let idx = match off.checked_add(i as u64) {
+                    Some(x) => x,
+                    None => break,
+                };
+                if idx >= q.len() as u64 { break; }
+                let si = q[idx as usize].1;
+                let step = match (i as u64).checked_mul(128u64) {
+                    Some(x) => x,
+                    None => break,
+                };
+                let dst = match data.checked_add(step) {
+                    Some(d) => d,
+                    None => break,
+                };
+                if copy_to_user(dst, &si).is_err() {
+                    if i == 0 { return Err(EFAULT); }
+                    break;
+                }
+                i += 1;
+            }
+            Ok(i as i64)
+        }
         PTRACE_GETSIGINFO => {
             let si = *target_th.ptrace_siginfo.lock_irqsave();
             copy_to_user(data, &si).map_err(|_| EFAULT)?;

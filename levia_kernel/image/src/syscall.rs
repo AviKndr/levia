@@ -2206,7 +2206,7 @@ pub fn validate_clone3_args(
         64usize <= size && size <= 4096usize,
     ensures
         res.is_ok() ==> (
-            spec_clone_common_consistent(flags & 0xffff_ffffu64)
+            spec_clone_common_consistent(flags & 0xffff_ff7fu64)
             && !((flags & ABI_CLONE_SIGHAND) != 0u64 && (flags & ABI_CLONE_CLEAR_SIGHAND) != 0u64)
             && ((flags & (ABI_CLONE_THREAD | ABI_CLONE_PARENT)) != 0u64 ==> exit_signal == 0u64)
             && exit_signal <= 64u64
@@ -2245,11 +2245,13 @@ pub fn validate_clone3_args(
     if (flags & ABI_CLONE_INTO_CGROUP) != 0 && size < 88 {
         return Err(EINVAL);
     }
-    let low_flags = flags & 0xffff_ffffu64;
+    // clone3 takes CLONE_NEWTIME (0x80); only legacy clone() reads that bit as
+    // part of CSIGNAL, which is what the shared check rejects it for.
+    let low_flags = flags & 0xffff_ff7fu64;
     validate_clone_common_flags(low_flags)?;
     proof {
         assert((low_flags & ABI_CLONE_SIGHAND) == (flags & ABI_CLONE_SIGHAND)) by (bit_vector)
-            requires low_flags == (flags & 0xffff_ffffu64);
+            requires low_flags == (flags & 0xffff_ff7fu64);
     }
     if stack != 0 {
         let ua_stack = crate::uaccess::untagged_user_va(stack);
@@ -3884,9 +3886,11 @@ fn sys_execve(regs: &mut PtRegs, dirfd: i32, path: u64, argv: u64, envp: u64, fl
             (base(dirfd)?, dev_fd_path(dirfd))
         } else {
             let ff = file(dirfd)?;
+            // do_open_execat(): what is not a regular file (a pidfd, pipe,
+            // socket or other anon inode) is EACCES.
             let l = match ff.loc() {
                 Some((_, loc)) => loc,
-                None => return Err(EBADF),
+                None => return Err(EACCES),
             };
             let h = match ff.path.clone() {
                 Some(hp) => hp,
@@ -7573,6 +7577,10 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         52 => {
             let f = file(a0 as i32)?;
             if f.is_path() { return Err(EBADF); }
+            // pidfs_setattr(): a pidfd's inode takes no chmod.
+            if let Kind::Anon(a) = &f.kind {
+                if a.as_pidfd().is_some() { return Err(EOPNOTSUPP); }
+            }
             let (v, l) = match f.loc() {
                 Some(x) => x,
                 None => return Err(EBADF),
@@ -7617,6 +7625,10 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         55 => {
             let f = file(a0 as i32)?;
             if f.is_path() { return Err(EBADF); }
+            // pidfs_setattr(): a pidfd's inode takes no chown.
+            if let Kind::Anon(a) = &f.kind {
+                if a.as_pidfd().is_some() { return Err(EOPNOTSUPP); }
+            }
             let anon_pipe = match crate::syscall_fs::pipe_of(&f) {
                 Some(pp) => if pp.fifo_key.is_none() { Some(pp) } else { None },
                 None => None,
@@ -8491,7 +8503,12 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
                                         let is_mem_fs = vfs::vops::str_eq(fs_name, "tmpfs")
                                             || vfs::vops::str_eq(fs_name, "ramfs")
                                             || vfs::vops::str_eq(fs_name, "hugetlbfs");
-                                        let is_mount_root = l.ino == fs.root();
+                                        // d_mountpoint root of this mount (a bind mount's root
+                                        // is the bound inode, not the filesystem root).
+                                        let is_mount_root = match v.mount_root(l.mnt) {
+                                            Some(ino) => ino == l.ino,
+                                            None => false,
+                                        };
                                         let mut mapped_a = hit.attr;
                                         mapped_a.uid = crate::nsproxy::uid_to_ns(hit.attr.uid);
                                         mapped_a.gid = crate::nsproxy::gid_to_ns(hit.attr.gid);

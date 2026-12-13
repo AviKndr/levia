@@ -1456,7 +1456,11 @@ pub(crate) fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_a
         Some(found) => found.clone_meta(),
         None => return Err(EFAULT),
     };
-    if old_end > v.end {
+    // An in-place shrink (no MREMAP_FIXED or MREMAP_DONTUNMAP) only unmaps the
+    // tail, across VMAs if need be (shrink_vma()); everything else must stay
+    // within the VMA at `old`.
+    let shrink_in_place = flags & (MREMAP_FIXED | MREMAP_DONTUNMAP) == 0 && nl <= ol;
+    if old_end > v.end && !shrink_in_place {
         return Err(EFAULT);
     }
     if ol == 0 && (!v.shared || v.special.is_some()) {
@@ -1616,6 +1620,14 @@ pub(crate) fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u32, new_a
             let add = (nl - ol) / usermm::HUGE_PAGE_SIZE;
             usermm::hugetlb_op(usermm::HugetlbOp::ReservePriv(add))?;
         }
+    }
+    // mremap_to(): MREMAP_FIXED unmaps the destination first and then looks
+    // the source up again; an old_len 0 copy onto its own source loses it.
+    if flags & MREMAP_FIXED != 0 && ol == 0 && new <= old && old < new_end_m {
+        let def = g.remove_range_deferred(new, new_end_m);
+        vfs::vops::drop_val(g);
+        usermm::drop_unmap_deferred(def);
+        return Err(EFAULT);
     }
     g.remap_move(old, ol, new, nl, flags & MREMAP_DONTUNMAP != 0)?;
     if v.hugetlb && !v.shared && nl > ol {

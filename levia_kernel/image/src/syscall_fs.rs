@@ -616,6 +616,8 @@ pub(crate) fn sys_openat(dirfd: i32, path: u64, flags: u32, mode: u32) -> (res: 
     ensures
         (crate::uaccess::spec_untagged_user_va(path) == 0u64 || crate::uaccess::spec_untagged_user_va(path) >= crate::uaccess::USER_TOP) ==> res.is_err(),
 {
+    // build_open_how(): O_PATH beats everything else but O_PATH_FLAGS.
+    let flags = if flags & O_PATH != 0 { flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } else { flags };
     sys_openat_ex(dirfd, path, flags, mode, 0)
 }
 
@@ -1036,9 +1038,11 @@ pub(crate) fn do_open_path_file(
         let mut nm = String::from("/#");
         vfs::vops::push_dec_u64(&mut nm, ino);
         nm.push_str(" (deleted)");
+        // f_flags keeps O_TMPFILE (__O_TMPFILE|O_DIRECTORY) for F_GETFL; nothing
+        // reads O_DIRECTORY back from a file's flags.
         let f = File::new_full(
             Kind::Inode { ns: v.clone(), loc, fs: v.fs(loc) },
-            open_f_flags(open_keep_flags(flags, true)),
+            open_f_flags(open_keep_flags(flags, true)) | ABI_O_TMPFILE_BIT | O_DIRECTORY,
             Some(nm),
             true,
             None,
@@ -1528,8 +1532,11 @@ pub(crate) fn do_read_with_nb(f: &File, buf: &mut [u8], at: Option<u64>, nb: boo
     match &f.kind {
         Kind::Inode { ns: f_ns, fs, loc } => {
             let fs_name = fs.name();
-            let cacheable_fs = fs_is_cacheable(fs_name)
-                && (!fs_is_tmp_or_ram(fs_name) || usermm::is_memfs_inode_cached(fs.sb_id(), loc.ino))
+            // memfd is shmem like tmpfs: a shared mapping's stores land in the
+            // page cache, which read() must see.
+            let is_memfd = vfs::vops::str_eq(fs_name, "memfd");
+            let cacheable_fs = (fs_is_cacheable(fs_name) || is_memfd)
+                && (!(fs_is_tmp_or_ram(fs_name) || is_memfd) || usermm::is_memfs_inode_cached(fs.sb_id(), loc.ino))
                 && (!vfs::vops::str_eq(fs_name, "ext4") || buf.len() > 4096 || usermm::is_ext4_inode_cached(fs.sb_id(), loc.ino));
             let want_perm = !f.no_fanotify.load_relaxed() && crate::fanotify::has_perm_marks();
             let (n, attr) = if !cacheable_fs && !want_perm {
@@ -1715,6 +1722,15 @@ pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: 
                 }
                 if kill != 0 && !crate::perm::capable_wrt_inode(&ka, crate::perm::CAP_FSETID) {
                     fs.setattr(loc.ino, &vfs::SetAttr { mode: Some(ka.mode & 0o7777 & !kill), ..Default::default() })?;
+                }
+            }
+            // security_inode_killpriv(): a write drops security.capability,
+            // whoever writes (here for the xattrs this file keeps itself).
+            if XATTRS_ACTIVE.load_relaxed() && !vfs::vops::str_eq(fs_name, "ext4") {
+                let key = (f_ns.fs_id(*loc), loc.ino);
+                let mut map = XATTRS.lock_irqsave();
+                if let Some(attrs) = map.get_mut(&key) {
+                    let _ = attrs.remove(&String::from("security.capability"));
                 }
             }
             let n = fs.write(loc.ino, pos, buf)?;
@@ -3610,7 +3626,9 @@ pub(crate) fn sys_lseek(fd: i32, off: i64, whence: u32) -> R {
     if whence == crate::syscall::SEEK_END {
         if let Kind::Inode { fs, loc, .. } = &f.kind {
             let sa = fs.getattr(loc.ino)?;
-            if vfs::is_dir(sa.mode) && fs_is_tmp_or_ram(fs.name()) {
+            // dcache_dir_lseek() (tmpfs, ramfs, the initramfs rootfs) takes
+            // only SEEK_SET and SEEK_CUR.
+            if vfs::is_dir(sa.mode) && (fs_is_tmp_or_ram(fs.name()) || vfs::vops::str_eq(fs.name(), "rootfs")) {
                 return Err(EINVAL);
             }
             if sa.mode & vfs::S_IFMT == vfs::S_IFREG && vfs::vops::str_eq(fs.name(), "proc") {
@@ -3658,6 +3676,41 @@ pub(crate) fn sys_lseek(fd: i32, off: i64, whence: u32) -> R {
     Ok(new as i64)
 }
 
+/// filldir64(): entries go out one at a time, and a fault after the first ends
+/// the call with what was copied. Returns the bytes copied and the d_off of the
+/// last entry copied (where the next call starts).
+fn copy_dirents_partial(ubuf: u64, src: &[u8], written: usize) -> (r: Result<(usize, u64), i32>)
+    ensures
+        r.is_ok() ==> 0 < r.unwrap().0 && r.unwrap().0 <= written,
+        r.is_err() ==> r.unwrap_err() == EFAULT,
+{
+    if written > src.len() { return Err(EFAULT); }
+    let mut pos: usize = 0;
+    let mut last_off: u64 = 0;
+    while pos < written
+        invariant
+            pos <= written,
+            written <= src@.len(),
+        decreases written - pos,
+    {
+        if written - pos < 24 { break; }
+        let reclen = (src[pos + 16] as usize) + (src[pos + 17] as usize) * 256;
+        if reclen < 24 || reclen > written - pos { break; }
+        let dst = match ubuf.checked_add(pos as u64) {
+            Some(d) => d,
+            None => break,
+        };
+        if copy_to_user(dst, &src[pos..pos + reclen]).is_err() { break; }
+        last_off = vfs::vops::u64_from_le([
+            src[pos + 8], src[pos + 9], src[pos + 10], src[pos + 11],
+            src[pos + 12], src[pos + 13], src[pos + 14], src[pos + 15],
+        ]);
+        pos += reclen;
+    }
+    if pos == 0 { return Err(EFAULT); }
+    Ok((pos, last_off))
+}
+
 fn finish_getdents64_fast(
     f: &process::File,
     f_ns: &Vfs,
@@ -3684,7 +3737,9 @@ fn finish_getdents64_fast(
         }
     }
     if written > 0 && written <= src.len() && copy_to_user(ubuf, &src[..written]).is_err() {
-        return Err(EFAULT);
+        let (n, next) = copy_dirents_partial(ubuf, src, written)?;
+        f.off.store(next);
+        return Ok(n as i64);
     }
     Ok(written as i64)
 }
@@ -3793,7 +3848,11 @@ pub(crate) fn sys_getdents64(fd: i32, ubuf: u64, count: usize) -> R {
     if out.is_empty() && i < ents.len() { return Err(EINVAL); }
     f.off.store(i as u64);
     vfs::vops::drop_val(cache);
-    if copy_to_user(ubuf, &out).is_err() { return Err(EFAULT); }
+    if copy_to_user(ubuf, &out).is_err() {
+        let (n, next) = copy_dirents_partial(ubuf, &out, out.len())?;
+        f.off.store(next);
+        return Ok(n as i64);
+    }
     Ok(out.len() as i64)
 }
 
@@ -5145,6 +5204,21 @@ pub(crate) fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> R {
     let n = path_arg(np)?;
     let v = ns();
     let nb = base_for(nd, &n)?;
+    if n.as_str().as_bytes().len() > 1 && vfs::vops::str_ends_with(&n, "/") {
+        // filename_create(): the old name is looked up first; then a trailing
+        // slash on a name that is not a directory to make is EEXIST if it
+        // exists and ENOENT if not.
+        if o.is_empty() {
+            let _ = file(od)?;
+        } else {
+            let ob = base_for(od, &o)?;
+            let _ = v.resolve(ob, &o, flags & AT_SYMLINK_FOLLOW != 0)?;
+        }
+        return match v.resolve(nb, &n, false) {
+            Ok(_) => Err(EEXIST),
+            Err(e) => Err(e),
+        };
+    }
     if o.is_empty() {
         let f = file(od)?;
         do_linkat_path(&v, Some(&f), Loc { mnt: 0, ino: 0 }, &o, nb, &n, flags)
@@ -5350,6 +5424,10 @@ pub(crate) fn do_renameat2_path(v: &Arc<Vfs>, ob: Loc, o: &str, nb: Loc, n: &str
         Err(_) => None,
     };
     let cross_dir = opar_cmp != npar_cmp;
+    // start_renaming(): each last-component lookup needs MAY_EXEC on its
+    // parent, and both come before either name is looked up.
+    if let Some(pd) = opar_cmp { crate::perm::check(&v.stat(pd)?, vfs::MAY_EXEC)?; }
+    if let Some(pd) = npar_cmp { crate::perm::check(&v.stat(pd)?, vfs::MAY_EXEC)?; }
     if crate::landlock::has_rules() {
         let old_canon = ll_path_resolved(v, ob, o, false);
         let new_canon = ll_path_resolved(v, nb, n, false);
@@ -5418,6 +5496,25 @@ pub(crate) fn do_renameat2_path(v: &Arc<Vfs>, ob: Loc, o: &str, nb: Loc, n: &str
         join_slash_path(&v.path_of(nb)?, n)
     };
     if flags & 1 != 0 && v.resolve(ob, &n_abs, false).is_ok() { return Err(EEXIST); }
+    // vfs_rename(): the same inode under both names is a no-op. do_renameat2():
+    // a source that is an ancestor of the target is EINVAL, a target that is an
+    // ancestor of the source ENOTEMPTY (EINVAL with RENAME_EXCHANGE), before
+    // any permission check.
+    if let (Ok(ol), Ok(nl)) = (v.resolve(ob, o, false), v.resolve(nb, n, false)) {
+        if ol == nl { return Ok(0); }
+        if ol.mnt == nl.mnt {
+            if let (Ok(op), Ok(np)) = (v.path_of(ol), v.path_of(nl)) {
+                let op_b = op.as_str().as_bytes();
+                let np_b = np.as_str().as_bytes();
+                let new_above = np_b.len() < op_b.len() && vfs::vops::str_starts_with(&op, &np)
+                    && (np_b.len() == 1 || op_b[np_b.len()] == b'/');
+                let old_above = op_b.len() < np_b.len() && vfs::vops::str_starts_with(&np, &op)
+                    && (op_b.len() == 1 || np_b[op_b.len()] == b'/');
+                if new_above { return Err(if flags & 2 != 0 { EINVAL } else { ENOTEMPTY }); }
+                if old_above { return Err(EINVAL); }
+            }
+        }
+    }
     let pre = if crate::anon::has_inotify_watches()
         || crate::anon::has_dnotify_watches()
         || crate::fanotify::has_marks()
@@ -7926,7 +8023,9 @@ pub(crate) fn memfd_has_shared_writable_map(ino: u64) -> bool {
             decreases vkeys@.len() - vki,
         {
             if let Some(v) = g.vmas.get(&vkeys[vki]) {
-                if v.shared && (v.prot & PROT_WRITE != 0) {
+                // i_mmap_writable counts VM_SHARED mappings with VM_MAYWRITE,
+                // whatever their current protection.
+                if v.shared && (v.may_write || v.prot & PROT_WRITE != 0) {
                     if let Some((ref f, _)) = v.file {
                         if vfs::vops::str_eq(f.fs.name(), "memfd") && f.ino == ino {
                             return true;
@@ -8791,13 +8890,145 @@ pub(crate) fn do_removexattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<Stri
 }
 
 pub(crate) fn sys_setxattr(p: Option<(u64, bool)>, n: u64, v: u64, s: usize, f: u32) -> R { do_setxattr(xattr_key(p, -1)?, n, v, s, f) }
-pub(crate) fn sys_fsetxattr(fd: i32, n: u64, v: u64, s: usize, f: u32) -> R { do_setxattr(xattr_key(None, fd)?, n, v, s, f) }
+pub(crate) fn sys_fsetxattr(fd: i32, n: u64, v: u64, s: usize, f: u32) -> R {
+    if let Some(id) = pidfd_xattr_id(fd) {
+        // pidfs: simple_xattr_set() on the task's pidfs inode.
+        if f & 0xffff_fffcu32 != 0u32 { return Err(EINVAL); }
+        if s > 65536 { return Err(E2BIG); }
+        let name = read_xattr_name(n)?;
+        pidfs_xattr_check(&name)?;
+        let mut val = vfs::vops::vec_zeroed(s);
+        if s > 0 {
+            match copy_from_user(&mut val, v) {
+                Ok(_) => {}
+                Err(e) => return Err(efault(e)),
+            }
+        }
+        let mut map = PIDFS_XATTRS.lock_irqsave();
+        if !map.contains_key(&id) {
+            map.insert(id, BTreeMap::new());
+        }
+        let attrs = match map.get_mut(&id) {
+            Some(a) => a,
+            None => return Err(EIO),
+        };
+        let exists = attrs.contains_key(&name);
+        if f & 1u32 != 0u32 && exists { return Err(EEXIST); }
+        if f & 2u32 != 0u32 && !exists { return Err(ENODATA); }
+        attrs.insert(name, val);
+        return Ok(0);
+    }
+    do_setxattr(xattr_key(None, fd)?, n, v, s, f)
+}
 pub(crate) fn sys_getxattr(p: Option<(u64, bool)>, n: u64, v: u64, s: usize) -> R { do_getxattr(xattr_key(p, -1)?, n, v, s) }
-pub(crate) fn sys_fgetxattr(fd: i32, n: u64, v: u64, s: usize) -> R { do_getxattr(xattr_key(None, fd)?, n, v, s) }
+pub(crate) fn sys_fgetxattr(fd: i32, n: u64, v: u64, s: usize) -> R {
+    if let Some(id) = pidfd_xattr_id(fd) {
+        let name = read_xattr_name(n)?;
+        pidfs_xattr_check(&name)?;
+        let val = {
+            let map = PIDFS_XATTRS.lock_irqsave();
+            match map.get(&id) {
+                Some(a) => match a.get(&name) {
+                    Some(b) => b.clone(),
+                    None => return Err(ENODATA),
+                },
+                None => return Err(ENODATA),
+            }
+        };
+        if s == 0 { return Ok(val.len() as i64); }
+        if s < val.len() { return Err(ERANGE); }
+        return match copy_to_user(v, &val) {
+            Ok(_) => Ok(val.len() as i64),
+            Err(e) => Err(efault(e)),
+        };
+    }
+    do_getxattr(xattr_key(None, fd)?, n, v, s)
+}
 pub(crate) fn sys_listxattr(p: Option<(u64, bool)>, l: u64, s: usize) -> R { do_listxattr(xattr_key(p, -1)?, l, s) }
-pub(crate) fn sys_flistxattr(fd: i32, l: u64, s: usize) -> R { do_listxattr(xattr_key(None, fd)?, l, s) }
+pub(crate) fn sys_flistxattr(fd: i32, l: u64, s: usize) -> R {
+    if let Some(id) = pidfd_xattr_id(fd) {
+        // trusted.* names are listed only for CAP_SYS_ADMIN.
+        let has_admin = crate::perm::has(crate::perm::CAP_SYS_ADMIN);
+        let mut buf: Vec<u8> = Vec::new();
+        {
+            let map = PIDFS_XATTRS.lock_irqsave();
+            if let Some(a) = map.get(&id) {
+                let xkeys = vfs::vops::btree_keys(a);
+                let mut xi: usize = 0;
+                while xi < xkeys.len()
+                    invariant 0 <= xi <= xkeys@.len(),
+                    decreases xkeys@.len() - xi,
+                {
+                    if has_admin {
+                        vfs::vops::vec_extend_from_slice(&mut buf, xkeys[xi].as_str().as_bytes());
+                        buf.push(0);
+                    }
+                    xi += 1;
+                }
+            }
+        }
+        if s == 0 { return Ok(buf.len() as i64); }
+        if s < buf.len() { return Err(ERANGE); }
+        if !buf.is_empty() {
+            match copy_to_user(l, &buf) {
+                Ok(_) => {}
+                Err(e) => return Err(efault(e)),
+            }
+        }
+        return Ok(buf.len() as i64);
+    }
+    do_listxattr(xattr_key(None, fd)?, l, s)
+}
 pub(crate) fn sys_removexattr(p: Option<(u64, bool)>, n: u64) -> R { do_removexattr(xattr_key(p, -1)?, n) }
-pub(crate) fn sys_fremovexattr(fd: i32, n: u64) -> R { do_removexattr(xattr_key(None, fd)?, n) }
+pub(crate) fn sys_fremovexattr(fd: i32, n: u64) -> R {
+    if let Some(id) = pidfd_xattr_id(fd) {
+        let name = read_xattr_name(n)?;
+        pidfs_xattr_check(&name)?;
+        let mut map = PIDFS_XATTRS.lock_irqsave();
+        let a = match map.get_mut(&id) {
+            Some(x) => x,
+            None => return Err(ENODATA),
+        };
+        if a.remove(&name).is_none() { return Err(ENODATA); }
+        return Ok(0);
+    }
+    do_removexattr(xattr_key(None, fd)?, n)
+}
+
+// ---- pidfs xattrs ------------------------------------------------------------
+// pidfs keeps trusted.* xattrs (simple_xattrs) on the task's pidfs inode, which
+// every pidfd for the task shares. Keyed here by the process's pidfd identity.
+
+exec static PIDFS_XATTRS: SpinLock<BTreeMap<u64, BTreeMap<String, Vec<u8>>>> = SpinLock::new(&XATTR_CLASS, BTreeMap::new());
+
+/// The pidfs inode identity behind `fd`, if it is a pidfd.
+fn pidfd_xattr_id(fd: i32) -> (r: Option<u64>)
+    ensures
+        fd < 0i32 ==> r.is_none(),
+{
+    if fd < 0 { return None; }
+    let f = match file(fd) {
+        Ok(f) => f,
+        Err(_) => return None,
+    };
+    match &f.kind {
+        Kind::Anon(a) => match a.as_pidfd() {
+            Some(pf) => Some(pf.pidfd_id),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// pidfs_xattr_handlers: only trusted.*, which needs CAP_SYS_ADMIN.
+fn pidfs_xattr_check(name: &String) -> (res: Result<(), i32>)
+    ensures
+        res.is_err() ==> (res.unwrap_err() == EOPNOTSUPP || res.unwrap_err() == EPERM),
+{
+    if !vfs::vops::str_starts_with(name, "trusted.") { return Err(EOPNOTSUPP); }
+    if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) { return Err(EPERM); }
+    Ok(())
+}
 
 pub(crate) fn sys_sync_file_range(fd: i32, offset: i64, nbytes: i64, flags: u32) -> R {
     let f = file(fd)?;

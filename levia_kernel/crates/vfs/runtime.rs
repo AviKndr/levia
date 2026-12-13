@@ -5764,8 +5764,32 @@ impl Vfs {
             Err(e) => {
                 if e == ENOENT {
                     if let Some(cmode) = create {
-                        let (d, name) = self.resolve_parent_ex(cwd, cwd, path, resolve)?;
+                        let (mut d, mut name) = self.resolve_parent_ex(cwd, cwd, path, resolve)?;
                         if vops::bytes_ends_with(path.as_bytes(), b"/") { return Err(EISDIR); }
+                        // open_last_lookups(): a dangling symlink as the last component
+                        // is followed, and its target is what gets created (relative
+                        // targets from the link's directory). O_EXCL implies O_NOFOLLOW
+                        // (build_open_flags()), so there the link itself is EEXIST.
+                        let mut hops: usize = 0;
+                        while follow && !excl && hops < MAX_SYMLINKS
+                            invariant hops <= MAX_SYMLINKS,
+                            decreases MAX_SYMLINKS - hops,
+                        {
+                            let lnk = match self.resolve(d, &name, false) {
+                                Ok(l) => l,
+                                Err(_) => break,
+                            };
+                            let st = self.stat(lnk)?;
+                            if !is_lnk(st.mode) { break; }
+                            let target = self.fs(lnk).readlink(lnk.ino)?;
+                            if target.as_str().as_bytes().len() == 0 { return Err(ENOENT); }
+                            if vops::bytes_ends_with(target.as_str().as_bytes(), b"/") { return Err(EISDIR); }
+                            let (nd, nn) = self.resolve_parent_ex(d, cwd, &target, resolve)?;
+                            d = nd;
+                            name = nn;
+                            hops += 1;
+                        }
+                        if hops >= MAX_SYMLINKS { return Err(ELOOP); }
                         let da = self.may_create(d)?;
                         let ino = self.fs(d).create(d.ino, &name, S_IFREG | mode_perms(cmode), 0)?;
                         let fid = self.fs_id(d);
