@@ -32,6 +32,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/mman.h>
@@ -2496,6 +2497,115 @@ static void case_fd_path_resolved(void) {
     report_case("fd_path_resolved", pass, dl ? detail : "10 opens, each resolved");
 }
 
+/* Batch 28: the names execve gives a new image. comm, AT_EXECFN and a
+ * script's argv come from the name passed (or /dev/fd/N[/name]);
+ * /proc/self/exe is the resolved file. A child run with RM_EXEC_FD set
+ * reports what it got (rm_exec_report). */
+static int rm_exec_report(int argc, char **argv) {
+    int fd = atoi(getenv("RM_EXEC_FD"));
+    char out[1024], comm[32] = { 0 }, exe[256] = { 0 };
+    int cfd = open("/proc/self/comm", O_RDONLY);
+    if (cfd >= 0) {
+        if (read(cfd, comm, sizeof(comm) - 1) < 0) comm[0] = 0;
+        close(cfd);
+    }
+    comm[strcspn(comm, "\n")] = 0;
+    if (readlink("/proc/self/exe", exe, sizeof(exe) - 1) < 0) snprintf(exe, sizeof(exe), "errno%d", errno);
+    const char *fn = (const char *)getauxval(AT_EXECFN);
+    int n = snprintf(out, sizeof(out), "comm=%s execfn=%s exe=%s argv=", comm, fn ? fn : "(null)", exe);
+    for (int i = 0; i < argc && n < (int)sizeof(out) - 64; i++)
+        n += snprintf(out + n, sizeof(out) - n, "%s%s", i ? "," : "", argv[i]);
+    return write(fd, out, strlen(out)) < 0 ? 2 : 0;
+}
+
+static void rm_exec_check(const char *label, int dirfd, const char *path, char *const *av, int flags, const char *cwd,
+                          const char *want, int *pass, char *detail, size_t cap, size_t *dl) {
+    char got[1024] = { 0 };
+    int pp[2];
+    if (pipe(pp)) {
+        snprintf(got, sizeof(got), "pipe errno=%d", errno);
+    } else {
+        pid_t c = fork();
+        if (c == 0) {
+            close(pp[0]);
+            if (cwd && chdir(cwd)) _exit(4);
+            char e[32];
+            snprintf(e, sizeof(e), "RM_EXEC_FD=%d", pp[1]);
+            char *ev[] = { e, NULL };
+            syscall(SYS_execveat, dirfd, path, av, ev, flags);
+            dprintf(pp[1], "exec errno=%d", errno);
+            _exit(3);
+        }
+        close(pp[1]);
+        size_t t = 0;
+        ssize_t r;
+        while (t < sizeof(got) - 1 && (r = read(pp[0], got + t, sizeof(got) - 1 - t)) > 0) t += (size_t)r;
+        got[t] = 0;
+        close(pp[0]);
+        waitpid(c, NULL, 0);
+    }
+    if (strcmp(got, want) != 0) {
+        *pass = 0;
+        if (*dl < cap) *dl += snprintf(detail + *dl, cap - *dl, "%s: [%s] want [%s]; ", label, got, want);
+    }
+}
+
+static void case_exec_names(void) {
+    char self[200] = { 0 }, self15[16], w[600], detail[2400] = { 0 };
+    size_t dl = 0;
+    int pass = 1;
+    if (readlink("/proc/self/exe", self, sizeof(self) - 1) < 0) {
+        report_case("exec_names", 0, "readlink /proc/self/exe failed");
+        return;
+    }
+    const char *sb = strrchr(self, '/');
+    snprintf(self15, sizeof(self15), "%s", sb ? sb + 1 : self);
+    mkdir("/tmp", 0777);
+    mkdir("/tmp/rm_exec", 0755);
+    unlink("/tmp/rm_exec/link");
+    unlink("/tmp/rm_exec/scr");
+    unlink("/tmp/rm_exec/scr2");
+    unlink("/tmp/rm_exec/sl");
+    int ok = symlink(self, "/tmp/rm_exec/link") == 0 && symlink("scr", "/tmp/rm_exec/sl") == 0;
+    int sf = open("/tmp/rm_exec/scr", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    ok = ok && sf >= 0 && dprintf(sf, "#!/tmp/rm_exec/link -o\n") > 0;
+    if (sf >= 0) close(sf);
+    sf = open("/tmp/rm_exec/scr2", O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    ok = ok && sf >= 0 && dprintf(sf, "#!/tmp/rm_exec/scr\n") > 0;
+    if (sf >= 0) close(sf);
+    int dfd = open("/tmp/rm_exec", O_PATH | O_DIRECTORY);
+    int ffd = open("/tmp/rm_exec/link", O_RDONLY);
+    if (!ok || dfd < 0 || ffd < 0) {
+        report_case("exec_names", 0, "setup failed");
+        return;
+    }
+    char *a1[] = { "link", NULL };
+    snprintf(w, sizeof(w), "comm=link execfn=/tmp/rm_exec/link exe=%s argv=link", self);
+    rm_exec_check("abs_symlink", AT_FDCWD, "/tmp/rm_exec/link", a1, 0, NULL, w, &pass, detail, sizeof(detail), &dl);
+    char *a2[] = { "x", NULL };
+    snprintf(w, sizeof(w), "comm=link execfn=./link exe=%s argv=x", self);
+    rm_exec_check("rel_symlink", AT_FDCWD, "./link", a2, 0, "/tmp/rm_exec", w, &pass, detail, sizeof(detail), &dl);
+    char *a3[] = { "scr", "a", NULL };
+    snprintf(w, sizeof(w), "comm=scr execfn=/tmp/rm_exec/scr exe=%s argv=/tmp/rm_exec/link,-o,/tmp/rm_exec/scr,a", self);
+    rm_exec_check("abs_script", AT_FDCWD, "/tmp/rm_exec/scr", a3, 0, NULL, w, &pass, detail, sizeof(detail), &dl);
+    char *a4[] = { "sl", NULL };
+    snprintf(w, sizeof(w), "comm=sl execfn=./sl exe=%s argv=/tmp/rm_exec/link,-o,./sl", self);
+    rm_exec_check("rel_symlinked_script", AT_FDCWD, "./sl", a4, 0, "/tmp/rm_exec", w, &pass, detail, sizeof(detail), &dl);
+    char *a5[] = { "scr2", "b", NULL };
+    snprintf(w, sizeof(w), "comm=scr2 execfn=/tmp/rm_exec/scr2 exe=%s argv=/tmp/rm_exec/link,-o,/tmp/rm_exec/scr,/tmp/rm_exec/scr2,b", self);
+    rm_exec_check("nested_script", AT_FDCWD, "/tmp/rm_exec/scr2", a5, 0, NULL, w, &pass, detail, sizeof(detail), &dl);
+    char *a6[] = { "l", NULL };
+    snprintf(w, sizeof(w), "comm=link execfn=/dev/fd/%d/link exe=%s argv=l", dfd, self);
+    rm_exec_check("dirfd_name", dfd, "link", a6, 0, NULL, w, &pass, detail, sizeof(detail), &dl);
+    char *a7[] = { "e", NULL };
+    snprintf(w, sizeof(w), "comm=%s execfn=/dev/fd/%d exe=%s argv=e", self15, ffd, self);
+    rm_exec_check("empty_path", ffd, "", a7, AT_EMPTY_PATH, NULL, w, &pass, detail, sizeof(detail), &dl);
+    char *a8[] = { "s", NULL };
+    snprintf(w, sizeof(w), "comm=scr execfn=/dev/fd/%d/scr exe=%s argv=/tmp/rm_exec/link,-o,/dev/fd/%d/scr", dfd, self, dfd);
+    rm_exec_check("dirfd_script", dfd, "scr", a8, 0, NULL, w, &pass, detail, sizeof(detail), &dl);
+    report_case("exec_names", pass, dl ? detail : "8 execs, each name as on Linux");
+}
+
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -2527,6 +2637,7 @@ static void loopback_up(void) {
 }
 
 int main(int argc, char **argv) {
+    if (getenv("RM_EXEC_FD")) return rm_exec_report(argc, argv);
     if (argc == 2 && strcmp(argv[1], "--seccomp-exec-child") == 0) {
         long r = syscall(SYS_getppid);
         return r >= 0 ? 0 : errno;
@@ -2579,6 +2690,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "bind")) run_case("pidfd_bind_mount", case_pidfd_bind_mount);
     if (!only || strstr(only, "nr_open")) run_case("nr_open_raised", case_nr_open_raised);
     if (!only || strstr(only, "ppoll")) run_case("ppoll_efault_restores_sigmask", case_ppoll_efault_restores_sigmask);
+    if (!only || strstr(only, "exec_names")) run_case("exec_names", case_exec_names);
     if (!only || strstr(only, "fd_path")) run_case("fd_path_resolved", case_fd_path_resolved);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);

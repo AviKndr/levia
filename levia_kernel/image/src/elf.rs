@@ -671,18 +671,46 @@ pub fn exec(regs: &mut PtRegs, path: &str, argv: &[String], envp: &[String]) -> 
         Some(p) => p.fs.lock_irqsave().cwd,
         None => ns.root(),
     };
-    let l = ns.resolve(cwd, path, true)?;
-    exec_opened(regs, open_exec_loc(l, Some(path))?, path, argv, envp, 0)
+    let (l, rp) = ns.resolve_with_path(cwd, path, true)?;
+    let hint = match rp {
+        Some(s) => s,
+        None => String::from(path),
+    };
+    exec_opened(regs, open_exec_loc(l, Some(hint.as_str()))?, path, path, false, argv, envp, 0)
 }
 
-pub fn exec_loc(regs: &mut PtRegs, l: vfs::Loc, path_hint: &str, argv: &[String], envp: &[String]) -> Result<(), i32> {
+/// `filename` is `bprm->filename`: the name passed to execve, or
+/// `/dev/fd/N` or `/dev/fd/N/name` for a descriptor. `comm_from_dentry` is
+/// set for `AT_EMPTY_PATH`, where comm is the file's own name.
+pub fn exec_loc(
+    regs: &mut PtRegs,
+    l: vfs::Loc,
+    path_hint: &str,
+    filename: &str,
+    comm_from_dentry: bool,
+    argv: &[String],
+    envp: &[String],
+) -> Result<(), i32> {
     let o = open_exec_loc(l, Some(path_hint))?;
-    let p = o.path.clone();
-    exec_opened(regs, o, &p, argv, envp, 0)
+    exec_opened(regs, o, filename, filename, comm_from_dentry, argv, envp, 0)
 }
 
+/// `filename` stays `bprm->filename` through `#!` interpreters: comm and
+/// AT_EXECFN come from it. `interp_arg` is the name a script interpreter
+/// gets after its own arguments (`bprm->interp`): `filename` for the first
+/// script, then each interpreter's name as written. `/proc/<pid>/exe` is
+/// the resolved file, `o.path`.
 #[verifier::exec_allows_no_decreases_clause]
-fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: &[String], depth: usize) -> Result<(), i32> {
+fn exec_opened(
+    regs: &mut PtRegs,
+    o: Opened,
+    filename: &str,
+    interp_arg: &str,
+    comm_from_dentry: bool,
+    argv: &[String],
+    envp: &[String],
+    depth: usize,
+) -> Result<(), i32> {
     if depth == 0 && crate::selinux::is_binary_policy_loaded() {
         if let Some(cp) = current_process() {
             let (cur, next) = {
@@ -727,7 +755,7 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         if arg_bytes.len() > 0 {
             nargv.push(bytes_lossy_to_string(arg_bytes));
         }
-        nargv.push(String::from(path));
+        nargv.push(String::from(interp_arg));
         let mut ai: usize = 1;
         while ai < argv.len() {
             nargv.push(argv[ai].clone());
@@ -738,8 +766,21 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
             Some(p) => p.fs.lock_irqsave().cwd,
             None => ns.root(),
         };
-        let l = ns.resolve(cwd, interp_s.as_str(), true)?;
-        return exec_opened(regs, open_exec_loc(l, Some(interp_s.as_str()))?, interp_s.as_str(), &nargv, envp, depth + 1);
+        let (l, rp) = ns.resolve_with_path(cwd, interp_s.as_str(), true)?;
+        let ihint = match rp {
+            Some(s) => s,
+            None => interp_s.clone(),
+        };
+        return exec_opened(
+            regs,
+            open_exec_loc(l, Some(ihint.as_str()))?,
+            filename,
+            interp_s.as_str(),
+            comm_from_dentry,
+            &nargv,
+            envp,
+            depth + 1,
+        );
     }
     let hdr = if head.len() >= EHDR64_SIZE {
         &head.as_slice()[..EHDR64_SIZE]
@@ -763,7 +804,7 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         envp_bytes = envp_bytes.saturating_add((envp[ei].as_str().len() as u64).saturating_add(1).saturating_add(8));
         ei += 1;
     }
-    let total_arg_bytes = (path.len() as u64).saturating_add(1).saturating_add(argv_bytes).saturating_add(envp_bytes).saturating_add(4096);
+    let total_arg_bytes = (filename.len() as u64).saturating_add(1).saturating_add(argv_bytes).saturating_add(envp_bytes).saturating_add(4096);
     if total_arg_bytes > stack_lim {
         return Err(E2BIG);
     }
@@ -811,8 +852,12 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
                     Some(pr) => pr.fs.lock_irqsave().cwd,
                     None => ns.root(),
                 };
-                let il = ns.resolve(cwd, ip, true)?;
-                let io = open_exec_loc(il, Some(ip))?;
+                let (il, irp) = ns.resolve_with_path(cwd, ip, true)?;
+                let ip_hint = match irp {
+                    Some(s) => s,
+                    None => ip.clone(),
+                };
+                let io = open_exec_loc(il, Some(ip_hint.as_str()))?;
                 let ihead = read_at(&io, 0, 1024)?;
                 if ihead.len() < EHDR64_SIZE {
                     return Err(ENOEXEC_);
@@ -1009,7 +1054,9 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         p.sighand_unshared.store(true);
         p.sig_caught_mask.store(0);
     }
-    let name = path_basename_15(path);
+    // begin_new_exec(): comm is the base name of bprm->filename, or for
+    // AT_EMPTY_PATH the name of the file run (a script's interpreter).
+    let name = if comm_from_dentry { path_basename_15(o.path.as_str()) } else { path_basename_15(filename) };
     *p.comm.lock_irqsave() = name.clone();
     if let Some(me) = current_thread() {
         *me.comm.lock_irqsave() = name;
@@ -1039,7 +1086,7 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         ai += 1;
     }
     *p.cmdline.lock_irqsave() = cmd;
-    *p.exe.lock_irqsave() = String::from(path);
+    *p.exe.lock_irqsave() = o.path.clone();
     *p.exe_loc.lock_irqsave() = Some(vfs::Loc { mnt: o.mnt, ino: o.ino });
     p.did_exec.store(true);
     {
@@ -1055,7 +1102,7 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
     }
 
     let mut str_total: usize = 8usize;
-    str_total = str_total.checked_add(path.len().saturating_add(1)).ok_or(E2BIG)?;
+    str_total = str_total.checked_add(filename.len().saturating_add(1)).ok_or(E2BIG)?;
     let mut asi: usize = 0;
     while asi < argv_slice.len()
         invariant 0 <= asi <= argv_slice@.len(),
@@ -1125,7 +1172,7 @@ fn exec_opened(regs: &mut PtRegs, o: Opened, path: &str, argv: &[String], envp: 
         ei_f += 1;
     }
     let execfn = random.saturating_add(cursor as u64);
-    let pb = path.as_bytes();
+    let pb = filename.as_bytes();
     let plen = pb.len();
     if plen < sbuf.len() && cursor <= sbuf.len() - plen - 1 {
         vfs::vops::slice_copy(&mut sbuf.as_mut_slice()[cursor..cursor + plen], pb);

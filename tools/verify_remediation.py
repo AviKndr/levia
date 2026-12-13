@@ -68,6 +68,7 @@ EXPECTED_CASES = [
     "pidfd_bind_mount",
     "nr_open_raised",
     "ppoll_efault_restores_sigmask",
+    "exec_names",
     "fd_path_resolved",
 ]
 

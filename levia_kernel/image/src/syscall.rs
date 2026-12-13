@@ -3909,6 +3909,20 @@ fn sys_execve(regs: &mut PtRegs, dirfd: i32, path: u64, argv: u64, envp: u64, fl
     }
     let p = read_cstr(path, PATH_MAX)?;
     let v = ns();
+    // do_execveat_common(): bprm->filename is the name as passed for
+    // AT_FDCWD or an absolute name, else /dev/fd/N/name, or /dev/fd/N for
+    // AT_EMPTY_PATH (comm then comes from the file).
+    let comm_from_dentry = p.is_empty() && dirfd != AT_FDCWD;
+    let filename = if dirfd == AT_FDCWD || vfs::vops::str_starts_with(&p, "/") {
+        p.clone()
+    } else if p.is_empty() {
+        dev_fd_path(dirfd)
+    } else {
+        let mut s = dev_fd_path(dirfd);
+        s.push('/');
+        s.push_str(&p);
+        s
+    };
     let (l, hint) = if p.is_empty() {
         if flags & AT_EMPTY_PATH == 0 { return Err(ENOENT); }
         if dirfd == AT_FDCWD {
@@ -3955,7 +3969,7 @@ fn sys_execve(regs: &mut PtRegs, dirfd: i32, path: u64, argv: u64, envp: u64, fl
     let mut arg_budget: usize = clamp_u64(rlim_stack / 4, 128 * 1024, 2 * 1024 * 1024) as usize;
     let a = read_str_array(argv, &mut arg_budget)?;
     let e = read_str_array(envp, &mut arg_budget)?;
-    crate::elf::exec_loc(regs, l, &hint, &a, &e)?;
+    crate::elf::exec_loc(regs, l, &hint, &filename, comm_from_dentry, &a, &e)?;
     Ok(0)
 }
 
