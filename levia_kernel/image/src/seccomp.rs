@@ -381,6 +381,10 @@ impl AnonFile for SeccompNotifListener {
                     if let Some(n) = st.claim_init_notif() {
                         // INIT -> SENT: the listener is now writable (POLLOUT).
                         global_poll_hub().notify();
+                        // task_pid_vnr(): the task's pid as the receiver sees
+                        // it, 0 from a pid namespace that cannot see it.
+                        let mut n = n;
+                        n.pid = crate::nsproxy::vpid_for_current(n.pid);
                         let bytes = encode_notif_bytes(&n);
                         if copy_to_user(arg, &bytes).is_err() {
                             return Err(EFAULT);

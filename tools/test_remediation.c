@@ -2774,6 +2774,52 @@ static void case_seccomp_notif_closed_listener(void) {
              answered, rounds, worst);
     report_case("seccomp_notif_closed_listener", answered == rounds, det);
 }
+/* Batch 34: NOTIF_RECV gives the task's pid as the receiver sees it: the
+ * pid from the same namespace, 0 from a sibling namespace (seccomp_bpf
+ * user_notification_sibling_pid_ns). */
+static void case_seccomp_notif_recv_pid_ns(void) {
+    char det[200];
+    int l = b33_install_notif();
+    if (l < 0) { report_case("seccomp_notif_recv_pid_ns", 0, "no listener"); return; }
+    struct seccomp_notif req;
+    struct seccomp_notif_resp resp;
+    /* Same namespace: the receiver sees the task's pid. */
+    pid_t t1 = fork();
+    if (t1 == 0) _exit(syscall(__NR_getppid) == 42 ? 0 : 1);
+    alarm(5);
+    memset(&req, 0, sizeof req);
+    int r1 = ioctl(l, SECCOMP_IOCTL_NOTIF_RECV, &req);
+    pid_t seen1 = req.pid;
+    memset(&resp, 0, sizeof resp);
+    resp.id = req.id; resp.val = 42;
+    ioctl(l, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+    int st1 = -1; waitpid(t1, &st1, 0);
+    /* Sibling namespace: a receiver in a new pid namespace cannot see it. */
+    pid_t t2 = fork();
+    if (t2 == 0) _exit(syscall(__NR_getppid) == 42 ? 0 : 1);
+    int rp[2]; pipe(rp);
+    int u = unshare(CLONE_NEWPID);
+    pid_t rcv = fork();
+    if (rcv == 0) {
+        struct seccomp_notif q; struct seccomp_notif_resp a;
+        memset(&q, 0, sizeof q);
+        int r = ioctl(l, SECCOMP_IOCTL_NOTIF_RECV, &q);
+        long long out = r == 0 ? (long long)q.pid : -1000 - errno;
+        memset(&a, 0, sizeof a);
+        a.id = q.id; a.val = 42;
+        ioctl(l, SECCOMP_IOCTL_NOTIF_SEND, &a);
+        write(rp[1], &out, sizeof out);
+        _exit(0);
+    }
+    long long seen2 = -2;
+    if (read(rp[0], &seen2, sizeof seen2) != sizeof seen2) seen2 = -3;
+    int st2 = -1; waitpid(t2, &st2, 0);
+    waitpid(rcv, NULL, 0);
+    alarm(0);
+    snprintf(det, sizeof(det), "same ns: recv=%d pid=%d (task %d) exit=0x%x | sibling ns: unshare=%d pid=%lld exit=0x%x",
+             r1, seen1, t1, st1, u, seen2, st2);
+    report_case("seccomp_notif_recv_pid_ns", r1 == 0 && seen1 == t1 && st1 == 0 && u == 0 && seen2 == 0 && st2 == 0, det);
+}
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -2864,6 +2910,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "clock_tai")) run_case("clock_tai_abs_sleep", case_clock_tai_abs_sleep);
     if (!only || strstr(only, "ptrace_exit")) run_case("ptrace_tracee_exit_reported", case_ptrace_tracee_exit_reported);
     if (!only || strstr(only, "closed_listener")) run_case("seccomp_notif_closed_listener", case_seccomp_notif_closed_listener);
+    if (!only || strstr(only, "recv_pid")) run_case("seccomp_notif_recv_pid_ns", case_seccomp_notif_recv_pid_ns);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);
