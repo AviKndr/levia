@@ -755,6 +755,8 @@ pub(crate) enum ArchSchedOp<'a> {
     CurCredFsgid,
     CurCredUserns,
     CurCredCapEff,
+    /// The calling thread's own credentials (process.rs `Thread::own_cred`), if any.
+    CurOwnCred { out: &'a mut Option<crate::perm::Cred> },
     CurIsInitMntNs,
     CurCanWalkSameFs,
     CurCgV2Raw,
@@ -1821,6 +1823,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
+                        if (*tp).own_cred_active.load() {
+                            return (*tp).own_cred_uid.load_relaxed() as u64;
+                        }
                         let pr = &(*tp).process;
                         return pr.cred_uid.load_relaxed() as u64;
                     }
@@ -1835,6 +1840,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
+                        if (*tp).own_cred_active.load() {
+                            return (*tp).own_cred_euid.load_relaxed() as u64;
+                        }
                         let pr = &(*tp).process;
                         return pr.cred_euid.load_relaxed() as u64;
                     }
@@ -1849,6 +1857,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
+                        if (*tp).own_cred_active.load() {
+                            return (*tp).own_cred_fsuid.load_relaxed() as u64;
+                        }
                         let pr = &(*tp).process;
                         return pr.cred_fsuid.load_relaxed() as u64;
                     }
@@ -1863,6 +1874,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
+                        if (*tp).own_cred_active.load() {
+                            return (*tp).own_cred_egid.load_relaxed() as u64;
+                        }
                         let pr = &(*tp).process;
                         return pr.cred_egid.load_relaxed() as u64;
                     }
@@ -1877,6 +1891,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
+                        if (*tp).own_cred_active.load() {
+                            return (*tp).own_cred_fsgid.load_relaxed() as u64;
+                        }
                         let pr = &(*tp).process;
                         return pr.cred_fsgid.load_relaxed() as u64;
                     }
@@ -1891,8 +1908,22 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
+                        if (*tp).own_cred_active.load() {
+                            return (*tp).own_cred_userns.load_relaxed() as u64;
+                        }
                         let pr = &(*tp).process;
                         return pr.cred_userns.load_relaxed() as u64;
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurOwnCred { out } => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() {
+                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
+                    if !tp.is_null() && (*tp).own_cred_active.load() {
+                        *out = *(*tp).own_cred.lock_irqsave();
+                        return if out.is_some() { 1 } else { 0 };
                     }
                 }
                 0
@@ -1905,6 +1936,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     }
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
+                        if (*tp).own_cred_active.load() {
+                            return (*tp).own_cred_cap_eff.load_relaxed();
+                        }
                         let pr = &(*tp).process;
                         return pr.cred_cap_eff.load_relaxed();
                     }

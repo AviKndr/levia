@@ -4115,7 +4115,7 @@ impl DrmFile {
     fn new(card: Shared<DrmCard>, is_render: bool, lessee_id: u32) -> Shared<Self> {
         let cid = alloc_global_nonzero_id(&NEXT_CLIENT_ID, 1);
         let (pid, uid) = match crate::process::current_process() {
-            Some(p) => (p.pid as u64, p.cred.lock_irqsave().euid as u64),
+            Some(p) => (p.pid as u64, crate::perm::current_euid() as u64),
             None => (0u64, 0u64),
         };
         let mut is_master_auth = is_render || lessee_id != 0;

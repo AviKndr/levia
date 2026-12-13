@@ -4154,7 +4154,7 @@ fn sys_prlimit64(pid: u32, res: u32, new: u64, old: u64) -> R {
     };
     let uns = p.ns.lock_irqsave().user.clone();
     if p.pid != me.pid && !crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SYS_RESOURCE) {
-        let mc = me.cred();
+        let mc = crate::perm::current();
         let tc = p.cred();
         let same = (mc.uid == tc.uid || mc.euid == tc.uid)
             && (mc.uid == tc.suid || mc.euid == tc.suid)
@@ -4278,7 +4278,7 @@ fn sys_kill(pid: i32, sig: u32) -> R {
         if hp == me.pid {
             if sig != 0 {
                 let vpid = if pns.id == 0 { cur_pid } else { crate::nsproxy::vpid_for_current(me.pid) };
-                signal::send_process_info(&me, sig, signal::info_from_process_fast(sig, signal::SI_USER, vpid, me.cred_uid.load_relaxed()));
+                signal::send_process_info(&me, sig, signal::info_from_process_fast(sig, signal::SI_USER, vpid, crate::sched::current_cred_uid_fast()));
             }
             return Ok(0);
         }
@@ -6093,7 +6093,8 @@ fn sys_capget(hdr: u64, data: u64) -> R {
     };
     if data == 0 { return Ok(0); }
     require_user_range(data, 12 * words)?;
-    let c = p.cred();
+    // cap_get_target_pid(): pid 0 is the calling thread's own credentials.
+    let c = if pid == 0 { crate::perm::current() } else { p.cred() };
     let sets = [c.cap_eff, c.cap_prm, c.cap_inh];
     let mut w: usize = 0;
     while w < words
@@ -6157,7 +6158,7 @@ fn sys_capset(hdr: u64, data: u64) -> R {
         w += 1;
     }
     if words == 1 {
-        let c = me.cred();
+        let c = crate::perm::current();
         sets[0] = sets[0] | (c.cap_eff & !0xffff_ffff);
         sets[1] = sets[1] | (c.cap_prm & !0xffff_ffff);
         sets[2] = sets[2] | (c.cap_inh & !0xffff_ffff);
@@ -6721,7 +6722,7 @@ fn priority_targets(which: i32, who: u32) -> Result<Vec<alloc::sync::Arc<process
             }
         }
         2 => {
-            let uid = if who == 0 { cur.cred().uid } else { who };
+            let uid = if who == 0 { crate::perm::current().uid } else { who };
             let procs = process::all_processes();
             let mut i: usize = 0;
             while i < procs.len()
@@ -6971,16 +6972,18 @@ fn apply_uid_cred(op: UidCredOp) -> R {
         Some(v) => *v,
         None => 0,
     };
+    let me = current_thread();
+    let ths = p.threads.lock_irqsave().clone();
     let (drop_amb, cred_before, cred_after) = {
         let mut g = p.cred.lock_irqsave();
-        let cred_before = *g;
+        let own = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
+        let cred_before = crate::perm::pick_cred(own, *g);
         if uns.id == 0 {
-            let (nc, drop_amb) = eval_uid_cred(&*g, secbits, &op)?;
-            *g = nc;
-            p.sync_cred_mirrors(&nc);
+            let (nc, drop_amb) = eval_uid_cred(&cred_before, secbits, &op)?;
+            let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
             (drop_amb, cred_before, nc)
         } else {
-            let prev = *g;
+            let prev = cred_before;
             let mut ns_prev = prev;
             ns_prev.userns = 0;
             ns_prev.uid = uns.from_host(prev.uid, false);
@@ -7009,8 +7012,7 @@ fn apply_uid_cred(op: UidCredOp) -> R {
             nc.sgid = prev.sgid;
             nc.fsgid = prev.fsgid;
             nc.userns = prev.userns;
-            *g = nc;
-            p.sync_cred_mirrors(&nc);
+            let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
             (drop_amb, cred_before, nc)
         }
     };
@@ -7027,14 +7029,16 @@ fn apply_gid_cred(op: GidCredOp<'_>) -> R {
         None => return Err(EPERM),
     };
     let uns = crate::nsproxy::current().user;
+    let me = current_thread();
+    let ths = p.threads.lock_irqsave().clone();
     let mut g = p.cred.lock_irqsave();
-    let cred_before = *g;
+    let own = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
+    let cred_before = crate::perm::pick_cred(own, *g);
     if uns.id == 0 {
-        let nc = eval_gid_cred(&*g, &op)?;
-        *g = nc;
-        p.sync_cred_mirrors(&nc);
+        let nc = eval_gid_cred(&cred_before, &op)?;
+        let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
     } else {
-        let prev = *g;
+        let prev = cred_before;
         let mut ns_prev = prev;
         ns_prev.userns = 0;
         ns_prev.uid = uns.from_host(prev.uid, false);
@@ -7063,10 +7067,10 @@ fn apply_gid_cred(op: GidCredOp<'_>) -> R {
             match uns.to_host(nc.fsgid, true) { Some(v) => v, None => return Err(EINVAL) }
         } else { prev.fsgid };
         nc.userns = prev.userns;
-        *g = nc;
-        p.sync_cred_mirrors(&nc);
+        let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
     }
-    let cred_after = *g;
+    let own_after = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
+    let cred_after = crate::perm::pick_cred(own_after, *g);
     vfs::vops::drop_val(g);
     crate::perm::reset_dumpable_on_cred_change(&p, &cred_before, &cred_after);
     Ok(0)
@@ -7613,6 +7617,34 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         55 => {
             let f = file(a0 as i32)?;
             if f.is_path() { return Err(EBADF); }
+            let anon_pipe = match crate::syscall_fs::pipe_of(&f) {
+                Some(pp) => if pp.fifo_key.is_none() { Some(pp) } else { None },
+                None => None,
+            };
+            if let Some(pp) = anon_pipe {
+                // chown_common() on the pipefs inode (pipe(2) only, not a named FIFO).
+                let a = vfs::Attr { mode: vfs::S_IFIFO | 0o600, nlink: 1, uid: pp.owner_uid.load(), gid: pp.owner_gid.load(), ..Default::default() };
+                let c = crate::perm::current();
+                let uns = crate::nsproxy::current().user;
+                let (ru, rg) = (a1 as u32, a2 as u32);
+                let uid_opt = if ru != u32::MAX {
+                    Some(if uns.id != 0 { uns.to_host(ru, false).ok_or(EINVAL)? } else { ru })
+                } else { None };
+                let gid_opt = if rg != u32::MAX {
+                    Some(if uns.id != 0 { uns.to_host(rg, true).ok_or(EINVAL)? } else { rg })
+                } else { None };
+                if !crate::perm::capable_wrt_inode(&a, crate::perm::CAP_CHOWN) {
+                    if let Some(u) = uid_opt {
+                        if u != a.uid || c.fsuid != a.uid { return Err(EPERM); }
+                    }
+                    if let Some(g) = gid_opt {
+                        if c.fsuid != a.uid || (g != a.gid && !c.in_group(g)) { return Err(EPERM); }
+                    }
+                }
+                if let Some(u) = uid_opt { pp.owner_uid.store(u); }
+                if let Some(g) = gid_opt { pp.owner_gid.store(g); }
+                return Ok(0);
+            }
             let (v, l) = match f.loc() {
                 Some(x) => x,
                 None => return Err(EBADF),
@@ -8666,14 +8698,18 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
             2 => crate::seccomp::set_mode_filter(0, arg3),
             _ => Err(EINVAL),
         },
-        PR_CAPBSET_READ => { let cap = validate_prctl_cap(arg)?; Ok(((p.cred().cap_bnd >> cap) & 1) as i64) }
+        PR_CAPBSET_READ => { let cap = validate_prctl_cap(arg)?; Ok(((crate::perm::current().cap_bnd >> cap) & 1) as i64) }
         PR_CAPBSET_DROP => {
             let cap = validate_prctl_cap(arg)?;
             let uns = p.ns.lock_irqsave().user.clone();
             require_cap(crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SETPCAP))?;
+            let me = current_thread();
+            let ths = p.threads.lock_irqsave().clone();
             let mut g = p.cred.lock_irqsave();
-            g.cap_bnd &= !(1u64 << cap);
-            p.sync_cred_mirrors(&*g);
+            let own = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
+            let mut nc = crate::perm::pick_cred(own, *g);
+            nc.cap_bnd &= !(1u64 << cap);
+            let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
             Ok(0)
         }
         PR_GET_SECUREBITS => Ok(prctl_get(&p, PR_SET_SECUREBITS) as i64),
@@ -8702,7 +8738,7 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
         PR_SET_NO_NEW_PRIVS => { validate_prctl_no_new_privs(true, arg, arg3, arg4, arg5)?; prctl_set(&p, opt, 1); Ok(0) }
         PR_GET_NO_NEW_PRIVS => { validate_prctl_no_new_privs(false, arg, arg3, arg4, arg5)?; Ok(prctl_get(&p, PR_SET_NO_NEW_PRIVS) as i64) }
         PR_CAP_AMBIENT => {
-            let c = p.cred();
+            let c = crate::perm::current();
             let secbits = prctl_get(&p, PR_SET_SECUREBITS);
             let raw_amb = prctl_get(&p, PR_CAP_AMBIENT);
             let cp = c.cap_prm;

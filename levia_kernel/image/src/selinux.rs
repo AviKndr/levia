@@ -446,7 +446,7 @@ pub fn proc_attr_write(pid: u32, attr_name: &str, data: &[u8]) -> Result<usize, 
     };
     let priv_ok = crate::perm::has(crate::perm::CAP_MAC_ADMIN)
         || crate::perm::has(crate::perm::CAP_SYS_ADMIN)
-        || me.cred().euid == 0;
+        || crate::perm::current_euid() == 0;
     let is_init_child_pre_exec = !me.did_exec.load()
         && *me.parent.lock_irqsave() == 1
         && {

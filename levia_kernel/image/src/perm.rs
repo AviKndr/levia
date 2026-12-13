@@ -25,9 +25,28 @@ pub use image_sec::perm::*;
 
 verus! {
 
+/// A thread's credentials: its own (`Thread::own_cred`) when it has them,
+/// else the thread group leader's, `base`.
+pub fn pick_cred(own: Option<Cred>, base: Cred) -> (c: Cred)
+    ensures
+        own.is_none() ==> c == base,
+        own.is_some() ==> c == own.unwrap(),
+{
+    match own {
+        Some(o) => o,
+        None => base,
+    }
+}
+
 pub fn current() -> Cred {
     if let Some(oc) = crate::sched::current_override_cred() {
         return oc;
+    }
+    let mut own_c: Option<Cred> = None;
+    if crate::sched::arch_sched_op(crate::sched::ArchSchedOp::CurOwnCred { out: &mut own_c }) != 0 {
+        if let Some(c) = own_c {
+            return c;
+        }
     }
     match current_process() {
         Some(p) => p.cred(),
@@ -219,7 +238,11 @@ pub fn check_for_proc(p: &crate::process::Process, a: &Attr, mask: u32) -> (res:
     }
     let c = match crate::sched::current_override_cred() {
         Some(oc) => oc,
-        None => p.cred(),
+        None => {
+            let mut own_c: Option<Cred> = None;
+        let _ = crate::sched::arch_sched_op(crate::sched::ArchSchedOp::CurOwnCred { out: &mut own_c });
+            pick_cred(own_c, p.cred())
+        }
     };
     let in_g = c.in_group(a.gid);
     let r = inode_permission(&c, a, mask, c.fsuid, in_g, false, 0, false);
@@ -400,7 +423,7 @@ fn trunc_u32(v: u64) -> u32 {
 
 pub fn audit_log(kind: u32, syscall: u32, result: i32, arg0: u64, arg1: u64) {
     let (pid, uid) = match current_process() {
-        Some(p) => (p.pid, p.cred().uid),
+        Some(p) => (p.pid, current().uid),
         None => (0, 0),
     };
     let mut g = AUDIT_RING.lock_irqsave();
@@ -499,11 +522,14 @@ pub fn setfsuid(u: u32) -> u32 {
     };
     let uns = crate::nsproxy::current().user;
     let has_cap = crate::nsproxy::ns_capable(&uns, CAP_SETUID);
+    let me = crate::process::current_thread();
+    let ths = p.threads.lock_irqsave().clone();
     let (old_ns, before, after) = {
         let mut g = p.cred.lock_irqsave();
-        let before = *g;
-        let c = &mut *g;
-        normalize_cred_caps(c);
+        let own = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
+        let before = pick_cred(own, *g);
+        let mut c = before;
+        normalize_cred_caps(&mut c);
         let old = c.fsuid;
         let old_ns = if uns.id == 0 { old } else { uns.from_host(old, false) };
         if u != NOCHANGE {
@@ -525,8 +551,9 @@ pub fn setfsuid(u: u32) -> u32 {
                 );
             }
         }
-        p.sync_cred_mirrors(c);
-        (old_ns, before, *c)
+        let after = c;
+        let _ = p.commit_cred_locked(&mut *g, &me, &ths, after, false);
+        (old_ns, before, after)
     };
     reset_dumpable_on_cred_change(&p, &before, &after);
     old_ns
@@ -536,19 +563,23 @@ pub fn setfsgid(x: u32) -> u32 {
     let Some(p) = current_process() else { return 0 };
     let uns = crate::nsproxy::current().user;
     let has_cap = crate::nsproxy::ns_capable(&uns, CAP_SETGID);
+    let me = crate::process::current_thread();
+    let ths = p.threads.lock_irqsave().clone();
     let (old_ns, before, after) = {
         let mut g = p.cred.lock_irqsave();
-        let before = *g;
-        let old = g.fsgid;
+        let own = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
+        let before = pick_cred(own, *g);
+        let mut tc = before;
+        let old = tc.fsgid;
         let old_ns = if uns.id == 0 { old } else { uns.from_host(old, true) };
         if x != NOCHANGE {
             let host_x = if uns.id == 0 { Some(x) } else { uns.to_host(x, true) };
             if let Some(hx) = host_x {
-                (&mut *g).apply_setfsgid(hx, has_cap);
+                tc.apply_setfsgid(hx, has_cap);
             }
         }
-        p.sync_cred_mirrors(&*g);
-        (old_ns, before, *g)
+        let _ = p.commit_cred_locked(&mut *g, &me, &ths, tc, false);
+        (old_ns, before, tc)
     };
     reset_dumpable_on_cred_change(&p, &before, &after);
     old_ns
@@ -604,6 +635,13 @@ pub fn apply_filecaps_on_exec(
         true
     };
 
+    if let Some(me) = crate::process::current_thread() {
+        let me_own = *me.own_cred.lock_irqsave();
+        if let Some(c) = me_own {
+            let mut g = p.cred.lock_irqsave();
+            let _ = p.commit_cred_locked(&mut *g, &Some(me.clone()), &alloc::vec::Vec::new(), c, true);
+        }
+    }
     let uns = p.ns.lock_irqsave().user.clone();
     let in_child_ns = uns.id != 0;
     let suid_mapped = !in_child_ns || uns.from_host(a.uid, false) != crate::nsproxy::OVERFLOW_ID;
@@ -704,10 +742,13 @@ pub fn capset(eff: u64, prm: u64, inh: u64) -> Result<(), i32> {
             None => 0u64,
         }
     };
+    let me = crate::process::current_thread();
+    let ths = p.threads.lock_irqsave().clone();
     let new_amb = {
         let mut g = p.cred.lock_irqsave();
-        let c = &mut *g;
-        normalize_cred_caps(c);
+        let own = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
+        let mut c = pick_cred(own, *g);
+        normalize_cred_caps(&mut c);
         let g_prm = c.cap_prm;
         let g_inh = c.cap_inh;
         let cur_amb = old_amb & g_prm & g_inh;
@@ -715,8 +756,9 @@ pub fn capset(eff: u64, prm: u64, inh: u64) -> Result<(), i32> {
             assert((cur_amb & !(g_prm & g_inh)) == 0u64) by (bit_vector)
                 requires cur_amb == (old_amb & g_prm & g_inh);
         }
-        let res_amb = apply_capset_cred(c, cur_amb, eff, prm, inh)?;
-        p.sync_cred_mirrors(c);
+        let res_amb = apply_capset_cred(&mut c, cur_amb, eff, prm, inh)?;
+        let nc = c;
+        let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
         res_amb
     };
     {

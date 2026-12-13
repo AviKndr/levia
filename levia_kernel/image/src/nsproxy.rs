@@ -970,7 +970,7 @@ pub fn sys_unshare(flags: u64) -> Result<i64, i32> {
     let vroot = crate::storage::ns().root(); // it sleeps: not under the fs lock
     let chrooted = p.fs.lock_irqsave().root != vroot;
     let old = p.ns.lock_irqsave().clone();
-    let cred = p.cred();
+    let cred = crate::perm::current();
     let (n, c) = copy(f & ALL_NS, &old, &cred, chrooted, true)?;
     if (f & clone_files) != 0 {
         process::unshare_files(&p)?;
@@ -1000,8 +1000,12 @@ pub fn sys_unshare(flags: u64) -> Result<i64, i32> {
     p.ns_is_init_mnt.store(is_init_mnt);
     p.ns_is_init_pid.store(is_init_pid);
     p.ns_is_all_init.store(is_all_init);
-    *p.cred.lock_irqsave() = c;
-    p.sync_cred_mirrors(&c);
+    {
+        let me = process::current_thread();
+        let ths = p.threads.lock_irqsave().clone();
+        let mut g = p.cred.lock_irqsave();
+        let _ = p.commit_cred_locked(&mut *g, &me, &ths, c, false);
+    }
     Ok(0)
 }
 
@@ -1140,14 +1144,16 @@ pub fn sys_setns(fd: i32, nstype: u64) -> (res: Result<i64, i32>)
                 me.ns_is_all_init.store(all_init);
             }
             if joining_user {
-                let mut c = *me.cred.lock_irqsave();
+                let mut c = perm::current();
                 c.userns = tgt.user.id;
                 c.cap_inh = 0;
                 c.cap_prm = perm::CAP_FULL;
                 c.cap_eff = perm::CAP_FULL;
                 c.cap_bnd = perm::CAP_FULL;
-                *me.cred.lock_irqsave() = c;
-                me.sync_cred_mirrors(&c);
+                let me_t = process::current_thread();
+                let ths = me.threads.lock_irqsave().clone();
+                let mut g = me.cred.lock_irqsave();
+                let _ = me.commit_cred_locked(&mut *g, &me_t, &ths, c, false);
             }
             if (nstype & CLONE_NEWTIME) != 0 {
                 let mm = me.mm.lock_irqsave().clone();
@@ -1334,14 +1340,16 @@ pub fn sys_setns(fd: i32, nstype: u64) -> (res: Result<i64, i32>)
             return Err(EPERM);
         }
         me.ns.lock_irqsave().user = target.clone();
-        let mut c = *me.cred.lock_irqsave();
+        let mut c = perm::current();
         c.userns = target.id;
         c.cap_inh = 0;
         c.cap_prm = perm::CAP_FULL;
         c.cap_eff = perm::CAP_FULL;
         c.cap_bnd = perm::CAP_FULL;
-        *me.cred.lock_irqsave() = c;
-        me.sync_cred_mirrors(&c);
+        let me_t = process::current_thread();
+        let ths = me.threads.lock_irqsave().clone();
+        let mut g = me.cred.lock_irqsave();
+        let _ = me.commit_cred_locked(&mut *g, &me_t, &ths, c, false);
     } else if vfs::vops::str_eq(kind, "pid") || vfs::vops::str_eq(kind, "pid_for_children") {
         let target = if let Some(PinnedNs::Pid(ref p)) = f.pinned_ns {
             p.clone()
@@ -1639,8 +1647,8 @@ pub fn write_timens_offsets(p: &process::Process, data: &[u8]) -> Result<usize, 
 
 /// A host id, as the calling process's user namespace sees it.
 pub fn uid_to_ns(id: u32) -> u32 {
-    if let Some(p) = process::current_process() {
-        if p.cred_userns.load_relaxed() == 0 {
+    if process::current_process().is_some() {
+        if crate::sched::current_cred_userns_fast() == 0 {
             return id;
         }
     }
@@ -1648,8 +1656,8 @@ pub fn uid_to_ns(id: u32) -> u32 {
     if u.id == 0 { id } else { u.from_host(id, false) }
 }
 pub fn gid_to_ns(id: u32) -> u32 {
-    if let Some(p) = process::current_process() {
-        if p.cred_userns.load_relaxed() == 0 {
+    if process::current_process().is_some() {
+        if crate::sched::current_cred_userns_fast() == 0 {
             return id;
         }
     }
@@ -1657,8 +1665,8 @@ pub fn gid_to_ns(id: u32) -> u32 {
     if u.id == 0 { id } else { u.from_host(id, true) }
 }
 pub fn gid_from_ns(id: u32) -> Option<u32> {
-    if let Some(p) = process::current_process() {
-        if p.cred_userns.load_relaxed() == 0 {
+    if process::current_process().is_some() {
+        if crate::sched::current_cred_userns_fast() == 0 {
             return Some(id);
         }
     }

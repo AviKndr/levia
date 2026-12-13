@@ -143,7 +143,8 @@ pub(crate) fn ptrace_may_access_mode(me: &Arc<Process>, target: &Arc<Process>, m
     if me.pid == target.pid {
         return Ok(());
     }
-    let mc = me.cred();
+    // __ptrace_may_access(): current_cred(), the calling thread's.
+    let mc = crate::perm::current();
     let tc = target.cred();
     // PR_GET_DUMPABLE is stored inverted (0 => dumpable)
     let dumpable_mode = match target.prctl.lock_irqsave().get(&3) {

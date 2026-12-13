@@ -29,7 +29,7 @@ verus! {
 /// From the calling process: si_pid and si_uid filled.
 pub fn info_from_current(sig: u32, code: i32) -> Info {
     match current_thread() {
-        Some(t) => info_with_sender(sig, code, t.process.pid, t.process.cred_uid.load_relaxed()),
+        Some(t) => info_with_sender(sig, code, t.process.pid, crate::sched::current_cred_uid_fast()),
         None => info(sig, code),
     }
 }
@@ -273,7 +273,7 @@ pub fn send_self_user_signal(sig: u32, cur_pid: u32) -> Result<(), i32> {
     if sig == 0 {
         return Ok(());
     }
-    let si = info_from_process_fast(sig, SI_USER, cur_pid, p.cred_uid.load_relaxed());
+    let si = info_from_process_fast(sig, SI_USER, cur_pid, crate::sched::current_cred_uid_fast());
     if valid_sig(sig)
         && sig != SIGKILL
         && !is_stop_signal(sig)

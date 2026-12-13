@@ -941,6 +941,9 @@ pub struct Pipe {
     pub async_files: SpinLock<Vec<WeakShared<File>>>,
     pub(crate) hub: crate::anon::PollHub,
     pub(crate) fifo_key: Option<(usize, u64)>,
+    /// The pipe inode's owner: its creator's fsuid and fsgid (get_pipe_inode()).
+    pub owner_uid: AtomicU32Cell,
+    pub owner_gid: AtomicU32Cell,
 }
 
 exec static PIPE_INO: AtomicU64Cell = AtomicU64Cell::new(0x1000_0000);
@@ -1021,6 +1024,8 @@ impl Pipe {
             async_files: SpinLock::new(&PIPE_ASYNC_CLASS, Vec::new()),
             hub: crate::anon::PollHub::new(),
             fifo_key,
+            owner_uid: AtomicU32Cell::new(crate::sched::current_cred_fsuid_fast()),
+            owner_gid: AtomicU32Cell::new(crate::sched::current_cred_fsgid_fast()),
         })
     }
 
@@ -2523,6 +2528,21 @@ pub struct Thread {
     /// True while the thread sleeps TASK_KILLABLE (a seccomp notification the
     /// supervisor has received under WAIT_KILLABLE_RECV): /proc shows it as 'D'.
     pub killable_wait: AtomicBoolCell,
+    /// This thread's own credentials once they may differ from the thread group
+    /// leader's (`Process::cred`); None follows the leader. Linux keeps a cred
+    /// per task, and a raw set*id or capset changes the caller only. Written by
+    /// `Process::commit_cred_locked()` alone, under the process's cred lock.
+    pub own_cred: SpinLock<Option<crate::perm::Cred>>,
+    /// Lock-free mirrors of `own_cred` for the CurCred* fast paths; valid while
+    /// `own_cred_active`.
+    pub own_cred_active: AtomicBoolCell,
+    pub own_cred_uid: AtomicU32Cell,
+    pub own_cred_euid: AtomicU32Cell,
+    pub own_cred_fsuid: AtomicU32Cell,
+    pub own_cred_egid: AtomicU32Cell,
+    pub own_cred_fsgid: AtomicU32Cell,
+    pub own_cred_userns: AtomicU32Cell,
+    pub own_cred_cap_eff: AtomicU64Cell,
 }
 
 pub struct Process {
@@ -2728,6 +2748,7 @@ exec static T_ALTSTACK: LockClass = LockClass::new("thread.altstack");
 exec static T_SIGQ: LockClass = LockClass::new("thread.sigq");
 exec static T_SAVED_MASK: LockClass = LockClass::new("thread.saved_mask");
 exec static T_COMM: LockClass = LockClass::new("thread.comm");
+exec static T_OWN_CRED: LockClass = LockClass::new("thread.own_cred");
 exec static T_FILES_OVR: LockClass = LockClass::new("thread.files_override");
 exec static PROCS_CLASS: LockClass = LockClass::new("proc_table");
 exec static TIDS_CLASS: LockClass = LockClass::new("tid_table");
@@ -2902,6 +2923,81 @@ impl Process {
     }
 
     pub fn cred(&self) -> crate::perm::Cred { *self.cred.lock_irqsave() }
+
+    /// commit_creds() for thread `t` of this process (None: no thread, the
+    /// process itself), with `g`, this process's cred lock, held.
+    /// - The leader (or `force_leader`, for execve) changes `Process::cred`.
+    ///   First, every thread in `others` that still follows the leader is
+    ///   pinned to the old credentials, so only the caller changes.
+    /// - Any other thread changes its own.
+    /// `others` is a snapshot of `threads` taken before `g` (lock order); a
+    /// thread made after it by a non-leader already has its own copy.
+    pub fn commit_cred_locked(
+        &self,
+        g: &mut crate::perm::Cred,
+        t: &Option<Arc<Thread>>,
+        others: &Vec<Arc<Thread>>,
+        nc: crate::perm::Cred,
+        force_leader: bool,
+    ) -> (to_process: bool)
+        ensures
+            force_leader ==> to_process,
+            to_process ==> *final(g) == nc,
+            !to_process ==> *final(g) == *old(g),
+    {
+        let (leader, self_tid) = match t {
+            Some(th) => (force_leader || th.tid == self.pid, th.tid),
+            None => (true, 0u32),
+        };
+        if leader {
+            let old_c = *g;
+            let mut i: usize = 0;
+            while i < others.len()
+                decreases others.len() - i,
+            {
+                let x = &others[i];
+                if x.tid != self_tid && x.tid != self.pid {
+                    let mut o = x.own_cred.lock_irqsave();
+                    if o.is_none() {
+                        x.own_cred_active.store(false);
+                        x.own_cred_uid.store_relaxed(old_c.uid);
+                        x.own_cred_euid.store_relaxed(old_c.euid);
+                        x.own_cred_fsuid.store_relaxed(old_c.fsuid);
+                        x.own_cred_egid.store_relaxed(old_c.egid);
+                        x.own_cred_fsgid.store_relaxed(old_c.fsgid);
+                        x.own_cred_userns.store_relaxed(old_c.userns);
+                        x.own_cred_cap_eff.store_relaxed(old_c.cap_eff);
+                        *o = Some(old_c);
+                        x.own_cred_active.store(true);
+                    }
+                }
+                i += 1;
+            }
+            if let Some(th) = t {
+                let mut o = th.own_cred.lock_irqsave();
+                th.own_cred_active.store(false);
+                *o = None;
+            }
+            *g = nc;
+            self.sync_cred_mirrors(&nc);
+            true
+        } else {
+            if let Some(th) = t {
+                let mut o = th.own_cred.lock_irqsave();
+                th.own_cred_active.store(false);
+                th.own_cred_uid.store_relaxed(nc.uid);
+                th.own_cred_euid.store_relaxed(nc.euid);
+                th.own_cred_fsuid.store_relaxed(nc.fsuid);
+                th.own_cred_egid.store_relaxed(nc.egid);
+                th.own_cred_fsgid.store_relaxed(nc.fsgid);
+                th.own_cred_userns.store_relaxed(nc.userns);
+                th.own_cred_cap_eff.store_relaxed(nc.cap_eff);
+                *o = Some(nc);
+                th.own_cred_active.store(true);
+            }
+            false
+        }
+    }
 
     pub fn parent_proc(&self) -> Option<Arc<Process>> {
         let ppid = *self.parent.lock_irqsave();
@@ -3185,6 +3281,15 @@ fn new_thread(tid: u32, p: Arc<Process>, sigmask: u64) -> Arc<Thread> {
         syscr: AtomicU64Cell::new(0),
         syscw: AtomicU64Cell::new(0),
         killable_wait: AtomicBoolCell::new(false),
+        own_cred: SpinLock::new(&T_OWN_CRED, None),
+        own_cred_active: AtomicBoolCell::new(false),
+        own_cred_uid: AtomicU32Cell::new(0),
+        own_cred_euid: AtomicU32Cell::new(0),
+        own_cred_fsuid: AtomicU32Cell::new(0),
+        own_cred_egid: AtomicU32Cell::new(0),
+        own_cred_fsgid: AtomicU32Cell::new(0),
+        own_cred_userns: AtomicU32Cell::new(0),
+        own_cred_cap_eff: AtomicU64Cell::new(0),
     })
 }
 
@@ -3387,20 +3492,26 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     // copy_namespaces(): the child's namespaces and credentials, before anything is made
     let parent_pns = p.ns.lock_irqsave().pid.clone();
     let parent_time_id = p.ns.lock_irqsave().time.id;
+    // copy_creds(): the new task starts with the calling thread's credentials.
+    let my_cred = {
+        let own = *me.own_cred.lock_irqsave();
+        crate::perm::pick_cred(own, p.cred())
+    };
     let (child_ns, child_cred) = if flags & CLONE_THREAD == 0 {
         // current_chrooted(): the VFS root outside the fs lock (it sleeps)
         let vroot = crate::storage::ns().root();
         let chrooted = p.fs.lock_irqsave().root != vroot;
         let old = p.ns.lock_irqsave().clone();
-        crate::nsproxy::copy(if newtime { flags | crate::nsproxy::CLONE_NEWTIME } else { flags }, &old, &p.cred(), chrooted, false)?
+        crate::nsproxy::copy(if newtime { flags | crate::nsproxy::CLONE_NEWTIME } else { flags }, &old, &my_cred, chrooted, false)?
     } else {
-        (p.ns.lock_irqsave().clone(), p.cred())
+        (p.ns.lock_irqsave().clone(), my_cred)
     };
     if child_ns.time.id != 0 {
         child_ns.time.freeze_and_init_vvar();
     }
     {
-        let ruid = p.cred_uid.load_relaxed();
+        // copy_process(): RLIMIT_NPROC counts against the new task's real uid.
+        let ruid = my_cred.uid;
         let nproc_lim = p.rlimits.lock_irqsave()[image_proc::process::RLIMIT_NPROC as usize][0];
         let is_priv = crate::perm::has(crate::perm::CAP_SYS_ADMIN)
             || crate::perm::has(crate::perm::CAP_SYS_RESOURCE);
@@ -3617,6 +3728,11 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
     let cur_comm = me.comm.lock_irqsave().clone();
     let t = new_thread(tid, proc_.clone(), me.sigmask.load());
     *t.comm.lock_irqsave() = cur_comm;
+    if !new_proc && me.tid != p.pid {
+        // A thread made by a non-leader keeps a copy of its creator's credentials.
+        let mut g = proc_.cred.lock_irqsave();
+        let _ = proc_.commit_cred_locked(&mut *g, &Some(t.clone()), &Vec::new(), child_cred, false);
+    }
     crate::keys::on_clone(p.pid, proc_.pid, tid, new_proc);
     if (flags & (CLONE_VM | CLONE_VFORK)) != CLONE_VM && me.has_altstack.load() {
         let ss = *me.altstack.lock_irqsave();
@@ -3817,6 +3933,11 @@ pub fn promote_to_leader(p: &Arc<Process>, me: &Arc<Thread>) -> Arc<Thread> {
     }
     let old_tid = me.tid;
     let leader = new_thread(p.pid, p.clone(), me.sigmask.load());
+    let me_own = *me.own_cred.lock_irqsave();
+    if let Some(c) = me_own {
+        let mut g = p.cred.lock_irqsave();
+        let _ = p.commit_cred_locked(&mut *g, &Some(leader.clone()), &Vec::new(), c, true);
+    }
     leader.task_id.store(me.task_id.load());
     leader.pending.store(me.pending.load());
     let sigq = me.sigq.lock_irqsave().clone();

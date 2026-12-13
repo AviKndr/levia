@@ -200,7 +200,9 @@ pub(crate) fn stat_of_file(f: &File) -> Result<(Loc, vfs::Attr), i32> {
     match &f.kind {
         Kind::Inode { ns, loc, .. } | Kind::Chr { ns, loc, .. } => Ok((*loc, ns.stat(*loc)?)),
         Kind::PipeRead(p) | Kind::PipeWrite(p) | Kind::PipeRW(p) => Ok((Loc { mnt: 0x100003, ino: p.ino },
-            vfs::Attr { ino: p.ino, mode: vfs::S_IFIFO | 0o600, nlink: 1, blksize: 4096, ..Default::default() })),
+            vfs::Attr { ino: p.ino, mode: vfs::S_IFIFO | 0o600, nlink: 1, blksize: 4096,
+                uid: if p.fifo_key.is_none() { p.owner_uid.load() } else { 0 },
+                gid: if p.fifo_key.is_none() { p.owner_gid.load() } else { 0 }, ..Default::default() })),
         Kind::Anon(a) => {
             if let Some(pf) = a.as_pidfd() {
                 Ok((Loc { mnt: 0x100004, ino: pf.pidfd_id },
