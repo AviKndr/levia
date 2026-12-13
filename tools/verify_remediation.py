@@ -70,6 +70,7 @@ EXPECTED_CASES = [
     "ppoll_efault_restores_sigmask",
     "exec_names",
     "fd_path_resolved",
+    "nofile_hard_within_nr_open",
 ]
 
 

@@ -2606,6 +2606,28 @@ static void case_exec_names(void) {
     report_case("exec_names", pass, dl ? detail : "8 execs, each name as on Linux");
 }
 
+/* Batch 30: the RLIMIT_NOFILE hard limit a process starts with is within
+ * fs.nr_open, so setting the limits it already has succeeds (gVisor
+ * RlimitTest.SetRlimitHigher, DupTest.Rlimit, SelectTest.SetrlimitCallNOFILE;
+ * kselftest close_range_cloexec). */
+static void case_nofile_hard_within_nr_open(void) {
+    char det[200];
+    struct rlimit rl = { 0, 0 };
+    long nr_open = -1;
+    FILE *f = fopen("/proc/sys/fs/nr_open", "r");
+    if (f) {
+        if (fscanf(f, "%ld", &nr_open) != 1) nr_open = -1;
+        fclose(f);
+    }
+    int g = getrlimit(RLIMIT_NOFILE, &rl);
+    int s = setrlimit(RLIMIT_NOFILE, &rl);
+    int se = s ? errno : 0;
+    snprintf(det, sizeof(det), "nr_open=%ld cur=%llu max=%llu setrlimit_same=%d/%d", nr_open,
+             (unsigned long long)rl.rlim_cur, (unsigned long long)rl.rlim_max, s, se);
+    report_case("nofile_hard_within_nr_open",
+                g == 0 && nr_open > 0 && rl.rlim_max <= (rlim_t)nr_open && s == 0, det);
+}
+
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -2692,6 +2714,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "ppoll")) run_case("ppoll_efault_restores_sigmask", case_ppoll_efault_restores_sigmask);
     if (!only || strstr(only, "exec_names")) run_case("exec_names", case_exec_names);
     if (!only || strstr(only, "fd_path")) run_case("fd_path_resolved", case_fd_path_resolved);
+    if (!only || strstr(only, "nofile")) run_case("nofile_hard_within_nr_open", case_nofile_hard_within_nr_open);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

@@ -55,6 +55,10 @@ fn ipc_id_roundtrip() {
 fn process_wait_codec_and_rlimits() {
     let rl = process::default_rlimits();
     assert_eq!(rl[process::RLIMIT_NOFILE as usize][0], 1024);
+    // The hard limit is within fs.nr_open's default, so setrlimit with the
+    // limits a process starts with succeeds (not the 2^31 - 64 ceiling).
+    assert_eq!(rl[process::RLIMIT_NOFILE as usize][1], 1_048_576);
+    assert!(rl[process::RLIMIT_NOFILE as usize][1] <= process::NR_OPEN_DEFAULT as u64);
     let ex = process::encode_wait_exit(5);
     assert!(process::wifexited(ex));
     assert_eq!(process::wexitstatus(ex), 5);
