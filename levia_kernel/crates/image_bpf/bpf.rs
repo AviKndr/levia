@@ -5496,3 +5496,118 @@ pub fn jit_encode_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Opti
 
 
 } // verus!
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Stage 1 of the A8.2 soundness argument: where the checker's abstract
+/// register values point in concrete memory. `fp` is the running frame's stack
+/// top and `caller_fp(f)` that of caller frame `f`; `ctx_base` and `pkt_base`
+/// are the context and packet starts; `map_val(m, b)` says `b` starts a value
+/// of map `m` (value_size bytes), `rb_rec(n, b)` that `b` starts a reserved
+/// ring-buffer record of `n` bytes, and `sock_obj(b)` that `b` starts a socket
+/// object (80 readable bytes).
+pub ghost struct BpfConcEnv {
+    pub fp: int,
+    pub caller_fp: spec_fn(u8) -> int,
+    pub ctx_base: int,
+    pub pkt_base: int,
+    pub map_val: spec_fn(usize, int) -> bool,
+    pub rb_rec: spec_fn(u32, int) -> bool,
+    pub sock_obj: spec_fn(int) -> bool,
+}
+
+/// The concrete value `x` is one the abstract value `v` describes. Kinds the
+/// checker never lets a program dereference (scalars, map pointers, maybe-null
+/// pointers, the packet end, function pointers) constrain nothing.
+pub open spec fn spec_reg_concretizes(v: RegVal, x: int, env: BpfConcEnv) -> bool {
+    match v {
+        RegVal::Stack(off) => x == env.fp + off,
+        RegVal::CallerStack { frame, off } => x == (env.caller_fp)(frame) + off,
+        RegVal::Ctx(coff) => x == env.ctx_base + coff,
+        RegVal::MapVal { map_idx, off_min, off_max } =>
+            exists|vb: int| #[trigger] (env.map_val)(map_idx, vb) && off_min <= x - vb && x - vb <= off_max,
+        RegVal::Packet { off_min, off_max, .. } => off_min <= x - env.pkt_base && x - env.pkt_base <= off_max,
+        RegVal::Ringbuf { size, off } => exists|rb: int| #[trigger] (env.rb_rec)(size, rb) && x == rb + off,
+        RegVal::SockObj | RegVal::SockPtr(_) => (env.sock_obj)(x),
+        _ => true,
+    }
+}
+
+/// The bytes [addr, addr + sz) lie inside the concrete object the abstract
+/// value `v` points into.
+pub open spec fn spec_conc_access_in_bounds(
+    v: RegVal,
+    addr: int,
+    sz: int,
+    ctx_sz: int,
+    map_metas: Seq<BpfMapMeta>,
+    env: BpfConcEnv,
+) -> bool {
+    match v {
+        RegVal::Stack(_) => env.fp - MAX_BPF_STACK <= addr && addr + sz <= env.fp,
+        RegVal::CallerStack { frame, .. } =>
+            (env.caller_fp)(frame) - MAX_BPF_STACK <= addr && addr + sz <= (env.caller_fp)(frame),
+        RegVal::Ctx(_) => env.ctx_base <= addr && addr + sz <= env.ctx_base + ctx_sz,
+        RegVal::MapVal { map_idx, .. } => map_idx < map_metas.len() && exists|vb: int| #[trigger] (env.map_val)(map_idx, vb)
+            && vb <= addr && addr + sz <= vb + (map_metas[map_idx as int].value_size as int),
+        RegVal::Packet { range, .. } => env.pkt_base <= addr && addr + sz <= env.pkt_base + range,
+        RegVal::Ringbuf { size, .. } =>
+            exists|rb: int| #[trigger] (env.rb_rec)(size, rb) && rb <= addr && addr + sz <= rb + (size as int),
+        RegVal::SockObj | RegVal::SockPtr(_) =>
+            exists|sb: int| #[trigger] (env.sock_obj)(sb) && sb <= addr && addr + sz <= sb + 80,
+        _ => false,
+    }
+}
+
+/// A load, store or atomic the checker accepts (spec_mem_access_safe) touches
+/// only bytes inside the object its pointer register points into, whatever
+/// concrete values the registers hold, provided each is one its abstract value
+/// describes. This is the per-instruction memory step of A8.2; that the
+/// relation survives ALU steps and holds on every path are later stages.
+pub proof fn theorem_mem_access_concrete_in_bounds(
+    ins: BpfInsn,
+    regs: [RegVal; 11],
+    prog_type: u32,
+    ctx_sz: i64,
+    map_metas: Seq<BpfMapMeta>,
+    env: BpfConcEnv,
+    conc: Seq<int>,
+)
+    requires
+        spec_mem_access_safe(ins, regs, prog_type, ctx_sz, map_metas),
+        conc.len() == 11,
+        forall|r: int| 0 <= r < 11 ==> spec_reg_concretizes(#[trigger] regs[r], conc[r], env),
+    ensures
+        ({
+            let p = if ins.spec_class() == BPF_LDX { ins.spec_src() as int } else { ins.spec_dst() as int };
+            spec_conc_access_in_bounds(regs[p], conc[p] + (ins.off as int), spec_mem_bytes(ins.spec_size()) as int,
+                ctx_sz as int, map_metas, env)
+        }),
+{
+    theorem_mem_access_no_arbitrary_rw(ins, regs, prog_type, ctx_sz, map_metas);
+    let p = if ins.spec_class() == BPF_LDX { ins.spec_src() as int } else { ins.spec_dst() as int };
+    assert(0 <= p < 11);
+    let v = regs[p];
+    let x = conc[p];
+    let addr = x + (ins.off as int);
+    let sz = spec_mem_bytes(ins.spec_size()) as int;
+    assert(spec_reg_concretizes(v, x, env));
+    match v {
+        RegVal::MapVal { map_idx, off_min, off_max } => {
+            let vb = choose|vb: int| #[trigger] (env.map_val)(map_idx, vb) && off_min <= x - vb && x - vb <= off_max;
+            assert((env.map_val)(map_idx, vb) && vb <= addr
+                && addr + sz <= vb + (map_metas[map_idx as int].value_size as int));
+        }
+        RegVal::Ringbuf { size, off } => {
+            let rb = choose|rb: int| #[trigger] (env.rb_rec)(size, rb) && x == rb + off;
+            assert((env.rb_rec)(size, rb) && rb <= addr && addr + sz <= rb + (size as int));
+        }
+        RegVal::SockObj | RegVal::SockPtr(_) => {
+            assert((env.sock_obj)(x) && x <= addr && addr + sz <= x + 80);
+        }
+        _ => {}
+    }
+}
+
+} // verus!

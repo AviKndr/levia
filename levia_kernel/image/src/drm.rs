@@ -893,6 +893,101 @@ impl GemHandleTable {
         }
     }
 
+    /// This table's handles keyed as `DrmGemModel::handles` keys them, for
+    /// the client `cid` that owns the table: (cid, handle) -> object id.
+    pub open spec fn seq_handle_map(s: Seq<GemHandleEntry>, cid: u32) -> Map<(u32, u32), u64>
+        decreases s.len(),
+    {
+        if s.len() == 0 {
+            Map::empty()
+        } else {
+            Self::seq_handle_map(s.drop_last(), cid).insert((cid, s.last().handle), s.last().meta.obj_id)
+        }
+    }
+
+    pub proof fn lemma_handle_map_dom(s: Seq<GemHandleEntry>, cid: u32, k: (u32, u32))
+        ensures
+            Self::seq_handle_map(s, cid).contains_key(k)
+                <==> (k.0 == cid && exists|i: int| 0 <= i < s.len() && s[i].handle == k.1),
+        decreases s.len(),
+    {
+        if s.len() > 0 {
+            let d = s.drop_last();
+            Self::lemma_handle_map_dom(d, cid, k);
+            assert(s[s.len() - 1] == s.last());
+            if k.0 == cid && (exists|i: int| 0 <= i < s.len() && s[i].handle == k.1) {
+                let i = choose|i: int| 0 <= i < s.len() && s[i].handle == k.1;
+                if i < s.len() - 1 {
+                    assert(d[i] == s[i]);
+                    assert(d[i].handle == k.1);
+                }
+            }
+            if exists|i: int| 0 <= i < d.len() && d[i].handle == k.1 {
+                let j = choose|i: int| 0 <= i < d.len() && d[i].handle == k.1;
+                assert(s[j] == d[j]);
+                assert(s[j].handle == k.1);
+            }
+        }
+    }
+
+    pub proof fn lemma_handle_map_val(s: Seq<GemHandleEntry>, cid: u32, i: int)
+        requires
+            0 <= i < s.len(),
+            forall|a: int, b: int| 0 <= a < b < s.len() ==> (#[trigger] s[a]).handle != (#[trigger] s[b]).handle,
+        ensures
+            Self::seq_handle_map(s, cid).contains_key((cid, s[i].handle)),
+            Self::seq_handle_map(s, cid)[(cid, s[i].handle)] == s[i].meta.obj_id,
+        decreases s.len(),
+    {
+        assert(s[s.len() - 1] == s.last());
+        if i < s.len() - 1 {
+            let d = s.drop_last();
+            assert(d[i] == s[i]);
+            assert forall|a: int, b: int| 0 <= a < b < d.len() implies (#[trigger] d[a]).handle != (#[trigger] d[b]).handle by {
+                assert(d[a] == s[a]);
+                assert(d[b] == s[b]);
+            };
+            Self::lemma_handle_map_val(d, cid, i);
+            assert(s[i].handle != s[s.len() - 1].handle);
+        }
+    }
+
+    pub proof fn lemma_handle_map_remove(s: Seq<GemHandleEntry>, idx: int, cid: u32)
+        requires
+            0 <= idx < s.len(),
+            forall|a: int, b: int| 0 <= a < b < s.len() ==> (#[trigger] s[a]).handle != (#[trigger] s[b]).handle,
+        ensures
+            Self::seq_handle_map(s.remove(idx), cid) == Self::seq_handle_map(s, cid).remove((cid, s[idx].handle)),
+        decreases s.len(),
+    {
+        let d = s.drop_last();
+        assert forall|a: int, b: int| 0 <= a < b < d.len() implies (#[trigger] d[a]).handle != (#[trigger] d[b]).handle by {
+            assert(d[a] == s[a]);
+            assert(d[b] == s[b]);
+        };
+        assert(s[s.len() - 1] == s.last());
+        if idx == s.len() - 1 {
+            assert(s.remove(idx) =~= d);
+            Self::lemma_handle_map_dom(d, cid, (cid, s[idx].handle));
+            if exists|i: int| 0 <= i < d.len() && d[i].handle == s[idx].handle {
+                let i = choose|i: int| 0 <= i < d.len() && d[i].handle == s[idx].handle;
+                assert(d[i] == s[i]);
+                assert(s[i].handle != s[idx].handle);
+            }
+            assert(!Self::seq_handle_map(d, cid).contains_key((cid, s[idx].handle)));
+            assert(Self::seq_handle_map(s, cid).remove((cid, s[idx].handle)) =~= Self::seq_handle_map(d, cid));
+        } else {
+            let r = s.remove(idx);
+            assert(r.len() == s.len() - 1);
+            assert(r.drop_last() =~= d.remove(idx));
+            assert(r.last() == s.last());
+            assert(d[idx] == s[idx]);
+            Self::lemma_handle_map_remove(d, idx, cid);
+            assert(s[idx].handle != s[s.len() - 1].handle);
+            assert(Self::seq_handle_map(r, cid) =~= Self::seq_handle_map(s, cid).remove((cid, s[idx].handle)));
+        }
+    }
+
     pub const fn new() -> (t: Self)
         ensures
             t.wf(),
@@ -992,6 +1087,8 @@ impl GemHandleTable {
                     && Self::spec_obj_count_seq(final(self).entries@, meta.obj_id)
                         == Self::spec_obj_count_seq(old(self).entries@, meta.obj_id) + 1nat
             }),
+            res.is_ok() ==> forall|cid: u32| #[trigger] Self::seq_handle_map(final(self).entries@, cid)
+                == Self::seq_handle_map(old(self).entries@, cid).insert((cid, res.unwrap()), meta.obj_id),
             res.is_err() ==> final(self).entries@ == old(self).entries@,
     {
         let n = self.entries.len();
@@ -1033,6 +1130,10 @@ impl GemHandleTable {
             assert(forall|i: int| 0 <= i < len - 1 ==> old(self).entries@[i] == self.entries@[i]);
             assert(!old(self).spec_has_handle(chosen));
             assert(forall|i: int, j: int| 0 <= i < j < len ==> self.entries@[i].handle != self.entries@[j].handle);
+            assert(self.entries@.drop_last() =~= old(self).entries@);
+            assert(self.entries@.last().handle == chosen && self.entries@.last().meta == meta);
+            assert forall|cid: u32| #[trigger] Self::seq_handle_map(self.entries@, cid)
+                == Self::seq_handle_map(old(self).entries@, cid).insert((cid, chosen), meta.obj_id) by {};
         }
         Ok(chosen)
     }
@@ -1052,6 +1153,10 @@ impl GemHandleTable {
                     && Self::spec_obj_count_seq(final(self).entries@, m.obj_id)
                         == Self::spec_obj_count_seq(old(self).entries@, m.obj_id) - 1nat
             }),
+            res.is_some() ==> forall|cid: u32| #[trigger] Self::seq_handle_map(final(self).entries@, cid)
+                == Self::seq_handle_map(old(self).entries@, cid).remove((cid, h)),
+            res.is_some() ==> forall|cid: u32| #[trigger] Self::seq_handle_map(old(self).entries@, cid).contains_key((cid, h))
+                && Self::seq_handle_map(old(self).entries@, cid)[(cid, h)] == res.unwrap().0.obj_id,
             res.is_none() ==> final(self).entries@ == old(self).entries@,
     {
         let idx = match self.find_idx(h) {
@@ -1088,6 +1193,16 @@ impl GemHandleTable {
                         assert(old_entries[idx as int].handle != old_entries[ok].handle);
                     }
                 }
+            };
+            assert(self.entries@ == old_entries.remove(idx as int));
+            assert(old_entries[idx as int].handle == h);
+            assert forall|cid: u32| #[trigger] Self::seq_handle_map(self.entries@, cid)
+                == Self::seq_handle_map(old_entries, cid).remove((cid, h)) by {
+                Self::lemma_handle_map_remove(old_entries, idx as int, cid);
+            };
+            assert forall|cid: u32| #[trigger] Self::seq_handle_map(old_entries, cid).contains_key((cid, h))
+                && Self::seq_handle_map(old_entries, cid)[(cid, h)] == obj_id by {
+                Self::lemma_handle_map_val(old_entries, cid, idx as int);
             };
         }
         Some((removed.meta, removed.gem))
@@ -1230,6 +1345,168 @@ impl DrmFlinkTable {
         exists|i: int| 0 <= i < self.entries@.len() && self.entries@[i].obj_id == obj_id
     }
 
+    /// This table as `DrmGemModel::flinks` keys it: flink -> object id.
+    pub open spec fn seq_flink_map(s: Seq<GemFlinkEntry>) -> Map<u32, u64>
+        decreases s.len(),
+    {
+        if s.len() == 0 {
+            Map::empty()
+        } else {
+            Self::seq_flink_map(s.drop_last()).insert(s.last().flink, s.last().obj_id)
+        }
+    }
+
+    /// This table as `DrmGemModel::obj_flink` keys it: object id -> flink.
+    pub open spec fn seq_obj_flink_map(s: Seq<GemFlinkEntry>) -> Map<u64, u32>
+        decreases s.len(),
+    {
+        if s.len() == 0 {
+            Map::empty()
+        } else {
+            Self::seq_obj_flink_map(s.drop_last()).insert(s.last().obj_id, s.last().flink)
+        }
+    }
+
+    pub open spec fn seq_unique(s: Seq<GemFlinkEntry>) -> bool {
+        (forall|a: int, b: int| 0 <= a < b < s.len() ==> (#[trigger] s[a]).flink != (#[trigger] s[b]).flink)
+            && (forall|a: int, b: int| 0 <= a < b < s.len() ==> (#[trigger] s[a]).obj_id != (#[trigger] s[b]).obj_id)
+    }
+
+    pub proof fn lemma_unique_drop_last(s: Seq<GemFlinkEntry>)
+        requires
+            s.len() > 0,
+            Self::seq_unique(s),
+        ensures
+            Self::seq_unique(s.drop_last()),
+    {
+        let d = s.drop_last();
+        assert forall|a: int, b: int| 0 <= a < b < d.len() implies (#[trigger] d[a]).flink != (#[trigger] d[b]).flink by {
+            assert(d[a] == s[a]);
+            assert(d[b] == s[b]);
+        };
+        assert forall|a: int, b: int| 0 <= a < b < d.len() implies (#[trigger] d[a]).obj_id != (#[trigger] d[b]).obj_id by {
+            assert(d[a] == s[a]);
+            assert(d[b] == s[b]);
+        };
+    }
+
+    pub proof fn lemma_obj_flink_dom(s: Seq<GemFlinkEntry>, o: u64)
+        ensures
+            Self::seq_obj_flink_map(s).contains_key(o) <==> exists|i: int| 0 <= i < s.len() && s[i].obj_id == o,
+        decreases s.len(),
+    {
+        if s.len() > 0 {
+            let d = s.drop_last();
+            Self::lemma_obj_flink_dom(d, o);
+            assert(s[s.len() - 1] == s.last());
+            if exists|i: int| 0 <= i < s.len() && s[i].obj_id == o {
+                let i = choose|i: int| 0 <= i < s.len() && s[i].obj_id == o;
+                if i < s.len() - 1 {
+                    assert(d[i] == s[i]);
+                    assert(d[i].obj_id == o);
+                }
+            }
+            if exists|i: int| 0 <= i < d.len() && d[i].obj_id == o {
+                let j = choose|i: int| 0 <= i < d.len() && d[i].obj_id == o;
+                assert(s[j] == d[j]);
+                assert(s[j].obj_id == o);
+            }
+        }
+    }
+
+    pub proof fn lemma_flink_maps_val(s: Seq<GemFlinkEntry>, i: int)
+        requires
+            0 <= i < s.len(),
+            Self::seq_unique(s),
+        ensures
+            Self::seq_flink_map(s).contains_key(s[i].flink),
+            Self::seq_flink_map(s)[s[i].flink] == s[i].obj_id,
+            Self::seq_obj_flink_map(s).contains_key(s[i].obj_id),
+            Self::seq_obj_flink_map(s)[s[i].obj_id] == s[i].flink,
+        decreases s.len(),
+    {
+        assert(s[s.len() - 1] == s.last());
+        if i < s.len() - 1 {
+            let d = s.drop_last();
+            assert(d[i] == s[i]);
+            Self::lemma_unique_drop_last(s);
+            Self::lemma_flink_maps_val(d, i);
+            assert(s[i].flink != s[s.len() - 1].flink);
+            assert(s[i].obj_id != s[s.len() - 1].obj_id);
+        }
+    }
+
+    pub proof fn lemma_flink_maps_remove(s: Seq<GemFlinkEntry>, idx: int)
+        requires
+            0 <= idx < s.len(),
+            Self::seq_unique(s),
+        ensures
+            Self::seq_flink_map(s.remove(idx)) == Self::seq_flink_map(s).remove(s[idx].flink),
+            Self::seq_obj_flink_map(s.remove(idx)) == Self::seq_obj_flink_map(s).remove(s[idx].obj_id),
+        decreases s.len(),
+    {
+        let d = s.drop_last();
+        Self::lemma_unique_drop_last(s);
+        assert(s[s.len() - 1] == s.last());
+        if idx == s.len() - 1 {
+            assert(s.remove(idx) =~= d);
+            // no earlier entry shares either key with the last one
+            assert(!Self::seq_flink_map(d).contains_key(s[idx].flink)) by {
+                Self::lemma_flink_dom(d, s[idx].flink);
+                if exists|i: int| 0 <= i < d.len() && d[i].flink == s[idx].flink {
+                    let i = choose|i: int| 0 <= i < d.len() && d[i].flink == s[idx].flink;
+                    assert(d[i] == s[i]);
+                    assert(s[i].flink != s[idx].flink);
+                }
+            };
+            assert(!Self::seq_obj_flink_map(d).contains_key(s[idx].obj_id)) by {
+                Self::lemma_obj_flink_dom(d, s[idx].obj_id);
+                if exists|i: int| 0 <= i < d.len() && d[i].obj_id == s[idx].obj_id {
+                    let i = choose|i: int| 0 <= i < d.len() && d[i].obj_id == s[idx].obj_id;
+                    assert(d[i] == s[i]);
+                    assert(s[i].obj_id != s[idx].obj_id);
+                }
+            };
+            assert(Self::seq_flink_map(s).remove(s[idx].flink) =~= Self::seq_flink_map(d));
+            assert(Self::seq_obj_flink_map(s).remove(s[idx].obj_id) =~= Self::seq_obj_flink_map(d));
+        } else {
+            let r = s.remove(idx);
+            assert(r.len() == s.len() - 1);
+            assert(r.drop_last() =~= d.remove(idx));
+            assert(r.last() == s.last());
+            assert(d[idx] == s[idx]);
+            Self::lemma_flink_maps_remove(d, idx);
+            assert(s[idx].flink != s[s.len() - 1].flink);
+            assert(s[idx].obj_id != s[s.len() - 1].obj_id);
+            assert(Self::seq_flink_map(r) =~= Self::seq_flink_map(s).remove(s[idx].flink));
+            assert(Self::seq_obj_flink_map(r) =~= Self::seq_obj_flink_map(s).remove(s[idx].obj_id));
+        }
+    }
+
+    pub proof fn lemma_flink_dom(s: Seq<GemFlinkEntry>, f: u32)
+        ensures
+            Self::seq_flink_map(s).contains_key(f) <==> exists|i: int| 0 <= i < s.len() && s[i].flink == f,
+        decreases s.len(),
+    {
+        if s.len() > 0 {
+            let d = s.drop_last();
+            Self::lemma_flink_dom(d, f);
+            assert(s[s.len() - 1] == s.last());
+            if exists|i: int| 0 <= i < s.len() && s[i].flink == f {
+                let i = choose|i: int| 0 <= i < s.len() && s[i].flink == f;
+                if i < s.len() - 1 {
+                    assert(d[i] == s[i]);
+                    assert(d[i].flink == f);
+                }
+            }
+            if exists|i: int| 0 <= i < d.len() && d[i].flink == f {
+                let j = choose|i: int| 0 <= i < d.len() && d[i].flink == f;
+                assert(s[j] == d[j]);
+                assert(s[j].flink == f);
+            }
+        }
+    }
+
     pub const fn new() -> (t: Self)
         ensures
             t.wf(),
@@ -1305,6 +1582,10 @@ impl DrmFlinkTable {
             final(self).entries@.len() == old(self).entries@.len() - 1,
             !final(self).spec_has_flink(old(self).entries@[idx as int].flink),
             !final(self).spec_has_obj(old(self).entries@[idx as int].obj_id),
+            Self::seq_flink_map(final(self).entries@)
+                == Self::seq_flink_map(old(self).entries@).remove(old(self).entries@[idx as int].flink),
+            Self::seq_obj_flink_map(final(self).entries@)
+                == Self::seq_obj_flink_map(old(self).entries@).remove(old(self).entries@[idx as int].obj_id),
     {
         let ghost old_entries = self.entries@;
         let ghost rm_f = old_entries[idx as int].flink;
@@ -1347,6 +1628,9 @@ impl DrmFlinkTable {
                     }
                 }
             };
+            assert(self.entries@ == old_entries.remove(idx as int));
+            assert(Self::seq_unique(old_entries));
+            Self::lemma_flink_maps_remove(old_entries, idx as int);
         }
     }
 
@@ -1356,9 +1640,29 @@ impl DrmFlinkTable {
         ensures
             final(self).wf(),
             !final(self).spec_has_flink(flink),
+            Self::seq_flink_map(old(self).entries@).contains_key(flink) ==> (
+                Self::seq_flink_map(final(self).entries@) == Self::seq_flink_map(old(self).entries@).remove(flink)
+                && Self::seq_obj_flink_map(final(self).entries@)
+                    == Self::seq_obj_flink_map(old(self).entries@).remove(Self::seq_flink_map(old(self).entries@)[flink])
+            ),
+            !Self::seq_flink_map(old(self).entries@).contains_key(flink) ==> final(self).entries@ == old(self).entries@,
     {
+        proof {
+            Self::lemma_flink_dom(self.entries@, flink);
+        }
         if let Some(idx) = self.find_flink_idx(flink) {
+            proof {
+                assert(Self::seq_unique(self.entries@));
+                Self::lemma_flink_maps_val(self.entries@, idx as int);
+            }
             self.remove_idx(idx);
+        } else {
+            proof {
+                if flink == 0u32 && Self::seq_flink_map(self.entries@).contains_key(flink) {
+                    let i = choose|i: int| 0 <= i < self.entries@.len() && self.entries@[i].flink == flink;
+                    assert(self.entries@[i].flink >= 1u32);
+                }
+            }
         }
     }
 
@@ -1378,8 +1682,26 @@ impl DrmFlinkTable {
                 && final(self).spec_has_flink(res.unwrap())
                 && final(self).spec_has_obj(meta.obj_id)
             ),
+            (res.is_ok() && Self::seq_obj_flink_map(old(self).entries@).contains_key(meta.obj_id)) ==> (
+                final(self).entries@ == old(self).entries@
+                && Self::seq_obj_flink_map(old(self).entries@)[meta.obj_id] == res.unwrap()
+            ),
+            (res.is_ok() && !Self::seq_obj_flink_map(old(self).entries@).contains_key(meta.obj_id)) ==> (
+                Self::seq_flink_map(final(self).entries@)
+                    == Self::seq_flink_map(old(self).entries@).insert(res.unwrap(), meta.obj_id)
+                && Self::seq_obj_flink_map(final(self).entries@)
+                    == Self::seq_obj_flink_map(old(self).entries@).insert(meta.obj_id, res.unwrap())
+            ),
+            res.is_err() ==> final(self).entries@ == old(self).entries@,
     {
+        proof {
+            Self::lemma_obj_flink_dom(self.entries@, meta.obj_id);
+        }
         if let Some(idx) = self.find_obj_idx(meta.obj_id) {
+            proof {
+                assert(Self::seq_unique(self.entries@));
+                Self::lemma_flink_maps_val(self.entries@, idx as int);
+            }
             let existing = self.entries[idx].flink;
             let _ = gem.flink.compare_exchange(0, existing);
             return Ok(existing);
@@ -1394,6 +1716,7 @@ impl DrmFlinkTable {
             invariant
                 0usize <= step <= max_tries,
                 self.wf(),
+                self.entries@ == old(self).entries@,
                 !self.spec_has_obj(meta.obj_id),
                 cand >= 1u32,
                 found ==> (chosen >= 1u32 && !self.spec_has_flink(chosen)),
@@ -1428,6 +1751,9 @@ impl DrmFlinkTable {
             assert(forall|i: int, j: int| 0 <= i < j < len ==>
                 self.entries@[i].flink != self.entries@[j].flink
                 && self.entries@[i].obj_id != self.entries@[j].obj_id);
+            assert(self.entries@.drop_last() =~= pre_entries);
+            assert(self.entries@.last().flink == chosen && self.entries@.last().obj_id == meta.obj_id);
+            assert(pre_entries == old(self).entries@);
         }
         Ok(chosen)
     }
@@ -1686,6 +2012,91 @@ pub open spec fn drm_gem_close_prime_step(m: DrmGemModel, fd: i32) -> DrmGemMode
         m.prime_fds.remove(fd),
         id,
     )
+}
+
+/// The handles the model gives client `cid`: what that client's
+/// GemHandleTable holds, as GemHandleTable::seq_handle_map views it.
+pub open spec fn drm_gem_client_handles(m: DrmGemModel, cid: u32) -> Map<(u32, u32), u64> {
+    Map::new(m.handles.dom().filter(|k: (u32, u32)| k.0 == cid), |k: (u32, u32)| m.handles[k])
+}
+
+/// Exec-to-model link for handles. GEM_CREATE (drm_gem_create_step), and
+/// GEM_OPEN and PRIME_FD_TO_HANDLE (drm_gem_add_handle_step), go through
+/// GemHandleTable::insert_new, whose ensures say the table's view gains
+/// exactly (cid, h) -> id; GEM_CLOSE (drm_gem_close_handle_step) goes through
+/// remove_handle, whose ensures say the view loses exactly (cid, h). So if a
+/// client's table view equals the model's handles for that client before an
+/// operation, it equals them after the matching step, and no other client's
+/// handles change.
+pub proof fn theorem_handle_table_refines_model(
+    m: DrmGemModel,
+    cid: u32,
+    h: u32,
+    id: u64,
+    meta: GemMeta,
+    na: GemMmapAlloc,
+    view: Map<(u32, u32), u64>,
+    c: u32,
+)
+    requires
+        drm_gem_client_handles(m, cid) == view,
+    ensures
+        drm_gem_client_handles(drm_gem_add_handle_step(m, cid, h, id), cid) == view.insert((cid, h), id),
+        drm_gem_client_handles(drm_gem_create_step(m, cid, h, meta, na), cid) == view.insert((cid, h), meta.obj_id),
+        drm_gem_client_handles(drm_gem_close_handle_step(m, cid, h), cid) == view.remove((cid, h)),
+        c != cid ==> drm_gem_client_handles(drm_gem_add_handle_step(m, cid, h, id), c) == drm_gem_client_handles(m, c),
+        c != cid ==> drm_gem_client_handles(drm_gem_create_step(m, cid, h, meta, na), c) == drm_gem_client_handles(m, c),
+        c != cid ==> drm_gem_client_handles(drm_gem_close_handle_step(m, cid, h), c) == drm_gem_client_handles(m, c),
+{
+    let ma = drm_gem_add_handle_step(m, cid, h, id);
+    let mc = drm_gem_create_step(m, cid, h, meta, na);
+    let mx = drm_gem_close_handle_step(m, cid, h);
+    assert(ma.handles == m.handles.insert((cid, h), id));
+    assert(mc.handles == m.handles.insert((cid, h), meta.obj_id));
+    assert(mx.handles == m.handles.remove((cid, h)));
+    assert(drm_gem_client_handles(ma, cid) =~= view.insert((cid, h), id));
+    assert(drm_gem_client_handles(mc, cid) =~= view.insert((cid, h), meta.obj_id));
+    assert(drm_gem_client_handles(mx, cid) =~= view.remove((cid, h)));
+    if c != cid {
+        assert(drm_gem_client_handles(ma, c) =~= drm_gem_client_handles(m, c));
+        assert(drm_gem_client_handles(mc, c) =~= drm_gem_client_handles(m, c));
+        assert(drm_gem_client_handles(mx, c) =~= drm_gem_client_handles(m, c));
+    }
+}
+
+/// Exec-to-model link for flinks. GEM_FLINK (drm_gem_flink_step) goes
+/// through DrmFlinkTable::assign_or_get: an object that has a flink keeps it
+/// and the table is unchanged, as the step leaves the model unchanged; else
+/// both views gain the new pair, as the step adds it. When the last reference
+/// to an object goes (drm_gem_gc_obj with refs 0), GemObj::drop_inner calls
+/// remove_by_flink with the object's flink, which removes that flink and that
+/// object from the views, as gc removes them from flinks and obj_flink.
+pub proof fn theorem_flink_table_refines_model(
+    m: DrmGemModel,
+    id: u64,
+    f: u32,
+    fl: Map<u32, u64>,
+    ofl: Map<u64, u32>,
+    refs: Map<u64, nat>,
+)
+    requires
+        m.flinks == fl,
+        m.obj_flink == ofl,
+        refs.contains_key(id) && refs[id] == 0nat,
+    ensures
+        ofl.contains_key(id) ==> drm_gem_flink_step(m, id, f) == m,
+        !ofl.contains_key(id) ==> (
+            drm_gem_flink_step(m, id, f).flinks == fl.insert(f, id)
+            && drm_gem_flink_step(m, id, f).obj_flink == ofl.insert(id, f)
+        ),
+        ({
+            let g = drm_gem_gc_obj(m.objs, m.handle_owners, fl, ofl, m.prime_owners, refs, m.handles,
+                m.mmap_alloc, m.prime_fds, id);
+            &&& g.obj_flink == ofl.remove(id)
+            &&& (ofl.contains_key(id) ==> g.flinks == fl.remove(ofl[id]))
+            &&& (!ofl.contains_key(id) ==> g.flinks == fl)
+        }),
+{
 }
 
 pub proof fn theorem_drm_gem_empty_wf()

@@ -1337,3 +1337,13 @@ fn test_cap_fs_mask_is_linux_cap_fs_set() {
     assert_eq!(perm::CAP_FS_MASK, 0x1_0800_021f);
     assert_ne!(perm::CAP_FS_MASK & (1u64 << perm::CAP_MKNOD), 0);
 }
+
+#[test]
+fn test_keyctl_cmd_validation_lets_session_to_parent_through() {
+    // Linux 7.3 keyctl() dispatches KEYCTL_SESSION_TO_PARENT (18); only
+    // commands past KEYCTL_MAX_CMD are EOPNOTSUPP.
+    assert_eq!(keys::validate_keyctl_cmd(keys::KEYCTL_SESSION_TO_PARENT), Ok(18));
+    assert_eq!(keys::validate_keyctl_cmd(keys::KEYCTL_GET_PERSISTENT), Ok(keys::KEYCTL_GET_PERSISTENT));
+    assert_eq!(keys::validate_keyctl_cmd(keys::KEYCTL_MAX_CMD + 1), Err(vfs::errno::EOPNOTSUPP));
+    assert_eq!(keys::validate_keyctl_cmd(keys::KEYCTL_NEGATE), Err(vfs::errno::EINVAL));
+}
