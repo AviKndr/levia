@@ -52,6 +52,9 @@ EXPECTED_CASES = [
     "keyring_session_inherited_at_fork",
     "keyring_systemd_exec_flow",
     "keyring_join_session_parallel",
+    "rename_file_onto_own_ancestor",
+    "killpriv_write_and_chown",
+    "securebits_per_thread",
 ]
 
 

@@ -209,21 +209,33 @@ int main(int argc, char **argv) {
     snprintf(det, sizeof(det), "MemTotal_kB=%llu touch=%d", mem_kb, touch_ok);
     report("a21_above_4g_ram", ram_ok, det);
 
-    /* 3. Sealed memfd & ashmem RO mprotect blocked */
+    /* 3. Sealed memfd & ashmem RO mprotect blocked.
+     * A read-only MAP_SHARED mapping of a memfd opened read-write keeps
+     * VM_MAYWRITE, so Linux (6.7+, mapping_deny_writable()) refuses
+     * F_SEAL_WRITE with EBUSY while it exists. Sealed first, a new read-only
+     * shared mapping has no VM_MAYWRITE and mprotect(PROT_WRITE) fails. */
     int mfd = (int)syscall(__NR_memfd_create, "m2seal", MFD_ALLOW_SEALING);
     int seal_ok = 0;
     if (mfd >= 0 && ftruncate(mfd, 4096) == 0) {
         void *mp = mmap(NULL, 4096, PROT_READ, MAP_SHARED, mfd, 0);
+        int busy = -1;
         if (mp != MAP_FAILED) {
-            if (fcntl(mfd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) == 0) {
+            busy = fcntl(mfd, F_ADD_SEALS, F_SEAL_WRITE) == 0 ? 0 : errno;
+            munmap(mp, 4096);
+        }
+        if (fcntl(mfd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) == 0) {
+            mp = mmap(NULL, 4096, PROT_READ, MAP_SHARED, mfd, 0);
+            if (mp != MAP_FAILED) {
                 errno = 0;
                 int mr = mprotect(mp, 4096, PROT_READ | PROT_WRITE);
-                seal_ok = (mr < 0 && (errno == EACCES || errno == EPERM));
-                snprintf(det, sizeof(det), "memfd_mprotect=%d errno=%d", mr, errno);
+                seal_ok = (busy == EBUSY && mr < 0 && (errno == EACCES || errno == EPERM));
+                snprintf(det, sizeof(det), "seal_with_ro_shared_map=%d memfd_mprotect=%d errno=%d", busy, mr, errno);
+                munmap(mp, 4096);
             } else {
-                snprintf(det, sizeof(det), "F_ADD_SEALS errno=%d", errno);
+                snprintf(det, sizeof(det), "seal_with_ro_shared_map=%d mmap_after_seal errno=%d", busy, errno);
             }
-            munmap(mp, 4096);
+        } else {
+            snprintf(det, sizeof(det), "seal_with_ro_shared_map=%d F_ADD_SEALS errno=%d", busy, errno);
         }
     } else {
         snprintf(det, sizeof(det), "memfd=%d errno=%d", mfd, errno);

@@ -40,6 +40,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1625,6 +1626,95 @@ static void case_errno_table(void) {
     report_case("errno_table", g_errtab[0] == 0, g_errtab[0] ? g_errtab : "all ok");
 }
 
+/* ------------------------------------------------------------------------ */
+/* rename of a file onto its own parent directory, without DAC capabilities
+ * and with the grandparent read-only: do_renameat2()'s ancestor check comes
+ * before any permission check, so RENAME_EXCHANGE is EINVAL and a plain
+ * rename ENOTEMPTY (b85: EACCES for both; the check named a file by a path
+ * walk that only works for directories). */
+static void case_rename_file_onto_own_ancestor(void) {
+    mkdir("/tmp/rm_ranc", 0755);
+    mkdir("/tmp/rm_ranc/sub", 0755);
+    close(open("/tmp/rm_ranc/sub/file", O_CREAT | O_WRONLY, 0644));
+    chmod("/tmp/rm_ranc", 0555);
+    int caps = drop_cap_effective(CAP_DAC_OVERRIDE);
+    if (caps == 0) caps = drop_cap_effective(CAP_DAC_READ_SEARCH);
+    long x = syscall(SYS_renameat2, AT_FDCWD, "/tmp/rm_ranc/sub/file", AT_FDCWD, "/tmp/rm_ranc/sub", 2 /* RENAME_EXCHANGE */);
+    int xe = x == 0 ? 0 : errno;
+    long r = syscall(SYS_renameat2, AT_FDCWD, "/tmp/rm_ranc/sub/file", AT_FDCWD, "/tmp/rm_ranc/sub", 0);
+    int re = r == 0 ? 0 : errno;
+    char det[128];
+    snprintf(det, sizeof(det), "capset=%d exchange_errno=%d plain_errno=%d", caps, xe, re);
+    report_case("rename_file_onto_own_ancestor", caps == 0 && xe == EINVAL && re == ENOTEMPTY, det);
+}
+
+/* security.capability is removed by a write, whoever writes (another uid or
+ * root), and by chown (file_remove_privs(), chown_common() ATTR_KILL_PRIV),
+ * on tmpfs, which keeps its xattrs itself. */
+struct rm_vfs_cap { uint32_t magic, plo, ilo, phi, ihi; };
+static int rm_setcap(const char *p) {
+    struct rm_vfs_cap c = { 0x02000000u | 1u /* REVISION_2 | EFFECTIVE */, 1u << CAP_SETUID, 0, 0, 0 };
+    return setxattr(p, "security.capability", &c, sizeof(c), 0) == 0 ? 0 : errno;
+}
+static int rm_getcap(const char *p) {
+    char b[64];
+    ssize_t n = getxattr(p, "security.capability", b, sizeof(b));
+    return n < 0 ? -errno : (int)n;
+}
+static void case_killpriv_write_and_chown(void) {
+    const char *f = "/tmp/rm_kp";
+    close(open(f, O_CREAT | O_WRONLY, 0666));
+    chmod(f, 0666);
+    int s1 = rm_setcap(f);
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (syscall(SYS_setuid, 65534) != 0) _exit(1);
+        int fd = open(f, O_WRONLY);
+        if (fd < 0) _exit(2);
+        if (write(fd, "x", 1) != 1) _exit(3);
+        _exit(0);
+    }
+    int st = -1;
+    waitpid(pid, &st, 0);
+    int g1 = rm_getcap(f);
+    int s2 = rm_setcap(f);
+    int fd = open(f, O_WRONLY);
+    int w2 = fd >= 0 ? (int)write(fd, "y", 1) : -1;
+    if (fd >= 0) close(fd);
+    int g2 = rm_getcap(f);
+    int s3 = rm_setcap(f);
+    int c3 = chown(f, 65534, -1) == 0 ? 0 : errno;
+    int g3 = rm_getcap(f);
+    char det[192];
+    snprintf(det, sizeof(det), "set=%d/%d/%d nobody_write_status=%d get=%d root_write=%d get=%d chown=%d get=%d",
+             s1, s2, s3, st, g1, w2, g2, c3, g3);
+    report_case("killpriv_write_and_chown",
+                s1 == 0 && s2 == 0 && s3 == 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 && g1 == -ENODATA &&
+                w2 == 1 && g2 == -ENODATA && c3 == 0 && g3 == -ENODATA, det);
+}
+
+/* Securebits belong to the task (struct cred): a thread's PR_SET_SECUREBITS
+ * does not change its process's other threads, and does not outlive it
+ * (b85 kept them in the process: the bit stayed after the thread exited). */
+static long rm_sb_seen[2];
+static void *rm_sb_thread(void *arg) {
+    (void)arg;
+    rm_sb_seen[0] = prctl(PR_SET_SECUREBITS, 1 << 2 /* SECBIT_NO_SETUID_FIXUP */, 0, 0, 0);
+    rm_sb_seen[1] = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+    return NULL;
+}
+static void case_securebits_per_thread(void) {
+    long before = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+    pthread_t t;
+    pthread_create(&t, NULL, rm_sb_thread, NULL);
+    pthread_join(t, NULL);
+    long after = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+    char det[128];
+    snprintf(det, sizeof(det), "before=%ld thread_set=%ld thread_get=%ld main_after=%ld",
+             before, rm_sb_seen[0], rm_sb_seen[1], after);
+    report_case("securebits_per_thread", before == 0 && rm_sb_seen[0] == 0 && rm_sb_seen[1] == 4 && after == 0, det);
+}
+
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -1688,6 +1778,9 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "unixhup")) run_case("unix_shutdown_pollhup", case_unix_shutdown_pollhup);
     if (!only || strstr(only, "errno")) run_case("errno_table", case_errno_table);
     if (!only || strstr(only, "openat2")) run_case("openat2_rename_attack", case_openat2_rename_attack);
+    if (!only || strstr(only, "rename")) run_case("rename_file_onto_own_ancestor", case_rename_file_onto_own_ancestor);
+    if (!only || strstr(only, "killpriv")) run_case("killpriv_write_and_chown", case_killpriv_write_and_chown);
+    if (!only || strstr(only, "securebits")) run_case("securebits_per_thread", case_securebits_per_thread);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

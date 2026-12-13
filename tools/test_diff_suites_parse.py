@@ -55,5 +55,31 @@ class KernelLogOnTapLine(unittest.TestCase):
         self.assertEqual(cases, {f"{BIN}::__exit__": "FAIL"})
 
 
+class NamesAcrossRuns(unittest.TestCase):
+    def test_pid_in_a_proc_path_is_not_part_of_the_name(self):
+        # resolve_test prints the opener's pid (b86: 2477 on Levia, 2537 on
+        # stock); a failure keeps the same name, so it still counts.
+        name = "[no_magiclinks] normal path to magic-link with O_NOFOLLOW gives path '/proc/N/exe'"
+        _, ok = diff_suites.parse_shard_log(shard(
+            "ok 69 [no_magiclinks] normal path to magic-link with O_NOFOLLOW gives path '/proc/2477/exe'"))
+        _, bad = diff_suites.parse_shard_log(shard(
+            "not ok 69 [no_magiclinks] normal path to magic-link with O_NOFOLLOW gives path '/proc/2537/exe'"))
+        self.assertEqual(ok, {f"{BIN}::{name}": "PASS"})
+        self.assertEqual(bad, {f"{BIN}::{name}": "FAIL"})
+
+    def test_gtest_failed_summary_line_is_not_a_case(self):
+        gbin = "gvisor:chown"
+        log = "\n".join([
+            f"=== SUITE_BEGIN {gbin} ===",
+            "[       OK ] ChownTest.A (0 ms)",
+            "[  FAILED  ] ChownTest.B (1 ms)",
+            "[  FAILED  ] 1 test, listed below:",
+            "[  FAILED  ] ChownTest.B",
+            f"=== SUITE_END {gbin} rc=1 ===",
+        ]) + "\n"
+        _, cases = diff_suites.parse_shard_log(log)
+        self.assertEqual(cases, {f"{gbin}::ChownTest.A": "PASS", f"{gbin}::ChownTest.B": "FAIL"})
+
+
 if __name__ == "__main__":
     unittest.main()

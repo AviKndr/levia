@@ -1,0 +1,1159 @@
+{
+  "binaries": 129,
+  "total_cases": 2174,
+  "parity_pass": 2039,
+  "stock_only_pass": [
+    [
+      "gvisor:dup::RlimitTest.DupLimitedByNROpenSysctl",
+      "FAIL"
+    ],
+    [
+      "gvisor:link::LinkTest.LinkAtWithEmptyPathNeedsCapDacReadSearch",
+      "FAIL"
+    ],
+    [
+      "gvisor:mremap::MremapDeathTest.SharedAnon",
+      "FAIL"
+    ],
+    [
+      "gvisor:symlink::SymlinkTest.FollowUpdatesATime",
+      "FAIL"
+    ],
+    [
+      "gvisor:unlink::UnlinkTest.ChdirProcSelfFdParentDeleted",
+      "FAIL"
+    ],
+    [
+      "kselftest:core/core/unshare_test::global.unshare_EMFILE",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_bind_mount::pidfd_bind_mount.bind_mount",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_bind_mount::pidfd_bind_mount.bind_mount_reopen",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.thread_group",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_not_under_filter",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_with_one_divergence",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_with_one_divergence_no_tid_in_err",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_addfd_send_interrupted",
+      "FAIL"
+    ]
+  ],
+  "unexpected_regressions": [
+    [
+      "gvisor:dup::RlimitTest.DupLimitedByNROpenSysctl",
+      "FAIL"
+    ],
+    [
+      "gvisor:link::LinkTest.LinkAtWithEmptyPathNeedsCapDacReadSearch",
+      "FAIL"
+    ],
+    [
+      "gvisor:mremap::MremapDeathTest.SharedAnon",
+      "FAIL"
+    ],
+    [
+      "gvisor:symlink::SymlinkTest.FollowUpdatesATime",
+      "FAIL"
+    ],
+    [
+      "gvisor:unlink::UnlinkTest.ChdirProcSelfFdParentDeleted",
+      "FAIL"
+    ],
+    [
+      "kselftest:core/core/unshare_test::global.unshare_EMFILE",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_bind_mount::pidfd_bind_mount.bind_mount",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_bind_mount::pidfd_bind_mount.bind_mount_reopen",
+      "FAIL"
+    ],
+    [
+      "kselftest:pidfd/pidfd/pidfd_info_test::pidfd_info.thread_group",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_not_under_filter",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_with_one_divergence",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::TSYNC.two_siblings_with_one_divergence_no_tid_in_err",
+      "FAIL"
+    ],
+    [
+      "kselftest:seccomp/seccomp/seccomp_bpf::global.user_notification_addfd_send_interrupted",
+      "FAIL"
+    ]
+  ],
+  "documented_xfails": 0,
+  "levia_only_pass": [
+    [
+      "gvisor:stat::All/StatxMountRootTest.ClearBelowMountRoot/Overlay",
+      "FAIL"
+    ],
+    [
+      "gvisor:stat::All/StatxMountRootTest.EmptyPathFd/Overlay",
+      "FAIL"
+    ],
+    [
+      "gvisor:stat::All/StatxMountRootTest.SetOnMountRoot/Overlay",
+      "FAIL"
+    ],
+    [
+      "kselftest:timers/timers/nanosleep::CLOCK_BOOTTIME",
+      "MISSING"
+    ],
+    [
+      "kselftest:timers/timers/nanosleep::CLOCK_BOOTTIME_ALARM",
+      "MISSING"
+    ],
+    [
+      "kselftest:timers/timers/nanosleep::CLOCK_MONOTONIC",
+      "MISSING"
+    ],
+    [
+      "kselftest:timers/timers/nanosleep::CLOCK_REALTIME",
+      "FAIL"
+    ],
+    [
+      "kselftest:timers/timers/nanosleep::CLOCK_REALTIME_ALARM",
+      "MISSING"
+    ]
+  ],
+  "both_skip": 73,
+  "both_fail": 41,
+  "panics": [],
+  "stock_binaries": {
+    "gvisor:affinity": {
+      "rc": 1,
+      "cases": 14
+    },
+    "gvisor:bind": {
+      "rc": 0,
+      "cases": 96
+    },
+    "gvisor:capabilities": {
+      "rc": 1,
+      "cases": 14
+    },
+    "gvisor:chmod": {
+      "rc": 0,
+      "cases": 19
+    },
+    "gvisor:chroot": {
+      "rc": 0,
+      "cases": 12
+    },
+    "gvisor:clock_gettime": {
+      "rc": 124,
+      "cases": 8
+    },
+    "gvisor:close_range": {
+      "rc": 0,
+      "cases": 14
+    },
+    "gvisor:creat": {
+      "rc": 0,
+      "cases": 3
+    },
+    "gvisor:epoll": {
+      "rc": 0,
+      "cases": 36
+    },
+    "gvisor:exit": {
+      "rc": 0,
+      "cases": 6
+    },
+    "gvisor:fallocate": {
+      "rc": 0,
+      "cases": 11
+    },
+    "gvisor:flock": {
+      "rc": 124,
+      "cases": 24
+    },
+    "gvisor:getdents": {
+      "rc": 1,
+      "cases": 23
+    },
+    "gvisor:itimer": {
+      "rc": 124,
+      "cases": 1
+    },
+    "gvisor:link": {
+      "rc": 0,
+      "cases": 25
+    },
+    "gvisor:membarrier": {
+      "rc": 124,
+      "cases": 3
+    },
+    "gvisor:mincore": {
+      "rc": 0,
+      "cases": 5
+    },
+    "gvisor:mlock": {
+      "rc": 0,
+      "cases": 20
+    },
+    "gvisor:mremap": {
+      "rc": 0,
+      "cases": 34
+    },
+    "gvisor:open": {
+      "rc": 0,
+      "cases": 42
+    },
+    "gvisor:pipe": {
+      "rc": 124,
+      "cases": 56
+    },
+    "gvisor:pread64": {
+      "rc": 0,
+      "cases": 12
+    },
+    "gvisor:read": {
+      "rc": 0,
+      "cases": 8
+    },
+    "gvisor:rlimits": {
+      "rc": 0,
+      "cases": 8
+    },
+    "gvisor:seccomp": {
+      "rc": 0,
+      "cases": 28
+    },
+    "gvisor:sigaction": {
+      "rc": 0,
+      "cases": 7
+    },
+    "gvisor:sigprocmask": {
+      "rc": 0,
+      "cases": 8
+    },
+    "gvisor:socket_unix_dgram": {
+      "rc": 1,
+      "cases": 1
+    },
+    "gvisor:socket_unix_seqpacket": {
+      "rc": 1,
+      "cases": 1
+    },
+    "gvisor:stat": {
+      "rc": 1,
+      "cases": 59
+    },
+    "gvisor:symlink": {
+      "rc": 0,
+      "cases": 33
+    },
+    "gvisor:truncate": {
+      "rc": 0,
+      "cases": 11
+    },
+    "gvisor:uname": {
+      "rc": 0,
+      "cases": 4
+    },
+    "gvisor:vfork": {
+      "rc": 124,
+      "cases": 1
+    },
+    "gvisor:write": {
+      "rc": 0,
+      "cases": 36
+    },
+    "kselftest:clone3/clone3/clone3": {
+      "rc": 0,
+      "cases": 19
+    },
+    "kselftest:clone3/clone3/clone3_clear_sighand": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:core/core/close_range_test": {
+      "rc": 0,
+      "cases": 9
+    },
+    "kselftest:ipc/ipc/msgque": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:mincore/mincore/mincore_selftest": {
+      "rc": 1,
+      "cases": 5
+    },
+    "kselftest:openat2/openat2/rename_attack_test": {
+      "rc": 0,
+      "cases": 2
+    },
+    "kselftest:pidfd/pidfd/pidfd_bind_mount": {
+      "rc": 0,
+      "cases": 3
+    },
+    "kselftest:pidfd/pidfd/pidfd_fdinfo_test": {
+      "rc": 0,
+      "cases": 2
+    },
+    "kselftest:pidfd/pidfd/pidfd_getfd_test": {
+      "rc": 0,
+      "cases": 5
+    },
+    "kselftest:pidfd/pidfd/pidfd_open_test": {
+      "rc": 0,
+      "cases": 4
+    },
+    "kselftest:pidfd/pidfd/pidfd_setattr_test": {
+      "rc": 0,
+      "cases": 3
+    },
+    "kselftest:pidfd/pidfd/pidfd_test": {
+      "rc": 0,
+      "cases": 6
+    },
+    "kselftest:pidfd/pidfd/pidfd_xattr_test": {
+      "rc": 0,
+      "cases": 2
+    },
+    "kselftest:ptrace/ptrace/get_syscall_info": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:ptrace/ptrace/set_syscall_info": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:rlimits/rlimits/rlimits-per-userns": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:seccomp/seccomp/seccomp_bpf": {
+      "rc": 0,
+      "cases": 112
+    },
+    "kselftest:splice/splice/splice_read": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/change_skew": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/freq-step": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/leap-a-day": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/mqueue-lat": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:timers/timers/nsleep-lat": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-2038": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-timer-lat": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/skew_consistency": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:timers/timers/valid-adjtimex": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:access": {
+      "rc": 0,
+      "cases": 19
+    },
+    "gvisor:alarm": {
+      "rc": 124,
+      "cases": 1
+    },
+    "gvisor:brk": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:chdir": {
+      "rc": 0,
+      "cases": 4
+    },
+    "gvisor:chown": {
+      "rc": 0,
+      "cases": 29
+    },
+    "gvisor:clock_getres": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:clock_nanosleep": {
+      "rc": 0,
+      "cases": 14
+    },
+    "gvisor:copy_file_range": {
+      "rc": 0,
+      "cases": 25
+    },
+    "gvisor:dup": {
+      "rc": 0,
+      "cases": 11
+    },
+    "gvisor:eventfd": {
+      "rc": 0,
+      "cases": 12
+    },
+    "gvisor:fadvise64": {
+      "rc": 0,
+      "cases": 4
+    },
+    "gvisor:fcntl": {
+      "rc": 124,
+      "cases": 93
+    },
+    "gvisor:fork": {
+      "rc": 0,
+      "cases": 24
+    },
+    "gvisor:getrusage": {
+      "rc": 0,
+      "cases": 5
+    },
+    "gvisor:kill": {
+      "rc": 0,
+      "cases": 14
+    },
+    "gvisor:lseek": {
+      "rc": 0,
+      "cases": 15
+    },
+    "gvisor:memfd": {
+      "rc": 0,
+      "cases": 21
+    },
+    "gvisor:mkdir": {
+      "rc": 0,
+      "cases": 7
+    },
+    "gvisor:mmap": {
+      "rc": 0,
+      "cases": 118
+    },
+    "gvisor:munmap": {
+      "rc": 0,
+      "cases": 3
+    },
+    "gvisor:open_create": {
+      "rc": 0,
+      "cases": 16
+    },
+    "gvisor:poll": {
+      "rc": 0,
+      "cases": 25
+    },
+    "gvisor:pwrite64": {
+      "rc": 0,
+      "cases": 11
+    },
+    "gvisor:rename": {
+      "rc": 0,
+      "cases": 48
+    },
+    "gvisor:sched_yield": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:select": {
+      "rc": 0,
+      "cases": 9
+    },
+    "gvisor:signalfd": {
+      "rc": 0,
+      "cases": 19
+    },
+    "gvisor:socket_ipv4_udp_unbound": {
+      "rc": 1,
+      "cases": 98
+    },
+    "gvisor:socket_unix_pair": {
+      "rc": 1,
+      "cases": 3
+    },
+    "gvisor:socket_unix_stream": {
+      "rc": 0,
+      "cases": 216
+    },
+    "gvisor:statfs": {
+      "rc": 0,
+      "cases": 10
+    },
+    "gvisor:timerfd": {
+      "rc": 124,
+      "cases": 11
+    },
+    "gvisor:uidgid": {
+      "rc": 0,
+      "cases": 26
+    },
+    "gvisor:unlink": {
+      "rc": 0,
+      "cases": 23
+    },
+    "gvisor:wait": {
+      "rc": 124,
+      "cases": 13
+    },
+    "gvisor:xattr": {
+      "rc": 0,
+      "cases": 49
+    },
+    "kselftest:clone3/clone3/clone3_cap_checkpoint_restore": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:clone3/clone3/clone3_set_tid": {
+      "rc": 0,
+      "cases": 28
+    },
+    "kselftest:core/core/unshare_test": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:kcmp/kcmp/kcmp_test": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:openat2/openat2/openat2_test": {
+      "rc": 0,
+      "cases": 116
+    },
+    "kselftest:openat2/openat2/resolve_test": {
+      "rc": 0,
+      "cases": 88
+    },
+    "kselftest:pidfd/pidfd/pidfd_exec_helper": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:pidfd/pidfd/pidfd_file_handle_test": {
+      "rc": 0,
+      "cases": 11
+    },
+    "kselftest:pidfd/pidfd/pidfd_info_test": {
+      "rc": 124,
+      "cases": 7
+    },
+    "kselftest:pidfd/pidfd/pidfd_poll_test": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:pidfd/pidfd/pidfd_setns_test": {
+      "rc": 0,
+      "cases": 8
+    },
+    "kselftest:pidfd/pidfd/pidfd_wait": {
+      "rc": 0,
+      "cases": 3
+    },
+    "kselftest:ptrace/ptrace/get_set_sud": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:ptrace/ptrace/peeksiginfo": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:ptrace/ptrace/vmaccess": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:seccomp/seccomp/seccomp_benchmark": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:splice/splice/default_file_splice_read": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:sync/sync/sync_test": {
+      "rc": 4,
+      "cases": 1
+    },
+    "kselftest:timers/timers/alarmtimer-suspend": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/clocksource-switch": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/inconsistency-check": {
+      "rc": 124,
+      "cases": 2
+    },
+    "kselftest:timers/timers/nanosleep": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/posix_timers": {
+      "rc": 124,
+      "cases": 11
+    },
+    "kselftest:timers/timers/rtcpie": {
+      "rc": 255,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-tai": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-tz": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:tmpfs/tmpfs/bug-link-o-tmpfile": {
+      "rc": 0,
+      "cases": 1
+    }
+  },
+  "levia_binaries": {
+    "gvisor:affinity": {
+      "rc": 1,
+      "cases": 14
+    },
+    "gvisor:bind": {
+      "rc": 0,
+      "cases": 96
+    },
+    "gvisor:capabilities": {
+      "rc": 1,
+      "cases": 14
+    },
+    "gvisor:chmod": {
+      "rc": 0,
+      "cases": 19
+    },
+    "gvisor:chroot": {
+      "rc": 0,
+      "cases": 12
+    },
+    "gvisor:clock_gettime": {
+      "rc": 124,
+      "cases": 8
+    },
+    "gvisor:close_range": {
+      "rc": 0,
+      "cases": 14
+    },
+    "gvisor:creat": {
+      "rc": 0,
+      "cases": 3
+    },
+    "gvisor:epoll": {
+      "rc": 0,
+      "cases": 36
+    },
+    "gvisor:exit": {
+      "rc": 0,
+      "cases": 6
+    },
+    "gvisor:fallocate": {
+      "rc": 0,
+      "cases": 11
+    },
+    "gvisor:flock": {
+      "rc": 124,
+      "cases": 24
+    },
+    "gvisor:getdents": {
+      "rc": 1,
+      "cases": 23
+    },
+    "gvisor:itimer": {
+      "rc": 124,
+      "cases": 1
+    },
+    "gvisor:link": {
+      "rc": 1,
+      "cases": 25
+    },
+    "gvisor:membarrier": {
+      "rc": 124,
+      "cases": 3
+    },
+    "gvisor:mincore": {
+      "rc": 0,
+      "cases": 5
+    },
+    "gvisor:mlock": {
+      "rc": 0,
+      "cases": 20
+    },
+    "gvisor:mremap": {
+      "rc": 1,
+      "cases": 34
+    },
+    "gvisor:open": {
+      "rc": 0,
+      "cases": 42
+    },
+    "gvisor:pipe": {
+      "rc": 124,
+      "cases": 56
+    },
+    "gvisor:pread64": {
+      "rc": 0,
+      "cases": 12
+    },
+    "gvisor:read": {
+      "rc": 0,
+      "cases": 8
+    },
+    "gvisor:rlimits": {
+      "rc": 0,
+      "cases": 8
+    },
+    "gvisor:seccomp": {
+      "rc": 0,
+      "cases": 28
+    },
+    "gvisor:sigaction": {
+      "rc": 0,
+      "cases": 7
+    },
+    "gvisor:sigprocmask": {
+      "rc": 0,
+      "cases": 8
+    },
+    "gvisor:socket_unix_dgram": {
+      "rc": 1,
+      "cases": 1
+    },
+    "gvisor:socket_unix_seqpacket": {
+      "rc": 1,
+      "cases": 1
+    },
+    "gvisor:stat": {
+      "rc": 0,
+      "cases": 59
+    },
+    "gvisor:symlink": {
+      "rc": 1,
+      "cases": 33
+    },
+    "gvisor:truncate": {
+      "rc": 0,
+      "cases": 11
+    },
+    "gvisor:uname": {
+      "rc": 0,
+      "cases": 4
+    },
+    "gvisor:vfork": {
+      "rc": 124,
+      "cases": 1
+    },
+    "gvisor:write": {
+      "rc": 0,
+      "cases": 36
+    },
+    "kselftest:clone3/clone3/clone3": {
+      "rc": 0,
+      "cases": 19
+    },
+    "kselftest:clone3/clone3/clone3_clear_sighand": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:core/core/close_range_test": {
+      "rc": 0,
+      "cases": 9
+    },
+    "kselftest:ipc/ipc/msgque": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:mincore/mincore/mincore_selftest": {
+      "rc": 1,
+      "cases": 5
+    },
+    "kselftest:openat2/openat2/rename_attack_test": {
+      "rc": 0,
+      "cases": 2
+    },
+    "kselftest:pidfd/pidfd/pidfd_bind_mount": {
+      "rc": 1,
+      "cases": 3
+    },
+    "kselftest:pidfd/pidfd/pidfd_fdinfo_test": {
+      "rc": 0,
+      "cases": 2
+    },
+    "kselftest:pidfd/pidfd/pidfd_getfd_test": {
+      "rc": 0,
+      "cases": 5
+    },
+    "kselftest:pidfd/pidfd/pidfd_open_test": {
+      "rc": 0,
+      "cases": 4
+    },
+    "kselftest:pidfd/pidfd/pidfd_setattr_test": {
+      "rc": 0,
+      "cases": 3
+    },
+    "kselftest:pidfd/pidfd/pidfd_test": {
+      "rc": 124,
+      "cases": 5
+    },
+    "kselftest:pidfd/pidfd/pidfd_xattr_test": {
+      "rc": 0,
+      "cases": 2
+    },
+    "kselftest:ptrace/ptrace/get_syscall_info": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:ptrace/ptrace/set_syscall_info": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:rlimits/rlimits/rlimits-per-userns": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:seccomp/seccomp/seccomp_bpf": {
+      "rc": 1,
+      "cases": 112
+    },
+    "kselftest:splice/splice/splice_read": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/adjtick": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/change_skew": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/freq-step": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/leap-a-day": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/mqueue-lat": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:timers/timers/nsleep-lat": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-2038": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-timer-lat": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/skew_consistency": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:timers/timers/valid-adjtimex": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:access": {
+      "rc": 0,
+      "cases": 19
+    },
+    "gvisor:alarm": {
+      "rc": 124,
+      "cases": 1
+    },
+    "gvisor:brk": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:chdir": {
+      "rc": 0,
+      "cases": 4
+    },
+    "gvisor:chown": {
+      "rc": 0,
+      "cases": 29
+    },
+    "gvisor:clock_getres": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:clock_nanosleep": {
+      "rc": 0,
+      "cases": 14
+    },
+    "gvisor:copy_file_range": {
+      "rc": 0,
+      "cases": 25
+    },
+    "gvisor:dup": {
+      "rc": 1,
+      "cases": 11
+    },
+    "gvisor:eventfd": {
+      "rc": 0,
+      "cases": 12
+    },
+    "gvisor:fadvise64": {
+      "rc": 0,
+      "cases": 4
+    },
+    "gvisor:fcntl": {
+      "rc": 124,
+      "cases": 93
+    },
+    "gvisor:fork": {
+      "rc": 0,
+      "cases": 24
+    },
+    "gvisor:getrusage": {
+      "rc": 0,
+      "cases": 5
+    },
+    "gvisor:kill": {
+      "rc": 0,
+      "cases": 14
+    },
+    "gvisor:lseek": {
+      "rc": 0,
+      "cases": 15
+    },
+    "gvisor:memfd": {
+      "rc": 0,
+      "cases": 21
+    },
+    "gvisor:mkdir": {
+      "rc": 0,
+      "cases": 7
+    },
+    "gvisor:mmap": {
+      "rc": 0,
+      "cases": 118
+    },
+    "gvisor:munmap": {
+      "rc": 0,
+      "cases": 3
+    },
+    "gvisor:open_create": {
+      "rc": 0,
+      "cases": 16
+    },
+    "gvisor:poll": {
+      "rc": 0,
+      "cases": 25
+    },
+    "gvisor:pwrite64": {
+      "rc": 0,
+      "cases": 11
+    },
+    "gvisor:rename": {
+      "rc": 0,
+      "cases": 48
+    },
+    "gvisor:sched_yield": {
+      "rc": 0,
+      "cases": 1
+    },
+    "gvisor:select": {
+      "rc": 0,
+      "cases": 9
+    },
+    "gvisor:signalfd": {
+      "rc": 0,
+      "cases": 19
+    },
+    "gvisor:socket_ipv4_udp_unbound": {
+      "rc": 1,
+      "cases": 98
+    },
+    "gvisor:socket_unix_pair": {
+      "rc": 1,
+      "cases": 3
+    },
+    "gvisor:socket_unix_stream": {
+      "rc": 0,
+      "cases": 216
+    },
+    "gvisor:statfs": {
+      "rc": 0,
+      "cases": 10
+    },
+    "gvisor:timerfd": {
+      "rc": 124,
+      "cases": 11
+    },
+    "gvisor:uidgid": {
+      "rc": 0,
+      "cases": 26
+    },
+    "gvisor:unlink": {
+      "rc": 1,
+      "cases": 23
+    },
+    "gvisor:wait": {
+      "rc": 124,
+      "cases": 13
+    },
+    "gvisor:xattr": {
+      "rc": 0,
+      "cases": 49
+    },
+    "kselftest:clone3/clone3/clone3_cap_checkpoint_restore": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:clone3/clone3/clone3_set_tid": {
+      "rc": 0,
+      "cases": 28
+    },
+    "kselftest:core/core/unshare_test": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:kcmp/kcmp/kcmp_test": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:openat2/openat2/openat2_test": {
+      "rc": 0,
+      "cases": 116
+    },
+    "kselftest:openat2/openat2/resolve_test": {
+      "rc": 0,
+      "cases": 88
+    },
+    "kselftest:pidfd/pidfd/pidfd_exec_helper": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:pidfd/pidfd/pidfd_file_handle_test": {
+      "rc": 0,
+      "cases": 11
+    },
+    "kselftest:pidfd/pidfd/pidfd_info_test": {
+      "rc": 124,
+      "cases": 6
+    },
+    "kselftest:pidfd/pidfd/pidfd_poll_test": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:pidfd/pidfd/pidfd_setns_test": {
+      "rc": 0,
+      "cases": 8
+    },
+    "kselftest:pidfd/pidfd/pidfd_wait": {
+      "rc": 0,
+      "cases": 3
+    },
+    "kselftest:ptrace/ptrace/get_set_sud": {
+      "rc": 1,
+      "cases": 1
+    },
+    "kselftest:ptrace/ptrace/peeksiginfo": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:ptrace/ptrace/vmaccess": {
+      "rc": 1,
+      "cases": 2
+    },
+    "kselftest:seccomp/seccomp/seccomp_benchmark": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:splice/splice/default_file_splice_read": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:sync/sync/sync_test": {
+      "rc": 4,
+      "cases": 1
+    },
+    "kselftest:timers/timers/alarmtimer-suspend": {
+      "rc": 124,
+      "cases": 1
+    },
+    "kselftest:timers/timers/clocksource-switch": {
+      "rc": 255,
+      "cases": 1
+    },
+    "kselftest:timers/timers/inconsistency-check": {
+      "rc": 124,
+      "cases": 2
+    },
+    "kselftest:timers/timers/nanosleep": {
+      "rc": 124,
+      "cases": 11
+    },
+    "kselftest:timers/timers/posix_timers": {
+      "rc": 124,
+      "cases": 11
+    },
+    "kselftest:timers/timers/rtcpie": {
+      "rc": 25,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-tai": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:timers/timers/set-tz": {
+      "rc": 0,
+      "cases": 1
+    },
+    "kselftest:tmpfs/tmpfs/bug-link-o-tmpfile": {
+      "rc": 0,
+      "cases": 1
+    }
+  }
+}

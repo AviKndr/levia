@@ -29,6 +29,11 @@ KTAP_OK_RE = re.compile(r"^(not )?ok\s+\d+\s+(.*)$")
 # ("ok 17 global.KILL_one[   81.145088] audit: ..."). The printk timestamp
 # and what follows it are not part of the case name.
 KLOG_TAIL_RE = re.compile(r"\[\s*\d+\.\d{6}\]\s.*$")
+# A pid in a /proc path ("... gives path '/proc/2477/exe'") differs between
+# the two kernels' runs; the case is the same.
+PROC_PID_RE = re.compile(r"/proc/\d+/")
+# gtest's closing "[  FAILED  ] 2 tests, listed below:" is not a test case.
+GTEST_FAIL_SUMMARY_RE = re.compile(r"^\[\s+FAILED\s+\]\s+\d+ tests?, listed below")
 
 
 def make_shard_initrd(base_initrd, tests, per_test_timeout, out_initrd):
@@ -120,7 +125,7 @@ def parse_shard_log(txt):
             for cl in cur_lines:
                 if suite_kind == "gvisor":
                     m_ok = GTEST_OK_RE.match(cl)
-                    m_fl = GTEST_FAIL_RE.match(cl)
+                    m_fl = None if GTEST_FAIL_SUMMARY_RE.match(cl) else GTEST_FAIL_RE.match(cl)
                     m_sk = GTEST_SKIP_RE.match(cl)
                     if m_ok:
                         subcases[f"{cur_tid}::{m_ok.group(1)}"] = "PASS"
@@ -132,7 +137,7 @@ def parse_shard_log(txt):
                     mk = KTAP_OK_RE.match(cl)
                     if mk:
                         is_not = bool(mk.group(1))
-                        desc = KLOG_TAIL_RE.sub("", mk.group(2)).strip()
+                        desc = PROC_PID_RE.sub("/proc/N/", KLOG_TAIL_RE.sub("", mk.group(2)).strip())
                         if "# SKIP" in desc or "# skip" in desc:
                             st = "SKIP"
                         elif is_not:
