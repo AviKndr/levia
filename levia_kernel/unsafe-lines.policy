@@ -5,7 +5,7 @@
 # only go down. Comments and string literals are blanked but newlines are kept,
 # so asm! templates count by their real line span. Nested unsafe blocks are
 # counted once (outermost span). The largest single block is image/src/sched.rs
-# (arch_sched_op, 1,384 lines): PLAN A8.1 asks for it to be split into small,
+# (arch_sched_op, 1,297 lines): PLAN A8.1 asks for it to be split into small,
 # tightly scoped unsafe primitives, which will lower the image ceiling.
 crates/collections    0     0
 crates/dt             0     0
@@ -24,4 +24,4 @@ crates/sync           2     0
 crates/uapi           0     0
 crates/vfs            0     0
 vdso                 84    67
-image              1776  2190
+image              1689  2190

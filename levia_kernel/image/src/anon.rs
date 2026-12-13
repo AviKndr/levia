@@ -3690,8 +3690,13 @@ impl AnonFile for PidFd {
         let mut buf = vfs::vops::vec_zeroed(sz);
         let mut out_mask: u64 = 1 | 2 | 4;
         if let Some(p) = live {
+            // Copy the thread's own credentials out before p.cred(): the lock
+            // order is proc.cred, then thread.own_cred (commit_cred_locked()).
             let cr = match &live_thread {
-                Some(t) => crate::perm::pick_cred(*t.own_cred.lock_irqsave(), p.cred()),
+                Some(t) => {
+                    let own = *t.own_cred.lock_irqsave();
+                    crate::perm::pick_cred(own, p.cred())
+                }
                 None => p.cred(),
             };
             let ppid = match p.parent_proc() {

@@ -748,15 +748,9 @@ pub(crate) enum ArchSchedOp<'a> {
     CurRlimitNofile,
     CurPid,
     CurUmask,
-    CurCredUid,
-    CurCredEuid,
-    CurCredFsuid,
-    CurCredEgid,
-    CurCredFsgid,
-    CurCredUserns,
-    CurCredCapEff,
-    /// The calling thread's own credentials (process.rs `Thread::own_cred`), if any.
-    CurOwnCred { out: &'a mut Option<crate::perm::Cred> },
+    /// The running task and its user thread, if any. The credential reads
+    /// (current_cred_*_fast(), perm::current()) are safe code over these.
+    CurTaskThreadRef { task: &'a mut Option<&'static Task>, thread: &'a mut Option<&'static crate::process::Thread> },
     CurIsInitMntNs,
     CurCanWalkSameFs,
     CurCgV2Raw,
@@ -1815,135 +1809,16 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 }
                 0o022
             }
-            ArchSchedOp::CurCredUid => {
+            ArchSchedOp::CurTaskThreadRef { task, thread } => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                *task = None;
+                *thread = None;
                 if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_uid.load_relaxed() as u64;
-                    }
+                    *task = Some(&*p);
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        if (*tp).own_cred_active.load() {
-                            return (*tp).own_cred_uid.load_relaxed() as u64;
-                        }
-                        let pr = &(*tp).process;
-                        return pr.cred_uid.load_relaxed() as u64;
-                    }
+                    if !tp.is_null() { *thread = Some(&*tp); }
                 }
                 0
-            }
-            ArchSchedOp::CurCredEuid => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_euid.load_relaxed() as u64;
-                    }
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        if (*tp).own_cred_active.load() {
-                            return (*tp).own_cred_euid.load_relaxed() as u64;
-                        }
-                        let pr = &(*tp).process;
-                        return pr.cred_euid.load_relaxed() as u64;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurCredFsuid => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_fsuid.load_relaxed() as u64;
-                    }
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        if (*tp).own_cred_active.load() {
-                            return (*tp).own_cred_fsuid.load_relaxed() as u64;
-                        }
-                        let pr = &(*tp).process;
-                        return pr.cred_fsuid.load_relaxed() as u64;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurCredEgid => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_egid.load_relaxed() as u64;
-                    }
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        if (*tp).own_cred_active.load() {
-                            return (*tp).own_cred_egid.load_relaxed() as u64;
-                        }
-                        let pr = &(*tp).process;
-                        return pr.cred_egid.load_relaxed() as u64;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurCredFsgid => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_fsgid.load_relaxed() as u64;
-                    }
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        if (*tp).own_cred_active.load() {
-                            return (*tp).own_cred_fsgid.load_relaxed() as u64;
-                        }
-                        let pr = &(*tp).process;
-                        return pr.cred_fsgid.load_relaxed() as u64;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurCredUserns => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_userns.load_relaxed() as u64;
-                    }
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        if (*tp).own_cred_active.load() {
-                            return (*tp).own_cred_userns.load_relaxed() as u64;
-                        }
-                        let pr = &(*tp).process;
-                        return pr.cred_userns.load_relaxed() as u64;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurOwnCred { out } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() && (*tp).own_cred_active.load() {
-                        *out = *(*tp).own_cred.lock_irqsave();
-                        return if out.is_some() { 1 } else { 0 };
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurCredCapEff => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    if (*p).override_cred_active.load() {
-                        return (*p).override_cred_cap_eff.load_relaxed();
-                    }
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        if (*tp).own_cred_active.load() {
-                            return (*tp).own_cred_cap_eff.load_relaxed();
-                        }
-                        let pr = &(*tp).process;
-                        return pr.cred_cap_eff.load_relaxed();
-                    }
-                }
-                u64::MAX
             }
             ArchSchedOp::CurIsInitMntNs => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
@@ -2974,37 +2849,114 @@ pub fn current_umask_fast() -> u32 {
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_uid_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurCredUid) as u32
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_uid.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_uid.load_relaxed() } else { x.process.cred_uid.load_relaxed() },
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_euid_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurCredEuid) as u32
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_euid.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_euid.load_relaxed() } else { x.process.cred_euid.load_relaxed() },
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_fsuid_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurCredFsuid) as u32
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_fsuid.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_fsuid.load_relaxed() } else { x.process.cred_fsuid.load_relaxed() },
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_egid_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurCredEgid) as u32
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_egid.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_egid.load_relaxed() } else { x.process.cred_egid.load_relaxed() },
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_fsgid_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurCredFsgid) as u32
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_fsgid.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_fsgid.load_relaxed() } else { x.process.cred_fsgid.load_relaxed() },
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_userns_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurCredUserns) as u32
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_userns.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_userns.load_relaxed() } else { x.process.cred_userns.load_relaxed() },
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cred_cap_eff_fast() -> u64 {
-    arch_sched_op(ArchSchedOp::CurCredCapEff)
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    if let Some(t) = tk {
+        if t.override_cred_active.load() {
+            return t.override_cred_cap_eff.load_relaxed();
+        }
+    }
+    match th {
+        Some(x) => if x.own_cred_active.load() { x.own_cred_cap_eff.load_relaxed() } else { x.process.cred_cap_eff.load_relaxed() },
+        None => u64::MAX,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]

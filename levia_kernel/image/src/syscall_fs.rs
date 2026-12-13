@@ -33,6 +33,9 @@ pub(crate) exec static INODE_FLAGS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(
 pub(crate) exec static INODE_FLAGS_MAP_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 pub(crate) exec static IMMUTABLE_APPEND_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static XATTRS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
+/// Set once any security.capability has been set: from then on a write or a
+/// chown removes it (file_remove_privs(), chown_common()).
+exec static FCAPS_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 exec static APPEND_LOCK_CLASS: LockClass = LockClass::new("append_write");
 exec static APPEND_LOCK_0: sync::mutex::Mutex<()> = sync::mutex::Mutex::new(&APPEND_LOCK_CLASS, ());
 exec static APPEND_LOCK_1: sync::mutex::Mutex<()> = sync::mutex::Mutex::new(&APPEND_LOCK_CLASS, ());
@@ -1725,12 +1728,16 @@ pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: 
                 }
             }
             // security_inode_killpriv(): a write drops security.capability,
-            // whoever writes (here for the xattrs this file keeps itself).
-            if XATTRS_ACTIVE.load_relaxed() && !vfs::vops::str_eq(fs_name, "ext4") {
-                let key = (f_ns.fs_id(*loc), loc.ino);
-                let mut map = XATTRS.lock_irqsave();
-                if let Some(attrs) = map.get_mut(&key) {
-                    let _ = attrs.remove(&String::from("security.capability"));
+            // whoever writes: the filesystem's own copy (tmpfs, ext4) and the
+            // one this file keeps for filesystems without xattrs.
+            if FCAPS_ACTIVE.load_relaxed() {
+                let _ = fs.fs_ctl(loc.ino, vfs::FsOp::RemoveXattr("security.capability"));
+                if XATTRS_ACTIVE.load_relaxed() && !vfs::vops::str_eq(fs_name, "ext4") {
+                    let key = (f_ns.fs_id(*loc), loc.ino);
+                    let mut map = XATTRS.lock_irqsave();
+                    if let Some(attrs) = map.get_mut(&key) {
+                        let _ = attrs.remove(&String::from("security.capability"));
+                    }
                 }
             }
             let n = fs.write(loc.ino, pos, buf)?;
@@ -5503,7 +5510,23 @@ pub(crate) fn do_renameat2_path(v: &Arc<Vfs>, ob: Loc, o: &str, nb: Loc, n: &str
     if let (Ok(ol), Ok(nl)) = (v.resolve(ob, o, false), v.resolve(nb, n, false)) {
         if ol == nl { return Ok(0); }
         if ol.mnt == nl.mnt {
-            if let (Ok(op), Ok(np)) = (v.path_of(ol), v.path_of(nl)) {
+            // Vfs::path_of() walks "..", which only a directory has: name
+            // each side by its parent's path and its last component.
+            let op_r = match v.resolve_parent(ob, o) {
+                Ok((dl, nm)) => match v.path_of(dl) {
+                    Ok(pp) => Ok(join_slash_path(&pp, &nm)),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            let np_r = match v.resolve_parent(nb, n) {
+                Ok((dl, nm)) => match v.path_of(dl) {
+                    Ok(pp) => Ok(join_slash_path(&pp, &nm)),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            if let (Ok(op), Ok(np)) = (op_r, np_r) {
                 let op_b = op.as_str().as_bytes();
                 let np_b = np.as_str().as_bytes();
                 let new_above = np_b.len() < op_b.len() && vfs::vops::str_starts_with(&op, &np)
@@ -5643,7 +5666,7 @@ pub(crate) fn sys_faccessat(dirfd: i32, path: u64, mode: u32, flags: u32) -> R {
             if !acl_bytes.is_empty() {
                 let mut c = crate::perm::cred_for_inode(&a);
                 let (uid, gid) = if flags & AT_EACCESS != 0 {
-                    (c.euid, c.egid)
+                    (c.fsuid, c.fsgid)
                 } else {
                     const CAP_FS_MASK: u64 = (1u64 << crate::perm::CAP_DAC_OVERRIDE) | (1u64 << crate::perm::CAP_DAC_READ_SEARCH);
                     if c.uid != 0 { c.cap_eff &= !CAP_FS_MASK; } else { c.cap_eff |= c.cap_prm & CAP_FS_MASK; }
@@ -5794,6 +5817,18 @@ pub(crate) fn do_chown_loc(v: &Arc<Vfs>, l: Loc, par: Option<(Loc, String)>, uid
     }
     let (fs_uid, fs_gid) = v.map_ugid_from_user(l, uid_opt, gid_opt)?;
     v.fs(l).setattr(l.ino, &vfs::SetAttr { uid: fs_uid, gid: fs_gid, mode, ..Default::default() })?;
+    // chown_common(): ATTR_KILL_PRIV on a non-directory, so
+    // security_inode_killpriv() drops security.capability.
+    if FCAPS_ACTIVE.load_relaxed() && !vfs::is_dir(a.mode) {
+        let _ = v.fs(l).fs_ctl(l.ino, vfs::FsOp::RemoveXattr("security.capability"));
+        if XATTRS_ACTIVE.load_relaxed() {
+            let key = (v.fs_id(l), l.ino);
+            let mut map = XATTRS.lock_irqsave();
+            if let Some(attrs) = map.get_mut(&key) {
+                let _ = attrs.remove(&String::from("security.capability"));
+            }
+        }
+    }
     notify_attrib(v, &par, l, vfs::is_dir(a.mode), crate::anon::DN_ATTRIB);
     if crate::anon::has_inotify_watches() {
         let (par_k, par_name) = match &par {
@@ -8771,6 +8806,9 @@ pub(crate) fn do_setxattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String>
     }
     if vfs::vops::str_eq(&name, "system.posix_acl_default") {
         DEFAULT_ACL_ACTIVE.store(true);
+    }
+    if vfs::vops::str_eq(&name, "security.capability") {
+        FCAPS_ACTIVE.store(true);
     }
     match v.fs(l).fs_ctl(l.ino, vfs::FsOp::SetXattr { name: &name, val: &val, flags }) {
         Ok(_) => return Ok(0),

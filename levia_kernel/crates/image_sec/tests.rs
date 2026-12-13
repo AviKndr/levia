@@ -6,6 +6,7 @@ fn test_cred_grants_cap_matches_cred_has() {
         uid: 0, euid: 0, suid: 0, fsuid: 0, gid: 0, egid: 0, sgid: 0, fsgid: 0,
         ngroups: 0, groups: [0u32; perm::NGROUPS_MAX],
         cap_eff: 0, cap_prm: 0, cap_inh: 0, cap_bnd: 0, userns: 0,
+        securebits: 0,
     };
     let mut granted = 0;
     for userns in [0u32, 1, 7] {
@@ -44,6 +45,7 @@ fn test_perm_dac_and_signal() {
         cap_inh: 0,
         cap_bnd: 0,
         userns: 0,
+        securebits: 0,
     };
     let mut file = vfs::Attr::default();
     file.mode = 0o600;
@@ -217,6 +219,7 @@ fn base_cred(uid: u32) -> perm::Cred {
         cap_inh: 0,
         cap_bnd: perm::CAP_FULL,
         userns: 0,
+        securebits: 0,
     }
 }
 
@@ -964,6 +967,7 @@ fn test_apply_capset_cred_child_userns_setpcap() {
         cap_inh: 0,
         cap_bnd: perm::CAP_FULL,
         userns: 1,
+        securebits: 0,
         ngroups: 0,
         groups: [0; 64],
     };
@@ -1304,3 +1308,22 @@ fn test_selinux_binary_policydb_enforcement_and_fail_closed() {
     }
 }
 
+
+#[test]
+fn test_check_real_cred_at_eaccess_uses_fsuid() {
+    // root after setfsuid(1000): the filesystem capabilities are gone from
+    // the effective set, and AT_EACCESS checks as fsuid 1000, which owns the
+    // 0400 file; without AT_EACCESS the real uid (root) is used.
+    let mut c = base_cred(0);
+    c.fsuid = 1000;
+    c.cap_eff &= !((1u64 << perm::CAP_DAC_OVERRIDE) | (1u64 << perm::CAP_DAC_READ_SEARCH));
+    let mut file = vfs::Attr::default();
+    file.mode = vfs::S_IFREG | 0o400;
+    file.uid = 1000;
+    file.gid = 1000;
+    assert_eq!(perm::check_real_cred(&c, &file, vfs::MAY_READ, true), Ok(()));
+    assert_eq!(perm::check_real_cred(&c, &file, vfs::MAY_READ, false), Ok(()));
+    let mut other = c;
+    other.fsuid = 2000;
+    assert_eq!(perm::check_real_cred(&other, &file, vfs::MAY_READ, true), Err(vfs::errno::EACCES));
+}

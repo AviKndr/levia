@@ -2445,7 +2445,6 @@ pub fn cred_setuid(prev: &crate::perm::Cred, u: u32, secbits: u64) -> (res: Resu
         return Err(EPERM);
     }
     c.fsuid = c.euid;
-    c.fsgid = c.egid;
     let clear_amb = cred_fix_caps(prev, &mut c, secbits);
     Ok((c, clear_amb))
 }
@@ -2494,7 +2493,6 @@ pub fn cred_setreuid(
         c.suid = c.euid;
     }
     c.fsuid = c.euid;
-    c.fsgid = c.egid;
     let clear_amb = cred_fix_caps(prev, &mut c, secbits);
     Ok((c, clear_amb))
 }
@@ -2513,7 +2511,12 @@ pub fn cred_setresuid(
         res.is_ok() ==> ({
             let (nc, clear_amb) = res.unwrap();
             spec_cred_cap_wf(nc)
-                && nc.fsuid == nc.euid
+                && (((r == NOCHANGE_ID || r == prev.uid)
+                    && (e == NOCHANGE_ID || (e == prev.euid && e == prev.fsuid))
+                    && (s == NOCHANGE_ID || s == prev.suid)) ==> (nc == *prev && !clear_amb))
+                && (!((r == NOCHANGE_ID || r == prev.uid)
+                    && (e == NOCHANGE_ID || (e == prev.euid && e == prev.fsuid))
+                    && (s == NOCHANGE_ID || s == prev.suid)) ==> nc.fsuid == nc.euid)
                 && (r == NOCHANGE_ID ==> nc.uid == prev.uid)
                 && (r != NOCHANGE_ID ==> nc.uid == r)
                 && (e == NOCHANGE_ID ==> nc.euid == prev.euid)
@@ -2532,6 +2535,14 @@ pub fn cred_setresuid(
         }),
         res.is_err() ==> (!spec_cred_has(*prev, crate::perm::CAP_SETUID) && match res { Err(e) => e == EPERM, Ok(_) => false }),
 {
+    // kernel/sys.c: nothing to change (each given ID is already the old one,
+    // and a given euid is also the old fsuid) returns 0 untouched.
+    if (r == NOCHANGE_ID || r == prev.uid)
+        && (e == NOCHANGE_ID || (e == prev.euid && e == prev.fsuid))
+        && (s == NOCHANGE_ID || s == prev.suid)
+    {
+        return Ok((*prev, false));
+    }
     if !prev.has(crate::perm::CAP_SETUID) {
         if r != NOCHANGE_ID && r != prev.uid && r != prev.euid && r != prev.suid {
             return Err(EPERM);
@@ -2554,7 +2565,6 @@ pub fn cred_setresuid(
         c.suid = s;
     }
     c.fsuid = c.euid;
-    c.fsgid = c.egid;
     let clear_amb = cred_fix_caps(prev, &mut c, secbits);
     Ok((c, clear_amb))
 }
@@ -2596,7 +2606,6 @@ pub fn cred_setgid(prev: &crate::perm::Cred, g: u32) -> (res: Result<crate::perm
     } else {
         return Err(EPERM);
     }
-    c.fsuid = c.euid;
     c.fsgid = c.egid;
     Ok(c)
 }
@@ -2636,7 +2645,6 @@ pub fn cred_setregid(prev: &crate::perm::Cred, r: u32, e: u32) -> (res: Result<c
     if r != NOCHANGE_ID || (e != NOCHANGE_ID && e != old_r) {
         c.sgid = c.egid;
     }
-    c.fsuid = c.euid;
     c.fsgid = c.egid;
     Ok(c)
 }
@@ -2648,7 +2656,12 @@ pub fn cred_setresgid(prev: &crate::perm::Cred, r: u32, e: u32, s: u32) -> (res:
         res.is_ok() ==> ({
             let nc = res.unwrap();
             spec_cred_cap_wf(nc)
-                && nc.fsgid == nc.egid
+                && (((r == NOCHANGE_ID || r == prev.gid)
+                    && (e == NOCHANGE_ID || (e == prev.egid && e == prev.fsgid))
+                    && (s == NOCHANGE_ID || s == prev.sgid)) ==> nc == *prev)
+                && (!((r == NOCHANGE_ID || r == prev.gid)
+                    && (e == NOCHANGE_ID || (e == prev.egid && e == prev.fsgid))
+                    && (s == NOCHANGE_ID || s == prev.sgid)) ==> nc.fsgid == nc.egid)
                 && nc.cap_eff == prev.cap_eff
                 && nc.cap_prm == prev.cap_prm
                 && (r == NOCHANGE_ID ==> nc.gid == prev.gid)
@@ -2665,6 +2678,12 @@ pub fn cred_setresgid(prev: &crate::perm::Cred, r: u32, e: u32, s: u32) -> (res:
         }),
         res.is_err() ==> (!spec_cred_has(*prev, crate::perm::CAP_SETGID) && match res { Err(e) => e == EPERM, Ok(_) => false }),
 {
+    if (r == NOCHANGE_ID || r == prev.gid)
+        && (e == NOCHANGE_ID || (e == prev.egid && e == prev.fsgid))
+        && (s == NOCHANGE_ID || s == prev.sgid)
+    {
+        return Ok(*prev);
+    }
     if !prev.has(crate::perm::CAP_SETGID) {
         if r != NOCHANGE_ID && r != prev.gid && r != prev.egid && r != prev.sgid {
             return Err(EPERM);
@@ -2686,7 +2705,6 @@ pub fn cred_setresgid(prev: &crate::perm::Cred, r: u32, e: u32, s: u32) -> (res:
     if s != NOCHANGE_ID {
         c.sgid = s;
     }
-    c.fsuid = c.euid;
     c.fsgid = c.egid;
     Ok(c)
 }
@@ -6972,16 +6990,13 @@ fn apply_uid_cred(op: UidCredOp) -> R {
         None => return Err(EPERM),
     };
     let uns = crate::nsproxy::current().user;
-    let secbits = match p.prctl.lock_irqsave().get(&PR_SET_SECUREBITS) {
-        Some(v) => *v,
-        None => 0,
-    };
     let me = current_thread();
     let ths = p.threads.lock_irqsave().clone();
     let (drop_amb, cred_before, cred_after) = {
         let mut g = p.cred.lock_irqsave();
         let own = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
         let cred_before = crate::perm::pick_cred(own, *g);
+        let secbits = cred_before.securebits as u64;
         if uns.id == 0 {
             let (nc, drop_amb) = eval_uid_cred(&cred_before, secbits, &op)?;
             let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
@@ -8704,11 +8719,21 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
         PR_SET_DUMPABLE => { let v = validate_prctl_bool_flag(arg)?; prctl_set(&p, PR_GET_DUMPABLE, prctl_dumpable_encode(v)); Ok(0) }
         PR_GET_DUMPABLE => Ok(prctl_dumpable_decode(prctl_get(&p, PR_GET_DUMPABLE)) as i64),
         PR_SET_KEEPCAPS => {
-            let next = prctl_set_keepcaps(prctl_get(&p, PR_SET_SECUREBITS), arg)?;
-            prctl_set(&p, PR_SET_SECUREBITS, next);
+            let me = current_thread();
+            let ths = p.threads.lock_irqsave().clone();
+            let mut g = p.cred.lock_irqsave();
+            let own = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
+            let mut nc = crate::perm::pick_cred(own, *g);
+            let _ = prctl_set_keepcaps(nc.securebits as u64, arg)?;
+            nc.securebits = if arg != 0 {
+                nc.securebits | crate::perm::SECBIT_KEEP_CAPS
+            } else {
+                nc.securebits & !crate::perm::SECBIT_KEEP_CAPS
+            };
+            let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
             Ok(0)
         }
-        PR_GET_KEEPCAPS => Ok(prctl_get_keepcaps(prctl_get(&p, PR_SET_SECUREBITS)) as i64),
+        PR_GET_KEEPCAPS => Ok(prctl_get_keepcaps(crate::perm::current().securebits as u64) as i64),
         PR_GET_SECCOMP => Ok(p.seccomp_mode.load() as i64),
         PR_SET_SECCOMP => match arg {
             1 => crate::seccomp::set_mode_strict(),
@@ -8729,7 +8754,7 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
             let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
             Ok(0)
         }
-        PR_GET_SECUREBITS => Ok(prctl_get(&p, PR_SET_SECUREBITS) as i64),
+        PR_GET_SECUREBITS => Ok(crate::perm::current().securebits as i64),
         PR_SET_SECUREBITS => {
             if arg > u32::MAX as u64 { return Err(EPERM); }
             crate::perm::set_securebits_current(arg as u32)?;
@@ -8756,7 +8781,7 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
         PR_GET_NO_NEW_PRIVS => { validate_prctl_no_new_privs(false, arg, arg3, arg4, arg5)?; Ok(prctl_get(&p, PR_SET_NO_NEW_PRIVS) as i64) }
         PR_CAP_AMBIENT => {
             let c = crate::perm::current();
-            let secbits = prctl_get(&p, PR_SET_SECUREBITS);
+            let secbits = c.securebits as u64;
             let raw_amb = prctl_get(&p, PR_CAP_AMBIENT);
             let cp = c.cap_prm;
             let ci = c.cap_inh;

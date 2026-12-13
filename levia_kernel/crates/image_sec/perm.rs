@@ -296,6 +296,8 @@ pub struct Cred {
     /// The user namespace (nsproxy's id; 0 the initial one). Its
     /// capabilities hold within it (nsproxy::ns_capable()), not here.
     pub userns: u32,
+    /// SECBIT_* (prctl PR_SET_SECUREBITS), per task as in Linux's struct cred.
+    pub securebits: u32,
 }
 
 pub open spec fn spec_cred_has(c: Cred, cap: u32) -> bool {
@@ -331,6 +333,7 @@ impl Cred {
             gid: 0, egid: 0, sgid: 0, fsgid: 0,
             ngroups: 0, groups: [0; NGROUPS_MAX],
             cap_eff: CAP_FULL, cap_prm: CAP_FULL, cap_inh: 0, cap_bnd: CAP_FULL, userns: 0,
+            securebits: 0,
         };
         proof {
             assert((CAP_FULL & !CAP_FULL) == 0u64) by (bit_vector);
@@ -392,9 +395,6 @@ impl Cred {
         self.contains_group(self.fsgid, g)
     }
 
-    fn in_group_e(&self, g: u32) -> bool {
-        self.contains_group(self.egid, g)
-    }
 
     fn in_group_real(&self, g: u32) -> bool {
         self.contains_group(self.gid, g)
@@ -667,8 +667,10 @@ pub fn check_real_cred(c: &Cred, a: &Attr, mask: u32, effective: bool) -> (res: 
     ensures
         res.is_err() ==> res.unwrap_err() == EACCES,
 {
+    // faccessat(AT_EACCESS) keeps the caller's credentials, as an open
+    // does: the filesystem IDs, not euid and egid (do_faccessat()).
     if effective {
-        return permission(c, a, mask, c.euid, c.in_group_e(a.gid));
+        return permission(c, a, mask, c.fsuid, c.in_group(a.gid));
     }
     let mut r = *c;
     r.fsuid = c.uid;

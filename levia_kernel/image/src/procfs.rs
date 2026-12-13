@@ -1786,7 +1786,18 @@ impl ProcFs {
                     }
                     (ign, cgt)
                 };
-                let cr = p.cred();
+                // /proc/<pid>/task/<tid>/status: that thread's own credentials.
+                let cr = if idx != 0 {
+                    match process::find_thread(idx) {
+                        Some(th) => {
+                            let own = if th.process.pid == pid { *th.own_cred.lock_irqsave() } else { None };
+                            crate::perm::pick_cred(own, p.cred())
+                        }
+                        None => p.cred(),
+                    }
+                } else {
+                    p.cred()
+                };
                 let st = match Self::state(&p, idx) {
                     'R' => "R (running)",
                     'Z' => "Z (zombie)",
