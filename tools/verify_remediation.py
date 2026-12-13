@@ -58,6 +58,11 @@ EXPECTED_CASES = [
     "linkat_empty_path_opener_creds",
     "setfsuid_drops_cap_fs_set",
     "pidfd_thread_exit_record",
+    "linkat_empty_path_flag_relative_name",
+    "linkat_empty_path_thread_creds",
+    "dotdot_from_deleted_dir",
+    "symlink_follow_updates_atime",
+    "mremap_shared_anon_sigbus",
 ]
 
 

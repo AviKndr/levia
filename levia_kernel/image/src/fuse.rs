@@ -1162,6 +1162,7 @@ impl FileSystem for FuseFs {
                 Ok(FsOpReply::Ok)
             }
             FsOp::GetIflags | FsOp::SetIflags(_) => Err(ENOTTY),
+            FsOp::LinkFollowed { .. } => Ok(FsOpReply::Ok),
         }
     }
 }

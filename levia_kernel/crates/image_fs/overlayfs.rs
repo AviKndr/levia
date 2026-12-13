@@ -2286,7 +2286,7 @@ impl FileSystem for OverlayFs {
                 let (fs, uino) = self.copy_up(path.as_slice())?;
                 fs.fs_ctl(uino, FsOp::RemoveXattr(name))
             }
-            FsOp::GetIflags | FsOp::FlushFile(_) => {
+            FsOp::GetIflags | FsOp::FlushFile(_) | FsOp::LinkFollowed { .. } => {
                 let (_, fs, bino, _) = self.resolve_backing(path.as_slice())?;
                 fs.fs_ctl(bino, op)
             }

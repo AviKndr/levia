@@ -259,7 +259,7 @@ pub trait FileSystem: Send + Sync {
     }
     fn fs_ctl(&self, _ino: Ino, op: FsOp<'_>) -> Result<FsOpReply> {
         match op {
-            FsOp::FlushFile(_) | FsOp::Forget(_) => Ok(FsOpReply::Ok),
+            FsOp::FlushFile(_) | FsOp::Forget(_) | FsOp::LinkFollowed { .. } => Ok(FsOpReply::Ok),
             FsOp::FsyncFile(_) => {
                 self.sync()?;
                 Ok(FsOpReply::Ok)
@@ -1197,7 +1197,12 @@ impl Vfs {
         if !is_dir(dir_attr.mode) {
             return (Err(ENOTDIR), Some(dir_attr));
         }
-        if dir_attr.nlink == 0 {
+        // A dead directory has no names, but `..` still leads to its old
+        // parent (follow_dotdot()) where the filesystem keeps that parent
+        // for it (ramfs: retire_dir()).
+        if dir_attr.nlink == 0
+            && !(name == ".." && (vops::str_eq(fs.name(), "tmpfs") || vops::str_eq(fs.name(), "ramfs")))
+        {
             return (Err(ENOENT), Some(dir_attr));
         }
         if perm().is_some() && is_dir(dir_attr.mode) && fs.default_permissions() {
@@ -1933,6 +1938,9 @@ impl Vfs {
                     return Err(ELOOP);
                 }
                 let target = self.fs(next).readlink(next.ino)?;
+                if !self.is_ro(next) {
+                    let _ = self.fs(next).fs_ctl(next.ino, FsOp::LinkFollowed { mnt_flags: self.mount_flags(next) });
+                }
                 let target_bytes = target.as_str().as_bytes();
                 if target_bytes.is_empty() {
                     return Err(ENOENT);
@@ -5812,6 +5820,9 @@ impl Vfs {
                             let st = self.stat(lnk)?;
                             if !is_lnk(st.mode) { break; }
                             let target = self.fs(lnk).readlink(lnk.ino)?;
+                            if !self.is_ro(lnk) {
+                                let _ = self.fs(lnk).fs_ctl(lnk.ino, FsOp::LinkFollowed { mnt_flags: self.mount_flags(lnk) });
+                            }
                             if target.as_str().as_bytes().len() == 0 { return Err(ENOENT); }
                             if vops::bytes_ends_with(target.as_str().as_bytes(), b"/") { return Err(EISDIR); }
                             let (nd, nn) = self.resolve_parent_ex(d, cwd, &target, resolve)?;

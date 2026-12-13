@@ -1829,6 +1829,181 @@ static void case_pidfd_thread_exit_record(void) {
                 pfd >= 0 && r == 0 && (info.mask & 8) && WIFSIGNALED(info.exit_code) && WTERMSIG(info.exit_code) == SIGKILL, det);
 }
 
+/* linkat(dirfd, name, ..., AT_EMPTY_PATH): do_linkat() sets
+ * LOOKUP_LINKAT_EMPTY whenever the flag is given, and path_init() checks the
+ * dirfd's f_cred for any relative name, not only "". Stock 7.3, dirfd opened
+ * before a capset() commit: relative name ENOENT, absolute name and no flag
+ * both link. */
+static int rm_lk2(int dfd, const char *old, int flags, const char *name) {
+    unlink(name);
+    int r = linkat(dfd, old, AT_FDCWD, name, flags);
+    int e = r == 0 ? 0 : errno;
+    unlink(name);
+    return e;
+}
+static void case_linkat_empty_path_flag_relative_name(void) {
+    mkdir("/tmp/rm_lr_dir", 0755);
+    close(open("/tmp/rm_lr_dir/f", O_CREAT | O_WRONLY, 0644));
+    int drop = drop_cap_effective(CAP_DAC_READ_SEARCH);
+    int dfd = open("/tmp/rm_lr_dir", O_RDONLY | O_DIRECTORY);
+    int commit = drop_cap_effective(CAP_DAC_READ_SEARCH);
+    int rel = rm_lk2(dfd, "f", AT_EMPTY_PATH, "/tmp/rm_lr_a");
+    int abs_ = rm_lk2(dfd, "/tmp/rm_lr_dir/f", AT_EMPTY_PATH, "/tmp/rm_lr_b");
+    int noflag = rm_lk2(dfd, "f", 0, "/tmp/rm_lr_c");
+    int dfd2 = open("/tmp/rm_lr_dir", O_RDONLY | O_DIRECTORY); /* under the current cred */
+    int same = rm_lk2(dfd2, "f", AT_EMPTY_PATH, "/tmp/rm_lr_d");
+    char det[200];
+    snprintf(det, sizeof(det), "capset=%d/%d relative_with_flag=%d absolute_with_flag=%d relative_no_flag=%d same_cred_relative_with_flag=%d",
+             drop, commit, rel, abs_, noflag, same);
+    report_case("linkat_empty_path_flag_relative_name",
+                drop == 0 && commit == 0 && rel == ENOENT && abs_ == 0 && noflag == 0 && same == 0, det);
+}
+
+/* Each thread's credentials are its own struct cred (Linux compares f_cred
+ * with current_cred()). Stock 7.3: a sibling that existed before the
+ * leader's commit keeps the old cred (0) and the leader does not (ENOENT);
+ * a thread made by a thread with its own cred shares it (0); a thread's own
+ * commit makes a new one (ENOENT). */
+static int rm_lt_go[2], rm_lt_done[2], rm_lt_fd, rm_lt_sib = -9;
+static int rm_lt_fdn, rm_lt_child = -9, rm_lt_own = -9, rm_lt_commit = -9;
+static void *rm_lt_sibling(void *a) {
+    (void)a;
+    char c;
+    read(rm_lt_go[0], &c, 1);
+    rm_lt_sib = rm_lk(rm_lt_fd, "/tmp/rm_lt_sib");
+    write(rm_lt_done[1], "x", 1);
+    return NULL;
+}
+static void *rm_lt_grandchild(void *a) { (void)a; rm_lt_child = rm_lk(rm_lt_fdn, "/tmp/rm_lt_gc"); return NULL; }
+static void *rm_lt_nonleader(void *a) {
+    (void)a;
+    rm_lt_commit = drop_cap_effective(CAP_DAC_READ_SEARCH);
+    rm_lt_fdn = open("/tmp/rm_lk_src", O_RDONLY);
+    pthread_t g;
+    pthread_create(&g, NULL, rm_lt_grandchild, NULL);
+    pthread_join(g, NULL);
+    int f3 = open("/tmp/rm_lk_src", O_RDONLY);
+    drop_cap_effective(CAP_DAC_READ_SEARCH);
+    rm_lt_own = rm_lk(f3, "/tmp/rm_lt_own");
+    return NULL;
+}
+static void case_linkat_empty_path_thread_creds(void) {
+    close(open("/tmp/rm_lk_src", O_CREAT | O_WRONLY, 0644));
+    int drop = drop_cap_effective(CAP_DAC_READ_SEARCH);
+    if (pipe(rm_lt_go) || pipe(rm_lt_done)) { report_case("linkat_empty_path_thread_creds", 0, "pipe failed"); return; }
+    rm_lt_fd = open("/tmp/rm_lk_src", O_RDONLY);
+    pthread_t s;
+    pthread_create(&s, NULL, rm_lt_sibling, NULL);
+    usleep(20000);
+    drop_cap_effective(CAP_DAC_READ_SEARCH); /* the leader's commit */
+    write(rm_lt_go[1], "x", 1);
+    char c;
+    read(rm_lt_done[0], &c, 1);
+    pthread_join(s, NULL);
+    int leader = rm_lk(rm_lt_fd, "/tmp/rm_lt_leader");
+    pthread_t n;
+    pthread_create(&n, NULL, rm_lt_nonleader, NULL);
+    pthread_join(n, NULL);
+    char det[200];
+    snprintf(det, sizeof(det), "capset=%d/%d pinned_sibling=%d leader_after_commit=%d thread_of_nonleader=%d nonleader_after_own_commit=%d",
+             drop, rm_lt_commit, rm_lt_sib, leader, rm_lt_child, rm_lt_own);
+    report_case("linkat_empty_path_thread_creds",
+                drop == 0 && rm_lt_commit == 0 && rm_lt_sib == 0 && leader == ENOENT && rm_lt_child == 0 &&
+                rm_lt_own == ENOENT, det);
+}
+
+/* follow_dotdot(): ".." from a deleted directory reaches its old parent,
+ * deleted too (the child dentry holds d_parent); other names in a dead
+ * directory are ENOENT. gVisor UnlinkTest.ChdirProcSelfFdParentDeleted. */
+static void case_dotdot_from_deleted_dir(void) {
+    mkdir("/tmp/rm_dd", 0755);
+    mkdir("/tmp/rm_dd/i", 0755);
+    int fd = open("/tmp/rm_dd/i", O_RDONLY | O_DIRECTORY);
+    int r1 = rmdir("/tmp/rm_dd/i") == 0 ? 0 : errno;
+    int r2 = rmdir("/tmp/rm_dd") == 0 ? 0 : errno;
+    char p[64];
+    snprintf(p, sizeof(p), "/proc/self/fd/%d/..", fd);
+    int cd = chdir(p) == 0 ? 0 : errno;
+    struct stat st;
+    int nl = stat(".", &st) == 0 ? (int)st.st_nlink : -errno;
+    int in_dead = openat(fd, "x", O_RDONLY) >= 0 ? 0 : errno;
+    chdir("/");
+    close(fd);
+    char det[160];
+    snprintf(det, sizeof(det), "fd=%d rmdir=%d/%d chdir_dotdot=%d dot_nlink=%d lookup_in_dead_dir=%d",
+             fd, r1, r2, cd, nl, in_dead);
+    report_case("dotdot_from_deleted_dir", fd >= 0 && r1 == 0 && r2 == 0 && cd == 0 && nl == 0 && in_dead == ENOENT, det);
+}
+
+/* pick_link() touches the link's atime (relatime: atime <= mtime), without
+ * a ctime change. gVisor SymlinkTest.FollowUpdatesATime. */
+static void case_symlink_follow_updates_atime(void) {
+    unlink("/tmp/rm_sa_l");
+    close(open("/tmp/rm_sa_f", O_CREAT | O_WRONLY, 0644));
+    int sl = symlink("/tmp/rm_sa_f", "/tmp/rm_sa_l") == 0 ? 0 : errno;
+    struct timespec ts[2] = { { 1000, 0 }, { 1000, 0 } };
+    int ut = utimensat(AT_FDCWD, "/tmp/rm_sa_l", ts, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : errno;
+    struct stat a, b;
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    lstat("/tmp/rm_sa_l", &a);
+    int fd = open("/tmp/rm_sa_l", O_RDONLY);
+    if (fd >= 0) close(fd);
+    lstat("/tmp/rm_sa_l", &b);
+    int ctime_same = a.st_ctim.tv_sec == b.st_ctim.tv_sec && a.st_ctim.tv_nsec == b.st_ctim.tv_nsec;
+    char det[160];
+    snprintf(det, sizeof(det), "symlink=%d utimensat=%d open_fd=%d atime_before=%ld atime_after=%ld ctime_same=%d",
+             sl, ut, fd, (long)a.st_atime, (long)b.st_atime, ctime_same);
+    report_case("symlink_follow_updates_atime",
+                sl == 0 && ut == 0 && fd >= 0 && a.st_atime == 1000 && b.st_atime > 1000 && ctime_same, det);
+}
+
+/* A shared anonymous mapping grown by mremap past its shmem object: the
+ * old pages keep their data, the new one is SIGBUS (shmem_fault() past
+ * i_size), read-write or read-only. gVisor MremapDeathTest.SharedAnon. */
+static int rm_mr_ro(long pg) {
+    pid_t c = fork();
+    if (c == 0) {
+        char *m = mmap(NULL, 2 * pg, PROT_READ, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) _exit(9);
+        char *n = mremap(m, 2 * pg, 3 * pg, MREMAP_MAYMOVE);
+        if (n == MAP_FAILED) _exit(11);
+        if (n[0] != 0 || n[pg] != 0) _exit(12);
+        volatile char x = n[2 * pg];
+        (void)x;
+        _exit(0);
+    }
+    int st = 0;
+    waitpid(c, &st, 0);
+    return st;
+}
+static void case_mremap_shared_anon_sigbus(void) {
+    long pg = sysconf(_SC_PAGESIZE);
+    int ro = rm_mr_ro(pg);
+    pid_t c = fork();
+    if (c == 0) {
+        char *res = mmap(NULL, 4 * pg, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        char *m = mmap(res, 2 * pg, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (m == MAP_FAILED) _exit(9);
+        memset(m, 'a', pg);
+        memset(m + pg, 'b', pg);
+        if (mremap(m, 2 * pg, pg, 0) != m) _exit(10);
+        char *n = mremap(m, pg, 3 * pg, MREMAP_MAYMOVE | MREMAP_FIXED, m + pg);
+        if (n != m + pg) _exit(11);
+        if (n[0] != 'a' || n[pg] != 'b') _exit(12);
+        volatile char x = n[2 * pg];
+        (void)x;
+        _exit(0);
+    }
+    int st = 0;
+    waitpid(c, &st, 0);
+    char det[128];
+    snprintf(det, sizeof(det), "rw_child_status=0x%x ro_child_status=0x%x (exit 9-12: mmap, mremap or data; SIGBUS=%d expected)",
+             st, ro, SIGBUS);
+    report_case("mremap_shared_anon_sigbus",
+                WIFSIGNALED(st) && WTERMSIG(st) == SIGBUS && WIFSIGNALED(ro) && WTERMSIG(ro) == SIGBUS, det);
+}
+
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -1898,6 +2073,11 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "linkat")) run_case("linkat_empty_path_opener_creds", case_linkat_empty_path_opener_creds);
     if (!only || strstr(only, "fsuid")) run_case("setfsuid_drops_cap_fs_set", case_setfsuid_drops_cap_fs_set);
     if (!only || strstr(only, "pidfd")) run_case("pidfd_thread_exit_record", case_pidfd_thread_exit_record);
+    if (!only || strstr(only, "linkat")) run_case("linkat_empty_path_flag_relative_name", case_linkat_empty_path_flag_relative_name);
+    if (!only || strstr(only, "linkat")) run_case("linkat_empty_path_thread_creds", case_linkat_empty_path_thread_creds);
+    if (!only || strstr(only, "dotdot")) run_case("dotdot_from_deleted_dir", case_dotdot_from_deleted_dir);
+    if (!only || strstr(only, "atime")) run_case("symlink_follow_updates_atime", case_symlink_follow_updates_atime);
+    if (!only || strstr(only, "mremap")) run_case("mremap_shared_anon_sigbus", case_mremap_shared_anon_sigbus);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

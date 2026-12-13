@@ -12388,7 +12388,7 @@ impl Mm {
                                 if want_pages > 16usize { want_pages = 16usize; }
                                 match f.fs.read_pages_arc_fast(f.ino, (foff >> 12u64) as usize, &mut pages_arc[..want_pages]) {
                                     Ok(Some((filled_pgs, file_len, _attr))) => {
-                                        Some((fp, f.ino, foff, v.prot, v.shared, v.file_end == u64::MAX && !is_shm_f, want_pages, filled_pgs, file_len))
+                                        Some((fp, f.ino, foff, v.prot, v.shared, v.file_end == u64::MAX, want_pages, filled_pgs, file_len))
                                     }
                                     _ => None,
                                 }
@@ -12827,7 +12827,9 @@ impl Mm {
             let partial_tail = !v.shared && v.file_end < foff.saturating_add(PAGE);
             let need_private_copy = !v.shared && (write || partial_tail);
             let mark_dirty = v.shared && write && (eff_prot & PROT_WRITE) != 0;
-            let need_size_check = v.file_end == u64::MAX && !is_shm_f;
+            // shmem_fault(): past the object's size is SIGBUS for shm-backed
+            // mappings too (a shared anonymous mapping grown by mremap).
+            let need_size_check = v.file_end == u64::MAX;
             let mut size_checked = !need_size_check;
             let warm_win_end = page.saturating_add(16u64 * PAGE);
             let aux_empty_warm = (self.guard_pages.is_empty()

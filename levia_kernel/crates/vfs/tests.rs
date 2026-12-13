@@ -2209,3 +2209,50 @@ fn m3_vfs_rename_cycle_mountpoint_ebusy_and_openat2_magic_escape() {
     assert_eq!(v.resolve_with_path_ex(sub, sub, "magic/escape", true, 0x08), Err(EXDEV));
     assert_eq!(v.resolve_with_path_ex(sub, sub, "magic/escape", true, 0x10), Err(EXDEV));
 }
+
+/// follow_dotdot(): `..` from a removed directory still open reaches its old
+/// parent, removed too, which the child holds until it goes (ramfs
+/// retire_dir()); other names in a dead directory are ENOENT.
+#[test]
+fn ramfs_removed_dir_holds_its_parent() {
+    let fs = RamFs::new("tmpfs");
+    let root = fs.root();
+    let a = fs.mkdir(root, "a", 0o755).unwrap();
+    let b = fs.mkdir(a, "b", 0o755).unwrap();
+    fs.open_ref(b);
+    fs.rmdir(a, "b").unwrap();
+    fs.rmdir(root, "a").unwrap();
+    assert_eq!(fs.lookup(b, ".."), Ok(a));
+    assert_eq!(fs.lookup(b, "."), Ok(b));
+    assert_eq!(fs.lookup(b, "x"), Err(ENOENT));
+    assert_eq!(fs.getattr(a).unwrap().nlink, 0);
+    fs.release(b);
+    assert_eq!(fs.getattr(b).err(), Some(ENOENT));
+    assert_eq!(fs.getattr(a).err(), Some(ENOENT));
+    // a directory removed with nothing open goes at once, and frees no parent
+    let c = fs.mkdir(root, "c", 0o755).unwrap();
+    fs.rmdir(root, "c").unwrap();
+    assert_eq!(fs.getattr(c).err(), Some(ENOENT));
+    assert_eq!(fs.getattr(root).unwrap().nlink, 2);
+}
+
+/// pick_link()'s touch_atime(): FsOp::LinkFollowed moves a link's atime by
+/// the relatime rule, without a ctime change; MNT_NOATIME leaves it.
+#[test]
+fn ramfs_link_followed_updates_atime_only() {
+    let fs = RamFs::with_clock("tmpfs", || 5000u64);
+    let root = fs.root();
+    let l = fs.symlink(root, "l", "/t").unwrap();
+    fs.setattr(l, &SetAttr { mode: None, uid: None, gid: None, size: None, atime: Some(1000), mtime: Some(1000) }).unwrap();
+    let before = fs.getattr(l).unwrap();
+    fs.fs_ctl(l, FsOp::LinkFollowed { mnt_flags: MNT_NOATIME }).unwrap();
+    assert_eq!(fs.getattr(l).unwrap().atime, 1000);
+    fs.fs_ctl(l, FsOp::LinkFollowed { mnt_flags: MNT_RELATIME }).unwrap();
+    let after = fs.getattr(l).unwrap();
+    assert_eq!(after.atime, 5000);
+    assert_eq!(after.ctime, before.ctime);
+    assert!(ramfs::atime_update_due(1000, 1000, 1000, 5000, MNT_RELATIME));
+    assert!(!ramfs::atime_update_due(4000, 1000, 1000, 5000, MNT_RELATIME));
+    assert!(ramfs::atime_update_due(4000, 1000, 1000, 5000, 0));
+    assert!(!ramfs::atime_update_due(5000, 1000, 1000, 5000, 0));
+}

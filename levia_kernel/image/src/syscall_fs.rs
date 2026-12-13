@@ -5209,11 +5209,12 @@ pub(crate) fn sys_linkat(od: i32, op: u64, nd: i32, np: u64, flags: u32) -> R {
         return Err(ENOENT);
     }
     let n = path_arg(np)?;
-    if o.is_empty() {
-        // do_linkat() with AT_EMPTY_PATH (LOOKUP_LINKAT_EMPTY, Linux 6.10+): a
-        // caller whose credentials are not the opener's (another struct cred:
-        // after any commit, in a forked child) needs CAP_DAC_READ_SEARCH in
-        // the opener's user namespace, else ENOENT.
+    if flags & AT_EMPTY_PATH != 0 && od != AT_FDCWD && !vfs::vops::str_starts_with(&o, "/") {
+        // do_linkat() with AT_EMPTY_PATH (LOOKUP_LINKAT_EMPTY, Linux 6.10+):
+        // path_init() checks the dirfd of any relative old name, empty or not.
+        // A caller whose credentials are not the opener's (another struct
+        // cred: after any commit, in a forked child) needs CAP_DAC_READ_SEARCH
+        // in the opener's user namespace, else ENOENT.
         let f = file(od)?;
         let mut tk: Option<&'static crate::sched::Task> = None;
         let mut th: Option<&'static crate::process::Thread> = None;

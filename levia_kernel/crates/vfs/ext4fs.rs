@@ -1229,7 +1229,7 @@ impl<D: Disk + Send> Ext4Fs<D> {
                     Err(err) => Err(e(err)),
                 }
             }
-            FsOp::FlushFile(_) | FsOp::Forget(_) => Ok(FsOpReply::Ok),
+            FsOp::FlushFile(_) | FsOp::Forget(_) | FsOp::LinkFollowed { .. } => Ok(FsOpReply::Ok),
         }
     }
 
@@ -1980,7 +1980,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn fs_ctl(&self, ino: Ino, op: FsOp<'_>) -> Result<FsOpReply> {
-        if matches!(op, FsOp::FlushFile(_) | FsOp::Forget(_)) {
+        if matches!(op, FsOp::FlushFile(_) | FsOp::Forget(_) | FsOp::LinkFollowed { .. }) {
             return Ok(FsOpReply::Ok);
         }
         let _mg = if matches!(

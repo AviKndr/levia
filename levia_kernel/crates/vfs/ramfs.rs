@@ -1040,6 +1040,9 @@ struct Node {
     xattrs: BTreeMap<String, Vec<u8>>,
     parent: Ino,
     open_refs: usize,
+    /// A removed directory holds one reference on `parent` while it lives,
+    /// as a dentry holds d_parent (retire_dir(), maybe_free()).
+    pins_parent: bool,
     body: Body,
 }
 
@@ -1051,16 +1054,105 @@ struct State {
     used_pages: usize,
 }
 
-fn maybe_free(st: &mut State, ino: Ino) {
-    let dead = match st.nodes.get(&ino) {
-        Some(n) => should_evict_inode(n.attr.nlink, n.open_refs > 0),
-        None => false,
-    };
-    if dead {
-        if let Some(Node { body: Body::File(p), .. }) = st.nodes.remove(&ino) {
+fn maybe_free(st: &mut State, ino: Ino)
+    ensures
+        final(st).next == old(st).next,
+        final(st).open_total == old(st).open_total,
+        final(st).max_pages == old(st).max_pages,
+{
+    let mut cur = ino;
+    let mut hops: usize = 0;
+    while hops < usize::MAX
+        invariant
+            st.next == old(st).next,
+            st.open_total == old(st).open_total,
+            st.max_pages == old(st).max_pages,
+        decreases usize::MAX - hops,
+    {
+        hops += 1;
+        let (dead, held_parent) = match st.nodes.get(&cur) {
+            Some(n) => (should_evict_inode(n.attr.nlink, n.open_refs > 0), if n.pins_parent { Some(n.parent) } else { None }),
+            None => (false, None),
+        };
+        if !dead {
+            return;
+        }
+        if let Some(Node { body: Body::File(p), .. }) = st.nodes.remove(&cur) {
             st.used_pages = sub_used_pages(st.used_pages, p.pages.len());
         }
+        // A removed directory going away lets go of its parent, which may
+        // be a removed directory itself that only this one kept.
+        let parent = match held_parent {
+            Some(pa) => pa,
+            None => return,
+        };
+        match st.nodes.get_mut(&parent) {
+            Some(pn) => {
+                if pn.open_refs > 0 {
+                    pn.open_refs = pn.open_refs - 1;
+                }
+            }
+            None => return,
+        }
+        cur = parent;
     }
+}
+
+/// rmdir() or a rename over a directory: the directory loses its last name
+/// and, while it lives (an open fd, a cwd), holds its parent, so `..` from
+/// it reaches the old parent, removed or not (follow_dotdot()).
+fn retire_dir(st: &mut State, ino: Ino)
+    ensures
+        final(st).next == old(st).next,
+        final(st).open_total == old(st).open_total,
+        final(st).max_pages == old(st).max_pages,
+{
+    let parent = match st.nodes.get_mut(&ino) {
+        Some(n) => {
+            n.attr.nlink = 0;
+            if n.pins_parent || n.parent == ino {
+                None
+            } else {
+                n.pins_parent = true;
+                Some(n.parent)
+            }
+        }
+        None => None,
+    };
+    if let Some(pa) = parent {
+        let held = match st.nodes.get_mut(&pa) {
+            Some(pn) => {
+                pn.open_refs = pn.open_refs.saturating_add(1);
+                true
+            }
+            None => false,
+        };
+        if !held {
+            if let Some(n) = st.nodes.get_mut(&ino) {
+                n.pins_parent = false;
+            }
+        }
+    }
+    maybe_free(st, ino);
+}
+
+/// The relatime rule (atime_needs_update(), relatime_need_update()): whether
+/// an access at `now` on a mount with `mnt_flags` moves the access time.
+pub fn atime_update_due(atime: u64, mtime: u64, ctime: u64, now: u64, mnt_flags: u32) -> (due: bool)
+    ensures
+        due == (atime != now
+            && (mnt_flags & MNT_NOATIME) == 0u32
+            && ((mnt_flags & MNT_RELATIME) == 0u32
+                || atime <= mtime
+                || atime <= ctime
+                || now as int - atime as int >= 86400)),
+{
+    atime != now
+        && (mnt_flags & MNT_NOATIME) == 0u32
+        && ((mnt_flags & MNT_RELATIME) == 0u32
+            || atime <= mtime
+            || atime <= ctime
+            || (now >= atime && now - atime >= 86400))
 }
 
 fn submounts_contains(submounts: &[Ino], ino: Ino) -> bool {
@@ -1177,6 +1269,7 @@ impl RamFs {
             xattrs: BTreeMap::new(),
             parent: 1,
             open_refs: 0,
+            pins_parent: false,
             body: Body::Dir(BTreeMap::new()),
         });
         RamFs {
@@ -1216,6 +1309,7 @@ impl RamFs {
             xattrs: BTreeMap::new(),
             parent: 1,
             open_refs: 0,
+            pins_parent: false,
             body: Body::Dir(BTreeMap::new()),
         });
         let max_pages = max_pages_from_bytes(max_bytes);
@@ -1250,6 +1344,7 @@ impl RamFs {
             xattrs: BTreeMap::new(),
             parent: 1,
             open_refs: 0,
+            pins_parent: false,
             body: Body::Dir(BTreeMap::new()),
         });
         let max_pages = max_pages_from_bytes(max_bytes);
@@ -1306,13 +1401,14 @@ impl RamFs {
             xattrs: BTreeMap::new(),
             parent: dir,
             open_refs: 0,
+            pins_parent: false,
             body,
         });
         Ok(ino)
     }
 }
 
-fn walk_same_fs_state(st: &State, start: Ino, path: &str, pos0: usize, submounts: &[Ino], mount_prefix: Option<&str>, follow_final: bool) -> WalkFastRes {
+fn walk_same_fs_state(st: &State, clock: &Arc<dyn RamFsClock>, start: Ino, path: &str, pos0: usize, submounts: &[Ino], mount_prefix: Option<&str>, follow_final: bool) -> WalkFastRes {
     let bytes = path.as_bytes();
     let blen = bytes.len();
     let is_dot = blen == 1 && bytes[0] == b'.';
@@ -1400,6 +1496,14 @@ fn walk_same_fs_state(st: &State, start: Ino, path: &str, pos0: usize, submounts
                 break;
             }
             symlinks_followed = true;
+            // pick_link() touches the link's atime: the slow walk does that
+            // (FsOp::LinkFollowed), so go there when an update is due.
+            let (now_s, _now_ns) = clock.now_timespec();
+            if now_s != 0
+                && atime_update_due(n_node.attr.atime, n_node.attr.mtime, n_node.attr.ctime, now_s, MNT_RELATIME)
+            {
+                return WalkFastRes::Fallback;
+            }
             let target = match &n_node.body {
                 Body::Link(t) => t.as_str(),
                 _ => return WalkFastRes::Fallback,
@@ -1592,13 +1696,12 @@ impl FileSystem for RamFs {
             Body::Dir(ents) => ents,
             _ => return Err(ENOTDIR),
         };
-        if d.attr.nlink == 0 {
-            return Err(ENOENT);
-        }
         if name == "." {
             Ok(dir)
         } else if name == ".." {
             Ok(d.parent)
+        } else if d.attr.nlink == 0 {
+            Err(ENOENT)
         } else {
             match vops::btree_str_get(ents, name) {
                 Some(&(ino, _)) => Ok(ino),
@@ -2439,6 +2542,7 @@ impl FileSystem for RamFs {
             xattrs: BTreeMap::new(),
             parent: dir,
             open_refs: 0,
+            pins_parent: false,
             body: Body::File(Pages::default()),
         });
         Ok(ino)
@@ -2542,10 +2646,7 @@ impl FileSystem for RamFs {
             }
             d.attr.nlink = nlink_dir_remove(d.attr.nlink, true);
         }
-        if let Some(n) = st.nodes.get_mut(&ino) {
-            n.attr.nlink = 0;
-        }
-        maybe_free(st, ino);
+        retire_dir(st, ino);
         Ok(())
     }
 
@@ -2647,14 +2748,16 @@ impl FileSystem for RamFs {
                     d.attr.nlink = nlink_dir_remove(d.attr.nlink, true);
                 }
             }
-            if let Some(vn) = st.nodes.get_mut(&victim) {
-                if vdir {
-                    vn.attr.nlink = 0;
-                } else if vn.attr.nlink > 0 {
-                    vn.attr.nlink -= 1;
+            if vdir {
+                retire_dir(st, victim);
+            } else {
+                if let Some(vn) = st.nodes.get_mut(&victim) {
+                    if vn.attr.nlink > 0 {
+                        vn.attr.nlink -= 1;
+                    }
                 }
+                maybe_free(st, victim);
             }
-            maybe_free(st, victim);
         }
         let (now, now_ns) = self.clock.now_timespec();
         let old_nlink = match st.nodes.get(&odir) {
@@ -3215,11 +3318,11 @@ impl FileSystem for RamFs {
         }
         if !add_open_ref {
             let st_guard = self.st.read();
-            return walk_same_fs_state(&*st_guard, start, path, pos, submounts, mount_prefix, follow_final);
+            return walk_same_fs_state(&*st_guard, &self.clock, start, path, pos, submounts, mount_prefix, follow_final);
         }
         let mut st_guard = self.st.write();
         let st = &mut *st_guard;
-        match walk_same_fs_state(st, start, path, pos, submounts, mount_prefix, follow_final) {
+        match walk_same_fs_state(st, &self.clock, start, path, pos, submounts, mount_prefix, follow_final) {
             WalkFastRes::Hit(hit) => {
                 let n = match st.nodes.get_mut(&hit.ino) {
                     Some(n) => n,
@@ -3386,6 +3489,30 @@ impl FileSystem for RamFs {
                 Ok(FsOpReply::Ok)
             }
             FsOp::FlushFile(_) | FsOp::Forget(_) => Ok(FsOpReply::Ok),
+            FsOp::LinkFollowed { mnt_flags } => {
+                // touch_atime() on the link: the access time only, no ctime.
+                let (now, now_ns) = self.clock.now_timespec();
+                if now == 0 {
+                    return Ok(FsOpReply::Ok);
+                }
+                let due = {
+                    let st = self.st.read();
+                    match st.nodes.get(&ino) {
+                        Some(n) => atime_update_due(n.attr.atime, n.attr.mtime, n.attr.ctime, now, mnt_flags),
+                        None => return Err(ENOENT),
+                    }
+                };
+                if due {
+                    let mut st_guard = self.st.write();
+                    let _mut_guard = ramfs_begin_mut();
+                    let st = &mut *st_guard;
+                    if let Some(n) = st.nodes.get_mut(&ino) {
+                        n.attr.atime = now;
+                        n.atime_ns = now_ns;
+                    }
+                }
+                Ok(FsOpReply::Ok)
+            }
             FsOp::FsyncFile(_) => {
                 match self.sync() {
                     Ok(()) => Ok(FsOpReply::Ok),

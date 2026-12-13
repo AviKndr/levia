@@ -2388,6 +2388,10 @@ pub enum FsOp<'a> {
     FsyncFile(bool),
     Forget(u64),
     Fallocate { mode: u32, off: u64, len: u64 },
+    /// pick_link()'s touch_atime(): the walk followed this symlink on a mount
+    /// with `mnt_flags` (`MNT_*`). A filesystem that keeps access times moves
+    /// the link's atime by the relatime rules, without changing its ctime.
+    LinkFollowed { mnt_flags: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
