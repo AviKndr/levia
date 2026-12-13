@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <linux/filter.h>
+#include <linux/futex.h>
 #include <linux/netlink.h>
 #include <linux/seccomp.h>
 #include <linux/xfrm.h>
@@ -2898,11 +2899,13 @@ static void case_exit_robust_owner_died_at_join(void) {
 }
 static struct sock_filter b36_allow_f[] = { BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW) };
 static struct sock_fprog b36_allow = { 1, b36_allow_f };
-static pthread_t b36_leader;
+/* The leader's clear_child_tid word: the sibling waits for the kernel to
+ * clear it, not for glibc's pthread_join, which can return before that. */
+static volatile int b36_leader_tid;
 static void *b36_tsync_sibling(void *x) {
     (void)x;
-    void *rv;
-    pthread_join(b36_leader, &rv);
+    int v;
+    while ((v = b36_leader_tid) != 0) syscall(SYS_futex, &b36_leader_tid, FUTEX_WAIT, v, NULL, NULL, 0);
     long r = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &b36_allow);
     _exit(r == 0 ? 0 : 3);
 }
@@ -2916,7 +2919,8 @@ static void case_seccomp_tsync_after_leader_exit(void) {
     for (int r = 0; r < rounds; r++) {
         pid_t c = fork();
         if (c == 0) {
-            b36_leader = pthread_self();
+            b36_leader_tid = (int)syscall(SYS_gettid);
+            syscall(SYS_set_tid_address, &b36_leader_tid);
             pthread_t t;
             pthread_create(&t, NULL, b36_tsync_sibling, NULL);
             syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &b36_allow);
@@ -2928,7 +2932,7 @@ static void case_seccomp_tsync_after_leader_exit(void) {
         last = WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
         if (last == 0) ok++;
     }
-    snprintf(det, sizeof(det), "TSYNC right after the leader's pthread_exit succeeded %d/%d (last exit %d; 3: blocked)", ok, rounds, last);
+    snprintf(det, sizeof(det), "TSYNC once the kernel cleared the exited leader's tid succeeded %d/%d (last exit %d; 3: blocked)", ok, rounds, last);
     report_case("seccomp_tsync_after_leader_exit", ok == rounds, det);
 }
 static volatile int *b36_shm;
@@ -3001,6 +3005,48 @@ static void case_seccomp_notif_recv_thread_id(void) {
     snprintf(det, sizeof(det), "recv=%d req.pid=%d caller tid=%d process pid=%d answer=0x%lx", rc, req.pid, b37_tid, getpid(), (long)rv);
     report_case("seccomp_notif_recv_thread_id", rc == 0 && req.pid == b37_tid && (long)rv == 0x1337, det);
 }
+/* Batch 38: a task moved to another CPU runs as soon as it would have there.
+ * 7 busy loops on CPU0 and 5 on CPU1, so CPU1's vruntime clock runs ahead of
+ * CPU0's. A thread made by a creator pinned to CPU1 starts on CPU1; glibc
+ * then moves it to CPU0 (the affinity attribute) before it first runs. */
+static volatile uint64_t b38_ran_ns;
+static void *b38_thread(void *a) { b38_ran_ns = now_ns(CLOCK_MONOTONIC); return a; }
+static void b38_pin(pid_t p, int cpu) { cpu_set_t s; CPU_ZERO(&s); CPU_SET(cpu, &s); sched_setaffinity(p, sizeof s, &s); }
+static void case_sched_moved_task_runs(void) {
+    char det[200];
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2) { report_case("sched_moved_task_runs", 0, "fewer than 2 CPUs"); return; }
+    volatile uint64_t *res = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (res == MAP_FAILED) { report_case("sched_moved_task_runs", 0, "mmap"); return; }
+    res[0] = res[1] = res[2] = 0;
+    pid_t kid = fork();
+    if (kid == 0) {
+        pid_t sp[12];
+        for (int i = 0; i < 12; i++) { sp[i] = fork(); if (sp[i] == 0) { b38_pin(0, i < 7 ? 0 : 1); for (;;) ; } }
+        sleep(3);
+        uint64_t worst = 0, sum = 0; int rounds = 3;
+        for (int r = 0; r < rounds; r++) {
+            b38_pin(0, 1);
+            pthread_attr_t at; pthread_attr_init(&at);
+            cpu_set_t s; CPU_ZERO(&s); CPU_SET(0, &s);
+            pthread_attr_setaffinity_np(&at, sizeof s, &s);
+            b38_ran_ns = 0;
+            uint64_t t0 = now_ns(CLOCK_MONOTONIC);
+            pthread_t t; pthread_create(&t, &at, b38_thread, NULL); pthread_join(t, NULL);
+            uint64_t d = b38_ran_ns > t0 ? b38_ran_ns - t0 : 0;
+            sum += d; if (d > worst) worst = d;
+            pthread_attr_destroy(&at);
+        }
+        for (int i = 0; i < 12; i++) { kill(sp[i], SIGKILL); waitpid(sp[i], NULL, 0); }
+        res[0] = worst; res[1] = sum / rounds; res[2] = 1;
+        _exit(0);
+    }
+    waitpid(kid, NULL, 0);
+    snprintf(det, sizeof(det), "create to first run on the other CPU: worst %llu us, avg %llu us over 3 threads (limit 250000 us)",
+             (unsigned long long)(res[0] / 1000), (unsigned long long)(res[1] / 1000));
+    report_case("sched_moved_task_runs", res[2] == 1 && res[0] < 250000000ULL, det);
+    munmap((void *)res, 4096);
+}
+
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -3097,6 +3143,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "tsync_after_leader")) run_case("seccomp_tsync_after_leader_exit", case_seccomp_tsync_after_leader_exit);
     if (!only || strstr(only, "event_exit_before_join")) run_case("ptrace_event_exit_before_join", case_ptrace_event_exit_before_join);
     if (!only || strstr(only, "recv_thread_id")) run_case("seccomp_notif_recv_thread_id", case_seccomp_notif_recv_thread_id);
+    if (!only || strstr(only, "moved_task")) run_case("sched_moved_task_runs", case_sched_moved_task_runs);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

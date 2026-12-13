@@ -80,6 +80,7 @@ EXPECTED_CASES = [
     "seccomp_tsync_after_leader_exit",
     "ptrace_event_exit_before_join",
     "seccomp_notif_recv_thread_id",
+    "sched_moved_task_runs",
 ]
 
 

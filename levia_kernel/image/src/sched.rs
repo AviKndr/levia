@@ -4332,12 +4332,19 @@ fn wake_up_ex(t: &Arc<Task>, sync: bool) -> bool {
             CPUS.on(target).parked.lock_irqsave().push_back(t.clone());
             return true;
         }
+        let src_cpu = t.cpu.load();
         let tc = CPUS.on(target);
         let mut rq2 = tc.rq.lock_irqsave_inv();
         let cand_vr = if cand_cls == SCHED_CLASS_FAIR {
             let min_vr = rq2.borrow().core.min_vruntime();
             let old_vr = t.vruntime.load_relaxed();
-            let vr = eevdf_wakeup_vruntime(old_vr, min_vr, short_burst);
+            // A different CPU's vruntime clock: carry the task's position, not its value.
+            let here_vr = if src_cpu != target && valid_cpu(src_cpu) {
+                fair_migrate_vruntime(old_vr, CPUS.on(src_cpu).min_vruntime.load(), min_vr)
+            } else {
+                old_vr
+            };
+            let vr = eevdf_wakeup_vruntime(here_vr, min_vr, short_burst);
             if vr != old_vr {
                 t.vruntime.store_relaxed(vr);
             }
@@ -4461,11 +4468,19 @@ fn rq_steal(cpu: usize, now: u64) -> Option<Arc<Task>> {
                             sync_rq_meta(v, victim, rq.borrow());
                             rq.unlock();
                         } else {
+                            let src_min = rq.borrow().core.min_vruntime();
                             sync_rq_meta(v, victim, rq.borrow());
                             if asym {
                                 sync_rq_eas_meta(v, rq.borrow(), None);
                             }
                             rq.unlock();
+                            if effective_sched_class(t.policy.load(), t.pi_prio.load()) == SCHED_CLASS_FAIR {
+                                let old_vr = t.vruntime.load();
+                                let vr = fair_migrate_vruntime(old_vr, src_min, CPUS.on(cpu).min_vruntime.load());
+                                if vr != old_vr {
+                                    t.vruntime.store(vr);
+                                }
+                            }
                             t.cpu.store(cpu);
                             return Some(t);
                         }
@@ -4847,7 +4862,7 @@ pub fn schedule() {
         }
         if let Some(dst) = target_cpu {
             let dst_throttled = CPUS.on(dst).rt_throttled.load();
-            let push_task = {
+            let (push_task, src_min) = {
                 let mut rql = c.rq.lock_inv();
                 rq_refresh(rql.borrow_mut(), now);
                 let res = if let Some(moved) = rql.borrow_mut().core.rebalance(dst, dst_throttled, 0) {
@@ -4857,8 +4872,9 @@ pub fn schedule() {
                 } else {
                     None
                 };
+                let src_min = rql.borrow().core.min_vruntime();
                 rql.unlock();
-                res
+                (res, src_min)
             };
             if let Some(pt) = push_task {
                 let dc = CPUS.on(dst);
@@ -4869,7 +4885,7 @@ pub fn schedule() {
                     if effective_sched_class(pt_pol, pt_pi) == SCHED_CLASS_FAIR {
                         let min_vr = drq.borrow().core.min_vruntime();
                         let old_vr = pt.vruntime.load();
-                        let vr = fair_wakeup_vruntime(old_vr, min_vr);
+                        let vr = fair_migrate_vruntime(old_vr, src_min, min_vr);
                         if vr != old_vr {
                             pt.vruntime.store(vr);
                         }
@@ -4909,7 +4925,7 @@ pub fn schedule() {
         }
         if let Some(dst) = fair_dst {
             let dst_throttled = CPUS.on(dst).rt_throttled.load();
-            let push_task = {
+            let (push_task, src_min) = {
                 let mut rql = c.rq.lock_inv();
                 rq_refresh(rql.borrow_mut(), now);
                 let res = if let Some(moved) = rql.borrow_mut().core.rebalance(dst, dst_throttled, -1) {
@@ -4919,8 +4935,9 @@ pub fn schedule() {
                 } else {
                     None
                 };
+                let src_min = rql.borrow().core.min_vruntime();
                 rql.unlock();
-                res
+                (res, src_min)
             };
             if let Some(pt) = push_task {
                 let dc = CPUS.on(dst);
@@ -4931,7 +4948,7 @@ pub fn schedule() {
                     if effective_sched_class(pt_pol, pt_pi) == SCHED_CLASS_FAIR {
                         let min_vr = drq.borrow().core.min_vruntime();
                         let old_vr = pt.vruntime.load();
-                        let vr = fair_wakeup_vruntime(old_vr, min_vr);
+                        let vr = fair_migrate_vruntime(old_vr, src_min, min_vr);
                         if vr != old_vr {
                             pt.vruntime.store(vr);
                         }

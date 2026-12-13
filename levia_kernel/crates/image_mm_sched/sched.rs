@@ -430,6 +430,33 @@ pub const fn eevdf_wakeup_vruntime(old_vr: u64, min_vr: u64, short_burst: bool) 
     }
 }
 
+/// Moving a fair task from one CPU's queue to another's. Each CPU's vruntime
+/// clock advances at its own rate (how many tasks share it, and their weights),
+/// so an absolute vruntime from `src` means nothing on `dst`: a task carried from
+/// a CPU whose clock is ahead waits until every task on `dst` catches up. Keep the
+/// task's position relative to the source queue's floor instead, bounded both
+/// ways by `FAIR_WAKE_LAG_NS`.
+pub const fn fair_migrate_vruntime(old_vr: u64, src_min: u64, dst_min: u64) -> (vr: u64)
+    ensures
+        vr as int >= (dst_min as int) - (FAIR_WAKE_LAG_NS as int),
+        vr as int <= (dst_min as int) + (FAIR_WAKE_LAG_NS as int),
+        (old_vr >= src_min && old_vr - src_min <= FAIR_WAKE_LAG_NS
+            && (dst_min as int) + ((old_vr - src_min) as int) <= u64::MAX as int)
+            ==> vr as int == (dst_min as int) + ((old_vr - src_min) as int),
+        (old_vr < src_min && src_min - old_vr <= FAIR_WAKE_LAG_NS && dst_min >= src_min - old_vr)
+            ==> vr as int == (dst_min as int) - ((src_min - old_vr) as int),
+{
+    if old_vr >= src_min {
+        let ahead = old_vr - src_min;
+        let a = if ahead > FAIR_WAKE_LAG_NS { FAIR_WAKE_LAG_NS } else { ahead };
+        dst_min.saturating_add(a)
+    } else {
+        let behind = src_min - old_vr;
+        let b = if behind > FAIR_WAKE_LAG_NS { FAIR_WAKE_LAG_NS } else { behind };
+        delta_ns(dst_min, b)
+    }
+}
+
 /// Seeded symmetric CPU wakeup placement: preserves `last` affinity when idle and
 /// proves minimum-load optimality across all available CPUs, while rotating tie-breaks
 /// by `seed % SCHED_MAX_CPUS` to avoid hot-spotting CPU 0 under bursty wakeups.
