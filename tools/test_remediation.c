@@ -3047,6 +3047,51 @@ static void case_sched_moved_task_runs(void) {
     munmap((void *)res, 4096);
 }
 
+/* Batch 39: poll() sees a 1-byte pipe write made while it subscribes. The
+ * 1-byte write fast path checked for pollers before storing the byte and never
+ * notified them, so a poller that subscribed in between slept to its timeout. */
+static void case_pipe_poll_sees_1byte_write(void) {
+    char det[200];
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 2) { report_case("pipe_poll_sees_1byte_write", 0, "fewer than 2 CPUs"); return; }
+    volatile long *res = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (res == MAP_FAILED) { report_case("pipe_poll_sees_1byte_write", 0, "mmap"); return; }
+    res[0] = res[1] = res[2] = 0;
+    pid_t kid = fork();
+    if (kid == 0) {
+        pid_t sp[12];
+        for (int i = 0; i < 12; i++) { sp[i] = fork(); if (sp[i] == 0) { int st; for (;;) wait(&st); } }
+        int a[2], b[2];
+        if (pipe(a) || pipe(b)) _exit(1);
+        int rounds = 600;
+        b38_pin(0, 1);
+        pid_t c = fork();
+        if (c == 0) {
+            char ch = 'a';
+            b38_pin(0, 0);
+            for (int i = 0; i < rounds; i++) { if (write(a[1], &ch, 1) != 1 || read(b[0], &ch, 1) != 1) _exit(2); }
+            _exit(0);
+        }
+        int late = 0; uint64_t worst = 0; char ch;
+        for (int i = 0; i < rounds; i++) {
+            uint64_t t0 = now_ns(CLOCK_MONOTONIC);
+            struct pollfd pf = { a[0], POLLIN, 0 };
+            poll(&pf, 1, 1000);
+            uint64_t d = now_ns(CLOCK_MONOTONIC) - t0;
+            if (d > worst) worst = d;
+            if (d >= 900000000ULL) late++;
+            if (read(a[0], &ch, 1) != 1 || write(b[1], &ch, 1) != 1) break;
+        }
+        waitpid(c, NULL, 0);
+        for (int i = 0; i < 12; i++) { kill(sp[i], SIGKILL); waitpid(sp[i], NULL, 0); }
+        res[0] = late; res[1] = (long)(worst / 1000); res[2] = 1;
+        _exit(0);
+    }
+    waitpid(kid, NULL, 0);
+    snprintf(det, sizeof(det), "polls that ran to their 1 s timeout although the byte was written: %ld of 600 (worst wait %ld us)", res[0], res[1]);
+    report_case("pipe_poll_sees_1byte_write", res[2] == 1 && res[0] == 0, det);
+    munmap((void *)res, 4096);
+}
+
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -3144,6 +3189,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "event_exit_before_join")) run_case("ptrace_event_exit_before_join", case_ptrace_event_exit_before_join);
     if (!only || strstr(only, "recv_thread_id")) run_case("seccomp_notif_recv_thread_id", case_seccomp_notif_recv_thread_id);
     if (!only || strstr(only, "moved_task")) run_case("sched_moved_task_runs", case_sched_moved_task_runs);
+    if (!only || strstr(only, "1byte_write")) run_case("pipe_poll_sees_1byte_write", case_pipe_poll_sees_1byte_write);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

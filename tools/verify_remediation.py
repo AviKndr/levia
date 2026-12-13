@@ -81,6 +81,7 @@ EXPECTED_CASES = [
     "ptrace_event_exit_before_join",
     "seccomp_notif_recv_thread_id",
     "sched_moved_task_runs",
+    "pipe_poll_sees_1byte_write",
 ]
 
 

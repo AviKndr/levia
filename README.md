@@ -179,7 +179,7 @@ Measured from the tree by `tools/check-doc-claims.py`; CI fails when this table 
 | Measure | Value |
 |---|---|
 | Rust source files under `levia_kernel/` | 267 (248 non-test) |
-| Lines in them | 397,534 |
+| Lines in them | 397,547 |
 | Subsystem crate directories (`levia_kernel/crates/`) | 16 |
 | Bazel `rust_library` / `rust_test` targets | 20 / 19 |
 | Crates the Verus gate covers | 18 |
@@ -203,7 +203,7 @@ Measured from the tree by `tools/check-doc-claims.py`; CI fails when this table 
 Measured shortfalls, not roadmap items; [PLAN.md](PLAN.md) has the full list with evidence.
 
 - **ABI parity is incomplete.** On images b93, b94 and b95 the differential suites (gVisor syscall tests and kselftests, about 2,177 cases) found no case that passes on stock Linux 7.3 and fails on Levia, in seven runs ([`docs/results/2026-12-13/b95.md`](docs/results/2026-12-13/b95.md)). They cover only what those tests exercise. LTP's syscalls list, last run on b81, had 15 tests that pass on stock and fail on Levia ([`docs/results/2026-12-10/ltp-b81.md`](docs/results/2026-12-10/ltp-b81.md)), and probes have found differences that no suite tests (the items below). Where the suites did disagree, [`docs/diff-suites-triage.md`](docs/diff-suites-triage.md) (b81) groups the cases by root cause.
-- **A woken thread preempts its waker.** When the two share a CPU, Levia runs the woken thread before its waker returns from the wakeup, every time; stock Linux 7.3 almost never does when idle, and about a third of the time with busy tasks. Tests that race a waker's next step against the woken thread can come out differently: with 12 CPU-bound tasks on 2 CPUs, kselftest `seccomp_bpf`'s `tsync_vs_dead_thread_leader` failed in 1 of 8 runs. Under that load one `seccomp_bpf` test also runs 3–4 times slower than on stock when it follows another, for a cause not yet found ([`docs/results/2026-12-13/b95.md`](docs/results/2026-12-13/b95.md)).
+- **Scheduling differs from Linux under CPU load.** When a waker and the thread it wakes are pinned to one CPU, Levia runs the woken thread before the waker returns from the wakeup, every time; stock Linux 7.3 almost never does when idle, and about a third of the time with busy tasks. With 12 CPU-bound tasks on 2 CPUs, kselftest `seccomp_bpf`'s `tsync_vs_dead_thread_leader` failed in 1 of 8 runs (0 of 5 on stock), and the whole binary took 10.7–16.1 s against stock's 5.1 s ([`docs/results/2026-12-13/b95.md`](docs/results/2026-12-13/b95.md)).
 - **A tracer can see a traced process's exit after its parent.** A tracer's `wait()` reports the exit of a task it traces, but the task's real parent can reap the zombie first; Linux holds the zombie for the tracer. A traced leader that exits before its other threads is reported once the whole process has exited.
 - **SELinux boots permissive.** The kernel starts with `enforce = 0`, has no `enforcing=` command-line parser, and has no AVC cache; the Android images pass `androidboot.selinux=permissive`. Policy is enforced only after something writes `1` to `/sys/fs/selinux/enforce`.
 - **Some per-task state is per process.** Credentials, securebits and seccomp filters are per thread, as in Linux, but ambient capabilities, `no_new_privs` and the parent-death signal are shared by a process's threads.

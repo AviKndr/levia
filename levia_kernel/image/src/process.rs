@@ -1778,6 +1778,7 @@ impl FilesTable {
         let s = fd_stripe_idx(idx);
         let sub = idx >> 4usize;
         let mut wake_pipe: Option<Arc<Pipe>> = None;
+        let mut notify_pipe: Option<Arc<Pipe>> = None;
         let mut did_write = false;
         {
             let g = self.stripes[s].slots.lock();
@@ -1810,8 +1811,16 @@ impl FilesTable {
                                 };
                                 if done_inner {
                                     did_write = true;
+                                    // The gate read `sub_count` before the byte was stored. A
+                                    // poller that subscribed since may have found the pipe
+                                    // empty: re-check after the store, ordered by a full fence
+                                    // against the one `PollHub::set_sub` issues, and notify it.
+                                    crate::sysreg::fence_seq_cst();
                                     if p.wq.has_waiters_seqcst() {
                                         wake_pipe = Some(p.clone());
+                                    }
+                                    if p.hub.sub_count.load_relaxed() != 0 {
+                                        notify_pipe = Some(p.clone());
                                     }
                                 }
                             }
@@ -1823,6 +1832,10 @@ impl FilesTable {
         if did_write {
             if let Some(pw) = wake_pipe {
                 pw.wq.wake_all_sync_nofence();
+            }
+            if let Some(pn) = notify_pipe {
+                pn.edge_gen.fetch_add(1);
+                pn.hub.notify_mask_nofence(1u32);
             }
             return Some(Ok(1));
         }
