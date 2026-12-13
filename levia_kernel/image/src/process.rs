@@ -2738,6 +2738,11 @@ pub struct Process {
     pub continued: AtomicBoolCell,
     pub stop_wq: WaitQueue,
     pub ptraced: SpinLock<Vec<u32>>,
+    /// Exits of tasks this process traced, for its wait() (exit_notify()).
+    pub ptrace_exits: SpinLock<Vec<PtraceExit>>,
+    /// The tracer to tell when this process is a zombie: its leader was
+    /// traced by a task other than its parent.
+    pub leader_tracer: AtomicU32Cell,
     pub cred: SpinLock<crate::perm::Cred>,
     /// setitimer(): per kind (real, virtual, prof) the expiry, interval and a
     /// generation that cancels timers already queued.
@@ -2874,6 +2879,19 @@ exec static P_VFORK_DONE: LockClass = LockClass::new("proc.vfork_done");
 exec static P_STOP_WQ: LockClass = LockClass::new("proc.stop_wq");
 exec static P_PTRACE_SI: LockClass = LockClass::new("proc.ptrace_siginfo");
 exec static P_PTRACED: LockClass = LockClass::new("proc.ptraced");
+exec static P_PTRACE_EXITS: LockClass = LockClass::new("proc.ptrace_exits");
+
+/// A traced task's exit, kept for its tracer's wait(): the task's host tid,
+/// its pid in the tracer's pid namespace, its process group, its wait status
+/// and its uid.
+#[derive(Clone, Copy)]
+pub struct PtraceExit {
+    pub tid: u32,
+    pub vpid: u32,
+    pub pgid: u32,
+    pub status: i32,
+    pub uid: u32,
+}
 exec static P_PTRACE_WQ: LockClass = LockClass::new("proc.ptrace_wq");
 exec static T_ALTSTACK: LockClass = LockClass::new("thread.altstack");
 exec static T_SIGQ: LockClass = LockClass::new("thread.sigq");
@@ -3298,6 +3316,8 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         stop_sig: AtomicU32Cell::new(0), stop_reported: AtomicBoolCell::new(false), continued: AtomicBoolCell::new(false),
         stop_wq: WaitQueue::with_class(&P_STOP_WQ),
         ptraced: SpinLock::new(&P_PTRACED, Vec::new()),
+        ptrace_exits: SpinLock::new(&P_PTRACE_EXITS, Vec::new()),
+        leader_tracer: AtomicU32Cell::new(0),
         cred: SpinLock::new(&P_CRED, cred),
         cred_uid: AtomicU32Cell::new(cred.uid),
         cred_euid: AtomicU32Cell::new(cred.euid),
@@ -4333,6 +4353,20 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
     t.ptrace_opts.store(0);
     if old_tracer != 0 {
         if let Some(tracer) = find_process(old_tracer) {
+            // exit_notify(): the tracer hears of the exit first. The report
+            // goes on its list before the thread leaves `ptraced`, so its
+            // wait() never sees neither.
+            let real_parent = *p.parent.lock_irqsave();
+            let how = crate::ptrace::ptrace_exit_report(t.tid == p.pid, real_parent == old_tracer);
+            if how == crate::ptrace::PTRACE_EXIT_NOW {
+                let status = if group || p.exiting.load() { p.exit_status.load() } else { code };
+                let uid = p.cred().uid;
+                let vpid = tracer.ns.lock_irqsave().pid.vpid_of(t.tid);
+                tracer.ptrace_exits.lock_irqsave().push(PtraceExit { tid: t.tid, vpid, pgid: p.pgid.load(), status, uid });
+                crate::signal::send_process_info(&tracer, crate::signal::SIGCHLD, crate::signal::chld_info(t.tid, uid, status, 0));
+            } else if how == crate::ptrace::PTRACE_EXIT_AT_ZOMBIE {
+                p.leader_tracer.store(old_tracer);
+            }
             vec_remove_u32(&mut *tracer.ptraced.lock_irqsave(), t.tid);
             tracer.child_wq.wake_all();
         }
@@ -4451,6 +4485,7 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             }
         }
         // Release any tracees if this exiting process was tracing others.
+        let _ = vops::mem_replace(&mut *p.ptrace_exits.lock_irqsave(), Vec::new());
         let to_release: Vec<Arc<Thread>> = {
             let pt_tids: Vec<u32> = {
                 let mut pt = p.ptraced.lock_irqsave();
@@ -4606,6 +4641,17 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
         p.zombie.store(true);
         crate::anon::record_pidfd_exit(&p, None);
         crate::anon::wake_pidfds(p.pid);
+        let lt = p.leader_tracer.swap(0);
+        if lt != 0 {
+            if let Some(tracer) = find_process(lt) {
+                let status = p.exit_status.load();
+                let uid = p.cred().uid;
+                let vpid = tracer.ns.lock_irqsave().pid.vpid_of(p.pid);
+                tracer.ptrace_exits.lock_irqsave().push(PtraceExit { tid: p.pid, vpid, pgid: p.pgid.load(), status, uid });
+                crate::signal::send_process_info(&tracer, crate::signal::SIGCHLD, crate::signal::chld_info(p.pid, uid, status, p.utime_ns.load()));
+                tracer.child_wq.wake_all();
+            }
+        }
         let parent = p.parent_proc(); // guard dropped before the wakeups
         if let Some(parent) = parent {
             let status = p.exit_status.load();
@@ -4694,6 +4740,7 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
             && (options & (WSTOPPED | WCONTINUED)) == 0
             && (pid == -1 || pid > 0)
             && me.ptraced.lock_irqsave().borrow().is_empty()
+            && me.ptrace_exits.lock_irqsave().borrow().is_empty()
         {
             let mut ch = me.children.lock_irqsave();
             let ch_len: usize;
@@ -4778,6 +4825,7 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                     false
                 } else {
                     !me.ptraced.lock_irqsave().borrow().is_empty()
+                        || !me.ptrace_exits.lock_irqsave().borrow().is_empty()
                 };
                 ch_hit || pt_hit || crate::signal::pending_for_current()
             });
@@ -4847,7 +4895,26 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
             }
             pmi += 1;
         }
-        if matching.is_empty() && matching_pt.is_empty() { return Err(ECHILD); }
+        // The tracer's reports of traced tasks that exited: how many, and
+        // the first this wait() asks for.
+        let (pe_len, pe_hit): (usize, Option<PtraceExit>) = {
+            let pe = me.ptrace_exits.lock_irqsave();
+            let pv = &*pe;
+            let mut hit: Option<PtraceExit> = None;
+            let mut pei: usize = 0;
+            while pei < pv.len()
+                invariant 0 <= pei <= pv@.len(),
+                decreases pv@.len() - pei,
+            {
+                if wait_pid_matches(pid, pv[pei].tid, pv[pei].pgid, me_pgid) {
+                    hit = Some(pv[pei]);
+                    break;
+                }
+                pei += 1;
+            }
+            (pv.len(), hit)
+        };
+        if matching.is_empty() && matching_pt.is_empty() && pe_hit.is_none() { return Err(ECHILD); }
         // Linux wait_consider_task(): a reapable zombie only satisfies
         // WEXITED; without it the zombie leaves notask_error (ECHILD) set, so
         // when every candidate is a zombie nothing can ever be reported.
@@ -4896,6 +4963,24 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                     return Ok((vpid, z.exit_status.load(), z_ut, z_st, z.cred().uid, z_ru));
                 }
                 zi += 1;
+            }
+            if let Some(e) = pe_hit {
+                if !nowait {
+                    let mut pe = me.ptrace_exits.lock_irqsave();
+                    let pv = &mut *pe;
+                    let mut ri: usize = 0;
+                    while ri < pv.len()
+                        invariant 0 <= ri <= pv@.len(),
+                        decreases pv@.len() - ri,
+                    {
+                        if pv[ri].tid == e.tid {
+                            let _ = pv.remove(ri);
+                            break;
+                        }
+                        ri += 1;
+                    }
+                }
+                return Ok((e.vpid, e.status, 0, 0, e.uid, ChildRusage::zero()));
             }
         }
         let mut si: usize = 0;
@@ -5043,7 +5128,9 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
                 }
                 hit
             };
-            ch_hit || zombie_hit || pt_hit || crate::signal::pending_for_current()
+            ch_hit || zombie_hit || pt_hit
+                || me.ptrace_exits.lock_irqsave().borrow().len() != pe_len
+                || crate::signal::pending_for_current()
         });
     }
 }

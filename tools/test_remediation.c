@@ -34,6 +34,7 @@
 #include <sys/ioctl.h>
 #include <sys/auxv.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/mman.h>
 #include <net/if.h>
@@ -2665,6 +2666,55 @@ static void case_clock_tai_abs_sleep(void) {
                     && rc[2] == 0 && slept[2] >= 9000 && slept[2] < 1000000,
                 det);
 }
+/* Batch 32: a tracer's wait() reports its tracee's exit, here a tracee that
+ * is the tracer's parent, as in seccomp_bpf's TRACE_syscall fixture. */
+static long long b32_now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000LL + t.tv_nsec / 1000000; }
+static int b32_round(int kill_it, char *out, size_t outn) {
+    int pf[2], rp[2];
+    if (pipe(pf) || pipe(rp)) { snprintf(out, outn, "pipe"); return 0; }
+    pid_t top = fork();
+    if (top == 0) {
+        pid_t tracee = getpid();
+        pid_t tr = fork();
+        if (tr == 0) {
+            char msg[96]; int n, st = 0, r;
+            close(pf[0]); close(rp[0]);
+            if (ptrace(PTRACE_ATTACH, tracee, 0, 0)) { n = snprintf(msg, sizeof msg, "attach errno=%d", errno); write(rp[1], msg, n); _exit(0); }
+            waitpid(tracee, &st, 0);
+            ptrace(PTRACE_CONT, tracee, 0, 0);
+            write(pf[1], "A", 1);
+            long long t0 = b32_now_ms();
+            for (;;) {
+                r = wait(&st);
+                if (r == tracee) { n = snprintf(msg, sizeof msg, "status=0x%x", st); break; }
+                if (b32_now_ms() - t0 > 2000) { n = snprintf(msg, sizeof msg, "none in 2s (wait=%d errno=%d)", r, errno); break; }
+                if (r > 0 && WIFSTOPPED(st)) ptrace(PTRACE_CONT, r, 0, 0);
+            }
+            write(rp[1], msg, n);
+            _exit(0);
+        }
+        prctl(PR_SET_PTRACER, tr, 0, 0, 0);
+        char c; close(pf[1]); read(pf[0], &c, 1);
+        if (kill_it) kill(getpid(), SIGKILL);
+        _exit(3);
+    }
+    close(pf[0]); close(pf[1]); close(rp[1]);
+    int st = 0; waitpid(top, &st, 0);
+    char buf[96] = { 0 };
+    int n = read(rp[0], buf, sizeof buf - 1);
+    close(rp[0]);
+    snprintf(out, outn, "%s", n > 0 ? buf : "no answer");
+    unsigned want = kill_it ? 0x9u : 0x300u;
+    char exp[24]; snprintf(exp, sizeof exp, "status=0x%x", want);
+    return n > 0 && strcmp(buf, exp) == 0;
+}
+static void case_ptrace_tracee_exit_reported(void) {
+    char a[96], b[96], det[220];
+    int ok_kill = b32_round(1, a, sizeof a);
+    int ok_exit = b32_round(0, b, sizeof b);
+    snprintf(det, sizeof(det), "SIGKILL: %s | exit(3): %s", a, b);
+    report_case("ptrace_tracee_exit_reported", ok_kill && ok_exit, det);
+}
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -2753,6 +2803,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "fd_path")) run_case("fd_path_resolved", case_fd_path_resolved);
     if (!only || strstr(only, "nofile")) run_case("nofile_hard_within_nr_open", case_nofile_hard_within_nr_open);
     if (!only || strstr(only, "clock_tai")) run_case("clock_tai_abs_sleep", case_clock_tai_abs_sleep);
+    if (!only || strstr(only, "ptrace_exit")) run_case("ptrace_tracee_exit_reported", case_ptrace_tracee_exit_reported);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

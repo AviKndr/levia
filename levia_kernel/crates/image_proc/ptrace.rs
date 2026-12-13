@@ -260,6 +260,33 @@ pub const fn ptrace_syscall_stop_sig(opts: u32) -> (sig: u32)
     if (opts & PTRACE_O_TRACESYSGOOD) != 0 { 0x85u32 } else { 5u32 }
 }
 
+/// What exit_notify() tells a traced task's tracer when the task exits.
+/// Nothing apart: the task is its process's leader and the tracer is its
+/// parent, which reaps the zombie anyway.
+pub const PTRACE_EXIT_NONE: u8 = 0;
+/// The thread's exit, at once: the task is not its process's leader.
+pub const PTRACE_EXIT_NOW: u8 = 1;
+/// The process's exit, once it is a zombie (delay_group_leader()): the task
+/// is the leader and its parent is another task.
+pub const PTRACE_EXIT_AT_ZOMBIE: u8 = 2;
+
+/// Which exit report a tracer gets for a traced task that is (`is_leader`)
+/// or is not its process's leader, traced by its parent or by another task.
+pub const fn ptrace_exit_report(is_leader: bool, tracer_is_parent: bool) -> (r: u8)
+    ensures
+        !is_leader ==> r == PTRACE_EXIT_NOW,
+        is_leader && tracer_is_parent ==> r == PTRACE_EXIT_NONE,
+        is_leader && !tracer_is_parent ==> r == PTRACE_EXIT_AT_ZOMBIE,
+{
+    if !is_leader {
+        PTRACE_EXIT_NOW
+    } else if tracer_is_parent {
+        PTRACE_EXIT_NONE
+    } else {
+        PTRACE_EXIT_AT_ZOMBIE
+    }
+}
+
 pub const fn ptrace_event_opt_bit(event: u32) -> (bit: u32) {
     match event {
         PTRACE_EVENT_FORK => PTRACE_O_TRACEFORK,

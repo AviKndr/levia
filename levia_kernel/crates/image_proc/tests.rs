@@ -81,6 +81,18 @@ fn process_wait_codec_and_rlimits() {
 }
 
 #[test]
+fn ptrace_exit_report_goes_to_the_tracer_unless_it_is_the_parent() {
+    // A thread is reported at once, whoever traces it.
+    assert_eq!(ptrace::ptrace_exit_report(false, false), ptrace::PTRACE_EXIT_NOW);
+    assert_eq!(ptrace::ptrace_exit_report(false, true), ptrace::PTRACE_EXIT_NOW);
+    // A leader traced by a task other than its parent (seccomp_bpf's tracer
+    // is the tracee's child) is reported when its process is a zombie.
+    assert_eq!(ptrace::ptrace_exit_report(true, false), ptrace::PTRACE_EXIT_AT_ZOMBIE);
+    // A leader traced by its parent is reaped as a child.
+    assert_eq!(ptrace::ptrace_exit_report(true, true), ptrace::PTRACE_EXIT_NONE);
+}
+
+#[test]
 fn ptrace_options_and_fsm() {
     assert_eq!(ptrace::regset_copy_len(512, 272), 272);
     assert!(ptrace::ptrace_validate_options(0).is_ok());
