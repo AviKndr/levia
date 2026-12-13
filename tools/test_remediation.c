@@ -2295,6 +2295,74 @@ static void case_seccomp_addfd_send_interrupted(void) {
     report_case("seccomp_addfd_send_interrupted", ok, det);
 }
 
+/* Batch 26: open_tree(pidfd, OPEN_TREE_CLONE) mounts the pidfd's pidfs inode,
+ * move_mount() puts it on a file, and opening the file gives a pidfd for the
+ * same task: same st_dev/st_ino, mode 0700, FS_IOC_GETVERSION 0, and it can
+ * signal. The mount holds the task: after the task is reaped the open still
+ * works and the new pidfd reports ESRCH (kselftest pidfd_bind_mount). */
+static void case_pidfd_bind_mount(void) {
+    char det[320];
+    if (unshare(CLONE_NEWNS) != 0 || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+        snprintf(det, sizeof(det), "unshare/make-private errno=%d", errno);
+        report_case("pidfd_bind_mount", 0, det);
+        return;
+    }
+    char tmpl[] = "/tmp/rm_pidfd_bind_XXXXXX";
+    int ft = mkstemp(tmpl);
+    int pfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+    struct stat st1, st2, st3;
+    memset(&st1, 0, sizeof(st1)); memset(&st2, 0, sizeof(st2)); memset(&st3, 0, sizeof(st3));
+    int gen1 = -1, gen2 = -1;
+    fstat(pfd, &st1);
+    ioctl(pfd, 0x80087601 /* FS_IOC_GETVERSION */, &gen1);
+    int t = (int)syscall(SYS_open_tree, pfd, "", 1 /* OPEN_TREE_CLONE */ | O_CLOEXEC | AT_EMPTY_PATH);
+    int te = t < 0 ? errno : 0;
+    int mv = t < 0 ? -1 : (int)syscall(SYS_move_mount, t, "", ft, "", 0x4 | 0x40 /* F/T_EMPTY_PATH */);
+    int mve = mv < 0 ? errno : 0;
+    int o = mv == 0 ? openat(-EBADF, tmpl, O_RDONLY | O_NOCTTY | O_CLOEXEC) : -1;
+    int oe = o < 0 ? errno : 0;
+    int fs2 = t >= 0 ? fstat(t, &st2) : -1;
+    int fs3 = o >= 0 ? fstat(o, &st3) : -1;
+    int g2 = o >= 0 ? ioctl(o, 0x80087601, &gen2) : -1;
+    int sig = o >= 0 ? (int)syscall(SYS_pidfd_send_signal, o, 0, NULL, 0) : -1;
+    if (o >= 0) close(o);
+    if (t >= 0) close(t);
+    int um = mv == 0 ? (umount2(tmpl, 0) == 0 ? 0 : errno) : -1;
+    unlink(tmpl);
+    int live_ok = t >= 0 && mv == 0 && o >= 0 && fs2 == 0 && fs3 == 0 && g2 == 0 && gen2 == gen1 && gen1 == 0 &&
+                  st2.st_dev == st1.st_dev && st2.st_ino == st1.st_ino &&
+                  st3.st_dev == st1.st_dev && st3.st_ino == st1.st_ino &&
+                  st1.st_mode == 0700 && st3.st_mode == 0700 && sig == 0 && um == 0;
+    /* a child reaped while the mount holds its inode */
+    char tmpl2[] = "/tmp/rm_pidfd_dead_XXXXXX";
+    int ft2 = mkstemp(tmpl2);
+    pid_t c = fork();
+    if (c == 0) { pause(); _exit(0); }
+    int cfd = (int)syscall(SYS_pidfd_open, c, 0);
+    int t2 = (int)syscall(SYS_open_tree, cfd, "", 1 | O_CLOEXEC | AT_EMPTY_PATH);
+    int mv2 = t2 < 0 ? -1 : (int)syscall(SYS_move_mount, t2, "", ft2, "", 0x4 | 0x40);
+    if (t2 >= 0) close(t2);
+    close(cfd);
+    kill(c, SIGKILL);
+    waitpid(c, NULL, 0);
+    int o2 = mv2 == 0 ? open(tmpl2, O_RDONLY | O_CLOEXEC) : -1;
+    int o2e = o2 < 0 ? errno : 0;
+    int sig2 = o2 >= 0 ? (int)syscall(SYS_pidfd_send_signal, o2, 0, NULL, 0) : -1;
+    int sig2e = sig2 < 0 ? errno : 0;
+    if (o2 >= 0) close(o2);
+    if (mv2 == 0) umount2(tmpl2, 0);
+    unlink(tmpl2);
+    int dead_ok = mv2 == 0 && o2 >= 0 && sig2 == -1 && sig2e == ESRCH;
+    snprintf(det, sizeof(det),
+             "tree=%d/%d move=%d/%d open=%d/%d gen=%d,%d:%d mode=%o,%o same_tree=%d same_open=%d signal0=%d umount=%d "
+             "reaped: move=%d open=%d/%d signal0=%d/%d",
+             t >= 0, te, mv, mve, o >= 0, oe, gen1, g2, gen2, (unsigned)st1.st_mode, (unsigned)st3.st_mode,
+             fs2 == 0 && st2.st_dev == st1.st_dev && st2.st_ino == st1.st_ino,
+             fs3 == 0 && st3.st_dev == st1.st_dev && st3.st_ino == st1.st_ino, sig, um,
+             mv2, o2 >= 0, o2e, sig2, sig2e);
+    report_case("pidfd_bind_mount", live_ok && dead_ok, det);
+}
+
 /* Batch 25: root can raise fs.nr_open past its 1,048,576 default up to
  * sysctl_nr_open_max (2,147,483,584), and descriptors follow it.
  * gVisor RlimitTest.DupLimitedByNROpenSysctl and kselftest unshare_EMFILE. */
@@ -2452,6 +2520,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "mremap")) run_case("mremap_shared_anon_sigbus", case_mremap_shared_anon_sigbus);
     if (!only || strstr(only, "tsync")) run_case("seccomp_filters_per_thread", case_seccomp_filters_per_thread);
     if (!only || strstr(only, "addfd")) run_case("seccomp_addfd_send_interrupted", case_seccomp_addfd_send_interrupted);
+    if (!only || strstr(only, "bind")) run_case("pidfd_bind_mount", case_pidfd_bind_mount);
     if (!only || strstr(only, "nr_open")) run_case("nr_open_raised", case_nr_open_raised);
     if (!only || strstr(only, "ppoll")) run_case("ppoll_efault_restores_sigmask", case_ppoll_efault_restores_sigmask);
     if (!only || strstr(only, "keyring")) {

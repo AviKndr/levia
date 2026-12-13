@@ -973,6 +973,12 @@ pub fn parse_oct_u32_range(b: &[u8], s: usize, e: usize) -> (res: Option<u32>)
     Some(val)
 }
 
+/// The mount index stat_of_file() gives a pidfd: past any mount table.
+pub const PIDFS_MNT: usize = 0x100004;
+/// pidfs's st_dev, for a pidfd (mount_dev() of PIDFS_MNT, 0x800 + PIDFS_MNT)
+/// and for a mount of a pidfd alike: Linux has one pidfs superblock.
+pub const PIDFS_DEV: u64 = 0x100804;
+
 pub fn source_dev(source: &str, mnt: usize) -> u64 {
     let b = source.as_bytes();
     let len = b.len();

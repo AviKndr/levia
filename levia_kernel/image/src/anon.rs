@@ -3496,6 +3496,62 @@ exec static PIDFD_LIST_CLASS: LockClass = LockClass::new("pidfd_list");
 exec static PIDFD_WQ_CLASS: LockClass = LockClass::new("pidfd_wq");
 exec static PIDFD_CACHE_CLASS: LockClass = LockClass::new("pidfd_cache");
 exec static PIDFDS: SpinLock<Vec<WeakShared<PidFdCore>>> = SpinLock::new(&PIDFD_LIST_CLASS, Vec::new());
+
+// ---- pidfs mounts ---------------------------------------------------------------
+// open_tree(pidfd, OPEN_TREE_CLONE) gives a detached mount of pidfs whose root
+// is the pidfd's inode; move_mount() can put it on a file. The mount holds the
+// inode and with it the task's struct pid (here the PidFd): opening its root
+// gives a new pidfd for the task, reaped or not.
+
+/// pidfs's mode for a pidfd's inode: S_IRWXU and no file type
+/// (pidfs_init_inode()).
+pub const PIDFS_MODE: u32 = 0o700;
+
+exec static PIDFS_PIN_CLASS: LockClass = LockClass::new("pidfs_pins");
+
+/// What a pidfs mount holds: the pidfd it was made from, and the superblock id
+/// its PidFs reports, by which open() finds it.
+pub struct PidFsPin {
+    pub pidfd: Arc<PidFd>,
+    pub sb_id: usize,
+}
+
+/// The live pidfs mounts. A dead entry is dropped when the next is added.
+pub(crate) exec static PIDFS_PINS: SpinLock<Vec<WeakShared<PidFsPin>>> = SpinLock::new(&PIDFS_PIN_CLASS, Vec::new());
+
+/// One OPEN_TREE_CLONE of a pidfd; clones of that mount share it.
+pub struct PidFs {
+    pub pin: Shared<PidFsPin>,
+}
+
+impl vfs::FileSystem for PidFs {
+    fn name(&self) -> &'static str {
+        "pidfs"
+    }
+
+    fn root(&self) -> vfs::Ino {
+        self.pin.pidfd.pidfd_id
+    }
+
+    fn sb_id(&self) -> usize {
+        self.pin.sb_id
+    }
+
+    fn getattr(&self, ino: vfs::Ino) -> vfs::Result<vfs::Attr> {
+        if ino != self.pin.pidfd.pidfd_id {
+            return Err(ENOENT);
+        }
+        Ok(vfs::Attr { ino, mode: PIDFS_MODE, nlink: 1, blksize: 4096, ..Default::default() })
+    }
+
+    fn read(&self, _ino: vfs::Ino, _off: u64, _buf: &mut [u8]) -> vfs::Result<usize> {
+        Err(EINVAL)
+    }
+
+    fn write(&self, _ino: vfs::Ino, _off: u64, _buf: &[u8]) -> vfs::Result<usize> {
+        Err(EINVAL)
+    }
+}
 exec static PIDFD_ACTIVE: AtomicBoolCell = AtomicBoolCell::new(false);
 
 struct PidExitInfo {

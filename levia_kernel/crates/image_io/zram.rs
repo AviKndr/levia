@@ -1132,7 +1132,11 @@ pub fn zram_usize_min(a: usize, b: usize) -> (m: usize)
     if a < b { a } else { b }
 }
 
-pub fn zram_u64_max(a: u64, b: u64) -> u64 {
+pub fn zram_u64_max(a: u64, b: u64) -> (r: u64)
+    ensures
+        r >= a && r >= b,
+        r == a || r == b,
+{
     if a > b { a } else { b }
 }
 

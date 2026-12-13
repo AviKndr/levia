@@ -1461,7 +1461,7 @@ impl Vfs {
                         }
                         let fid = ns.metas[sl.mnt].fs_id;
                         let aux = &ns.aux[sl.mnt];
-                        let dev = source_dev(&aux.source, sl.mnt);
+                        let dev = if crate::vops::str_eq(aux.fs.name(), "pidfs") { PIDFS_DEV } else { source_dev(&aux.source, sl.mnt) };
                         let cache_r = cur_start.is_none() && !cross_mount;
                         (sl, aux.fs.clone(), fid, aux.ro, dev, 0usize, false, cache_r)
                     }
@@ -3892,7 +3892,11 @@ impl Vfs {
         let tbl = self.table.read();
         let m = tbl.ns(self.ns_id);
         if l.mnt < m.aux.len() {
-            source_dev(&m.aux[l.mnt].source, l.mnt)
+            if crate::vops::str_eq(m.aux[l.mnt].fs.name(), "pidfs") {
+                PIDFS_DEV
+            } else {
+                source_dev(&m.aux[l.mnt].source, l.mnt)
+            }
         } else {
             0x800u64.saturating_add(l.mnt as u64)
         }
@@ -5063,7 +5067,7 @@ impl Vfs {
                 None => String::from("/"),
             },
         };
-        let dev = source_dev(&source, mnt_idx);
+        let dev = if crate::vops::str_eq(fstype, "pidfs") { PIDFS_DEV } else { source_dev(&source, mnt_idx) };
         Some(MountStat {
             unique_id,
             parent_unique_id,

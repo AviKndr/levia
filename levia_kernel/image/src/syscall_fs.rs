@@ -208,8 +208,8 @@ pub(crate) fn stat_of_file(f: &File) -> Result<(Loc, vfs::Attr), i32> {
                 gid: if p.fifo_key.is_none() { p.owner_gid.load() } else { 0 }, ..Default::default() })),
         Kind::Anon(a) => {
             if let Some(pf) = a.as_pidfd() {
-                Ok((Loc { mnt: 0x100004, ino: pf.pidfd_id },
-                    vfs::Attr { ino: pf.pidfd_id, mode: 0o600, nlink: 1, blksize: 4096, ..Default::default() }))
+                Ok((Loc { mnt: vfs::PIDFS_MNT, ino: pf.pidfd_id },
+                    vfs::Attr { ino: pf.pidfd_id, mode: crate::anon::PIDFS_MODE, nlink: 1, blksize: 4096, ..Default::default() }))
             } else {
                 let ino = a.anon_id() & 0xffff_ffff;
                 Ok((Loc { mnt: 0x100001, ino }, vfs::Attr { ino, mode: 0o600, nlink: 1, blksize: 4096, ..Default::default() }))
@@ -1216,6 +1216,35 @@ pub(crate) fn do_open_path_file(
     if flags & O_PATH == 0 {
         if let Some((tpid, tfd)) = crate::procfs::proc_fd_target(fs_arc.name(), l.ino) {
             return open_proc_fd_file(tpid, tfd, flags);
+        }
+        // A mount of a pidfd (pidfd_bind_mount): a new pidfd for the task.
+        if vfs::vops::str_eq(fs_arc.name(), "pidfs") {
+            let sb = fs_arc.sb_id();
+            let mut held: Option<Arc<crate::anon::PidFd>> = None;
+            {
+                let g = crate::anon::PIDFS_PINS.lock_irqsave();
+                let g_v = &*g;
+                let mut i: usize = 0;
+                while i < g_v.len()
+                    invariant 0 <= i <= g_v@.len(),
+                    decreases g_v@.len() - i,
+                {
+                    if let Some(pin) = g_v[i].upgrade() {
+                        if pin.sb_id == sb {
+                            held = Some(pin.pidfd.clone());
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            let pf = match held {
+                Some(pf) => pf,
+                None => return Err(ENOENT),
+            };
+            // O_EXCL is PIDFD_THREAD.
+            let extra = if pf.is_thread { O_EXCL } else { 0 };
+            return Ok(File::new(Kind::Anon(crate::anon::AnonHandle::PidFd(pf)), (flags & (O_ACCMODE | O_NONBLOCK)) | extra));
         }
     }
     let kind = if (fmt == vfs::S_IFCHR || fmt == vfs::S_IFBLK) && flags & O_PATH == 0 {
@@ -7253,25 +7282,51 @@ pub(crate) fn do_open_tree(dfd: i32, path: u64, flags: u32) -> Result<(Loc, Opti
     }
     let p = read_cstr(path, PATH_MAX)?;
     let v = ns();
-    let (loc, fpath) = if p.is_empty() {
+    let (loc, fpath, pidfs_src) = if p.is_empty() {
         if flags & AT_EMPTY_PATH == 0 { return Err(ENOENT); }
         if dfd == AT_FDCWD {
             let l = base(dfd)?;
             let _ = v.stat(l)?;
-            (l, v.path_of(l).ok())
+            (l, v.path_of(l).ok(), None)
         } else {
             let f = file(dfd)?;
             let (l, _) = stat_of_file(&*f)?;
-            (l, f.path.clone())
+            let pf: Option<Arc<crate::anon::PidFd>> = match &f.kind {
+                Kind::Anon(crate::anon::AnonHandle::PidFd(x)) => Some(x.clone()),
+                _ => None,
+            };
+            (l, f.path.clone(), pf)
         }
     } else {
         let (l, rp) = v.resolve_with_path(base_for(dfd, &p)?, &p, flags & AT_SYMLINK_NOFOLLOW == 0)?;
         let _ = v.stat(l)?;
-        (l, rp)
+        (l, rp, None)
     };
     let (loc, fflags) = if flags & OPEN_TREE_CLONE != 0 {
         if !may_mount_ns() { return Err(EPERM); }
-        let cloned = if flags & AT_RECURSIVE != 0 { v.clone_detached_recursive(loc) } else { v.clone_detached(loc) };
+        let cloned = match pidfs_src {
+            // A pidfd: a mount of pidfs at its inode, holding the pidfd.
+            Some(pf) => {
+                let pin = Shared::new(crate::anon::PidFsPin { pidfd: pf, sb_id: vfs::alloc_sb_id() });
+                {
+                    let mut g = crate::anon::PIDFS_PINS.lock_irqsave();
+                    let g_v = &mut *g;
+                    let mut i: usize = 0;
+                    while i < g_v.len()
+                        decreases g_v.len() - i,
+                    {
+                        if g_v[i].strong_count() == 0 {
+                            let _ = g_v.remove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    g_v.push(Shared::downgrade(&pin));
+                }
+                v.mount_detached(vfs::FsHandle::new(Arc::new(crate::anon::PidFs { pin })), loc.ino, "pidfs", false)
+            }
+            None => if flags & AT_RECURSIVE != 0 { v.clone_detached_recursive(loc) } else { v.clone_detached(loc) },
+        };
         (cloned, O_RDONLY)
     } else {
         (loc, O_RDONLY | O_PATH)

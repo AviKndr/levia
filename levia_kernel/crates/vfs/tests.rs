@@ -2256,3 +2256,27 @@ fn ramfs_link_followed_updates_atime_only() {
     assert!(ramfs::atime_update_due(4000, 1000, 1000, 5000, 0));
     assert!(!ramfs::atime_update_due(5000, 1000, 1000, 5000, 0));
 }
+
+#[test]
+fn pidfs_mount_reports_the_pidfd_dev() {
+    // pidfd_bind_mount: fstat of a mount of a pidfd and of the pidfd agree on
+    // st_dev (stat_of_file() puts pidfds on PIDFS_MNT).
+    struct TestPidFs;
+    impl FileSystem for TestPidFs {
+        fn name(&self) -> &'static str { "pidfs" }
+        fn root(&self) -> Ino { 77 }
+        fn getattr(&self, ino: Ino) -> Result<Attr> {
+            if ino == 77 { Ok(Attr { ino, mode: 0o700, nlink: 1, blksize: 4096, ..Default::default() }) } else { Err(ENOENT) }
+        }
+        fn read(&self, _: Ino, _: u64, _: &mut [u8]) -> Result<usize> { Err(EINVAL) }
+        fn write(&self, _: Ino, _: u64, _: &[u8]) -> Result<usize> { Err(EINVAL) }
+    }
+    let v = Vfs::new(FsHandle::new(Arc::new(RamFs::new("rootfs"))));
+    assert_eq!(v.mount_dev(Loc { mnt: PIDFS_MNT, ino: 77 }), PIDFS_DEV);
+    let m = v.mount_detached(FsHandle::new(Arc::new(TestPidFs)), 77, "pidfs", false);
+    assert_eq!(v.mount_dev(m), PIDFS_DEV);
+    let c = v.clone_detached(m);
+    assert_eq!(v.mount_dev(c), PIDFS_DEV);
+    let other = v.mount_detached(FsHandle::new(Arc::new(RamFs::new("ramfs"))), 1, "none", false);
+    assert_ne!(v.mount_dev(other), PIDFS_DEV);
+}

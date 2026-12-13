@@ -2924,7 +2924,9 @@ fn ashmem_ensure_pages(state: &Shared<AshmemState>) -> Result<Arc<Vec<Shared<Fra
     Ok(pages)
 }
 
-fn ashmem_ranges_overlap(a0: u32, a1: u32, b0: u32, b1: u32) -> bool {
+fn ashmem_ranges_overlap(a0: u32, a1: u32, b0: u32, b1: u32) -> (r: bool)
+    ensures r <==> (a0 < b1 && b0 < a1),
+{
     a0 < b1 && b0 < a1
 }
 

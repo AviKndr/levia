@@ -65,6 +65,7 @@ EXPECTED_CASES = [
     "mremap_shared_anon_sigbus",
     "seccomp_filters_per_thread",
     "seccomp_addfd_send_interrupted",
+    "pidfd_bind_mount",
     "nr_open_raised",
     "ppoll_efault_restores_sigmask",
 ]

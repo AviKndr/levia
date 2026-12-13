@@ -1077,7 +1077,11 @@ fn proc_usize_max(a: usize, b: usize) -> (r: usize)
     if a > b { a } else { b }
 }
 
-fn proc_u64_max(a: u64, b: u64) -> u64 {
+fn proc_u64_max(a: u64, b: u64) -> (r: u64)
+    ensures
+        r >= a && r >= b,
+        r == a || r == b,
+{
     if a > b { a } else { b }
 }
 
@@ -1343,7 +1347,7 @@ fn render_mounts_cached(vfs: &Vfs, is_mountinfo: bool) -> Arc<Vec<u8>> {
                 vfs::vops::push_dec_u64(&mut prop, m.master_group as u64);
             }
             if m.unbindable { prop.push_str(" unbindable"); }
-            let sdev = vfs::source_dev(&m.source, m.id) as u32;
+            let sdev = (if vfs::vops::str_eq(m.fstype, "pidfs") { vfs::PIDFS_DEV } else { vfs::source_dev(&m.source, m.id) }) as u32;
             vfs::vops::push_dec_u64(&mut s, (m.id.saturating_add(1)) as u64); s.push(' ');
             vfs::vops::push_dec_u64(&mut s, m.parent_id as u64); s.push(' ');
             vfs::vops::push_dec_u64(&mut s, vfs::dev_major(sdev) as u64); s.push(':');

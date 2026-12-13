@@ -3414,11 +3414,20 @@ fn bytes_to_lossy_string(b: &[u8]) -> String {
     }
 }
 
-fn kcmp_ord(a: u64, b: u64) -> i64 {
+fn kcmp_ord(a: u64, b: u64) -> (r: i64)
+    ensures
+        (r == 0) <==> (a == b),
+        (r == 1) <==> (a < b),
+        (r == 2) <==> (a > b),
+{
     if a == b { 0 } else if a < b { 1 } else { 2 }
 }
 
-fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+fn clamp_u64(v: u64, lo: u64, hi: u64) -> (r: u64)
+    ensures
+        lo <= hi ==> lo <= r && r <= hi,
+        lo <= v && v <= hi ==> r == v,
+{
     if v < lo { lo } else if v > hi { hi } else { v }
 }
 
