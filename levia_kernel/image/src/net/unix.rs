@@ -1004,7 +1004,7 @@ impl Socket for Unix {
                     (fr, None, false)
                 }
             };
-            let target = match to {
+            let mut target = match to {
                 // sendto on a connected datagram socket still goes where it says
                 Some(a) => {
                     let t = lookup(self.common.ns.id, a)?;
@@ -1035,7 +1035,9 @@ impl Socket for Unix {
                             if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
                         }
                         let lim = target.limit();
-                        if tg.stream.len() == 0 && unix_can_enqueue(tg.rx_bytes, cost, lim, tg.rx.len(), false, false) {
+                        if tg.state != State::Closed && tg.stream.len() == 0
+                            && unix_can_enqueue(tg.rx_bytes, cost, lim, tg.rx.len(), false, false)
+                        {
                             tg.rx_bytes = tg.rx_bytes.saturating_add(cost);
                             tg.rx.push_back(msg);
                             vfs::vops::drop_val(tg);
@@ -1057,17 +1059,35 @@ impl Socket for Unix {
                 if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
             }
             loop {
+                // unix_dgram_sendmsg(): a receiver that has closed (SOCK_DEAD)
+                // takes nothing. A sendto() looks its address up again, to
+                // whatever is bound there now; a connected sender is refused.
+                if target.inner.lock_irqsave().state == State::Closed {
+                    let Some(a) = to else { return Err(ECONNREFUSED) };
+                    let t = lookup(self.common.ns.id, a)?;
+                    if Shared::ptr_eq(&t, &target) { return Err(ECONNREFUSED); }
+                    if t.ty != SOCK_DGRAM { return Err(EPROTOTYPE); }
+                    if let Some(tp) = upgrade_peer(&t.inner.lock_irqsave().peer) {
+                        let Some(me_s) = self.me.upgrade() else { return Err(EPERM); };
+                        if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
+                    }
+                    target = t;
+                    continue;
+                }
                 match target.enqueue(m, false) {
                     Ok(()) => return Ok(data.len()),
                     Err(back) => {
                         m = back;
+                        // unix_wait_for_peer(): until there is room, or the
+                        // receiver goes (its release wakes this queue).
                         target.common.wait(nonblock, true, || {
                             let t = target.inner.lock_irqsave();
                             let tref = t.borrow();
                             let lim = target.limit();
-                            data.len() <= usize::MAX - MSG_OVERHEAD
-                                && (tref.rx_bytes == 0 || (data.len() + MSG_OVERHEAD <= lim && tref.rx_bytes <= lim - (data.len() + MSG_OVERHEAD)))
-                                && tref.rx.len() < MAX_DGRAM_QLEN
+                            tref.state == State::Closed
+                                || (data.len() <= usize::MAX - MSG_OVERHEAD
+                                    && (tref.rx_bytes == 0 || (data.len() + MSG_OVERHEAD <= lim && tref.rx_bytes <= lim - (data.len() + MSG_OVERHEAD)))
+                                    && tref.rx.len() < MAX_DGRAM_QLEN)
                         })?;
                     }
                 }

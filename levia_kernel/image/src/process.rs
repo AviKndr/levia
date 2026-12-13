@@ -2931,6 +2931,49 @@ exec static NEXT_PIDFD_ID: AtomicU64Cell = AtomicU64Cell::new(1);
 exec static NEXT_CRED_GEN: AtomicU64Cell = AtomicU64Cell::new(1);
 pub exec static PID_MAX: AtomicU32Cell = AtomicU32Cell::new(32768);
 pub exec static TOTAL_FORKS: AtomicU64Cell = AtomicU64Cell::new(0);
+/// kernel.threads-max once written; 0 until then (threads_max() gives the default).
+pub exec static THREADS_MAX: AtomicU32Cell = AtomicU32Cell::new(0);
+
+/// fork.c: MIN_THREADS bounds the boot default; MAX_THREADS (FUTEX_TID_MASK)
+/// bounds both it and the sysctl.
+pub const MIN_THREADS: u32 = 20;
+pub const MAX_THREADS: u32 = 0x3fff_ffff;
+
+/// sysctl_max_threads(): a write takes any value in [1, MAX_THREADS].
+pub fn threads_max_in_range(v: u32) -> (r: bool)
+    ensures r <==> (1 <= v && v <= MAX_THREADS),
+{
+    1 <= v && v <= MAX_THREADS
+}
+
+/// set_max_threads(): as many 16 KiB arm64 kernel stacks as fit in an eighth
+/// of RAM, clamped to [MIN_THREADS, MAX_THREADS].
+pub fn default_threads_max(total_kb: u64) -> (r: u32)
+    ensures
+        MIN_THREADS <= r && r <= MAX_THREADS,
+        (MIN_THREADS as u64 <= total_kb / 128 && total_kb / 128 <= MAX_THREADS as u64) ==> r as u64 == total_kb / 128,
+{
+    let t = total_kb / 128;
+    if t < MIN_THREADS as u64 {
+        MIN_THREADS
+    } else if t > MAX_THREADS as u64 {
+        MAX_THREADS
+    } else {
+        t as u32
+    }
+}
+
+/// The current kernel.threads-max: copy_process() refuses a task past it.
+pub fn threads_max() -> (r: u32)
+    ensures 1 <= r && r <= MAX_THREADS,
+{
+    let v = THREADS_MAX.load();
+    if threads_max_in_range(v) {
+        v
+    } else {
+        default_threads_max(crate::memory::total_kb() as u64)
+    }
+}
 
 fn alloc_pid() -> Result<u32, i32> {
     let max_pid = clamp_pid_max(PID_MAX.load());
@@ -3697,6 +3740,10 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
                 return Err(EAGAIN);
             }
         }
+    }
+    // copy_process(): no task past kernel.threads-max, privileged or not.
+    if TIDS.lock_irqsave().len() as u64 >= threads_max() as u64 {
+        return Err(EAGAIN);
     }
     // alloc_pid(): set_tid holds at most one number per pid namespace level
     let tid_levels = (child_ns.pid.level as usize).saturating_add(1);

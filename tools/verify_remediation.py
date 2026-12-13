@@ -82,6 +82,16 @@ EXPECTED_CASES = [
     "seccomp_notif_recv_thread_id",
     "sched_moved_task_runs",
     "pipe_poll_sees_1byte_write",
+    "readlink_bufsiz_einval",
+    "sigaltstack_mode_and_size",
+    "setgroups_order",
+    "memfd_trunc_write_sealed",
+    "select_sticky_timeouts",
+    "mempolicy_masks",
+    "keyctl_session_to_parent",
+    "threads_max_sysctl",
+    "unix_dgram_sender_wakes_on_close",
+    "ppoll_writes_back_time_left",
 ]
 
 

@@ -277,3 +277,24 @@ fn signal_kills_by_default_and_deliverable_bits() {
     // SIGKILL cannot be blocked.
     assert_eq!(signal::deliverable_bits(kill, 0, u64::MAX), kill);
 }
+
+#[test]
+fn sigaltstack_validation_follows_linux_arm64() {
+    use signal::{validate_sigaltstack, MINSIGSTKSZ, SS_AUTODISARM, SS_DISABLE, SS_ONSTACK};
+    let sp = 0x1000_0000u64;
+    // arm64's MINSIGSTKSZ is 5120: one byte less is ENOMEM.
+    assert_eq!(MINSIGSTKSZ, 5120);
+    assert_eq!(validate_sigaltstack(sp, 5119, 0, false), Err(-12));
+    assert_eq!(validate_sigaltstack(sp, 5120, 0, false), Ok((sp, 5120, 0)));
+    // SS_ONSTACK as a mode, and SS_AUTODISARM with either mode, are accepted.
+    assert_eq!(validate_sigaltstack(sp, 8192, SS_ONSTACK, false), Ok((sp, 8192, 0)));
+    assert_eq!(validate_sigaltstack(sp, 8192, SS_AUTODISARM, false), Ok((sp, 8192, 0)));
+    assert_eq!(validate_sigaltstack(sp, 0, SS_DISABLE | SS_AUTODISARM, false), Ok((0, 0, SS_DISABLE)));
+    // Any other mode is EINVAL (sigaltstack02 passes 0x7fff_ffff... and similar).
+    for bad in [4i32, 3, 0x7fff_ffff, -1] {
+        assert_eq!(validate_sigaltstack(sp, 8192, bad, false), Err(-22));
+    }
+    // Changing it while running on it is EPERM, before any other check.
+    assert_eq!(validate_sigaltstack(sp, 8192, 0, true), Err(-1));
+    assert_eq!(validate_sigaltstack(sp, 8192, 4, true), Err(-1));
+}

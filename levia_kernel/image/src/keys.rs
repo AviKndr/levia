@@ -1312,6 +1312,61 @@ pub fn sys_keyctl(cmd: u32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Resul
             Ok(old as i64)
         }
         KEYCTL_INSTANTIATE | KEYCTL_NEGATE | KEYCTL_ASSUME_AUTHORITY => Err(EINVAL),
+        KEYCTL_SESSION_TO_PARENT => {
+            // keyctl_session_to_parent(): the caller's session keyring, which it
+            // must be able to link, becomes its parent's. The parent must not be
+            // init, must be single-threaded, and must have the caller's effective
+            // ids as its real, effective and saved ids; both keyrings must belong
+            // to the caller's euid. Linux applies it when the parent next returns
+            // to user space; here it applies at once. Nothing else in the parent's
+            // credentials (its Landlock domain included) changes.
+            let me = match process::current_process() {
+                Some(p) => p,
+                None => return Err(EPERM),
+            };
+            let ppid = *me.parent.lock_irqsave();
+            let parent = if ppid > 1 { process::find_process(ppid) } else { None };
+            let (p_single, pc) = match parent {
+                Some(ref pp) => (pp.threads.lock_irqsave().len() == 1, Some(pp.cred())),
+                None => (false, None),
+            };
+            let cr = crate::perm::current();
+            let mut sg = STORE.lock_irqsave();
+            let st = &mut *sg;
+            let ring = st.resolve_keyring(KEY_SPEC_SESSION_KEYRING, false, tid, pid, uid, gid)?;
+            let pos = st.is_possessed(ring, tid, pid, uid, gid);
+            let ring_uid = {
+                let Some(k) = st.get_key(ring) else { return Err(ENOKEY) };
+                k.key.check_perm(uid, gid, pos, KEY_NEED_LINK, now)?;
+                k.key.uid
+            };
+            let Some(pc) = pc else { return Err(EPERM) };
+            if !p_single {
+                return Err(EPERM);
+            }
+            let p_ring = vec_u32_i32_get(&st.session_rings, ppid);
+            if p_ring == Some(ring) {
+                return Ok(0);
+            }
+            if pc.uid != cr.euid || pc.euid != cr.euid || pc.suid != cr.euid
+                || pc.gid != cr.egid || pc.egid != cr.egid || pc.sgid != cr.egid
+            {
+                return Err(EPERM);
+            }
+            if ring_uid != cr.euid {
+                return Err(EPERM);
+            }
+            if let Some(pr) = p_ring {
+                if let Some(pk) = st.get_key(pr) {
+                    if pk.key.uid != cr.euid {
+                        return Err(EPERM);
+                    }
+                }
+            }
+            vec_u32_i32_set(&mut st.session_rings, ppid, ring);
+            KEY_BINDINGS_USED.store(true);
+            Ok(0)
+        }
         _ => Err(EOPNOTSUPP),
     }
 }

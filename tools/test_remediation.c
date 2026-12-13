@@ -38,9 +38,11 @@
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/mman.h>
+#include <sys/personality.h>
 #include <net/if.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -3092,6 +3094,352 @@ static void case_pipe_poll_sees_1byte_write(void) {
     munmap((void *)res, 4096);
 }
 
+/* ---- Batch 40: the LTP syscalls gaps at b96 (stock 7.3 passes each). ---- */
+
+#define B40_CHK(cond, ...) do { if (!(cond)) { ok = 0; dl += snprintf(det + dl, dl < (int)sizeof(det) ? sizeof(det) - dl : 0, __VA_ARGS__); } } while (0)
+
+/* readlink03/readlinkat02: do_readlinkat() takes an int bufsiz and refuses
+ * one <= 0 with EINVAL, before it looks at the name. */
+static void case_readlink_bufsiz_einval(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    char buf[64];
+    unlink("/tmp/rm_rl_link");
+    B40_CHK(symlink("/tmp/rm_rl_target", "/tmp/rm_rl_link") == 0, "symlink errno=%d; ", errno);
+    errno = 0;
+    long r = syscall(SYS_readlinkat, AT_FDCWD, "/tmp/rm_rl_link", buf, 0);
+    B40_CHK(r == -1 && errno == EINVAL, "bufsiz 0: r=%ld errno=%d; ", r, errno);
+    errno = 0;
+    r = syscall(SYS_readlinkat, AT_FDCWD, "/tmp/rm_rl_link", NULL, 0);
+    B40_CHK(r == -1 && errno == EINVAL, "NULL,0: r=%ld errno=%d; ", r, errno);
+    errno = 0;
+    r = syscall(SYS_readlinkat, AT_FDCWD, "/tmp/rm_rl_link", buf, (size_t)-1);
+    B40_CHK(r == -1 && errno == EINVAL, "bufsiz -1: r=%ld errno=%d; ", r, errno);
+    r = syscall(SYS_readlinkat, AT_FDCWD, "/tmp/rm_rl_link", buf, sizeof(buf));
+    B40_CHK(r == 17, "bufsiz 64: r=%ld errno=%d; ", r, errno);
+    unlink("/tmp/rm_rl_link");
+    report_case("readlink_bufsiz_einval", ok, det);
+}
+
+/* sigaltstack02: do_sigaltstack() refuses a mode other than 0, SS_ONSTACK or
+ * SS_DISABLE (SS_AUTODISARM aside) with EINVAL, and on arm64 a stack under
+ * MINSIGSTKSZ (5120) with ENOMEM. */
+static void case_sigaltstack_mode_and_size(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    static char stk[65536];
+    stack_t ss, old;
+    memset(&ss, 0, sizeof(ss));
+    ss.ss_sp = stk;
+    ss.ss_size = 5119;
+    ss.ss_flags = 0;
+    errno = 0;
+    int r = sigaltstack(&ss, NULL);
+    B40_CHK(r == -1 && errno == ENOMEM, "size 5119: r=%d errno=%d; ", r, errno);
+    ss.ss_size = 5120;
+    r = sigaltstack(&ss, NULL);
+    B40_CHK(r == 0, "size 5120: r=%d errno=%d; ", r, errno);
+    ss.ss_size = sizeof(stk);
+    ss.ss_flags = 4;
+    errno = 0;
+    r = sigaltstack(&ss, NULL);
+    B40_CHK(r == -1 && errno == EINVAL, "flags 4: r=%d errno=%d; ", r, errno);
+    ss.ss_flags = SS_ONSTACK | SS_DISABLE;
+    errno = 0;
+    r = sigaltstack(&ss, NULL);
+    B40_CHK(r == -1 && errno == EINVAL, "flags 3: r=%d errno=%d; ", r, errno);
+    ss.ss_flags = SS_ONSTACK;
+    r = sigaltstack(&ss, NULL);
+    B40_CHK(r == 0, "SS_ONSTACK: r=%d errno=%d; ", r, errno);
+    memset(&old, 0, sizeof(old));
+    r = sigaltstack(NULL, &old);
+    B40_CHK(r == 0 && old.ss_sp == stk && old.ss_size == sizeof(stk) && old.ss_flags == 0,
+            "readback: r=%d sp_ok=%d size=%zu flags=%d; ", r, old.ss_sp == stk, old.ss_size, old.ss_flags);
+    ss.ss_flags = SS_DISABLE;
+    r = sigaltstack(&ss, NULL);
+    memset(&old, 0, sizeof(old));
+    sigaltstack(NULL, &old);
+    B40_CHK(r == 0 && old.ss_flags == SS_DISABLE, "disable: r=%d flags=%d; ", r, old.ss_flags);
+    report_case("sigaltstack_mode_and_size", ok, det);
+}
+
+/* setgroups03/04: setgroups() checks permission (EPERM), then the count
+ * against NGROUPS_MAX 65536 (EINVAL), then reads the list (EFAULT). */
+static void case_setgroups_order(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    static gid_t g[4] = {0, 0, 0, 0};
+    errno = 0;
+    long r = syscall(SYS_setgroups, 65537, g);
+    B40_CHK(r == -1 && errno == EINVAL, "65537: r=%ld errno=%d; ", r, errno);
+    /* 65536 entries, of which only the first page is mapped */
+    char *m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m != MAP_FAILED) {
+        memset(m, 0, 4096);
+        mprotect(m + 4096, 4096, PROT_NONE);
+        errno = 0;
+        r = syscall(SYS_setgroups, 65536, m);
+        B40_CHK(r == -1 && errno == EFAULT, "65536 short buffer: r=%ld errno=%d; ", r, errno);
+        munmap(m, 8192);
+    }
+    errno = 0;
+    r = syscall(SYS_setgroups, 2, (gid_t *)8);
+    B40_CHK(r == -1 && errno == EFAULT, "bad pointer: r=%ld errno=%d; ", r, errno);
+    pid_t c = fork();
+    if (c == 0) {
+        if (setresuid(65534, 65534, 65534) != 0) _exit(10);
+        errno = 0;
+        long rr = syscall(SYS_setgroups, 65537, NULL);
+        _exit(rr == -1 && errno == EPERM ? 0 : 20 + (errno < 30 ? errno : 29));
+    }
+    int st = 0;
+    waitpid(c, &st, 0);
+    B40_CHK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "unprivileged 65537: child status=%d (want EPERM); ", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    report_case("setgroups_order", ok, det);
+}
+
+/* memfd_create01: O_TRUNC on a write-sealed memfd succeeds (only
+ * F_SEAL_SHRINK stops a shrink, shmem_setattr()); F_SEAL_SHRINK refuses it. */
+static void case_memfd_trunc_write_sealed(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    char path[64], buf[4096];
+    memset(buf, 'x', sizeof(buf));
+    int fd = (int)syscall(SYS_memfd_create, "rm_seal_w", 2 /* MFD_ALLOW_SEALING */);
+    B40_CHK(fd >= 0, "memfd errno=%d; ", errno);
+    if (fd >= 0) {
+        B40_CHK(write(fd, buf, sizeof(buf)) == (ssize_t)sizeof(buf), "write errno=%d; ", errno);
+        B40_CHK(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == 0, "seal write errno=%d; ", errno);
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+        errno = 0;
+        int f2 = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        struct stat sb;
+        memset(&sb, 0, sizeof(sb));
+        fstat(fd, &sb);
+        B40_CHK(f2 >= 0 && sb.st_size == 0, "write-sealed O_TRUNC: fd=%d errno=%d size=%lld; ", f2, errno, (long long)sb.st_size);
+        if (f2 >= 0) close(f2);
+        close(fd);
+    }
+    fd = (int)syscall(SYS_memfd_create, "rm_seal_s", 2);
+    if (fd >= 0) {
+        B40_CHK(write(fd, buf, sizeof(buf)) == (ssize_t)sizeof(buf), "write2 errno=%d; ", errno);
+        B40_CHK(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) == 0, "seal shrink errno=%d; ", errno);
+        snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+        errno = 0;
+        int f2 = open(path, O_RDWR | O_TRUNC);
+        B40_CHK(f2 == -1 && errno == EPERM, "shrink-sealed O_TRUNC: fd=%d errno=%d; ", f2, errno);
+        if (f2 >= 0) close(f2);
+        close(fd);
+    }
+    report_case("memfd_trunc_write_sealed", ok, det);
+}
+
+/* personality02: poll_select_finish() leaves select()'s timeout alone under
+ * STICKY_TIMEOUTS; without it the time left (here 0) is written back. */
+static void case_select_sticky_timeouts(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    int p[2];
+    if (pipe(p) != 0) { report_case("select_sticky_timeouts", 0, "pipe failed"); return; }
+    int old = personality(0xffffffff);
+    personality(0x0000 | 0x4000000 /* PER_LINUX | STICKY_TIMEOUTS */);
+    fd_set rf;
+    FD_ZERO(&rf);
+    FD_SET(p[0], &rf);
+    struct timeval tv = {0, 10000};
+    int r = select(p[0] + 1, &rf, NULL, NULL, &tv);
+    B40_CHK(r == 0 && tv.tv_sec == 0 && tv.tv_usec == 10000, "sticky: r=%d tv=%ld.%06ld; ", r, (long)tv.tv_sec, (long)tv.tv_usec);
+    personality(0);
+    FD_ZERO(&rf);
+    FD_SET(p[0], &rf);
+    tv.tv_sec = 0;
+    tv.tv_usec = 10000;
+    r = select(p[0] + 1, &rf, NULL, NULL, &tv);
+    B40_CHK(r == 0 && tv.tv_sec == 0 && tv.tv_usec == 0, "not sticky: r=%d tv=%ld.%06ld; ", r, (long)tv.tv_sec, (long)tv.tv_usec);
+    personality(old);
+    close(p[0]);
+    close(p[1]);
+    report_case("select_sticky_timeouts", ok, det);
+}
+
+/* get_mempolicy01/mbind01: get_policy_nodemask() gives an empty mask for the
+ * default policy and MPOL_LOCAL; with MPOL_F_ADDR a range mbind() never set
+ * reports the default policy, not the task's. */
+static void case_mempolicy_masks(void) {
+    char det[320] = "";
+    int dl = 0, ok = 1;
+    unsigned long node0[16] = {1}, got[16];
+    int mode = -1;
+    long r = syscall(SYS_set_mempolicy, 1 /* MPOL_PREFERRED */, node0, 1025);
+    B40_CHK(r == 0, "set PREFERRED{0}: errno=%d; ", errno);
+    char *a = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *b = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *c = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *d = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memset(got, 0xff, sizeof(got));
+    r = syscall(SYS_get_mempolicy, &mode, got, 1024, 0, 0);
+    B40_CHK(r == 0 && mode == 1 && got[0] == 1, "task: r=%ld mode=%d mask=%lx; ", r, mode, got[0]);
+    memset(got, 0xff, sizeof(got));
+    r = syscall(SYS_get_mempolicy, &mode, got, 1024, a, 2 /* MPOL_F_ADDR */);
+    B40_CHK(r == 0 && mode == 0 && got[0] == 0, "unset range: r=%ld mode=%d mask=%lx; ", r, mode, got[0]);
+    r = syscall(SYS_mbind, b, 4096, 0 /* MPOL_DEFAULT */, NULL, 0, 0);
+    memset(got, 0xff, sizeof(got));
+    long r2 = syscall(SYS_get_mempolicy, &mode, got, 1024, b, 2);
+    B40_CHK(r == 0 && r2 == 0 && mode == 0 && got[0] == 0, "mbind DEFAULT: r=%ld/%ld mode=%d mask=%lx; ", r, r2, mode, got[0]);
+    r = syscall(SYS_mbind, c, 4096, 4 /* MPOL_LOCAL */, NULL, 0, 0);
+    memset(got, 0xff, sizeof(got));
+    r2 = syscall(SYS_get_mempolicy, &mode, got, 1024, c, 2);
+    B40_CHK(r == 0 && r2 == 0 && mode == 4 && got[0] == 0, "mbind LOCAL: r=%ld/%ld mode=%d mask=%lx; ", r, r2, mode, got[0]);
+    r = syscall(SYS_mbind, d, 4096, 1 /* MPOL_PREFERRED */, NULL, 0, 0);
+    memset(got, 0xff, sizeof(got));
+    r2 = syscall(SYS_get_mempolicy, &mode, got, 1024, d, 2);
+    B40_CHK(r == 0 && r2 == 0 && mode == 4 && got[0] == 0, "mbind PREFERRED{}: r=%ld/%ld mode=%d mask=%lx; ", r, r2, mode, got[0]);
+    r = syscall(SYS_set_mempolicy, 1, NULL, 0);
+    memset(got, 0xff, sizeof(got));
+    r2 = syscall(SYS_get_mempolicy, &mode, got, 1024, 0, 0);
+    B40_CHK(r == 0 && r2 == 0 && mode == 4 && got[0] == 0, "set PREFERRED{}: r=%ld/%ld mode=%d mask=%lx; ", r, r2, mode, got[0]);
+    r = syscall(SYS_set_mempolicy, 0, NULL, 0);
+    memset(got, 0xff, sizeof(got));
+    r2 = syscall(SYS_get_mempolicy, &mode, got, 1024, 0, 0);
+    B40_CHK(r == 0 && r2 == 0 && mode == 0 && got[0] == 0, "set DEFAULT: r=%ld/%ld mode=%d mask=%lx; ", r, r2, mode, got[0]);
+    report_case("mempolicy_masks", ok, det);
+}
+
+/* landlock07: KEYCTL_SESSION_TO_PARENT gives the parent the caller's session
+ * keyring (applied before the parent next runs in user space). */
+static void case_keyctl_session_to_parent(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    long p0 = keyctl5(1 /* KEYCTL_JOIN_SESSION_KEYRING */, 0, 0, 0, 0);
+    B40_CHK(p0 > 0, "parent join errno=%d; ", errno);
+    int pf[2];
+    if (pipe(pf) != 0) { report_case("keyctl_session_to_parent", 0, "pipe failed"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        long cs = keyctl5(1, 0, 0, 0, 0);
+        long r = keyctl5(18 /* KEYCTL_SESSION_TO_PARENT */, 0, 0, 0, 0);
+        long out[2] = {cs, r == 0 ? 0 : -errno};
+        if (write(pf[1], out, sizeof(out)) != (ssize_t)sizeof(out)) _exit(2);
+        _exit(0);
+    }
+    long in[2] = {0, 0};
+    ssize_t n = read(pf[0], in, sizeof(in));
+    waitpid(c, NULL, 0);
+    long now = keyctl5(0 /* KEYCTL_GET_KEYRING_ID */, (unsigned long)-3 /* session */, 0, 0, 0);
+    B40_CHK(n == (ssize_t)sizeof(in) && in[1] == 0, "child: n=%zd session_to_parent=%ld; ", n, in[1]);
+    B40_CHK(now == in[0] && now != p0, "parent session now=%ld child=%ld before=%ld; ", now, in[0], p0);
+    report_case("keyctl_session_to_parent", ok, det);
+}
+
+/* msgstress01 (tst_get_free_pids()): /proc/sys/kernel/threads-max exists,
+ * and writes outside [1, 0x3fffffff] are refused with EINVAL (sysctl_max_threads();
+ * the boot default alone is clamped to at least MIN_THREADS, 20). */
+static void case_threads_max_sysctl(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    char buf[32] = "";
+    int fd = open("/proc/sys/kernel/threads-max", O_RDWR);
+    B40_CHK(fd >= 0, "open errno=%d; ", errno);
+    if (fd >= 0) {
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        long v = n > 0 ? strtol(buf, NULL, 10) : -1;
+        B40_CHK(v >= 20 && v <= 0x3fffffff, "value=%ld; ", v);
+        lseek(fd, 0, SEEK_SET);
+        errno = 0;
+        ssize_t w = write(fd, "0\n", 2);
+        B40_CHK(w == -1 && errno == EINVAL, "write 0: w=%zd errno=%d; ", w, errno);
+        lseek(fd, 0, SEEK_SET);
+        errno = 0;
+        w = write(fd, "1073741824\n", 11);
+        B40_CHK(w == -1 && errno == EINVAL, "write 2^30: w=%zd errno=%d; ", w, errno);
+        lseek(fd, 0, SEEK_SET);
+        w = write(fd, buf, strlen(buf));
+        B40_CHK(w == (ssize_t)strlen(buf), "write back: w=%zd errno=%d; ", w, errno);
+        close(fd);
+    }
+    report_case("threads_max_sysctl", ok, det);
+}
+
+/* sendmsg02: a sender blocked on a full AF_UNIX datagram queue wakes when the
+ * receiver closes and is refused (unix_dgram_sendmsg() sees SOCK_DEAD, looks
+ * the name up again, and finds no socket). The wait only looked for room. */
+static void case_unix_dgram_sender_wakes_on_close(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof(a));
+    a.sun_family = AF_UNIX;
+    strcpy(a.sun_path, "/tmp/rm_dgram_close");
+    unlink(a.sun_path);
+    int go[2], res[2];
+    if (pipe(go) != 0 || pipe(res) != 0) { report_case("unix_dgram_sender_wakes_on_close", 0, "pipe failed"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        close(go[1]);
+        char b;
+        if (read(go[0], &b, 1) != 1) _exit(2);
+        alarm(10);
+        int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+        long out[3] = {0, 0, 0};
+        for (int i = 0; i < 100000; i++) {
+            uint64_t t0 = now_ns(CLOCK_MONOTONIC);
+            if (sendto(fd, "x", 1, MSG_NOSIGNAL, (struct sockaddr *)&a, sizeof(a)) < 0) {
+                out[1] = errno;
+                out[2] = (long)((now_ns(CLOCK_MONOTONIC) - t0) / 1000000);
+                break;
+            }
+            out[0]++;
+        }
+        if (write(res[1], out, sizeof(out)) != (ssize_t)sizeof(out)) _exit(3);
+        _exit(0);
+    }
+    close(go[0]);
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+    B40_CHK(bind(s, (struct sockaddr *)&a, sizeof(a)) == 0, "bind errno=%d; ", errno);
+    if (write(go[1], "g", 1) != 1) ok = 0;
+    usleep(500000);
+    close(s);
+    long in[3] = {-1, -1, -1};
+    ssize_t n = read(res[0], in, sizeof(in));
+    int st = 0;
+    waitpid(c, &st, 0);
+    B40_CHK(n == (ssize_t)sizeof(in) && WIFEXITED(st), "child status=0x%x (killed by alarm: blocked past close); ", st);
+    B40_CHK(in[1] == ECONNREFUSED && in[0] >= 10 && in[2] >= 100, "sent=%ld stop_errno=%ld blocked_ms=%ld; ", in[0], in[1], in[2]);
+    unlink(a.sun_path);
+    report_case("unix_dgram_sender_wakes_on_close", ok, det);
+}
+
+/* poll_select_finish(): ppoll() writes the time left back to its timeout
+ * (Levia never did), and pselect6()/ppoll() leave it alone under
+ * STICKY_TIMEOUTS. Raw syscalls: glibc's ppoll() hands the kernel a copy. */
+static void case_ppoll_writes_back_time_left(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    int p[2];
+    if (pipe(p) != 0) { report_case("ppoll_writes_back_time_left", 0, "pipe failed"); return; }
+    struct pollfd pf = { .fd = p[0], .events = POLLIN };
+    struct timespec ts = {0, 20000000};
+    int r = (int)syscall(SYS_ppoll, &pf, 1, &ts, NULL, 8);
+    B40_CHK(r == 0 && ts.tv_sec == 0 && ts.tv_nsec == 0, "ppoll 20ms: r=%d left=%ld.%09ld; ", r, (long)ts.tv_sec, ts.tv_nsec);
+    ts.tv_sec = 5;
+    ts.tv_nsec = 0;
+    if (write(p[1], "x", 1) != 1) ok = 0;
+    r = (int)syscall(SYS_ppoll, &pf, 1, &ts, NULL, 8);
+    B40_CHK(r == 1 && ts.tv_sec == 4 && ts.tv_nsec > 900000000, "ppoll ready: r=%d left=%ld.%09ld; ", r, (long)ts.tv_sec, ts.tv_nsec);
+    char c;
+    if (read(p[0], &c, 1) != 1) ok = 0;
+    int old = personality(0xffffffff);
+    personality(0x4000000);
+    ts.tv_sec = 0;
+    ts.tv_nsec = 20000000;
+    r = (int)syscall(SYS_ppoll, &pf, 1, &ts, NULL, 8);
+    personality(old);
+    B40_CHK(r == 0 && ts.tv_sec == 0 && ts.tv_nsec == 20000000, "ppoll sticky: r=%d left=%ld.%09ld; ", r, (long)ts.tv_sec, ts.tv_nsec);
+    close(p[0]);
+    close(p[1]);
+    report_case("ppoll_writes_back_time_left", ok, det);
+}
+
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -3190,6 +3538,16 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "recv_thread_id")) run_case("seccomp_notif_recv_thread_id", case_seccomp_notif_recv_thread_id);
     if (!only || strstr(only, "moved_task")) run_case("sched_moved_task_runs", case_sched_moved_task_runs);
     if (!only || strstr(only, "1byte_write")) run_case("pipe_poll_sees_1byte_write", case_pipe_poll_sees_1byte_write);
+    if (!only || strstr(only, "readlink_bufsiz")) run_case("readlink_bufsiz_einval", case_readlink_bufsiz_einval);
+    if (!only || strstr(only, "sigaltstack_mode")) run_case("sigaltstack_mode_and_size", case_sigaltstack_mode_and_size);
+    if (!only || strstr(only, "setgroups_order")) run_case("setgroups_order", case_setgroups_order);
+    if (!only || strstr(only, "memfd_trunc")) run_case("memfd_trunc_write_sealed", case_memfd_trunc_write_sealed);
+    if (!only || strstr(only, "personality_timeout")) run_case("select_sticky_timeouts", case_select_sticky_timeouts);
+    if (!only || strstr(only, "mempolicy")) run_case("mempolicy_masks", case_mempolicy_masks);
+    if (!only || strstr(only, "session_to_parent")) run_case("keyctl_session_to_parent", case_keyctl_session_to_parent);
+    if (!only || strstr(only, "threads_max")) run_case("threads_max_sysctl", case_threads_max_sysctl);
+    if (!only || strstr(only, "dgram_close")) run_case("unix_dgram_sender_wakes_on_close", case_unix_dgram_sender_wakes_on_close);
+    if (!only || strstr(only, "ppoll_left")) run_case("ppoll_writes_back_time_left", case_ppoll_writes_back_time_left);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

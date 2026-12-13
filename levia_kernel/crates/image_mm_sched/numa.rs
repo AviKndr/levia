@@ -522,6 +522,10 @@ pub fn validate_mempolicy(
                 && (p.preferred_node as usize) < MAX_NODES
                 && (p.mode == MPOL_BIND ==> (p.nodemask & (online_mask & 0xffu64)) != 0u64)
         }),
+        (res.is_ok() && (mode == MPOL_LOCAL || (mode == MPOL_PREFERRED && nodemask == 0u64))) ==> ({
+            let p = res.unwrap();
+            p.mode == MPOL_LOCAL && p.nodemask == 0u64
+        }),
         res.is_err() ==> res.unwrap_err() == EINVAL,
 {
     if (flags & !MPOL_MODE_FLAGS_MASK) != 0u16 {
@@ -551,8 +555,10 @@ pub fn validate_mempolicy(
         }
         return Ok(MemPolicy::default_policy());
     }
+    // mpol_new(): MPOL_LOCAL, and MPOL_PREFERRED with no node, take no
+    // nodes and neither MPOL_F_STATIC_NODES nor MPOL_F_RELATIVE_NODES.
     if mode == MPOL_LOCAL {
-        if nodemask != 0u64 {
+        if nodemask != 0u64 || (flags & (MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES)) != 0u16 {
             return Err(EINVAL);
         }
         return Ok(MemPolicy {
@@ -566,8 +572,13 @@ pub fn validate_mempolicy(
     }
     if mode == MPOL_PREFERRED {
         if nodemask == 0u64 {
+            if (flags & (MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES)) != 0u16 {
+                return Err(EINVAL);
+            }
+            // Since 5.14 (7858d7bca7fb) it becomes MPOL_LOCAL outright, and
+            // get_mempolicy() reports MPOL_LOCAL.
             return Ok(MemPolicy {
-                mode: MPOL_PREFERRED,
+                mode: MPOL_LOCAL,
                 flags,
                 nodemask: 0u64,
                 preferred_node: 0u8,

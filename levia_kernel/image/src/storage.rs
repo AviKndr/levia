@@ -3358,6 +3358,17 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
         },
     );
     proc_.rw(
+        "sys/kernel/threads-max",
+        || fmt_u64_nl(crate::process::threads_max() as u64),
+        |b: &[u8]| -> vfs::Result<usize> {
+            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) { return Err(vfs::errno::EPERM); }
+            let x = parse_trimmed_u32(b)?;
+            if !crate::process::threads_max_in_range(x) { return Err(vfs::errno::EINVAL); }
+            crate::process::THREADS_MAX.store(x);
+            Ok(b.len())
+        },
+    );
+    proc_.rw(
         "sys/kernel/ns_last_pid",
         || fmt_u64_nl(crate::process::get_last_pid() as u64),
         |b: &[u8]| -> vfs::Result<usize> {
@@ -7238,11 +7249,13 @@ pub fn new_sys() -> vfs::FsHandle {
         sys.rw(fmt_concat3("bus/", bus, "/uevent").as_str(), || String::new(), |b: &[u8]| Ok(b.len()));
         bsi += 1;
     }
-    let hp_dirs: [(&str, bool); 2] = [("hugepages-2048kB", false), ("hugepages-1048576kB", true)];
+    // Only the 2 MiB hstate: mmap, memfd_create and shmget take no other
+    // huge page size, so a 1 GiB pool here could be sized but never used.
+    let hp_dirs: [(&str, bool); 1] = [("hugepages-2048kB", false)];
     let mut hpi: usize = 0;
-    while hpi < 2
-        invariant 0 <= hpi <= 2usize,
-        decreases 2usize - hpi,
+    while hpi < 1
+        invariant 0 <= hpi <= 1usize,
+        decreases 1usize - hpi,
     {
         let (dir, is_1g) = hp_dirs[hpi];
         let pfx = fmt_concat3("kernel/mm/hugepages/", dir, "/");

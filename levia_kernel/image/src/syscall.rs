@@ -2711,12 +2711,20 @@ pub fn cred_setresgid(prev: &crate::perm::Cred, r: u32, e: u32, s: u32) -> (res:
     Ok(c)
 }
 
-pub const fn validate_setgroups_count(sz: usize) -> (res: Result<(), i32>)
+/// Linux's NGROUPS_MAX: setgroups() takes up to this many groups.
+pub const LINUX_NGROUPS_MAX: u32 = 65536;
+
+/// setgroups(2)'s checks before it reads the list, in Linux's order:
+/// may_setgroups() (EPERM), then `(unsigned)gidsetsize > NGROUPS_MAX` (EINVAL).
+pub const fn validate_setgroups_request(cnt: u32, allowed: bool, has_cap: bool) -> (res: Result<(), i32>)
     ensures
-        res.is_ok() <==> sz <= crate::perm::NGROUPS_MAX,
-        res.is_err() ==> res.unwrap_err() == EINVAL,
+        (!allowed || !has_cap) ==> res == Err::<(), i32>(EPERM),
+        (allowed && has_cap && cnt > LINUX_NGROUPS_MAX) ==> res == Err::<(), i32>(EINVAL),
+        res.is_ok() <==> (allowed && has_cap && cnt <= LINUX_NGROUPS_MAX),
 {
-    if sz > crate::perm::NGROUPS_MAX {
+    if !allowed || !has_cap {
+        Err(EPERM)
+    } else if cnt > LINUX_NGROUPS_MAX {
         Err(EINVAL)
     } else {
         Ok(())
@@ -4900,38 +4908,47 @@ fn sys_rt_sigsuspend(set: u64) -> R {
 }
 const EINTR_: i32 = signal::EINTR;
 
-fn sys_sigaltstack(ss: u64, old: u64) -> R {
+/// sigaltstack(2): the new stack is read first (EFAULT), validated by
+/// `validate_sigaltstack()` (EPERM while running on the current one, EINVAL
+/// for a bad mode, ENOMEM under MINSIGSTKSZ), and the old one is written only
+/// if that succeeded, as Linux does.
+fn sys_sigaltstack(ss: u64, old: u64, user_sp: u64) -> R {
     let t = match current_thread() {
         Some(x) => x,
         None => return Err(EINVAL),
     };
-    let cur = *t.altstack.lock_irqsave();
-    if old != 0 {
-        let mut b = [0u8; 24];
-        put_le64(&mut b, 0, cur.0);
-        put_le32(&mut b, 8, cur.2);
-        put_le64(&mut b, 16, cur.1);
-        match copy_to_user(old, &b) {
-            Ok(_) => {}
-            Err(e) => return Err(efault(e)),
-        }
-    }
+    let mut req: Option<(u64, i32, u64)> = None;
     if ss != 0 {
         let mut b = [0u8; 24];
         match copy_from_user(&mut b, ss) {
             Ok(_) => {}
             Err(e) => return Err(efault(e)),
         }
-        let sp = read_u64_le_at(&b, 0);
-        let flags = read_u32_le_at(&b, 8);
-        let size = read_u64_le_at(&b, 16);
-        if flags & 2 != 0 {
-            *t.altstack.lock_irqsave() = (0, 0, 2);
-            t.has_altstack.store(false);
-        } else {
-            if size < 2048 { return Err(ENOMEM); }
-            *t.altstack.lock_irqsave() = (sp, size, 0);
-            t.has_altstack.store(true);
+        #[verifier::truncate]
+        let fl = read_u32_le_at(&b, 8) as i32;
+        req = Some((read_u64_le_at(&b, 0), fl, read_u64_le_at(&b, 16)));
+    }
+    let cur = *t.altstack.lock_irqsave();
+    let on_alt = cur.1 != 0 && cur.2 != 2 && crate::signal::is_on_altstack(user_sp, cur.0, cur.1);
+    if let Some((sp, flags, size)) = req {
+        match crate::signal::validate_sigaltstack(sp, size, flags, on_alt) {
+            Ok((vsp, vsize, vflags)) => {
+                *t.altstack.lock_irqsave() = (vsp, vsize, if vflags == 0 { 0u32 } else { 2u32 });
+                t.has_altstack.store(vflags == 0);
+            }
+            Err(e) => return Err(-e),
+        }
+    }
+    if old != 0 {
+        // sas_ss_flags(): SS_DISABLE with no stack, SS_ONSTACK while on it.
+        let oflags: u32 = if cur.1 == 0 || cur.2 == 2 { 2 } else if on_alt { 1 } else { 0 };
+        let mut b = [0u8; 24];
+        put_le64(&mut b, 0, cur.0);
+        put_le32(&mut b, 8, oflags);
+        put_le64(&mut b, 16, cur.1);
+        match copy_to_user(old, &b) {
+            Ok(_) => {}
+            Err(e) => return Err(efault(e)),
         }
     }
     Ok(0)
@@ -5449,6 +5466,57 @@ pub fn poll_file_non_epoll(f: &File, want: u16, consume: bool) -> u16 {
         Kind::Anon(a) => r |= a.poll_non_epoll(),
     }
     poll_mask_revents(r, want)
+}
+
+/// poll_select_set_timeout() for pselect6()/ppoll(): the deadline of a
+/// nonzero timeout at `tmo`, so the time left can be written back, and whether
+/// the caller's personality has STICKY_TIMEOUTS.
+fn poll_select_deadline(tmo: u64) -> (res: (Option<u64>, bool))
+    ensures
+        (tmo == 0 || res.1) ==> res.0.is_none(),
+{
+    let sticky = match current_process() {
+        Some(p) => p.personality.load() & 0x0400_0000 != 0,
+        None => false,
+    };
+    let end: Option<u64> = if tmo != 0 && !sticky {
+        match get_ts(tmo) {
+            Ok(t) => if t != 0 { Some(crate::time::now_ns().saturating_add(t)) } else { None },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    (end, sticky)
+}
+
+/// poll_select_finish(): with a timeout pointer, the time left (0 once past)
+/// is written back whatever the result, except for a zero timeout or under
+/// STICKY_TIMEOUTS. A restart that cannot carry the time left (sticky, or the
+/// write faulted) becomes EINTR.
+fn poll_select_finish(tmo: u64, end: Option<u64>, sticky: bool, r: R) -> (res: R)
+    ensures
+        (tmo == 0 || r.is_ok() || r.unwrap_err() != signal::ERESTARTNOHAND) ==> res == r,
+        res.is_err() ==> (res == r || res.unwrap_err() == EINTR),
+{
+    if tmo == 0 {
+        return r;
+    }
+    let restart_eintr = match r {
+        Err(code) => code == signal::ERESTARTNOHAND,
+        Ok(_) => false,
+    };
+    if sticky {
+        return if restart_eintr { Err(EINTR) } else { r };
+    }
+    match end {
+        None => r,
+        Some(e) => {
+            let rem = e.saturating_sub(crate::time::now_ns());
+            let ts: [i64; 2] = [(rem / 1_000_000_000) as i64, (rem % 1_000_000_000) as i64];
+            if write_val(tmo, &ts).is_err() && restart_eintr { Err(EINTR) } else { r }
+        }
+    }
 }
 
 #[verifier::exec_allows_no_decreases_clause]
@@ -7829,32 +7897,15 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             } else {
                 0
             };
-            // poll_select_set_timeout(): the deadline, so the time left can be written back.
-            let end: Option<u64> = if a4 != 0 {
-                match get_ts(a4) {
-                    Ok(t) => if t != 0 { Some(crate::time::now_ns().saturating_add(t)) } else { None },
-                    Err(_) => None,
-                }
-            } else {
-                None
-            };
+            let (end, sticky) = poll_select_deadline(a4);
             let r = sys_pselect6(a0 as usize, a1, a2, a3, a4, sm);
-            // poll_select_finish(): with a nonzero timeout, the time left (0 once past) is
-            // written back whatever the result; if that fails, an ERESTARTNOHAND becomes EINTR.
-            if let Some(e) = end {
-                let rem = e.saturating_sub(crate::time::now_ns());
-                let ts: [i64; 2] = [(rem / 1_000_000_000) as i64, (rem % 1_000_000_000) as i64];
-                if write_val(a4, &ts).is_err() {
-                    if let Err(code) = r {
-                        if code == signal::ERESTARTNOHAND {
-                            return Err(EINTR);
-                        }
-                    }
-                }
-            }
-            r
+            poll_select_finish(a4, end, sticky, r)
         }
-        73 => sys_ppoll(a0, a1 as usize, a2, a3),
+        73 => {
+            let (end, sticky) = poll_select_deadline(a2);
+            let r = sys_ppoll(a0, a1 as usize, a2, a3);
+            poll_select_finish(a2, end, sticky, r)
+        }
         78 => sys_readlinkat(a0 as i32, a1, a2, a3 as usize),
         79 => {
             const AT_NO_AUTOMOUNT: u32 = 0x800;
@@ -8062,7 +8113,7 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         129 => sys_kill(a0 as i32, a1 as u32),
         130 => sys_tgkill(None, a0 as i32, a1 as u32),
         131 => sys_tgkill(Some(a0 as i32), a1 as i32, a2 as u32),
-        132 => sys_sigaltstack(a0, a1),
+        132 => sys_sigaltstack(a0, a1, regs.user_regs.sp),
         133 => sys_rt_sigsuspend(a0),
         134 => sys_rt_sigaction(a0 as u32, a1, a2, a3 as usize),
         135 => sys_rt_sigprocmask(a0 as u32, a1, a2, a3 as usize),
@@ -8157,8 +8208,14 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         151 => Ok(crate::perm::setfsuid(a0 as u32) as i64),
         152 => Ok(crate::perm::setfsgid(a0 as u32) as i64),
         159 => {
-            let cnt = a0 as usize;
-            validate_setgroups_count(cnt)?;
+            // gidsetsize is an int: Linux compares it as unsigned.
+            #[verifier::truncate]
+            let cnt32 = a0 as u32;
+            let user = crate::nsproxy::current().user;
+            let allowed = user.setgroups_allowed.load();
+            let has_cap = crate::nsproxy::ns_capable(&user, crate::perm::CAP_SETGID);
+            validate_setgroups_request(cnt32, allowed, has_cap)?;
+            let cnt = cnt32 as usize;
             if cnt > 0 {
                 require_user_range(a1, cnt * 4)?;
             }
@@ -8167,7 +8224,7 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             while k < cnt
                 invariant
                     0 <= k <= cnt,
-                    cnt <= crate::perm::NGROUPS_MAX,
+                    cnt <= LINUX_NGROUPS_MAX as usize,
                 decreases cnt - k,
             {
                 let addr = match a1.checked_add(4 * k as u64) {
@@ -8185,9 +8242,10 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
                 list.push(hg);
                 k += 1;
             }
-            let user = crate::nsproxy::current().user;
-            let allowed = user.setgroups_allowed.load();
-            let has_cap = crate::nsproxy::ns_capable(&user, crate::perm::CAP_SETGID);
+            // A credential holds at most 64 groups (README known gaps).
+            if cnt > crate::perm::NGROUPS_MAX {
+                return Err(ENOMEM);
+            }
             apply_gid_cred(GidCredOp::SetGroups(&list, allowed, has_cap))
         }
         90 => sys_capget(a0, a1),

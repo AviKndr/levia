@@ -849,6 +849,12 @@ fn test_track9a_numa_topology_and_mempolicy() {
     assert_eq!(numa::validate_mempolicy(numa::MPOL_BIND, 0, 0, 0b11), Err(EINVAL));
     assert_eq!(numa::validate_mempolicy(numa::MPOL_BIND, 0, 0b10, 0b01), Err(EINVAL));
     assert_eq!(numa::validate_mempolicy(numa::MPOL_PREFERRED, 0, 0b10, 0b01), Err(EINVAL));
+    // mpol_new(): node flags are EINVAL on MPOL_LOCAL and on MPOL_PREFERRED with no node.
+    assert_eq!(numa::validate_mempolicy(numa::MPOL_LOCAL, numa::MPOL_F_STATIC_NODES, 0, 1), Err(EINVAL));
+    assert_eq!(numa::validate_mempolicy(numa::MPOL_LOCAL, numa::MPOL_F_RELATIVE_NODES, 0, 1), Err(EINVAL));
+    assert_eq!(numa::validate_mempolicy(numa::MPOL_PREFERRED, numa::MPOL_F_STATIC_NODES, 0, 1), Err(EINVAL));
+    assert_eq!(numa::validate_mempolicy(numa::MPOL_PREFERRED, numa::MPOL_F_RELATIVE_NODES, 0, 1), Err(EINVAL));
+    assert!(numa::validate_mempolicy(numa::MPOL_PREFERRED, numa::MPOL_F_STATIC_NODES, 1, 1).is_ok());
 
     // Valid mempolicy cases & select_node across all modes
     let p_def = numa::validate_mempolicy(numa::MPOL_DEFAULT, 0, 0, 0b1111).unwrap();
@@ -858,7 +864,10 @@ fn test_track9a_numa_topology_and_mempolicy() {
     let p_local = numa::validate_mempolicy(numa::MPOL_LOCAL, 0, 0, 0b1111).unwrap();
     assert_eq!(numa::select_node(&p_local, 0b1111, 3, 0), 3);
 
+    // Since 5.14 MPOL_PREFERRED with no node is MPOL_LOCAL (get_mempolicy() says so).
     let p_pref_empty = numa::validate_mempolicy(numa::MPOL_PREFERRED, 0, 0, 0b1111).unwrap();
+    assert_eq!(p_pref_empty.mode, numa::MPOL_LOCAL);
+    assert_eq!(p_pref_empty.nodemask, 0);
     assert_eq!(numa::select_node(&p_pref_empty, 0b1111, 2, 0), 2);
 
     let p_pref = numa::validate_mempolicy(numa::MPOL_PREFERRED, 0, 0b0100, 0b1111).unwrap();

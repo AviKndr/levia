@@ -82,7 +82,12 @@ pub const SIG_SETMASK: i32 = 2;
 #[allow(dead_code)]
 pub const SS_ONSTACK: i32 = 1;
 pub const SS_DISABLE: i32 = 2;
-pub const MINSIGSTKSZ: u64 = 2048;
+/// arm64's MINSIGSTKSZ (arch/arm64/include/uapi/asm/signal.h), also the
+/// AT_MINSIGSTKSZ the ELF loader reports.
+pub const MINSIGSTKSZ: u64 = 5120;
+/// SS_AUTODISARM: accepted as Linux accepts it; Levia does not disarm the
+/// stack during the handler (README known gaps).
+pub const SS_AUTODISARM: i32 = i32::MIN;
 
 pub const UNBLOCKABLE: u64 = (1u64 << (SIGKILL - 1u32)) | (1u64 << (SIGSTOP - 1u32));
 
@@ -607,6 +612,11 @@ pub const fn validate_sigaltstack(
 ) -> (res: Result<(u64, u64, i32), i32>)
     ensures
         cur_on_alt ==> res == Err::<(u64, u64, i32), i32>(-1i32),
+        !cur_on_alt && (ss_flags & !SS_AUTODISARM) != 0i32 && (ss_flags & !SS_AUTODISARM) != SS_ONSTACK
+            && (ss_flags & !SS_AUTODISARM) != SS_DISABLE ==> res == Err::<(u64, u64, i32), i32>(-22i32),
+        res.is_err() ==> (res.unwrap_err() == -1i32 || res.unwrap_err() == -22i32
+            || res.unwrap_err() == -12i32 || res.unwrap_err() == -14i32),
+        res.is_ok() ==> (res.unwrap().2 == 0i32 || res.unwrap().2 == SS_DISABLE),
         res.is_ok() && res.unwrap().2 == SS_DISABLE ==> (res.unwrap().0 == 0u64 && res.unwrap().1 == 0u64),
         res.is_ok() && res.unwrap().2 == 0i32 ==> (
             res.unwrap().1 >= MINSIGSTKSZ
@@ -616,10 +626,12 @@ pub const fn validate_sigaltstack(
     if cur_on_alt {
         return Err(-1);
     }
-    if ss_flags != 0 && ss_flags != SS_DISABLE {
+    // do_sigaltstack(): the mode, less SS_FLAG_BITS, is 0, SS_ONSTACK or SS_DISABLE.
+    let mode = ss_flags & !SS_AUTODISARM;
+    if mode != 0 && mode != SS_ONSTACK && mode != SS_DISABLE {
         return Err(-22);
     }
-    if ss_flags == SS_DISABLE {
+    if mode == SS_DISABLE {
         return Ok((0, 0, SS_DISABLE));
     }
     if ss_size < MINSIGSTKSZ {

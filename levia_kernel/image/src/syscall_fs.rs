@@ -1424,7 +1424,9 @@ pub(crate) fn do_open_path_file(
     }
     if flags & O_TRUNC != 0 && !(created && prev_size == 0) && a.mode & vfs::S_IFMT == vfs::S_IFREG {
         let seals = memfd_seals(&fs_arc, l.ino);
-        if (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0) || (prev_size > 0 && seals & F_SEAL_SHRINK != 0) {
+        // shmem_setattr(): only F_SEAL_SHRINK refuses truncating to 0. A write
+        // seal does not stop a size change (fcntl(2)), as in ftruncate below.
+        if prev_size > 0 && seals & F_SEAL_SHRINK != 0 {
             return Err(EPERM);
         }
         fs_arc.setattr(l.ino, &vfs::SetAttr { size: Some(0), ..Default::default() })?;
@@ -5775,6 +5777,13 @@ pub(crate) fn do_renameat2_path(v: &Arc<Vfs>, ob: Loc, o: &str, nb: Loc, n: &str
 }
 
 pub(crate) fn sys_readlinkat(dirfd: i32, path: u64, buf: u64, size: usize) -> R {
+    // do_readlinkat(): bufsiz is an int, and bufsiz <= 0 is EINVAL before the lookup.
+    #[verifier::truncate]
+    let bufsiz = size as i32;
+    if bufsiz <= 0 {
+        return Err(EINVAL);
+    }
+    let size = bufsiz as usize;
     let p = read_cstr(path, PATH_MAX)?;
     let s = if p.is_empty() {
         if dirfd == AT_FDCWD || dirfd < 0 { return Err(ENOENT); }

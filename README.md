@@ -179,13 +179,13 @@ Measured from the tree by `tools/check-doc-claims.py`; CI fails when this table 
 | Measure | Value |
 |---|---|
 | Rust source files under `levia_kernel/` | 267 (248 non-test) |
-| Lines in them | 397,547 |
+| Lines in them | 397,827 |
 | Subsystem crate directories (`levia_kernel/crates/`) | 16 |
 | Bazel `rust_library` / `rust_test` targets | 20 / 19 |
 | Crates the Verus gate covers | 18 |
-| `exec` functions in `verus!` | 10,678 |
+| `exec` functions in `verus!` | 10,684 |
 | …of which have no `ensures` | 7,149 (ratchet: may only fall) |
-| `ensures` clauses | 4,117 |
+| `ensures` clauses | 4,123 |
 | `proof` / `spec` functions | 411 / 1,152 |
 | Named contracts (`verus/contracts.policy`) | 78 |
 | `#[verifier::external_body]` (audited TCB) | 14 |
@@ -213,6 +213,9 @@ Measured shortfalls, not roadmap items; [PLAN.md](PLAN.md) has the full list wit
 - **CRIU does not run.** `criu` stops in its kernel-feature probe because `/proc/<pid>/map_files/` is not implemented; the checkpoint/restore primitives it needs (`PR_SET_MM_MAP`, `clone3` `set_tid`) are tested on their own by Track C.
 - **iptables covers the extensions Android netd and common host firewalls load, not all of them.** `rpfilter`, `quota2`, the `IDLETIMER`, `CT` and `MASQUERADE` targets, and `-m policy` with per-state criteria or `--strict` are refused when the table is loaded (never accepted and ignored). Loading does not check which hooks reach a rule (Linux rejects `-m policy --dir out` reachable from INPUT) and does not reject jump loops; instead a packet that walks more than 1024 rules in one hook is dropped.
 - **Keyrings are simplified.** Thread keyrings and session/process bindings are per process (a new thread does not get its own thread keyring), and keyrings and keys are never freed: an unlinked keyring or one whose last holder exited stays allocated until reboot.
+- **Some limits differ from Linux.** A process holds at most 64 supplementary groups (`setgroups` with more is `ENOMEM`; Linux allows 65,536). An AF_UNIX datagram socket queues up to 512 unread messages, where Linux's default `net.unix.max_dgram_qlen` is 10, and that sysctl does not exist. Only the 2 MiB huge page size is offered (Linux on arm64 also has 64 KiB, 32 MiB and 1 GiB). `kernel.threads-max` is checked against user tasks only; Linux also counts kernel threads.
+- **`SS_AUTODISARM` is accepted but not acted on.** `sigaltstack` takes the flag, but Levia does not disarm the alternate stack while a handler runs on it, does not restore the stack from `uc_stack` at `sigreturn`, and does not report the flag back.
+- **There are no loadable modules.** `init_module`, `finit_module` and `delete_module` return `ENOSYS`, as on a Linux kernel built without `CONFIG_MODULES`; LTP's `delete_module02` reports TCONF.
 - **Scoped `openat2` lacks Linux's final check.** `RESOLVE_BENEATH`/`RESOLVE_IN_ROOT` refuse `..` with `EAGAIN` while a rename or mount change could move the walk out of scope, but Levia does not repeat Linux's defence-in-depth `complete_walk` `path_is_under` test on the result. A lookup that races a rename can therefore return a file that was inside the scope when it was found and has since moved out, where Linux returns `EXDEV`.
 - **MTE tag checking has never run.** The HVF test machine (Apple M1) has no MTE, and the TCG `-cpu max` boot does not enable `virt,mte=on`. Only the tagged-address ABI (`PR_SET_TAGGED_ADDR_CTRL`) is tested.
 - **uclamp/EAS placement is untested on asymmetric CPUs.** QEMU's CPUs all have the same capacity, so `cpu.uclamp.*` is checked as an interface (Track C), but capacity-aware placement has only host tests.
