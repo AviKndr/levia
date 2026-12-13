@@ -2715,6 +2715,65 @@ static void case_ptrace_tracee_exit_reported(void) {
     snprintf(det, sizeof(det), "SIGKILL: %s | exit(3): %s", a, b);
     report_case("ptrace_tracee_exit_reported", ok_kill && ok_exit, det);
 }
+/* Batch 33: closing the last listener fd answers a pending notification
+ * ENOSYS (seccomp_bpf user_notification_closed_listener). */
+static int b33_install_notif(void) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getppid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = { 4, f };
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    return syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &p);
+}
+static void case_seccomp_notif_closed_listener(void) {
+    char det[200];
+    int answered = 0, rounds = 3;
+    long long worst = 0;
+    for (int i = 0; i < rounds; i++) {
+        int rp[2];
+        if (pipe(rp)) break;
+        pid_t w = fork();
+        if (w == 0) {
+            close(rp[0]);
+            int l = b33_install_notif();
+            pid_t c = fork();
+            if (c == 0) {
+                close(l);
+                long r = syscall(__NR_getppid);  /* queued while the parent holds the listener */
+                _exit(r == -1 && errno == ENOSYS ? 0 : 1);
+            }
+            usleep(100000);
+            close(l);
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            int st = 0; pid_t r = 0; long long ms = 0;
+            for (;;) {
+                r = waitpid(c, &st, WNOHANG);
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                ms = (t1.tv_sec - t0.tv_sec) * 1000LL + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+                if (r != 0 || ms > 2000) break;
+                usleep(5000);
+            }
+            if (r == 0) { kill(c, SIGKILL); waitpid(c, &st, 0); ms = -1; }
+            else if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) ms = -2;
+            write(rp[1], &ms, sizeof ms);
+            _exit(0);
+        }
+        close(rp[1]);
+        long long ms = -3;
+        if (read(rp[0], &ms, sizeof ms) != sizeof ms) ms = -3;
+        close(rp[0]);
+        waitpid(w, NULL, 0);
+        if (ms >= 0) { answered++; if (ms > worst) worst = ms; }
+        else if (worst >= 0) worst = ms;
+    }
+    snprintf(det, sizeof(det), "%d/%d pending getppid() answered ENOSYS after close; worst=%lldms (-1: still blocked after 2s)",
+             answered, rounds, worst);
+    report_case("seccomp_notif_closed_listener", answered == rounds, det);
+}
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -2804,6 +2863,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "nofile")) run_case("nofile_hard_within_nr_open", case_nofile_hard_within_nr_open);
     if (!only || strstr(only, "clock_tai")) run_case("clock_tai_abs_sleep", case_clock_tai_abs_sleep);
     if (!only || strstr(only, "ptrace_exit")) run_case("ptrace_tracee_exit_reported", case_ptrace_tracee_exit_reported);
+    if (!only || strstr(only, "closed_listener")) run_case("seccomp_notif_closed_listener", case_seccomp_notif_closed_listener);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

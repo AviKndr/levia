@@ -159,10 +159,13 @@ struct SeccompNotifInner {
 }
 
 impl SeccompNotifInner {
-    fn drop_inner(&mut self) {
-        self.closed.store(true);
+    /// seccomp_notify_detach(): the listener's file is released. Every
+    /// pending notification is answered ENOSYS, and none is queued after,
+    /// as `closed` is set under the queue lock the notify path checks it in.
+    fn detach(&self) {
         let items = {
             let mut g = self.queue.lock_irqsave();
+            self.closed.store(true);
             mem_replace(&mut *g, Vec::new())
         };
         let mut i: usize = 0;
@@ -323,10 +326,12 @@ impl SeccompNotifInner {
     }
 }
 
+// The listener's file is released when its last fd closes; a task waiting
+// for an answer holds the SeccompNotifInner, not this.
 #[cfg(not(verus_keep_ghost))]
-impl Drop for SeccompNotifInner {
+impl Drop for SeccompNotifListener {
     fn drop(&mut self) {
-        self.drop_inner();
+        self.inner.detach();
     }
 }
 
@@ -1359,9 +1364,20 @@ pub fn check_syscall(regs: &mut uapi::PtRegs, nr: usize, recheck_after_trace: bo
                 done_wq: WaitQueue::new(),
                 addfd: SpinLock::new(&ADDFD_CLASS, Vec::new()),
             });
-            {
+            let queued = {
                 let mut g = listener.queue.lock_irqsave();
-                (&mut *g).push(entry.clone());
+                // detach() sets `closed` under this lock: a listener closed
+                // since the check above takes no new notification.
+                if listener.closed.load() {
+                    false
+                } else {
+                    (&mut *g).push(entry.clone());
+                    true
+                }
+            };
+            if !queued {
+                regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
+                return false;
             }
             listener.recv_wq.wake_all();
             global_poll_hub().notify();

@@ -73,6 +73,7 @@ EXPECTED_CASES = [
     "nofile_hard_within_nr_open",
     "clock_tai_abs_sleep",
     "ptrace_tracee_exit_reported",
+    "seccomp_notif_closed_listener",
 ]
 
 
