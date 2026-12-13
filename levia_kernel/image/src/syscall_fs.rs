@@ -99,6 +99,55 @@ fn fs_put_u64_le(b: &mut [u8], off: usize, v: u64)
     }
 }
 
+/// A name that is its own resolved path once its directory's is known: not
+/// empty, no trailing `/`, no empty component (`//`), and no `.` or `..`
+/// component. A leading `/` is allowed.
+pub open spec fn spec_path_bytes_plain(b: Seq<u8>) -> bool {
+    &&& b.len() > 0
+    &&& b[b.len() - 1] != b'/'
+    &&& forall|j: int| 0 <= j < b.len() - 1 && #[trigger] b[j] == b'/' ==> b[j + 1] != b'/'
+    &&& forall|j: int| 0 <= j < b.len() && #[trigger] b[j] == b'.' && (j == 0 || b[j - 1] == b'/') ==> (
+        j + 1 < b.len() && b[j + 1] != b'/' && !(b[j + 1] == b'.' && (j + 2 == b.len() || b[j + 2] == b'/'))
+    )
+}
+
+fn path_bytes_plain(b: &[u8]) -> (res: bool)
+    ensures
+        res ==> spec_path_bytes_plain(b@),
+{
+    let n = b.len();
+    if n == 0 || b[n - 1] == b'/' {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            n == b@.len(),
+            n > 0,
+            b@[n - 1] != b'/',
+            0 <= i <= n,
+            forall|j: int| 0 <= j < i && j < n - 1 && #[trigger] b@[j] == b'/' ==> b@[j + 1] != b'/',
+            forall|j: int| 0 <= j < i && #[trigger] b@[j] == b'.' && (j == 0 || b@[j - 1] == b'/') ==> (
+                j + 1 < n && b@[j + 1] != b'/' && !(b@[j + 1] == b'.' && (j + 2 == n || b@[j + 2] == b'/'))
+            ),
+        decreases n - i,
+    {
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            return false;
+        }
+        if b[i] == b'.' && (i == 0 || b[i - 1] == b'/') {
+            if i + 1 == n || b[i + 1] == b'/' {
+                return false;
+            }
+            if b[i + 1] == b'.' && (i + 2 == n || b[i + 2] == b'/') {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
 fn join_slash_path(dir: &str, name: &str) -> String {
     let mut s = String::from(dir);
     if !vfs::vops::str_eq(dir, "/") {
@@ -685,7 +734,14 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                     if hit.parent_ino != 0 { Some((fs_id, hit.parent_ino)) } else { None },
                                     0x3f,
                                 );
-                            if want_inotify && hit.symlinks_followed {
+                            // The fast path keeps the name as written for
+                            // /proc/<pid>/fd, so it is taken only when that
+                            // is the resolved path: no symlink followed and
+                            // no `.`, `..` or empty component. Otherwise the
+                            // slow path resolves the name.
+                            let name_plain = !hit.symlinks_followed
+                                && (vfs::vops::str_eq(p_str, ".") || path_bytes_plain(p_str.as_bytes()));
+                            if (want_inotify && hit.symlinks_followed) || !name_plain {
                                 fs.release(loc.ino);
                             } else {
                                 crate::trace::on_openat(dirfd, p_str, flags, mode);
@@ -758,7 +814,21 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                         Some(join_slash_path(&dp, p_str))
                                     }
                                 } else {
-                                    None
+                                    // Relative to the working directory (or
+                                    // to a descriptor with no recorded path).
+                                    match start_loc {
+                                        Some(dir) => match v.path_of(dir) {
+                                            Ok(dp) => {
+                                                if vfs::vops::str_eq(p_str, ".") {
+                                                    Some(dp)
+                                                } else {
+                                                    Some(join_slash_path(&dp, p_str))
+                                                }
+                                            }
+                                            Err(_) => None,
+                                        },
+                                        None => None,
+                                    }
                                 };
                                 let parent_inotify = if want_inotify {
                                     let pb = p_str.as_bytes();
@@ -929,12 +999,27 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                                             usermm::page_cache_truncate(&fs, ino, 0);
                                                         }
                                                         crate::trace::on_openat(dirfd, p_str, flags, mode);
-                                                        let fast_path_str = if is_abs {
-                                                            Some(String::from(p_str))
-                                                        } else if let Some(dp) = dir_path_opt {
-                                                            Some(join_slash_path(&dp, p_str))
-                                                        } else {
+                                                        // The name as written when it is the resolved
+                                                        // path, else the directory's path and the name.
+                                                        let written_ok = !dir_hit.symlinks_followed
+                                                            && path_bytes_plain(p_str.as_bytes());
+                                                        let joined = if !written_ok {
                                                             None
+                                                        } else if is_abs {
+                                                            Some(String::from(p_str))
+                                                        } else {
+                                                            match dir_path_opt {
+                                                                Some(dp) => Some(join_slash_path(&dp, p_str)),
+                                                                None => None,
+                                                            }
+                                                        };
+                                                        let fast_path_str = if joined.is_some() {
+                                                            joined
+                                                        } else {
+                                                            match v.path_of(dir_loc) {
+                                                                Ok(dp) => Some(join_slash_path(&dp, base_name)),
+                                                                Err(_) => None,
+                                                            }
                                                         };
                                                         let f = File::new_fast_inode(
                                                             crate::storage::init_ns(),

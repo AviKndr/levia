@@ -2440,6 +2440,62 @@ static void case_ppoll_efault_restores_sigmask(void) {
     report_case("ppoll_efault_restores_sigmask", r == -1 && e == EFAULT && still == 0, det);
 }
 
+/* Batch 27: /proc/self/fd/N of a file is its resolved path, also for a name
+ * relative to the working directory or reached through a symlink, as on
+ * Linux (d_path of the opened file). */
+static void rm_fdp_check(const char *label, int fd, const char *want, int *pass, char *detail, size_t cap, size_t *dl) {
+    char p[64], got[300] = { 0 };
+    if (fd < 0) {
+        snprintf(got, sizeof(got), "open errno=%d", errno);
+    } else {
+        snprintf(p, sizeof(p), "/proc/self/fd/%d", fd);
+        if (readlink(p, got, sizeof(got) - 1) < 0) snprintf(got, sizeof(got), "readlink errno=%d", errno);
+        close(fd);
+    }
+    if (strcmp(got, want) != 0) {
+        *pass = 0;
+        if (*dl < cap) *dl += snprintf(detail + *dl, cap - *dl, "%s=%s ", label, got);
+    }
+}
+
+static void case_fd_path_resolved(void) {
+    char self[256] = { 0 }, detail[1200] = { 0 };
+    size_t dl = 0;
+    int pass = 1;
+    if (readlink("/proc/self/exe", self, sizeof(self) - 1) < 0) {
+        report_case("fd_path_resolved", 0, "readlink /proc/self/exe failed");
+        return;
+    }
+    mkdir("/tmp", 0777);
+    mkdir("/tmp/rm_fdp", 0755);
+    mkdir("/tmp/rm_fdp/real", 0755);
+    unlink("/tmp/rm_fdp/dl");
+    unlink("/tmp/rm_fdp/link");
+    unlink("/tmp/rm_fdp/real/g");
+    unlink("/tmp/rm_fdp/real/h");
+    int fc = open("/tmp/rm_fdp/real/f", O_CREAT | O_WRONLY, 0644);
+    if (fc < 0 || symlink("real", "/tmp/rm_fdp/dl") || symlink(self, "/tmp/rm_fdp/link") || chdir("/tmp/rm_fdp/real")) {
+        report_case("fd_path_resolved", 0, "setup failed");
+        return;
+    }
+    close(fc);
+    rm_fdp_check("cwd_relative", open("f", O_RDONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
+    rm_fdp_check("cwd_relative_wronly", open("f", O_WRONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
+    rm_fdp_check("cwd_relative_creat", open("g", O_CREAT | O_WRONLY, 0644), "/tmp/rm_fdp/real/g", &pass, detail, sizeof(detail), &dl);
+    int d = open("/tmp/rm_fdp", O_RDONLY | O_DIRECTORY);
+    rm_fdp_check("dirfd_relative", openat(d, "real/f", O_RDONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
+    rm_fdp_check("dirfd_symlinked_dir", openat(d, "dl/f", O_RDONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
+    if (d >= 0) close(d);
+    rm_fdp_check("creat_symlinked_dir", open("/tmp/rm_fdp/dl/h", O_CREAT | O_WRONLY, 0644), "/tmp/rm_fdp/real/h", &pass, detail, sizeof(detail), &dl);
+    rm_fdp_check("abs_symlink", open("/tmp/rm_fdp/link", O_RDONLY), self, &pass, detail, sizeof(detail), &dl);
+    rm_fdp_check("abs_double_slash", open("/tmp//rm_fdp/real/f", O_RDONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
+    if (chdir("/tmp/rm_fdp/dl") == 0)
+        rm_fdp_check("cwd_via_symlink", open("f", O_RDONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
+    if (chdir("/tmp/rm_fdp") == 0)
+        rm_fdp_check("relative_symlink", open("link", O_RDONLY), self, &pass, detail, sizeof(detail), &dl);
+    report_case("fd_path_resolved", pass, dl ? detail : "10 opens, each resolved");
+}
+
 static void run_case(const char *name, void (*fn)(void)) {
     pid_t p = fork();
     if (p == 0) {
@@ -2523,6 +2579,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "bind")) run_case("pidfd_bind_mount", case_pidfd_bind_mount);
     if (!only || strstr(only, "nr_open")) run_case("nr_open_raised", case_nr_open_raised);
     if (!only || strstr(only, "ppoll")) run_case("ppoll_efault_restores_sigmask", case_ppoll_efault_restores_sigmask);
+    if (!only || strstr(only, "fd_path")) run_case("fd_path_resolved", case_fd_path_resolved);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);
