@@ -500,9 +500,16 @@ fn test_track7a_pi_futex_and_robust_list() {
 fn test_track7a_ntp_slewing_and_watchdogs() {
     let st = sched::NtpState::new();
     assert_eq!(sched::ntp_adjtime_state(&st), sched::TIME_ERROR);
-    assert!(sched::ntp_validate_timex(sched::ADJ_OFFSET, 10_000, 0, 0, false).is_err());
-    assert!(sched::ntp_validate_timex(sched::ADJ_TICK, 5_000, 0, 0, true).is_err());
-    assert!(sched::ntp_validate_timex(sched::ADJ_TICK | sched::ADJ_SETOFFSET, 10_000, 1, 500, true).is_ok());
+    assert!(sched::ntp_validate_timex(sched::ADJ_OFFSET, 10_000, 0, 0, 0, false).is_err());
+    assert!(sched::ntp_validate_timex(sched::ADJ_TICK, 5_000, 0, 0, 0, true).is_err());
+    assert!(sched::ntp_validate_timex(sched::ADJ_TICK | sched::ADJ_SETOFFSET, 10_000, 1, 500, 0, true).is_ok());
+    // ADJ_FREQUENCY: |freq| <= LLONG_MAX / 65,536,000 (valid-adjtimex).
+    assert!(sched::ntp_validate_timex(sched::ADJ_FREQUENCY, 10_000, 0, 0, i64::MAX, true).is_err());
+    assert!(sched::ntp_validate_timex(sched::ADJ_FREQUENCY, 10_000, 0, 0, i64::MIN, true).is_err());
+    assert!(sched::ntp_validate_timex(sched::ADJ_FREQUENCY, 10_000, 0, 0, 140_737_488_356, true).is_err());
+    assert!(sched::ntp_validate_timex(sched::ADJ_FREQUENCY, 10_000, 0, 0, 140_737_488_355, true).is_ok());
+    assert!(sched::ntp_validate_timex(sched::ADJ_FREQUENCY, 10_000, 0, 0, -140_737_488_355, true).is_ok());
+    assert!(sched::ntp_validate_timex(0, 10_000, 0, 0, i64::MAX, false).is_ok());
 
     let st2 = sched::ntp_apply_modes(
         st,

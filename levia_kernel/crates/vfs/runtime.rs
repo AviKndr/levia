@@ -5160,6 +5160,10 @@ impl Vfs {
 
     pub fn mounts(&self) -> Vec<MountInfo> {
         let cur_rgen = RENAME_GEN.load_relaxed();
+        // Under a chroot a target is relative to the task's root, so neither
+        // read from nor written to the namespace-relative cache.
+        let proot = match perm() { Some(p) => p.root(), None => None };
+        let chrooted = match proot { Some(r) => r != self.root(), None => false };
         let snapshot: Vec<(usize, usize, String, Option<Loc>, Option<(Loc, String)>, FsHandle, Ino, &'static str, bool, u32, u32, u32, bool, bool, String, String)> = {
             let tbl = self.table.read();
             let ns = tbl.ns(self.ns_id);
@@ -5174,7 +5178,7 @@ impl Vfs {
                 if meta.live {
                     let aux = &ns.aux[i];
                     let parent_id = match meta.on { Some(o) => o.mnt.saturating_add(1), None => 0 };
-                    let cached_ok = cur_rgen != 0
+                    let cached_ok = !chrooted && cur_rgen != 0
                         && aux.cached_path_gen == cur_rgen
                         && !aux.cached_target.is_empty()
                         && !aux.cached_root_path.is_empty();
@@ -5202,6 +5206,32 @@ impl Vfs {
             decreases snapshot@.len() - i,
         {
             let (id, parent_id, ref source, on, ref on_parent, ref fs, root, fstype, ro, flags, shared_group, master_group, unbindable, cached_ok, ref ct, ref cr) = snapshot[i];
+            if chrooted {
+                // seq_path_root(): the mount's own root walked up to the task's
+                // root; a mount the walk does not reach is not listed.
+                match self.path_of_walk(Loc { mnt: id, ino: root }, true) {
+                    Ok(pair) => {
+                        if pair.1 {
+                            out.push(MountInfo {
+                                id,
+                                parent_id,
+                                source: source.clone(),
+                                target: pair.0,
+                                root_path: Self::fs_root_path(fs, root),
+                                fstype,
+                                ro,
+                                flags,
+                                shared_group,
+                                master_group,
+                                unbindable,
+                            });
+                        }
+                    }
+                    Err(_) => {}
+                }
+                i += 1;
+                continue;
+            }
             let (target, root_path) = if cached_ok {
                 (ct.clone(), cr.clone())
             } else {

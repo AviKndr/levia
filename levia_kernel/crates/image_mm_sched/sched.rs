@@ -2971,6 +2971,7 @@ pub const fn ntp_validate_timex(
     tick: i64,
     set_sec: i64,
     set_sub: i64,
+    freq: i64,
     cap_sys_time: bool,
 ) -> (res: Result<(), i32>) {
     if (modes & ADJ_ADJTIME) != 0 {
@@ -2998,6 +2999,11 @@ pub const fn ntp_validate_timex(
         if ns < 0 || ns >= 1_000_000_000 {
             return Err(EINVAL);
         }
+    }
+    // The 64-bit multiply by PPM_SCALE (65,536,000) must not overflow:
+    // LLONG_MIN / PPM_SCALE <= freq <= LLONG_MAX / PPM_SCALE.
+    if (modes & ADJ_FREQUENCY) != 0 && (freq < -140_737_488_355i64 || freq > 140_737_488_355i64) {
+        return Err(EINVAL);
     }
     Ok(())
 }

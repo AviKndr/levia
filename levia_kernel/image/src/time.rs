@@ -1108,7 +1108,7 @@ pub fn adjtimex_apply(
     set_sec: i64,
     set_sub: i64,
 ) -> Result<([i64; 8], i32, u64), i32> {
-    sched::ntp_validate_timex(modes, tick, set_sec, set_sub, crate::perm::has(crate::perm::CAP_SYS_TIME))?;
+    sched::ntp_validate_timex(modes, tick, set_sec, set_sub, freq, crate::perm::has(crate::perm::CAP_SYS_TIME))?;
     if modes & sched::ADJ_SETOFFSET != 0 {
         let ns = if modes & sched::ADJ_NANO != 0 {
             set_sub

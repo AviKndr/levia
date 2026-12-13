@@ -3530,6 +3530,8 @@ pub struct PidFd {
     pub pidfd_id: u64,
     pub pid_ns: Arc<crate::nsproxy::PidNs>,
     pub is_thread: bool,
+    /// For a thread pidfd, the task's sched id when opened (0 if unknown).
+    pub task_id: u64,
     pub(crate) core: Shared<PidFdCore>,
 }
 
@@ -3625,6 +3627,14 @@ impl AnonFile for PidFd {
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> R {
         const EREMOTE: i32 = 66;
+        // FS_IOC_GETVERSION, _IOR('v', 1, long): the pidfs inode generation,
+        // which is 0 on 64-bit (pidfs_gen()).
+        if cmd == 0x8008_7601u32 {
+            return match crate::uaccess::write_val(arg, &0u32) {
+                Ok(_) => Ok(0),
+                Err(_) => Err(EFAULT),
+            };
+        }
         // PIDFD_GET_*_NAMESPACE, _IO(0xFF, 1..10): the task's namespace as a new
         // nsfs fd (pidfd_ioctl() -> open_namespace(), always O_CLOEXEC).
         if (cmd >> 8) == 0xff && (cmd & 0xff) >= 1 && (cmd & 0xff) <= 10 {
@@ -3845,11 +3855,20 @@ fn alloc_pidfd_impl(id: u32, is_thread: bool, cloexec: bool, check_exists: bool)
             });
         }
     }
+    let task_id = if is_thread {
+        match crate::process::find_thread(id) {
+            Some(t) => t.task_id.load(),
+            None => 0,
+        }
+    } else {
+        0
+    };
     let s = Arc::new(PidFd {
         pid: id,
         pidfd_id,
         pid_ns,
         is_thread,
+        task_id,
         core,
     });
     let extra = if is_thread { 0o200 } else { 0 };
@@ -4008,36 +4027,71 @@ pub fn sys_pidfd_open(pid: i32, flags: u32) -> R {
 }
 
 pub fn sys_pidfd_send_signal(pidfd: i32, sig: u32, info: u64, flags: u32) -> R {
-    if flags & !2 != 0 || sig > 64 { return Err(EINVAL); }
-    let f = crate::syscall::file(pidfd)?;
-    let p = match &f.kind {
-        Kind::Anon(a) => {
-            let pf = match a.as_pidfd() { Some(x) => x, None => return Err(EBADF) };
-            let p = match crate::process::find_process(pf.pid) {
-                Some(x) => x,
-                None => return Err(ESRCH),
-            };
-            if p.pidfd_id != pf.pidfd_id {
-                return Err(ESRCH);
+    // PIDFD_SIGNAL_THREAD (1) or PIDFD_SIGNAL_THREAD_GROUP (2), not both.
+    if flags & !3u32 != 0 || flags == 3u32 || sig > 64 { return Err(EINVAL); }
+    const PIDFD_SELF_THREAD: i32 = -10000;
+    const PIDFD_SELF_THREAD_GROUP: i32 = -10001;
+    // The process, the thread a thread-scoped signal goes to, and the scope the
+    // pidfd implies (a thread pidfd or PIDFD_SELF_THREAD is thread-scoped).
+    let (p, tgt_thread, thread_scope) = if pidfd == PIDFD_SELF_THREAD || pidfd == PIDFD_SELF_THREAD_GROUP {
+        let me = match crate::process::current_thread() {
+            Some(t) => t,
+            None => return Err(ESRCH),
+        };
+        let p = me.process.clone();
+        (p, Some(me), pidfd == PIDFD_SELF_THREAD)
+    } else {
+        let f = crate::syscall::file(pidfd)?;
+        match &f.kind {
+            Kind::Anon(a) => {
+                let pf = match a.as_pidfd() { Some(x) => x, None => return Err(EBADF) };
+                if pf.is_thread {
+                    let t = match crate::process::find_thread(pf.pid) {
+                        Some(t) => t,
+                        None => return Err(ESRCH),
+                    };
+                    // The pidfd names the task it was opened on: the leader's
+                    // tid stays with its process (pidfd_id), any other tid is
+                    // that task only (its scheduler task id), not a reuse.
+                    if pf.pid == t.process.pid {
+                        if t.process.pidfd_id != pf.pidfd_id { return Err(ESRCH); }
+                    } else if pf.task_id != 0 && t.task_id.load() != pf.task_id {
+                        return Err(ESRCH);
+                    }
+                    let p = t.process.clone();
+                    (p, Some(t), true)
+                } else {
+                    let p = match crate::process::find_process(pf.pid) {
+                        Some(x) => x,
+                        None => return Err(ESRCH),
+                    };
+                    if p.pidfd_id != pf.pidfd_id {
+                        return Err(ESRCH);
+                    }
+                    let lead = crate::process::find_thread(p.pid);
+                    (p, lead, false)
+                }
             }
-            p
-        }
-        Kind::Inode { fs, loc, .. } => {
-            let (pid, gen) = match crate::procfs::pid_of_dir(fs.name(), loc.ino) {
-                Some(pair) => pair,
-                None => return Err(EBADF),
-            };
-            let p = match crate::process::find_process(pid) {
-                Some(x) => x,
-                None => return Err(ESRCH),
-            };
-            if gen != 0 && crate::procfs::pid_gen(&p) != gen {
-                return Err(ESRCH);
+            Kind::Inode { fs, loc, .. } => {
+                let (pid, gen) = match crate::procfs::pid_of_dir(fs.name(), loc.ino) {
+                    Some(pair) => pair,
+                    None => return Err(EBADF),
+                };
+                let p = match crate::process::find_process(pid) {
+                    Some(x) => x,
+                    None => return Err(ESRCH),
+                };
+                if gen != 0 && crate::procfs::pid_gen(&p) != gen {
+                    return Err(ESRCH);
+                }
+                let lead = crate::process::find_thread(p.pid);
+                (p, lead, false)
             }
-            p
+            _ => return Err(EBADF),
         }
-        _ => return Err(EBADF),
     };
+    let thread_scope = if flags == 1u32 { true } else if flags == 2u32 { false } else { thread_scope };
+    if thread_scope && tgt_thread.is_none() { return Err(ESRCH); }
     let target_pid = p.pid;
     if p.zombie.load() { return Err(ESRCH); }
     if !crate::perm::may_signal(&p.cred()) { return Err(EPERM); }
@@ -4047,19 +4101,36 @@ pub fn sys_pidfd_send_signal(pidfd: i32, sig: u32, info: u64, flags: u32) -> R {
         let si_signo = vfs::vops::i32_from_le([s[0], s[1], s[2], s[3]]);
         if si_signo != sig as i32 { return Err(EINVAL); }
         let code = crate::signal::info_code(&s);
-        let me_pid = match crate::process::current_process() {
-            Some(x) => x.pid,
+        // Only the task whose struct pid the signal names may send itself an
+        // arbitrary siginfo (do_pidfd_send_signal(): task_pid(current) != pid).
+        let me_tid = match crate::process::current_thread() {
+            Some(t) => t.tid,
             None => 0,
         };
-        if (code >= 0 || code == crate::signal::SI_TKILL) && target_pid != me_pid {
+        let tgt_id = if thread_scope {
+            match &tgt_thread {
+                Some(t) => t.tid,
+                None => 0,
+            }
+        } else {
+            target_pid
+        };
+        if (code >= 0 || code == crate::signal::SI_TKILL) && tgt_id != me_tid {
             return Err(EPERM);
         }
         s
     } else {
-        crate::signal::info_from_current(sig, crate::signal::SI_USER)
+        // prepare_kill_siginfo(): SI_TKILL for a thread-scoped signal.
+        crate::signal::info_from_current(sig, if thread_scope { crate::signal::SI_TKILL } else { crate::signal::SI_USER })
     };
     if sig != 0 {
-        crate::signal::send_process_info(&p, sig, si);
+        if thread_scope {
+            if let Some(t) = &tgt_thread {
+                crate::signal::send_thread_info(t, sig, si);
+            }
+        } else {
+            crate::signal::send_process_info(&p, sig, si);
+        }
     }
     Ok(0)
 }

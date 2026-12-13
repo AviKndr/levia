@@ -1292,7 +1292,20 @@ exec static MOUNTS_TEXT_CACHE: SpinLock<Vec<(u64, u64, u64, u64, bool, Arc<Vec<u
 
 fn render_mounts_cached(vfs: &Vfs, is_mountinfo: bool) -> Arc<Vec<u8>> {
     let (k0, k1, k2, k3) = vfs.mounts_cache_key();
-    {
+    // A chrooted reader's text is relative to its root: not shared.
+    let reader_root = if crate::syscall_fs::CHROOT_ACTIVE.load_relaxed() {
+        match crate::process::current_process() {
+            Some(cp) => {
+                let r = cp.fs.lock_irqsave().root;
+                Some(r)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let chrooted = match reader_root { Some(r) => r != vfs.root(), None => false };
+    if !chrooted {
         let g = MOUNTS_TEXT_CACHE.lock_irqsave();
         let gv = &*g;
         let mut ci: usize = 0;
@@ -1353,7 +1366,7 @@ fn render_mounts_cached(vfs: &Vfs, is_mountinfo: bool) -> Arc<Vec<u8>> {
     }
     let arc = Arc::new(vfs::vops::vec_from_slice(s.as_str().as_bytes()));
     let (ck0, ck1, ck2, ck3) = vfs.mounts_cache_key();
-    if ck0 == k0 && ck1 == k1 && ck2 == k2 && ck3 == k3 {
+    if !chrooted && ck0 == k0 && ck1 == k1 && ck2 == k2 && ck3 == k3 {
         let mut g = MOUNTS_TEXT_CACHE.lock_irqsave();
         let gv = &mut *g;
         let mut exists = false;
@@ -2273,11 +2286,44 @@ impl ProcFs {
                         };
                         let ex = if let Some(pf) = a.as_pidfd() {
                             if process::tid_exists(pf.pid) {
+                                // pidfd_show_fdinfo(): the pid in this procfs's pid
+                                // namespace (0 if not visible), then in each pid
+                                // namespace below it down to the task's own.
                                 let vpid = self.pid_ns.vpid_of(pf.pid);
                                 let mut s = String::from("Pid:\t");
-                                vfs::vops::push_dec_u64(&mut s, pf.pid as u64);
+                                vfs::vops::push_dec_u64(&mut s, vpid as u64);
                                 s.push_str("\nNSpid:\t");
                                 vfs::vops::push_dec_u64(&mut s, vpid as u64);
+                                if vpid != 0 {
+                                    let mut below: Vec<Arc<crate::nsproxy::PidNs>> = Vec::new();
+                                    let mut cur = pf.pid_ns.clone();
+                                    loop
+                                        decreases cur.level,
+                                    {
+                                        if cur.id == self.pid_ns.id || cur.id == 0 {
+                                            break;
+                                        }
+                                        below.push(cur.clone());
+                                        match cur.parent.clone() {
+                                            Some(par) if par.level < cur.level => cur = par,
+                                            _ => break,
+                                        }
+                                    }
+                                    let mut bi = below.len();
+                                    while bi > 0
+                                        invariant bi <= below@.len(),
+                                        decreases bi,
+                                    {
+                                        bi -= 1;
+                                        // unshare(CLONE_NEWPID) moves only the children: the
+                                        // task has no number in that innermost namespace.
+                                        let v = below[bi].vpid_of(pf.pid);
+                                        if v != 0 {
+                                            s.push('\t');
+                                            vfs::vops::push_dec_u64(&mut s, v as u64);
+                                        }
+                                    }
+                                }
                                 s.push('\n');
                                 s
                             } else {
