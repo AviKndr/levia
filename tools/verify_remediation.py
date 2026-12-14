@@ -92,6 +92,9 @@ EXPECTED_CASES = [
     "threads_max_sysctl",
     "unix_dgram_sender_wakes_on_close",
     "ppoll_writes_back_time_left",
+    "removed_paths_deleted",
+    "unix_dgram_qlen",
+    "unix_dgram_sender_wakes_on_drain",
 ]
 
 

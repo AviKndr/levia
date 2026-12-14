@@ -1667,3 +1667,16 @@ fn a7_xtables_policy_match_sec_path_and_bundle() {
     // rpfilter has no reverse-route lookup behind it: still refused.
     assert_eq!(xt_match_data_supported("rpfilter", 0, &[0u8; 8]), Err(vfs::errno::EOPNOTSUPP));
 }
+
+#[test]
+fn unix_can_enqueue_holds_non_peers_to_max_dgram_qlen() {
+    // unix_recvq_full(): with max_dgram_qlen 10 a non-peer sender may queue
+    // an 11th message and no more; a peer (cap usize::MAX) only by bytes.
+    let cost = unix::unix_msg_cost(1).unwrap();
+    assert!(unix::unix_can_enqueue(cost * 10, cost, 212992, 10, 10, false, false));
+    assert!(!unix::unix_can_enqueue(cost * 11, cost, 212992, 11, 10, false, false));
+    assert!(unix::unix_can_enqueue(cost * 600, cost, 212992, 600, usize::MAX, false, false));
+    assert!(!unix::unix_can_enqueue(212992, cost, 212992, 1, usize::MAX, false, false));
+    assert!(unix::unix_can_enqueue(212992, cost, 212992, 100000, 10, false, true));
+    assert_eq!(unix::UNIX_DEFAULT_MAX_DGRAM_QLEN, 10);
+}

@@ -5197,7 +5197,32 @@ pub(crate) fn do_unlinkat_path(v: &Arc<Vfs>, b: Loc, p: &str, flags: u32) -> R {
         }
     }
     if is_rmdir {
+        // A directory removed while still in use (a cwd, an open fd) keeps
+        // the path it had, for /proc/<pid>/cwd and fd links (DeadNames).
+        let victim = match v.resolve_with_parent(b, p, false) {
+            Ok((tl, Some((dl, name)))) => Some((tl, dl, name)),
+            _ => None,
+        };
         v.rmdir(b, p)?;
+        if let Some((tl, dl, name)) = victim {
+            let alive = match v.try_fs(tl) {
+                Some(fs) => fs.getattr(tl.ino).is_ok(),
+                None => false,
+            };
+            if alive {
+                if let Ok(mut full) = v.path_of(dl) {
+                    if !vfs::vops::str_ends_with(full.as_str(), "/") {
+                        full.push('/');
+                    }
+                    full.push_str(name.as_str());
+                    let ns_id = v.id();
+                    let fid = v.fs_id(tl);
+                    let mut g = DEAD_NAMES.lock_irqsave_inv();
+                    g.borrow_mut().note(ns_id, fid, tl.ino, full);
+                    g.unlock();
+                }
+            }
+        }
         if let Some((tl, par, st)) = pre {
             if crate::pstore_quota::QUOTA_ACTIVE.load() {
                 crate::pstore_quota::quota_on_unlink_truncate(v.fs_id(tl) as u64, st.uid, st.gid, 0, 1);
@@ -5223,6 +5248,37 @@ pub(crate) fn do_unlinkat_path(v: &Arc<Vfs>, b: Loc, p: &str, flags: u32) -> R {
         }
     } else {
         let (tl, dl, st) = v.unlink_info(b, p)?;
+        if st.nlink <= 1 {
+            // The last name of a file still open: keep it for fd links.
+            let pb = p.as_bytes();
+            let plen = pb.len();
+            let mut k = plen;
+            while k > 0 && pb[k - 1] != b'/'
+                invariant 0 <= k <= plen == pb@.len(),
+                decreases k,
+            {
+                k -= 1;
+            }
+            if let Some(base) = vfs::vops::str_subslice(p, k, plen) {
+                let alive = match v.try_fs(tl) {
+                    Some(fs) => fs.getattr(tl.ino).is_ok(),
+                    None => false,
+                };
+                if alive {
+                    if let Ok(mut full) = v.path_of(dl) {
+                        if !vfs::vops::str_ends_with(full.as_str(), "/") {
+                            full.push('/');
+                        }
+                        full.push_str(base);
+                        let ns_id = v.id();
+                        let fid = v.fs_id(tl);
+                        let mut g = DEAD_NAMES.lock_irqsave_inv();
+                        g.borrow_mut().note(ns_id, fid, tl.ino, full);
+                        g.unlock();
+                    }
+                }
+            }
+        }
         let need_tmpfs_uncharge = crate::cgroup::tmpfs_charged_any();
         let need_pc_check = st.nlink <= 1 && usermm::PAGE_CACHE_TOTAL_SPACES.load_relaxed() > 0;
         let tl_fs_id = if need_tmpfs_uncharge
@@ -8740,6 +8796,131 @@ pub(crate) fn clear_inode_flags(key: (usize, u64)) {
     let mut g = INODE_FLAGS.lock_irqsave();
     if !g.is_empty() { g.remove(&key); }
 }
+
+/// The path a directory or file had when it was removed while still in use
+/// (open, or some task's cwd). Linux's d_path shows an unlinked dentry's last
+/// path with " (deleted)" in /proc/<pid>/cwd and /proc/<pid>/fd/N; Levia
+/// finds a path by walking up from the inode, which a removed inode no longer
+/// allows, so the removal records it.
+pub struct DeadName {
+    pub ns: u64,
+    pub fid: usize,
+    pub ino: u64,
+    pub path: String,
+}
+
+pub const DEAD_NAMES_MAX: usize = 256;
+
+pub open spec fn spec_dead_name_is(e: DeadName, ns: u64, fid: usize, ino: u64) -> bool {
+    e.ns == ns && e.fid == fid && e.ino == ino
+}
+
+pub struct DeadNames {
+    pub entries: Vec<DeadName>,
+}
+
+impl DeadNames {
+    pub open spec fn wf(&self) -> bool {
+        self.entries@.len() <= DEAD_NAMES_MAX
+    }
+
+    pub const fn new() -> (t: Self)
+        ensures
+            t.wf(),
+            t.entries@.len() == 0,
+    {
+        DeadNames { entries: Vec::new() }
+    }
+
+    /// Record that inode (ns, fid, ino) was removed from `path`. An older
+    /// record of the same inode goes; past DEAD_NAMES_MAX the oldest goes.
+    pub fn note(&mut self, ns: u64, fid: usize, ino: u64, path: String)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).entries@.len() >= 1,
+            spec_dead_name_is(final(self).entries@.last(), ns, fid, ino),
+            final(self).entries@.last().path@ == path@,
+            forall|i: int| 0 <= i < final(self).entries@.len() - 1
+                ==> !spec_dead_name_is(#[trigger] final(self).entries@[i], ns, fid, ino),
+    {
+        let mut i: usize = 0;
+        while i < self.entries.len()
+            invariant
+                0 <= i <= self.entries@.len(),
+                self.entries@.len() <= DEAD_NAMES_MAX,
+                forall|k: int| 0 <= k < i ==> !spec_dead_name_is(#[trigger] self.entries@[k], ns, fid, ino),
+            decreases self.entries@.len() - i,
+        {
+            if self.entries[i].ns == ns && self.entries[i].fid == fid && self.entries[i].ino == ino {
+                let ghost before = self.entries@;
+                let _ = self.entries.remove(i);
+                proof {
+                    assert forall|k: int| 0 <= k < i implies !spec_dead_name_is(#[trigger] self.entries@[k], ns, fid, ino) by {
+                        assert(self.entries@[k] == before[k]);
+                    };
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if self.entries.len() >= DEAD_NAMES_MAX {
+            let ghost before = self.entries@;
+            let _ = self.entries.remove(0);
+            proof {
+                assert forall|k: int| 0 <= k < self.entries@.len() implies !spec_dead_name_is(#[trigger] self.entries@[k], ns, fid, ino) by {
+                    assert(self.entries@[k] == before[k + 1]);
+                };
+            }
+        }
+        let ghost pre = self.entries@;
+        self.entries.push(DeadName { ns, fid, ino, path });
+        proof {
+            assert forall|k: int| 0 <= k < self.entries@.len() - 1 implies !spec_dead_name_is(#[trigger] self.entries@[k], ns, fid, ino) by {
+                assert(self.entries@[k] == pre[k]);
+            };
+        }
+    }
+
+    /// The path recorded for inode (ns, fid, ino), if it was removed while in use.
+    pub fn find_path(&self, ns: u64, fid: usize, ino: u64) -> (r: Option<String>)
+        ensures
+            r.is_some() ==> exists|i: int| 0 <= i < self.entries@.len()
+                && spec_dead_name_is(#[trigger] self.entries@[i], ns, fid, ino),
+            r.is_none() ==> forall|i: int| 0 <= i < self.entries@.len()
+                ==> !spec_dead_name_is(#[trigger] self.entries@[i], ns, fid, ino),
+    {
+        let mut i: usize = 0;
+        while i < self.entries.len()
+            invariant
+                0 <= i <= self.entries@.len(),
+                forall|k: int| 0 <= k < i ==> !spec_dead_name_is(#[trigger] self.entries@[k], ns, fid, ino),
+            decreases self.entries@.len() - i,
+        {
+            if self.entries[i].ns == ns && self.entries[i].fid == fid && self.entries[i].ino == ino {
+                proof {
+                    assert(spec_dead_name_is(self.entries@[i as int], ns, fid, ino));
+                }
+                return Some(self.entries[i].path.clone());
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+pub struct DeadNamesInv;
+
+impl sync::spin::LockInv<DeadNames> for DeadNamesInv {
+    open spec fn inv(t: &DeadNames) -> bool {
+        t.wf()
+    }
+}
+
+exec static DEAD_NAMES_CLASS: LockClass = LockClass::new("dead_names");
+pub exec static DEAD_NAMES: SpinLock<DeadNames, DeadNamesInv> =
+    SpinLock::new_inv(&DEAD_NAMES_CLASS, DeadNames::new());
 
 exec static XATTR_CLASS: LockClass = LockClass::new("xattr");
 exec static XATTRS: SpinLock<BTreeMap<(usize, u64), BTreeMap<String, Vec<u8>>>> = SpinLock::new(&XATTR_CLASS, BTreeMap::new());

@@ -2514,6 +2514,41 @@ fn check_helper_call(
 }
 
 #[inline(never)]
+pub open spec fn spec_reg_is_scalar(v: RegVal) -> bool {
+    matches!(v, RegVal::Scalar(_))
+}
+
+/// Pointers step_alu_insn does arithmetic on.
+pub open spec fn spec_reg_is_ptr(v: RegVal) -> bool {
+    matches!(v, RegVal::Stack(_) | RegVal::CallerStack { .. } | RegVal::Ctx(_) | RegVal::MapVal { .. }
+        | RegVal::Packet { .. } | RegVal::Ringbuf { .. } | RegVal::PacketEnd)
+}
+
+/// What step_alu_insn makes of a 64-bit ADD or SUB whose destination holds the
+/// pointer `v` and whose scalar operand the checker bounds by [lo, hi] (signed).
+pub open spec fn spec_ptr_scalar_alu(op: u8, v: RegVal, lo: int, hi: int, nv: RegVal) -> bool {
+    &&& (op == BPF_ADD || op == BPF_SUB)
+    &&& match (v, nv) {
+        (RegVal::Stack(off), RegVal::Stack(no)) =>
+            lo == hi && no == (if op == BPF_ADD { off + lo } else { off - lo }),
+        (RegVal::CallerStack { frame, off }, RegVal::CallerStack { frame: nf, off: no }) =>
+            nf == frame && lo == hi && no == (if op == BPF_ADD { off + lo } else { off - lo }),
+        (RegVal::Ctx(c), RegVal::Ctx(nc)) =>
+            lo == hi && nc == (if op == BPF_ADD { c + lo } else { c - lo }),
+        (RegVal::MapVal { map_idx, off_min, off_max }, RegVal::MapVal { map_idx: nm, off_min: nlo, off_max: nhi }) =>
+            nm == map_idx && (if op == BPF_ADD {
+                nlo == off_min + lo && nhi == off_max + hi
+            } else {
+                nlo == off_min - hi && nhi == off_max - lo
+            }),
+        (RegVal::Packet { off_min, off_max, range }, RegVal::Packet { off_min: nlo, off_max: nhi, range: nr }) =>
+            op == BPF_ADD && nr == range && nlo == off_min + lo && nhi == off_max + hi,
+        (RegVal::Ringbuf { size, off }, RegVal::Ringbuf { size: ns, off: no }) =>
+            op == BPF_ADD && ns == size && lo == hi && no == off + lo,
+        _ => false,
+    }
+}
+
 fn step_alu_insn(
     ins: BpfInsn,
     pc: usize,
@@ -2533,6 +2568,19 @@ fn step_alu_insn(
         forall|k: int| 0 <= k < map_metas@.len() ==> (#[trigger] map_metas@[k]).spec_valid(),
     ensures
         final(st).spec_wf(_n as nat, map_metas@.len()),
+        // An accepted ALU step on a pointer (other than overwriting it with
+        // MOV) is 64-bit, and either moves the pointer as spec_ptr_scalar_alu
+        // says or, for pointer minus pointer, yields a scalar.
+        (res.is_ok() && ins.spec_op() != BPF_MOV && spec_reg_is_ptr(old(st).regs[dst as int])) ==> (
+            ins.spec_class() == BPF_ALU64
+            && (ins.spec_is_src_reg() ==> match old(st).regs[src as int] {
+                RegVal::Scalar(b) => spec_ptr_scalar_alu(ins.spec_op(), old(st).regs[dst as int], b.smin as int,
+                    b.smax as int, final(st).regs[dst as int]),
+                _ => ins.spec_op() == BPF_SUB && spec_reg_is_scalar(final(st).regs[dst as int]),
+            })
+            && (!ins.spec_is_src_reg() ==> spec_ptr_scalar_alu(ins.spec_op(), old(st).regs[dst as int],
+                ins.imm as int, ins.imm as int, final(st).regs[dst as int]))
+        ),
 {
     let is64 = ins.class() == BPF_ALU64;
     let op = ins.op();
@@ -5565,6 +5613,55 @@ pub open spec fn spec_conc_access_in_bounds(
 /// concrete values the registers hold, provided each is one its abstract value
 /// describes. This is the per-instruction memory step of A8.2; that the
 /// relation survives ALU steps and holds on every path are later stages.
+/// Stage 2a: pointer arithmetic keeps the register relation. If the pointer
+/// value `v` describes `x`, and the operand's concrete value `s` lies in the
+/// bounds [lo, hi] the checker had for it, the value step_alu_insn gives the
+/// destination (its ensures: spec_ptr_scalar_alu) describes x + s for ADD and
+/// x - s for SUB. The sum is taken in integers: a pointer whose offset the
+/// checker bounds does not wrap the 64-bit address space. That a scalar's
+/// concrete value lies in its bounds after ALU steps (scalar_alu_bounds) is
+/// stage 2b.
+pub proof fn theorem_ptr_alu_keeps_concretization(
+    op: u8,
+    v: RegVal,
+    lo: int,
+    hi: int,
+    nv: RegVal,
+    x: int,
+    s: int,
+    env: BpfConcEnv,
+)
+    requires
+        spec_ptr_scalar_alu(op, v, lo, hi, nv),
+        spec_reg_concretizes(v, x, env),
+        lo <= s <= hi,
+    ensures
+        spec_reg_concretizes(nv, if op == BPF_ADD { x + s } else { x - s }, env),
+{
+    let y = if op == BPF_ADD { x + s } else { x - s };
+    match v {
+        RegVal::MapVal { map_idx, off_min, off_max } => {
+            let vb = choose|vb: int| #[trigger] (env.map_val)(map_idx, vb) && off_min <= x - vb && x - vb <= off_max;
+            match nv {
+                RegVal::MapVal { map_idx: nm, off_min: nlo, off_max: nhi } => {
+                    assert((env.map_val)(nm, vb) && nlo <= y - vb && y - vb <= nhi);
+                }
+                _ => {}
+            }
+        }
+        RegVal::Ringbuf { size, off } => {
+            let rb = choose|rb: int| #[trigger] (env.rb_rec)(size, rb) && x == rb + off;
+            match nv {
+                RegVal::Ringbuf { size: ns, off: no } => {
+                    assert((env.rb_rec)(ns, rb) && y == rb + no);
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
 pub proof fn theorem_mem_access_concrete_in_bounds(
     ins: BpfInsn,
     regs: [RegVal; 11],

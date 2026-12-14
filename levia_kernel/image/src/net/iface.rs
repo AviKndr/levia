@@ -1154,6 +1154,8 @@ pub struct NetSysctl {
     pub tcp_fastopen: AtomicI32Cell,
     pub tcp_fin_timeout: AtomicI32Cell,
     pub somaxconn: AtomicI32Cell,
+    /// net.unix.max_dgram_qlen: what a new unix socket takes as its queue limit.
+    pub max_dgram_qlen: AtomicI32Cell,
     pub rmem_max: AtomicI32Cell,
     pub wmem_max: AtomicI32Cell,
     pub rmem_default: AtomicI32Cell,
@@ -1236,6 +1238,7 @@ impl Default for NetSysctl {
             tcp_fastopen: AtomicI32Cell::new(1),
             tcp_fin_timeout: AtomicI32Cell::new(60),
             somaxconn: AtomicI32Cell::new(4096),
+            max_dgram_qlen: AtomicI32Cell::new(image_net::unix::UNIX_DEFAULT_MAX_DGRAM_QLEN),
             rmem_max: AtomicI32Cell::new(212992),
             wmem_max: AtomicI32Cell::new(212992),
             rmem_default: AtomicI32Cell::new(212992),

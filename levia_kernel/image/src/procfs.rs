@@ -2402,7 +2402,30 @@ impl ProcFs {
         let p = self.proc_of(pid)?;
         match e {
             E::Exe => { proc_ptrace_read_ok(&p)?; Ok(p.exe.lock_irqsave().clone()) }
-            E::Cwd => { proc_ptrace_read_ok(&p)?; let l = p.fs.lock_irqsave().cwd; self.vfs_of(&p).path_of(l) }
+            E::Cwd => {
+                proc_ptrace_read_ok(&p)?;
+                let l = p.fs.lock_irqsave().cwd;
+                let vf = self.vfs_of(&p);
+                match vf.path_of(l) {
+                    Ok(s) => Ok(s),
+                    Err(e) => {
+                        // A cwd removed while in use: the path it had, as d_path
+                        // shows it, with " (deleted)".
+                        let ns_id = vf.id();
+                        let fid = vf.fs_id(l);
+                        let g = crate::syscall_fs::DEAD_NAMES.lock_irqsave_inv();
+                        let rec = g.borrow().find_path(ns_id, fid, l.ino);
+                        g.unlock();
+                        match rec {
+                            Some(mut s) => {
+                                s.push_str(" (deleted)");
+                                Ok(s)
+                            }
+                            None => Err(e),
+                        }
+                    }
+                }
+            }
             E::Root => { proc_ptrace_read_ok(&p)?; let l = p.fs.lock_irqsave().root; self.vfs_of(&p).path_of(l) }
             E::Fd => {
                 proc_ptrace_read_ok(&p)?;
@@ -2411,10 +2434,35 @@ impl ProcFs {
                 match &f.kind {
                     Kind::Inode { ns, loc, .. } | Kind::Chr { ns, loc, .. } => match ns.path_of(*loc) {
                         Ok(s) => Ok(s),
-                        Err(_) => match f.path.clone() {
-                            Some(p) => Ok(p),
-                            None => Err(ENOENT),
-                        },
+                        Err(_) => {
+                            // Removed while open: the path it had when removed,
+                            // else the path it was opened by, with " (deleted)"
+                            // once its last link is gone.
+                            let ns_id = ns.id();
+                            let fid = ns.fs_id(*loc);
+                            let g = crate::syscall_fs::DEAD_NAMES.lock_irqsave_inv();
+                            let rec = g.borrow().find_path(ns_id, fid, loc.ino);
+                            g.unlock();
+                            match rec {
+                                Some(mut s) => {
+                                    s.push_str(" (deleted)");
+                                    Ok(s)
+                                }
+                                None => match f.path.clone() {
+                                    Some(mut p) => {
+                                        let unlinked = match ns.stat(*loc) {
+                                            Ok(a) => a.nlink == 0,
+                                            Err(_) => false,
+                                        };
+                                        if unlinked && !vfs::vops::str_ends_with(p.as_str(), " (deleted)") {
+                                            p.push_str(" (deleted)");
+                                        }
+                                        Ok(p)
+                                    }
+                                    None => Err(ENOENT),
+                                },
+                            }
+                        }
                     },
                     Kind::PipeRead(x) | Kind::PipeWrite(x) | Kind::PipeRW(x) => {
                         let mut s = String::from("pipe:[");

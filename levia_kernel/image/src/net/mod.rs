@@ -5379,7 +5379,13 @@ pub fn sysctl_net_entry(rel: &str, net: &ns::NetNs) -> Option<(bool, u16, Vec<St
 
     let rb = rel.as_bytes();
     if rb.is_empty() {
-        return Some((true, 0o555, svec_from_slice(&["core", "ipv4", "ipv6"])));
+        return Some((true, 0o555, svec_from_slice(&["core", "ipv4", "ipv6", "unix"])));
+    }
+    if vfs::vops::bytes_eq(rb, b"unix") {
+        return Some((true, 0o555, svec_from_slice(&["max_dgram_qlen"])));
+    }
+    if vfs::vops::bytes_eq(rb, b"unix/max_dgram_qlen") {
+        return Some((false, 0o644, Vec::new()));
     }
     if vfs::vops::bytes_eq(rb, b"core") {
         return Some((true, 0o555, svec_from_slice(&CORE_FILES)));
@@ -5899,6 +5905,11 @@ fn sysctl_net_write(rel: &str, rb: &[u8], net: &ns::NetNs, mode: u16, b: &[u8]) 
         return Ok((String::new(), wlen));
     }
     let Some(x) = parse_i32_ascii(sb) else { return Err(EINVAL); };
+    if vfs::vops::bytes_eq(rb, b"unix/max_dgram_qlen") {
+        if x < 0 { return Err(EINVAL); }
+        net.sysctl.max_dgram_qlen.store(x);
+        return Ok((String::new(), wlen));
+    }
     if vfs::vops::bytes_starts_with(rb, b"core/") {
         if x < 0 { return Err(EINVAL); }
         if vfs::vops::bytes_eq(rb, b"core/bpf_jit_enable") {
@@ -6057,6 +6068,7 @@ fn sysctl_net_read(rel: &str, rb: &[u8], net: &ns::NetNs) -> Result<(String, usi
     else if vfs::vops::bytes_eq(rb, b"core/busy_read") { fmt_i64_ln(crate::net::iface::BUSY_READ.load() as i64) }
     else if vfs::vops::bytes_eq(rb, b"core/busy_poll") { fmt_i64_ln(crate::net::iface::BUSY_POLL.load() as i64) }
     else if vfs::vops::bytes_eq(rb, b"core/somaxconn") { fmt_i64_ln(net.sysctl.somaxconn.load() as i64) }
+    else if vfs::vops::bytes_eq(rb, b"unix/max_dgram_qlen") { fmt_i64_ln(net.sysctl.max_dgram_qlen.load() as i64) }
     else if vfs::vops::bytes_eq(rb, b"core/rmem_max") { fmt_i64_ln(net.sysctl.rmem_max.load() as i64) }
     else if vfs::vops::bytes_eq(rb, b"core/wmem_max") { fmt_i64_ln(net.sysctl.wmem_max.load() as i64) }
     else if vfs::vops::bytes_eq(rb, b"core/rmem_default") { fmt_i64_ln(net.sysctl.rmem_default.load() as i64) }

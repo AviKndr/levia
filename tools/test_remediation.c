@@ -3470,6 +3470,193 @@ static void loopback_up(void) {
     if (fd >= 0) close(fd);
 }
 
+/* net.unix.max_dgram_qlen (10): a sender that is not the receiver's peer may
+ * queue one more than that (unix_recvq_full()), a socketpair only up to its
+ * buffer; the sysctl takes effect for sockets made after it is written. */
+static int dq_count(int c, const struct sockaddr_un *a) {
+    char b[1] = {0};
+    int n = 0;
+    while (n < 100000) {
+        ssize_t r = a ? sendto(c, b, 1, MSG_DONTWAIT, (const struct sockaddr *)a, sizeof *a)
+                      : send(c, b, 1, MSG_DONTWAIT);
+        if (r < 0) break;
+        n++;
+    }
+    return n;
+}
+
+static int dq_server(const struct sockaddr_un *a) {
+    int s = socket(AF_UNIX, SOCK_DGRAM, 0);
+    unlink(a->sun_path);
+    bind(s, (const struct sockaddr *)a, sizeof *a);
+    return s;
+}
+
+static void case_unix_dgram_qlen(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    char q[32] = "";
+    int fd = open("/proc/sys/net/unix/max_dgram_qlen", O_RDONLY);
+    if (fd >= 0) { ssize_t n = read(fd, q, sizeof q - 1); if (n > 0) q[n] = 0; close(fd); }
+    B40_CHK(fd >= 0 && strcmp(q, "10\n") == 0, "sysctl fd=%d q=%s; ", fd, q);
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    strcpy(a.sun_path, "/tmp/rm_dq_srv");
+    int s = dq_server(&a), c = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int n = dq_count(c, &a);
+    B40_CHK(n == 11, "sendto queued=%d; ", n);
+    close(c); close(s);
+    s = dq_server(&a); c = socket(AF_UNIX, SOCK_DGRAM, 0);
+    connect(c, (struct sockaddr *)&a, sizeof a);
+    n = dq_count(c, NULL);
+    struct pollfd pf = {.fd = c, .events = POLLOUT};
+    poll(&pf, 1, 0);
+    B40_CHK(n == 11 && !(pf.revents & POLLOUT), "connected queued=%d pollout=%d; ", n, !!(pf.revents & POLLOUT));
+    close(c); close(s);
+    int sv[2];
+    socketpair(AF_UNIX, SOCK_DGRAM, 0, sv);
+    n = dq_count(sv[0], NULL);
+    B40_CHK(n > 11, "socketpair queued=%d; ", n);
+    close(sv[0]); close(sv[1]);
+    fd = open("/proc/sys/net/unix/max_dgram_qlen", O_WRONLY);
+    if (fd >= 0) {
+        ssize_t w = write(fd, "50\n", 3);
+        close(fd);
+        s = dq_server(&a); c = socket(AF_UNIX, SOCK_DGRAM, 0);
+        n = dq_count(c, &a);
+        B40_CHK(w == 3 && n == 51, "after 50: w=%zd queued=%d; ", w, n);
+        close(c); close(s);
+        fd = open("/proc/sys/net/unix/max_dgram_qlen", O_WRONLY);
+        errno = 0;
+        w = write(fd, "-1\n", 3);
+        B40_CHK(w == -1 && errno == EINVAL, "write -1: w=%zd errno=%d; ", w, errno);
+        close(fd);
+        fd = open("/proc/sys/net/unix/max_dgram_qlen", O_WRONLY);
+        if (fd >= 0) { if (write(fd, "10\n", 3) != 3) ok = 0; close(fd); }
+    } else { ok = 0; dl += snprintf(det + dl, sizeof det - dl > 0 ? sizeof det - dl : 0, "open wr errno=%d; ", errno); }
+    unlink(a.sun_path);
+    report_case("unix_dgram_qlen", ok, det);
+}
+
+/* A sender blocked on a datagram receiver whose queue has no room for its
+ * whole message is woken as the receiver drains it, as unix_dgram_recvmsg()
+ * wakes peer_wait on every dequeue. */
+static void case_unix_dgram_sender_wakes_on_drain(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    for (int mode = 0; mode < 2; mode++) {
+        int s, c;
+        struct sockaddr_un a = {.sun_family = AF_UNIX};
+        strcpy(a.sun_path, "/tmp/rm_dd_srv");
+        if (mode == 0) {
+            s = dq_server(&a);
+            c = socket(AF_UNIX, SOCK_DGRAM, 0);
+        } else {
+            int sv[2];
+            socketpair(AF_UNIX, SOCK_DGRAM, 0, sv);
+            s = sv[0]; c = sv[1];
+        }
+        const int N = 8, SZ = 100000;
+        pid_t pid = fork();
+        if (pid == 0) {
+            static char buf[100000];
+            for (int i = 0; i < N; i++) {
+                ssize_t r = mode == 0 ? sendto(c, buf, SZ, 0, (struct sockaddr *)&a, sizeof a) : send(c, buf, SZ, 0);
+                if (r != SZ) _exit(10 + i);
+            }
+            _exit(0);
+        }
+        usleep(200000);
+        static char rb[100000];
+        int got = 0;
+        while (got < N) {
+            struct pollfd pf = {.fd = s, .events = POLLIN};
+            if (poll(&pf, 1, 3000) <= 0) break;
+            if (recv(s, rb, sizeof rb, 0) == SZ) got++;
+        }
+        kill(pid, SIGKILL);
+        int st = 0;
+        waitpid(pid, &st, 0);
+        B40_CHK(got == N, "%s: received %d of %d; ", mode == 0 ? "sendto" : "socketpair", got, N);
+        close(s); close(c);
+        unlink(a.sun_path);
+    }
+    report_case("unix_dgram_sender_wakes_on_drain", ok, det);
+}
+
+/* /proc/<pid>/cwd and /proc/<pid>/fd/N name a directory or file removed while
+ * in use by the path it had when removed, with " (deleted)" (d_path of an
+ * unlinked dentry), including after a rename. */
+static int rp_link_is(const char *link, const char *want, char *det, int *dl) {
+    char buf[512];
+    ssize_t n = readlink(link, buf, sizeof buf - 1);
+    if (n < 0) {
+        *dl += snprintf(det + *dl, *dl < 512 ? 512 - *dl : 0, "%s: errno=%d; ", want, errno);
+        return 0;
+    }
+    buf[n] = 0;
+    if (strcmp(buf, want) != 0) {
+        *dl += snprintf(det + *dl, *dl < 512 ? 512 - *dl : 0, "want \"%s\" got \"%s\"; ", want, buf);
+        return 0;
+    }
+    return 1;
+}
+
+static void case_removed_paths_deleted(void) {
+    char det[512] = "";
+    int dl = 0, ok = 1;
+    char base[64], p1[96], p2[96], want[160], lk[64];
+    snprintf(base, sizeof base, "/tmp/rm_dp_%d", (int)getpid());
+    mkdir(base, 0755);
+    /* 1. the cwd */
+    snprintf(p1, sizeof p1, "%s/d", base);
+    mkdir(p1, 0755);
+    if (chdir(p1) == 0 && rmdir(p1) == 0) {
+        snprintf(want, sizeof want, "%s (deleted)", p1);
+        if (!rp_link_is("/proc/self/cwd", want, det, &dl)) ok = 0;
+    } else { ok = 0; dl += snprintf(det + dl, sizeof det - dl, "cwd setup errno=%d; ", errno); }
+    if (chdir("/") != 0) ok = 0;
+    /* 2. an open directory */
+    snprintf(p1, sizeof p1, "%s/e", base);
+    mkdir(p1, 0755);
+    int dfd = open(p1, O_RDONLY | O_DIRECTORY);
+    rmdir(p1);
+    snprintf(lk, sizeof lk, "/proc/self/fd/%d", dfd);
+    snprintf(want, sizeof want, "%s (deleted)", p1);
+    if (dfd < 0 || !rp_link_is(lk, want, det, &dl)) ok = 0;
+    /* 3. an open file */
+    snprintf(p1, sizeof p1, "%s/f", base);
+    int ffd = open(p1, O_CREAT | O_RDWR, 0644);
+    unlink(p1);
+    snprintf(lk, sizeof lk, "/proc/self/fd/%d", ffd);
+    snprintf(want, sizeof want, "%s (deleted)", p1);
+    if (ffd < 0 || !rp_link_is(lk, want, det, &dl)) ok = 0;
+    /* 4. an open directory renamed, then removed */
+    snprintf(p1, sizeof p1, "%s/g", base);
+    snprintf(p2, sizeof p2, "%s/h", base);
+    mkdir(p1, 0755);
+    int gfd = open(p1, O_RDONLY | O_DIRECTORY);
+    rename(p1, p2);
+    rmdir(p2);
+    snprintf(lk, sizeof lk, "/proc/self/fd/%d", gfd);
+    snprintf(want, sizeof want, "%s (deleted)", p2);
+    if (gfd < 0 || !rp_link_is(lk, want, det, &dl)) ok = 0;
+    /* 5. an open file renamed, then unlinked */
+    snprintf(p1, sizeof p1, "%s/i", base);
+    snprintf(p2, sizeof p2, "%s/j", base);
+    int ifd = open(p1, O_CREAT | O_RDWR, 0644);
+    rename(p1, p2);
+    unlink(p2);
+    snprintf(lk, sizeof lk, "/proc/self/fd/%d", ifd);
+    snprintf(want, sizeof want, "%s (deleted)", p2);
+    if (ifd < 0 || !rp_link_is(lk, want, det, &dl)) ok = 0;
+    if (dfd >= 0) close(dfd);
+    if (ffd >= 0) close(ffd);
+    if (gfd >= 0) close(gfd);
+    if (ifd >= 0) close(ifd);
+    rmdir(base);
+    report_case("removed_paths_deleted", ok, det);
+}
+
 int main(int argc, char **argv) {
     if (getenv("RM_EXEC_FD")) return rm_exec_report(argc, argv);
     if (argc == 2 && strcmp(argv[1], "--seccomp-exec-child") == 0) {
@@ -3548,6 +3735,9 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "threads_max")) run_case("threads_max_sysctl", case_threads_max_sysctl);
     if (!only || strstr(only, "dgram_close")) run_case("unix_dgram_sender_wakes_on_close", case_unix_dgram_sender_wakes_on_close);
     if (!only || strstr(only, "ppoll_left")) run_case("ppoll_writes_back_time_left", case_ppoll_writes_back_time_left);
+    if (!only || strstr(only, "removed_paths")) run_case("removed_paths_deleted", case_removed_paths_deleted);
+    if (!only || strstr(only, "dgram_qlen")) run_case("unix_dgram_qlen", case_unix_dgram_qlen);
+    if (!only || strstr(only, "dgram_drain")) run_case("unix_dgram_sender_wakes_on_drain", case_unix_dgram_sender_wakes_on_drain);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

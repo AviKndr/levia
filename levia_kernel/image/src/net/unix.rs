@@ -190,6 +190,9 @@ struct Inner {
 pub struct Unix {
     common: Common,
     ty: u32,
+    /// net.unix.max_dgram_qlen when this socket was made (sk_max_ack_backlog):
+    /// more queued than this from senders other than its peer is full.
+    max_qlen: usize,
     inner: SpinLock<Inner>,
     me: WeakShared<Unix>,
     last_corr_id: AtomicU64Cell,
@@ -229,6 +232,7 @@ fn new_sock(ty: u32) -> Shared<Unix> {
     let s = Shared::new_cyclic(|me| Unix {
         common: Common::new(),
         ty,
+        max_qlen: max_i32(crate::nsproxy::current().net.sysctl.max_dgram_qlen.load(), 0) as usize,
         me,
         last_corr_id: AtomicU64Cell::new(0),
         last_sender_pid: AtomicU32Cell::new(0),
@@ -435,7 +439,7 @@ impl Unix {
     /// full: every message is charged its payload plus a truesize-like
     /// overhead, and a datagram socket takes at most max_dgram_qlen (10)
     /// unread -- or a sender of 1-byte datagrams would queue forever.
-    fn enqueue(&self, mut m: Msg, force: bool) -> Result<(), Msg> {
+    fn enqueue(&self, mut m: Msg, force: bool, qlen_max: usize) -> Result<(), Msg> {
         let Some(keep) = self.common.run_filter(m.payload(), 0, 0) else {
             return Ok(());
         };
@@ -448,7 +452,7 @@ impl Unix {
         }
         let mlen = m.len();
         let Some(cost) = unix_msg_cost(mlen) else { return Err(m) };
-        if !unix_can_enqueue(g.rx_bytes, cost, self.limit(), g.rx.len(), self.ty == SOCK_STREAM, force) {
+        if !unix_can_enqueue(g.rx_bytes, cost, self.limit(), g.rx.len(), qlen_max, self.ty == SOCK_STREAM, force) {
             return Err(m);
         }
         // a stream's small writes join the last chunk rather than each
@@ -664,12 +668,16 @@ impl Unix {
             let mut m = Msg::from_parts(&data[..fl], from, right0.take(), Vec::new(), mcred, msec);
             if let Some(cost) = unix_msg_cost(m.len()) {
                 let mut tg = target.inner.lock_irqsave();
+                let mut cap = target.max_qlen;
                 if let Some(tp) = upgrade_peer(&tg.peer) {
                     let Some(me_s) = self.me.upgrade() else { return Err(EPERM); };
                     if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
+                    cap = usize::MAX;
                 }
                 let lim = target.limit();
-                if tg.stream.len() == 0 && unix_can_enqueue(tg.rx_bytes, cost, lim, tg.rx.len(), false, false) {
+                if tg.state != State::Closed && tg.stream.len() == 0
+                    && unix_can_enqueue(tg.rx_bytes, cost, lim, tg.rx.len(), cap, false, false)
+                {
                     tg.rx_bytes = tg.rx_bytes.saturating_add(cost);
                     tg.rx.push_back(m);
                     vfs::vops::drop_val(tg);
@@ -698,8 +706,10 @@ impl Unix {
                 let gref = g.borrow_mut();
                 let rx_len = gref.rx.len();
                 if rx_len > 0 {
-                    let lim = self.limit();
-                    let was_full = gref.rx_bytes >= lim || rx_len >= MAX_DGRAM_QLEN;
+                    // A blocked sender waits for room for a whole message,
+                    // which can come well before the queue is near its byte
+                    // limit: wake it on every dequeue, as unix_dgram_recvmsg()
+                    // wakes peer_wait.
                     if let Some(mut m) = gref.rx.pop_front() {
                         let full = m.len();
                         let n = min_usize(buf.len(), full);
@@ -713,9 +723,7 @@ impl Unix {
                         }
                         gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, full);
                         vfs::vops::drop_val(g);
-                        if was_full {
-                            self.wake_peer();
-                        }
+                        self.wake_peer();
                         self.note_ipc_recv(n);
                         return Ok((n, full, r0, rex));
                     }
@@ -733,8 +741,10 @@ impl Unix {
                 let gref = g.borrow_mut();
                 let rx_len = gref.rx.len();
                 if rx_len > 0 {
-                    let lim = self.limit();
-                    let was_full = gref.rx_bytes >= lim || rx_len >= MAX_DGRAM_QLEN;
+                    // A blocked sender waits for room for a whole message,
+                    // which can come well before the queue is near its byte
+                    // limit: wake it on every dequeue, as unix_dgram_recvmsg()
+                    // wakes peer_wait.
                     if let Some(mut m) = gref.rx.pop_front() {
                         let full = m.len();
                         let n = min_usize(buf.len(), full);
@@ -748,9 +758,7 @@ impl Unix {
                         }
                         gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, full);
                         vfs::vops::drop_val(g);
-                        if was_full {
-                            self.wake_peer();
-                        }
+                        self.wake_peer();
                         self.note_ipc_recv(n);
                         return Ok((n, full, r0, rex));
                     }
@@ -1030,13 +1038,15 @@ impl Socket for Unix {
                     let msg = Msg::from_parts(&data[..fl], from, None, Vec::new(), mcred, msec);
                     if let Some(cost) = unix_msg_cost(msg.len()) {
                         let mut tg = target.inner.lock_irqsave();
+                        let mut cap = target.max_qlen;
                         if let Some(tp) = upgrade_peer(&tg.peer) {
                             let Some(me_s) = self.me.upgrade() else { return Err(EPERM); };
                             if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
+                            cap = usize::MAX;
                         }
                         let lim = target.limit();
                         if tg.state != State::Closed && tg.stream.len() == 0
-                            && unix_can_enqueue(tg.rx_bytes, cost, lim, tg.rx.len(), false, false)
+                            && unix_can_enqueue(tg.rx_bytes, cost, lim, tg.rx.len(), cap, false, false)
                         {
                             tg.rx_bytes = tg.rx_bytes.saturating_add(cost);
                             tg.rx.push_back(msg);
@@ -1074,7 +1084,13 @@ impl Socket for Unix {
                     target = t;
                     continue;
                 }
-                match target.enqueue(m, false) {
+                // unix_dgram_sendmsg(): only a sender that is not the
+                // receiver's peer is held to its max_dgram_qlen.
+                let cap = match upgrade_peer(&target.inner.lock_irqsave().peer) {
+                    Some(_) => usize::MAX,
+                    None => target.max_qlen,
+                };
+                match target.enqueue(m, false, cap) {
                     Ok(()) => return Ok(data.len()),
                     Err(back) => {
                         m = back;
@@ -1087,7 +1103,7 @@ impl Socket for Unix {
                             tref.state == State::Closed
                                 || (data.len() <= usize::MAX - MSG_OVERHEAD
                                     && (tref.rx_bytes == 0 || (data.len() + MSG_OVERHEAD <= lim && tref.rx_bytes <= lim - (data.len() + MSG_OVERHEAD)))
-                                    && tref.rx.len() < MAX_DGRAM_QLEN)
+                                    && tref.rx.len() <= cap)
                         })?;
                     }
                 }
@@ -1112,7 +1128,7 @@ impl Socket for Unix {
             let mut m = Msg::from_parts(data, from, r0, rex, mcred, msec);
             loop {
                 { let pg = peer.inner.lock_irqsave(); if pg.shut_rd || pg.state == State::Closed { return Err(EPIPE); } }
-                match peer.enqueue(m, false) {
+                match peer.enqueue(m, false, usize::MAX) {
                     Ok(()) => return Ok(data.len()),
                     Err(back) => {
                         m = back;
@@ -1121,8 +1137,7 @@ impl Socket for Unix {
                             let pgref = pg.borrow();
                             let lim = peer.limit();
                             (data.len() <= usize::MAX - MSG_OVERHEAD
-                                && (pgref.rx_bytes == 0 || (data.len() + MSG_OVERHEAD <= lim && pgref.rx_bytes <= lim - (data.len() + MSG_OVERHEAD)))
-                                && pgref.rx.len() < MAX_DGRAM_QLEN)
+                                && (pgref.rx_bytes == 0 || (data.len() + MSG_OVERHEAD <= lim && pgref.rx_bytes <= lim - (data.len() + MSG_OVERHEAD))))
                                 || pgref.state == State::Closed
                         })?;
                     }
@@ -1171,7 +1186,7 @@ impl Socket for Unix {
                 let n = unix_stream_chunk(lim, pg.rx_bytes, data.len() - done);
                 vfs::vops::drop_val(pg);
                 let m = Msg::from_parts(&data[done..done + n], Vec::new(), None, Vec::new(), None, None);
-                let _ = peer.enqueue(m, true);
+                let _ = peer.enqueue(m, true, usize::MAX);
                 done += n;
             }
             return Ok(done);
@@ -1207,7 +1222,7 @@ impl Socket for Unix {
             let mcred = if peer.common.passcred.load_relaxed() { Some(super::cred()) } else { None };
             let msec = if peer.common.passsec.load_relaxed() { Some(crate::selinux::current_proc_ctx()) } else { None };
             let m = Msg::from_parts(&data[done..done + n], Vec::new(), r0, rex, mcred, msec);
-            let _ = peer.enqueue(m, true);
+            let _ = peer.enqueue(m, true, usize::MAX);
             done += n;
             if data.is_empty() { break; }
         }
@@ -1313,9 +1328,6 @@ impl Socket for Unix {
                 vfs::vops::drop_val(g);
                 return Ok((n, full, from_addr, Vec::new(), mcred));
             } else {
-                let lim = self.limit();
-                let rx_len = g.borrow().rx.len();
-                let was_full = g.borrow().rx_bytes >= lim || rx_len >= MAX_DGRAM_QLEN;
                 let Some(mut m) = g.borrow_mut().rx.pop_front() else {
                     let pcred = g.borrow().peer_cred;
                     vfs::vops::drop_val(g);
@@ -1345,9 +1357,7 @@ impl Socket for Unix {
                     res_cred
                 };
                 vfs::vops::drop_val(g);
-                if was_full {
-                    self.wake_peer();
-                }
+                self.wake_peer();
                 self.note_ipc_recv(n);
                 return Ok((n, full, from_addr, rights, res_cred));
             }
@@ -1508,7 +1518,16 @@ impl Socket for Unix {
             Some(p) => {
                 let pg = p.inner.lock_irqsave();
                 let out_lim = if self.ty == SOCK_STREAM { self.common.sndbuf.load_relaxed() as usize } else { p.limit() };
-                if pg.rx_bytes < out_lim && (self.ty == SOCK_STREAM || pg.rx.len() < MAX_DGRAM_QLEN) { r |= POLLOUT; }
+                // unix_dgram_poll(): not writable while the peer's queue is
+                // past its max_dgram_qlen, unless we are that peer's peer.
+                let qlen_ok = self.ty != SOCK_DGRAM || pg.rx.len() <= p.max_qlen || match upgrade_peer(&pg.peer) {
+                    Some(pp) => match self.me.upgrade() {
+                        Some(me_s) => Shared::ptr_eq(&pp, &me_s),
+                        None => false,
+                    },
+                    None => false,
+                };
+                if pg.rx_bytes < out_lim && qlen_ok { r |= POLLOUT; }
                 // unix_shutdown(): the peer's SHUT_RD sets our SEND_SHUTDOWN;
                 // with our receive side shut too, sk_shutdown == SHUTDOWN_MASK.
                 if self.ty != SOCK_DGRAM && rcv_shut && (own_shut_wr || pg.shut_rd) { r |= POLLHUP; }
