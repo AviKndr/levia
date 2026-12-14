@@ -562,6 +562,11 @@ struct Loaded {
     base: u64,
     end: u64,
     interp: Option<String>,
+    /// load_elf_binary()'s start_code, end_code, start_data, end_data
+    start_code: u64,
+    end_code: u64,
+    start_data: u64,
+    end_data: u64,
 }
 
 /// Map one ELF image into `mm` at `bias` (0 for ET_EXEC).
@@ -597,7 +602,10 @@ fn load(mm: &mut Mm, o: &Opened, hdr: &[u8], bias: u64, pre_buf: Option<&[u8]>) 
     // execve opens the file for reading only
     let fref = FileRef::new(o.fs.clone(), o.ino, o.mnt, o.path.clone(), false);
     let entry = bias.checked_add(eh.e_entry).ok_or(ENOEXEC_)?;
-    let mut l = Loaded { entry, phdr: 0, phnum: eh.e_phnum as u64, base: bias, end: 0, interp: None };
+    let mut l = Loaded {
+        entry, phdr: 0, phnum: eh.e_phnum as u64, base: bias, end: 0, interp: None,
+        start_code: u64::MAX, end_code: 0, start_data: 0, end_data: 0,
+    };
     let mut first_load: Option<(u64, u64)> = None;
     let phnum = eh.e_phnum as usize;
     let mut i: usize = 0;
@@ -628,6 +636,22 @@ fn load(mm: &mut Mm, o: &Opened, hdr: &[u8], bias: u64, pre_buf: Option<&[u8]>) 
                 if first_load.is_none() {
                     first_load = Some((phdr.p_vaddr, phdr.p_offset));
                 }
+                // the lowest executable segment starts the code, the highest
+                // segment the data; file ends close them
+                let seg_x = (phdr.p_flags & 1u32) != 0;
+                if seg_x && phdr.p_vaddr < l.start_code {
+                    l.start_code = phdr.p_vaddr;
+                }
+                if l.start_data < phdr.p_vaddr {
+                    l.start_data = phdr.p_vaddr;
+                }
+                let seg_fend = phdr.p_vaddr.wrapping_add(phdr.p_filesz);
+                if seg_x && l.end_code < seg_fend {
+                    l.end_code = seg_fend;
+                }
+                if l.end_data < seg_fend {
+                    l.end_data = seg_fend;
+                }
                 let plan = plan_pt_load(&phdr, bias)?;
                 if plan.has_file_vma {
                     mm.insert(Vma {
@@ -654,6 +678,10 @@ fn load(mm: &mut Mm, o: &Opened, hdr: &[u8], bias: u64, pre_buf: Option<&[u8]>) 
         }
         i += 1;
     }
+    l.start_code = l.start_code.wrapping_add(bias);
+    l.end_code = l.end_code.wrapping_add(bias);
+    l.start_data = l.start_data.wrapping_add(bias);
+    l.end_data = l.end_data.wrapping_add(bias);
     if l.phdr == 0 {
         if let Some((v, o0)) = first_load {
             l.phdr = bias.checked_add(v)
@@ -845,6 +873,10 @@ fn exec_opened(
         mm.mmap_hint = mm.mmap_hint.saturating_sub(mmap_slide);
         mm.free_hint = mm.mmap_hint;
         let main = load(&mut mm, &o, hdr, bias, Some(head.as_slice()))?;
+        mm.start_code = main.start_code;
+        mm.end_code = main.end_code;
+        mm.start_data = main.start_data;
+        mm.end_data = main.end_data;
         mm.text.push(usermm::TextRef::new(&o.fs, o.ino));
         let interp = match &main.interp {
             Some(ip) => {
@@ -1183,6 +1215,8 @@ fn exec_opened(
     }
     p.arg_start.store(arg_start);
     p.arg_end.store(arg_end);
+    p.env_start.store(arg_end);
+    p.env_end.store(execfn);
     let mut sp = random;
     let vdso = match crate::process::current_mm() {
         Some(m) => match m.lock().map_vdso() {
@@ -1234,9 +1268,22 @@ fn exec_opened(
         return Err(EFAULT);
     }
 
+    let mut saved_auxv: Vec<u64> = Vec::with_capacity(auxv.len() * 2);
+    let mut sai: usize = 0;
+    while sai < auxv.len()
+        decreases auxv@.len() - sai,
+    {
+        saved_auxv.push(auxv[sai].0);
+        saved_auxv.push(auxv[sai].1);
+        sai += 1;
+    }
     *regs = PtRegs::default();
     regs.user_regs.sp = sp;
-    mmref.lock().start_stack = sp;
+    {
+        let mut mg = mmref.lock();
+        mg.start_stack = sp;
+        mg.saved_auxv = saved_auxv;
+    }
     regs.user_regs.pc = match &interp { Some(i) => i.entry, None => main.entry };
     // Match Linux arm64 start_thread_common(): set PSR_SSBS_BIT (bit 12) unconditionally.
     // RES0 on CPUs without FEAT_SSBS; activates hardware PSTATE.SSBS=1 on CPUs (including

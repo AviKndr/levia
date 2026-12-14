@@ -84,6 +84,9 @@ enum E {
     Schedstat,
     AttrDir,
     AttrFile,
+    Auxv,
+    Personality,
+    ClearRefs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,6 +143,9 @@ spec fn spec_e_to_u8(e: E) -> u8 {
         E::Schedstat => 43u8,
         E::AttrDir => 44u8,
         E::AttrFile => 45u8,
+        E::Auxv => 46u8,
+        E::Personality => 47u8,
+        E::ClearRefs => 48u8,
     }
 }
 
@@ -190,6 +196,9 @@ spec fn spec_u8_to_e(v: u8) -> Option<E> {
         43u8 => Some(E::Schedstat),
         44u8 => Some(E::AttrDir),
         45u8 => Some(E::AttrFile),
+        46u8 => Some(E::Auxv),
+        47u8 => Some(E::Personality),
+        48u8 => Some(E::ClearRefs),
         _ => None,
     }
 }
@@ -197,7 +206,7 @@ spec fn spec_u8_to_e(v: u8) -> Option<E> {
 fn e_to_u8(e: E) -> (r: u8)
     ensures
         r == spec_e_to_u8(e),
-        1 <= r && r <= 45,
+        1 <= r && r <= 48,
 {
     match e {
         E::PidDir => 1,
@@ -245,13 +254,16 @@ fn e_to_u8(e: E) -> (r: u8)
         E::Schedstat => 43,
         E::AttrDir => 44,
         E::AttrFile => 45,
+        E::Auxv => 46,
+        E::Personality => 47,
+        E::ClearRefs => 48,
     }
 }
 
 fn u8_to_e(v: u8) -> (r: Option<E>)
     ensures
         r == spec_u8_to_e(v),
-        r.is_some() <==> (1 <= v && v <= 45),
+        r.is_some() <==> (1 <= v && v <= 48),
 {
     match v {
         1 => Some(E::PidDir),
@@ -299,20 +311,23 @@ fn u8_to_e(v: u8) -> (r: Option<E>)
         43 => Some(E::Schedstat),
         44 => Some(E::AttrDir),
         45 => Some(E::AttrFile),
+        46 => Some(E::Auxv),
+        47 => Some(E::Personality),
+        48 => Some(E::ClearRefs),
         _ => None,
     }
 }
 
 proof fn lemma_e_u8_roundtrip(e: E)
     ensures
-        1 <= spec_e_to_u8(e) <= 45,
+        1 <= spec_e_to_u8(e) <= 48,
         spec_u8_to_e(spec_e_to_u8(e)) == Some(e),
 {
 }
 
 proof fn lemma_u8_e_roundtrip(v: u8)
     requires
-        1 <= v && v <= 45,
+        1 <= v && v <= 48,
     ensures
         spec_u8_to_e(v).is_some(),
         spec_e_to_u8(spec_u8_to_e(v).unwrap()) == v,
@@ -342,7 +357,7 @@ spec fn spec_dec(ino: Ino) -> Option<(u32, E, u32)> {
 proof fn lemma_enc_bv_props(pid: u32, e_u8: u8, idx: u32)
     requires
         pid <= PROC_PID_MAX,
-        1 <= e_u8 && e_u8 <= 45,
+        1 <= e_u8 && e_u8 <= 48,
         idx <= 0xffffu32,
     ensures
         (((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) & (1u64 << 62)) != 0,
@@ -353,7 +368,7 @@ proof fn lemma_enc_bv_props(pid: u32, e_u8: u8, idx: u32)
         ((((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) & (1u64 << 61)) == 0),
 {
     assert(
-        (pid <= 0x3f_ffffu32 && 1u8 <= e_u8 && e_u8 <= 45u8 && idx <= 0xffffu32) ==> (
+        (pid <= 0x3f_ffffu32 && 1u8 <= e_u8 && e_u8 <= 48u8 && idx <= 0xffffu32) ==> (
             (((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) & (1u64 << 62)) != 0u64
             && (((((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) >> 16) & 0xffu64) as u8) == e_u8
             && (((((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) >> 24) & 0x3f_ffffu64) as u32) == pid
@@ -1022,11 +1037,11 @@ exec static NET_PATHS_CLASS: LockClass = LockClass::new("proc_sys_net");
 exec static MAPS_CUR_CLASS: LockClass = LockClass::new("proc_maps_cur");
 exec static MAP_NAMES_CLASS: LockClass = LockClass::new("proc_map_files");
 
-const FILES: [(&str, E); 37] = [
-    ("attr", E::AttrDir), ("autogroup", E::Autogroup), ("cgroup", E::Cgroup), ("cmdline", E::Cmdline), ("comm", E::Comm), ("coredump_filter", E::CoredumpFilter), ("cwd", E::Cwd), ("environ", E::Environ), ("exe", E::Exe),
+const FILES: [(&str, E); 40] = [
+    ("attr", E::AttrDir), ("autogroup", E::Autogroup), ("auxv", E::Auxv), ("cgroup", E::Cgroup), ("clear_refs", E::ClearRefs), ("cmdline", E::Cmdline), ("comm", E::Comm), ("coredump_filter", E::CoredumpFilter), ("cwd", E::Cwd), ("environ", E::Environ), ("exe", E::Exe),
     ("fd", E::FdDir), ("fdinfo", E::FdInfoDir), ("io", E::Io), ("limits", E::Limits), ("map_files", E::MapFiles), ("maps", E::Maps), ("mem", E::Mem),
     ("gid_map", E::GidMap), ("mountinfo", E::Mountinfo), ("mounts", E::Mounts), ("ns", E::NsDir), ("numa_maps", E::NumaMaps), ("oom_score", E::OomScore), ("oom_score_adj", E::OomScoreAdj),
-    ("pagemap", E::Pagemap), ("root", E::Root), ("sched", E::Sched), ("schedstat", E::Schedstat), ("setgroups", E::Setgroups), ("smaps", E::Smaps), ("stat", E::Stat), ("statm", E::Statm),
+    ("pagemap", E::Pagemap), ("personality", E::Personality), ("root", E::Root), ("sched", E::Sched), ("schedstat", E::Schedstat), ("setgroups", E::Setgroups), ("smaps", E::Smaps), ("stat", E::Stat), ("statm", E::Statm),
     ("status", E::Status), ("syscall", E::Syscall), ("task", E::TaskDir), ("timens_offsets", E::TimensOffsets), ("timerslack_ns", E::TimerslackNs), ("uid_map", E::UidMap),
 ];
 const ATTR_FILES: [&str; 6] = ["current", "exec", "fscreate", "keycreate", "prev", "sockcreate"];
@@ -1200,6 +1215,38 @@ fn proc_flat_net_contains(rel: &str) -> bool {
     false
 }
 
+/// The entries Linux's tid_base_stuff lacks: /proc/<pid>/task/<tid>/ neither
+/// lists nor looks them up.
+fn proc_tgid_only(e: E) -> (r: bool)
+    ensures
+        r == (e == E::TaskDir || e == E::Autogroup || e == E::CoredumpFilter || e == E::MapFiles
+            || e == E::TimensOffsets || e == E::TimerslackNs),
+{
+    match e {
+        E::TaskDir | E::Autogroup | E::CoredumpFilter | E::MapFiles | E::TimensOffsets | E::TimerslackNs => true,
+        _ => false,
+    }
+}
+
+/// The mode of a per-pid regular file, as fs/proc/base.c gives it.
+fn proc_pid_file_mode(e: E, idx: u32) -> (m: u32)
+    ensures
+        e == E::ClearRefs ==> m == S_IFREG | 0o200,
+        (e == E::Auxv || e == E::Personality || e == E::Environ || e == E::Io || e == E::Pagemap
+            || e == E::Syscall) ==> m == S_IFREG | 0o400,
+        e == E::Mem ==> m == S_IFREG | 0o600,
+{
+    match e {
+        E::ClearRefs => S_IFREG | 0o200,
+        E::Auxv | E::Personality | E::Environ | E::Io | E::Pagemap | E::Syscall => S_IFREG | 0o400,
+        E::Mem => S_IFREG | 0o600,
+        E::AttrFile => S_IFREG | if idx == 4 { 0o444 } else { 0o666 },
+        E::OomScoreAdj | E::Comm | E::UidMap | E::GidMap | E::Setgroups | E::TimerslackNs | E::CoredumpFilter
+            | E::TimensOffsets | E::Autogroup => S_IFREG | 0o644,
+        _ => S_IFREG | 0o444,
+    }
+}
+
 fn proc_lookup_files(name: &str, allow_task_dir: bool) -> Option<E> {
     let mut i: usize = 0;
     while i < FILES.len()
@@ -1207,7 +1254,7 @@ fn proc_lookup_files(name: &str, allow_task_dir: bool) -> Option<E> {
         decreases FILES@.len() - i,
     {
         let (f, e) = FILES[i];
-        if (allow_task_dir || e != E::TaskDir) && vfs::vops::str_eq(f, name) {
+        if (allow_task_dir || !proc_tgid_only(e)) && vfs::vops::str_eq(f, name) {
             return Some(e);
         }
         i += 1;
@@ -1906,9 +1953,42 @@ impl ProcFs {
                 vfs::vops::push_dec_u64(&mut s, vsz);
                 s.push(' ');
                 vfs::vops::push_dec_u64(&mut s, rss);
-                s.push_str(" 18446744073709551615 0 0 ");
-                vfs::vops::push_dec_u64(&mut s, start_stack);
-                s.push_str(" 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+                s.push_str(" 18446744073709551615 ");
+                // do_task_stat(): the mm's addresses only to a reader that may
+                // ptrace the task (code bounds read 1 to others), 0 with no mm
+                let has_mm = !p.zombie.load();
+                let permitted = proc_ptrace_read_ok(&p).is_ok();
+                let (sc, ec, sd, ed, sb) = if has_mm && permitted {
+                    let mm = p.mm.lock_irqsave().clone();
+                    let g = mm.lock();
+                    (g.start_code, g.end_code, g.start_data, g.end_data, g.brk_start)
+                } else {
+                    (0, 0, 0, 0, 0)
+                };
+                vfs::vops::push_dec_u64(&mut s, if !has_mm { 0 } else if !permitted { 1 } else { sc });
+                s.push(' ');
+                vfs::vops::push_dec_u64(&mut s, if !has_mm { 0 } else if !permitted { 1 } else { ec });
+                s.push(' ');
+                vfs::vops::push_dec_u64(&mut s, if has_mm && permitted { start_stack } else { 0 });
+                s.push_str(" 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0");
+                if has_mm && permitted {
+                    let mm_words: [u64; 7] = [
+                        sd, ed, sb,
+                        p.arg_start.load_relaxed(), p.arg_end.load_relaxed(),
+                        p.env_start.load_relaxed(), p.env_end.load_relaxed(),
+                    ];
+                    let mut wi: usize = 0;
+                    while wi < 7
+                        decreases 7 - wi,
+                    {
+                        s.push(' ');
+                        vfs::vops::push_dec_u64(&mut s, mm_words[wi]);
+                        wi += 1;
+                    }
+                } else {
+                    s.push_str(" 0 0 0 0 0 0 0");
+                }
+                s.push_str(" 0\n");
                 vfs::vops::string_into_bytes(s)
             }
             E::Status => {
@@ -2214,7 +2294,47 @@ impl ProcFs {
             }
             E::Environ => {
                 proc_ptrace_read_ok(&p)?;
-                Vec::new() // not kept after exec (bug M6-10)
+                // environ_read(): the bytes from env_start to env_end in the
+                // task's memory; nothing before exec set them
+                let e_start = p.env_start.load_relaxed();
+                let e_end = p.env_end.load_relaxed();
+                if p.zombie.load() || e_start == 0 || e_end <= e_start {
+                    Vec::new()
+                } else {
+                    let span = e_end - e_start;
+                    let len = if span > PROC_ENVIRON_MAX { PROC_ENVIRON_MAX as usize } else { span as usize };
+                    let mut buf = vfs::vops::vec_zeroed(len);
+                    let mm = p.mm.lock_irqsave().clone();
+                    let ok = {
+                        let mut g = mm.lock();
+                        g.read_bytes(e_start, buf.as_mut_slice()).is_ok()
+                    };
+                    if ok { buf } else { Vec::new() }
+                }
+            }
+            E::Auxv => {
+                // proc_pid_auxv(): mm_access(PTRACE_MODE_READ_FSCREDS), then
+                // mm->saved_auxv through its first AT_NULL pair
+                proc_ptrace_read_ok(&p)?;
+                if p.zombie.load() {
+                    Vec::new()
+                } else {
+                    let mm = p.mm.lock_irqsave().clone();
+                    let words = mm.lock().saved_auxv.clone();
+                    proc_auxv_bytes(&words)
+                }
+            }
+            E::Personality => {
+                // proc_pid_personality(): "%08x\n" under lock_trace()
+                proc_lock_trace_ok(&p)?;
+                let mut s = String::new();
+                vfs::vops::push_hex_u64_padded(&mut s, p.personality.load() as u64, 8, false);
+                s.push('\n');
+                vfs::vops::vec_from_slice(s.as_str().as_bytes())
+            }
+            E::ClearRefs => {
+                // proc_clear_refs_operations has no read
+                return Err(EINVAL);
             }
             E::NumaMaps => {
                 proc_ptrace_read_ok(&p)?;
@@ -2771,6 +2891,132 @@ fn proc_ptrace_read_ok(p: &Arc<Process>) -> Result<(), i32> {
     )
 }
 
+/// lock_trace(): PTRACE_MODE_ATTACH_FSCREDS, EPERM when refused.
+fn proc_lock_trace_ok(p: &Arc<Process>) -> (r: Result<(), i32>)
+    ensures
+        r.is_err() ==> (r.unwrap_err() == EPERM || r.unwrap_err() == ESRCH),
+{
+    let Some(me) = process::current_process() else {
+        return Err(ESRCH);
+    };
+    if me.pid == p.pid {
+        return Ok(());
+    }
+    match crate::ptrace::ptrace_may_access_mode(
+        &me,
+        p,
+        crate::perm::PTRACE_MODE_ATTACH | crate::perm::PTRACE_MODE_FSCREDS,
+    ) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(EPERM),
+    }
+}
+
+/// The most of an environment /proc/<pid>/environ reads in one go.
+const PROC_ENVIRON_MAX: u64 = 0x20_0000;
+
+/// /proc/<pid>/auxv: the saved vector's (type, value) pairs through the first
+/// AT_NULL type, as proc_pid_auxv(); a vector with none shows one AT_NULL pair.
+fn proc_auxv_bytes(words: &Vec<u64>) -> (out: Vec<u8>)
+    ensures
+        out@.len() >= 16,
+        out@.len() % 16 == 0,
+{
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    let mut k: usize = 0;
+    let mut ended = false;
+    while i + 1 < words.len() && !ended
+        invariant
+            i == 2 * k,
+            out@.len() == 16 * k,
+            i <= words@.len(),
+            ended ==> k >= 1,
+        decreases words@.len() - i,
+    {
+        let key = words[i];
+        vfs::vops::vec_extend_from_slice(&mut out, &vfs::vops::u64_to_le(key));
+        vfs::vops::vec_extend_from_slice(&mut out, &vfs::vops::u64_to_le(words[i + 1]));
+        if key == 0 {
+            ended = true;
+        }
+        i += 2;
+        k += 1;
+    }
+    if !ended {
+        vfs::vops::vec_extend_from_slice(&mut out, &vfs::vops::u64_to_le(0));
+        vfs::vops::vec_extend_from_slice(&mut out, &vfs::vops::u64_to_le(0));
+        k += 1;
+    }
+    assert(out@.len() >= 16);
+    assert((16 * k) % 16 == 0) by (nonlinear_arith);
+    out
+}
+
+/// clear_refs_write(): at most 12 bytes, read as a C string, stripped of
+/// white space and parsed by kstrtoint(); types 1 to 5 are known.
+fn clear_refs_type(b: &[u8]) -> (r: Result<u32, i32>)
+    ensures
+        r.is_ok() ==> (1 <= r.unwrap() && r.unwrap() <= 5),
+        r.is_err() ==> (r.unwrap_err() == EINVAL || r.unwrap_err() == ERANGE),
+{
+    let n = if b.len() > 12 { 12 } else { b.len() };
+    let mut end: usize = 0;
+    while end < n && b[end] != 0u8
+        invariant end <= n, n <= b@.len(),
+        decreases n - end,
+    {
+        end += 1;
+    }
+    let mut lo: usize = 0;
+    while lo < end && (b[lo] == b' ' || (b[lo] >= 9u8 && b[lo] <= 13u8))
+        invariant lo <= end, end <= b@.len(),
+        decreases end - lo,
+    {
+        lo += 1;
+    }
+    let mut hi: usize = end;
+    while hi > lo && (b[hi - 1] == b' ' || (b[hi - 1] >= 9u8 && b[hi - 1] <= 13u8))
+        invariant lo <= hi, hi <= end, end <= b@.len(),
+        decreases hi - lo,
+    {
+        hi -= 1;
+    }
+    let mut i = lo;
+    let mut neg = false;
+    if i < hi && (b[i] == b'+' || b[i] == b'-') {
+        neg = b[i] == b'-';
+        i += 1;
+    }
+    if i >= hi {
+        return Err(EINVAL);
+    }
+    let mut mag: u64 = 0;
+    let mut big = false;
+    while i < hi
+        invariant i <= hi, hi <= b@.len(), mag <= 10_000_000_000_009u64,
+        decreases hi - i,
+    {
+        let c = b[i];
+        if c < b'0' || c > b'9' {
+            return Err(EINVAL);
+        }
+        if mag > 1_000_000_000_000u64 {
+            big = true;
+        } else {
+            mag = mag * 10 + (c - b'0') as u64;
+        }
+        i += 1;
+    }
+    if big || (neg && mag > 2_147_483_648u64) || (!neg && mag > 2_147_483_647u64) {
+        return Err(ERANGE);
+    }
+    if neg || mag < 1 || mag > 5 {
+        return Err(EINVAL);
+    }
+    Ok(mag as u32)
+}
+
 pub(crate) fn check_open_perm(fs_name: &str, ino: Ino) -> Result<(), i32> {
     if !vfs::vops::str_eq(fs_name, "proc") {
         return Ok(());
@@ -2908,12 +3154,9 @@ impl FileSystem for ProcFs {
                 }
                 sj += 1;
             }
-            let is_wr = match e {
-                E::OomScoreAdj | E::Comm | E::UidMap | E::GidMap | E::Setgroups | E::TimerslackNs | E::CoredumpFilter | E::TimensOffsets | E::Autogroup => true,
-                _ => false,
-            };
-            let mode = if is_wr { S_IFREG | 0o644 } else { S_IFREG | 0o444 };
-            let (uid, gid, t) = if add_open_ref && !is_wr {
+            let mode = proc_pid_file_mode(e, 0);
+            // an open of a file anyone may read needs no owner
+            let (uid, gid, t) = if add_open_ref && mode == (S_IFREG | 0o444) {
                 (0u32, 0u32, 0u64)
             } else {
                 let dumpable = match p.prctl.lock_irqsave().get(&3) { Some(&v) => v == 0, None => true };
@@ -3220,14 +3463,8 @@ impl FileSystem for ProcFs {
         } else {
             (0, 0)
         };
-        let is_wr = match e {
-            E::OomScoreAdj | E::Comm | E::UidMap | E::GidMap | E::Setgroups | E::TimerslackNs | E::CoredumpFilter | E::TimensOffsets | E::Autogroup => true,
-            _ => false,
-        };
         let mode = if Self::is_dir(e) { S_IFDIR | 0o555 } else if Self::is_link(e) { S_IFLNK | 0o777 }
-                   else if e == E::Mem { S_IFREG | 0o600 }
-                   else if e == E::AttrFile { S_IFREG | if idx == 4 { 0o444 } else { 0o666 } }
-                   else if is_wr { S_IFREG | 0o644 } else { S_IFREG | 0o444 };
+                   else { proc_pid_file_mode(e, idx) };
         let t = (crate::time::realtime_ns() / 1_000_000_000).saturating_sub(crate::time::now_ns().saturating_sub(p.start_ns) / 1_000_000_000);
         Ok(proc_attr(ino, mode, if Self::is_dir(e) { 2 } else { 1 }, uid, gid, 1024, t))
     }
@@ -3836,7 +4073,7 @@ impl FileSystem for ProcFs {
                     decreases FILES@.len() - fi,
                 {
                     let (n, x) = FILES[fi];
-                    if !(e == E::Task && x == E::TaskDir) {
+                    if !(e == E::Task && proc_tgid_only(x)) {
                         v.push(DirEntry { ino: enc(p.pid, x, tid), name: String::from(n), dtype: if Self::is_dir(x) { 4 } else if Self::is_link(x) { 10 } else { 8 } });
                     }
                     fi += 1;
@@ -4158,6 +4395,23 @@ impl FileSystem for ProcFs {
                     *p.comm.lock_irqsave() = name;
                 }
                 Ok(b.len())
+            }
+            Some((pid, E::ClearRefs, _)) => {
+                // clear_refs_write(): the type is checked before the task
+                let t = clear_refs_type(b)?;
+                let p = self.proc_of(pid)?;
+                if t == 5 {
+                    // CLEAR_REFS_MM_HIWATER_RSS: reset_mm_hiwater_rss()
+                    let mm = p.mm.lock_irqsave().clone();
+                    let res = {
+                        let mut g = mm.lock();
+                        g.reset_maxrss()
+                    };
+                    p.maxrss_kb.store((res as u64).saturating_mul(4));
+                }
+                // 1 to 4 clear accessed and soft-dirty bits, which no page
+                // table here keeps (arm64 has no soft-dirty either)
+                Ok(if b.len() > 12 { 12 } else { b.len() })
             }
             Some((pid, E::TimerslackNs, _)) => {
                 let p = self.proc_of(pid)?;

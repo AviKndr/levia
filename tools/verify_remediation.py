@@ -98,6 +98,9 @@ EXPECTED_CASES = [
     "unix_dgram_pollout",
     "proc_map_files",
     "fd_link_follows_rename",
+    "proc_pid_entries",
+    "proc_clear_refs",
+    "prctl_mm_map_and_stat",
 ]
 
 

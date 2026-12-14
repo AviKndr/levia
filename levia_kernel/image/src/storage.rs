@@ -276,7 +276,7 @@ exec static PIPE_USER_HARD: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static SYSRQ_ENABLE: AtomicU32Cell = AtomicU32Cell::new(1);
 exec static MMAP_RND_BITS: AtomicU32Cell = AtomicU32Cell::new(28);
 exec static MMAP_RND_COMPAT_BITS: AtomicU32Cell = AtomicU32Cell::new(11);
-exec static MMAP_MIN_ADDR: AtomicU32Cell = AtomicU32Cell::new(65536);
+pub exec static MMAP_MIN_ADDR: AtomicU32Cell = AtomicU32Cell::new(65536);
 
 pub fn set_boot_info(dtb: usize, initrd: Option<(u64, u64)>, bootargs: Option<&'static str>) {
     DTB.store(dtb);

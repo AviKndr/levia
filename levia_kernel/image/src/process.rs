@@ -2727,6 +2727,9 @@ pub struct Process {
     pub cmdline: SpinLock<Vec<u8>>,
     pub arg_start: AtomicU64Cell,
     pub arg_end: AtomicU64Cell,
+    /// Where exec put the environment strings (mm->env_start, env_end).
+    pub env_start: AtomicU64Cell,
+    pub env_end: AtomicU64Cell,
     pub exe: SpinLock<String>,
     pub exe_loc: SpinLock<Option<vfs::Loc>>,
     pub start_ns: u64,
@@ -3359,6 +3362,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         child_wq: WaitQueue::new(), pgid: AtomicU32Cell::new(pgid), sid: AtomicU32Cell::new(sid),
         comm: SpinLock::new(&P_COMM, String::new()), cmdline: SpinLock::new(&P_CMDLINE, Vec::new()),
         arg_start: AtomicU64Cell::new(0), arg_end: AtomicU64Cell::new(0),
+        env_start: AtomicU64Cell::new(0), env_end: AtomicU64Cell::new(0),
         exe: SpinLock::new(&P_EXE, String::new()), exe_loc: SpinLock::new(&P_EXE_LOC, None), start_ns: crate::time::now_ns(),
         utime_ns: AtomicU64Cell::new(0), cutime_ns: AtomicU64Cell::new(0),
         stime_ns: AtomicU64Cell::new(0), cstime_ns: AtomicU64Cell::new(0),
@@ -3854,6 +3858,8 @@ pub fn clone_into_tid(regs: &uapi::PtRegs, flags: u64, stack: u64, ptid: u64, tl
         *np.cmdline.lock_irqsave() = cmdline;
         np.arg_start.store_relaxed(p.arg_start.load_relaxed());
         np.arg_end.store_relaxed(p.arg_end.load_relaxed());
+        np.env_start.store_relaxed(p.env_start.load_relaxed());
+        np.env_end.store_relaxed(p.env_end.load_relaxed());
         let exe = p.exe.lock_irqsave().clone();
         *np.exe.lock_irqsave() = exe;
         let exe_loc = *p.exe_loc.lock_irqsave();

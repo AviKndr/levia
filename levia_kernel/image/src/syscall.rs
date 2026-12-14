@@ -3354,6 +3354,78 @@ fn dispatch_enosys(nr: usize) -> (res: R)
     Err(ENOSYS)
 }
 
+/// AT_VECTOR_SIZE on arm64: the words of mm->saved_auxv.
+const PRCTL_AUXV_WORDS: usize = 54;
+
+/// validate_prctl_map_addr(): start_code, end_code, start_data, end_data,
+/// start_brk, brk, start_stack, arg_start, arg_end, env_start and env_end each
+/// in [mmap_min_addr, TASK_SIZE), and the pairs in order. RLIMIT_DATA is not
+/// checked: nothing here limits the data size.
+fn prctl_mm_map_ok(v: &[u64], min_addr: u64) -> (ok: bool)
+    requires
+        v@.len() == 11,
+    ensures
+        ok ==> (v@[0] < v@[1] && v@[2] <= v@[3] && v@[4] <= v@[5] && v@[7] <= v@[8] && v@[9] <= v@[10]),
+        ok ==> forall|i: int| 0 <= i < 11 ==> (#[trigger] v@[i] < crate::usermm::TASK_SIZE && v@[i] >= min_addr),
+{
+    let mut i: usize = 0;
+    while i < 11
+        invariant
+            i <= 11,
+            v@.len() == 11,
+            forall|j: int| 0 <= j < i ==> (#[trigger] v@[j] < crate::usermm::TASK_SIZE && v@[j] >= min_addr),
+        decreases 11 - i,
+    {
+        if v[i] >= crate::usermm::TASK_SIZE || v[i] < min_addr {
+            return false;
+        }
+        i += 1;
+    }
+    v[0] < v[1] && v[2] <= v[3] && v[4] <= v[5] && v[7] <= v[8] && v[9] <= v[10]
+}
+
+/// The vector PR_SET_MM_AUXV and PR_SET_MM_MAP install: `len` bytes from the
+/// caller, the rest zero, the last pair AT_NULL.
+fn prctl_read_auxv(ptr: u64, len: usize) -> (r: Result<Vec<u64>, i32>)
+    requires
+        len <= PRCTL_AUXV_WORDS * 8,
+    ensures
+        r.is_ok() ==> (r.unwrap()@.len() == PRCTL_AUXV_WORDS
+            && r.unwrap()@[PRCTL_AUXV_WORDS - 2] == 0 && r.unwrap()@[PRCTL_AUXV_WORDS - 1] == 0),
+        r.is_err() ==> r.unwrap_err() == EFAULT,
+{
+    let mut got = vfs::vops::vec_zeroed(len);
+    if len > 0 && copy_from_user(got.as_mut_slice(), ptr).is_err() {
+        return Err(EFAULT);
+    }
+    let mut raw: Vec<u8> = Vec::with_capacity(PRCTL_AUXV_WORDS * 8);
+    let mut bi: usize = 0;
+    while bi < PRCTL_AUXV_WORDS * 8
+        invariant
+            bi <= PRCTL_AUXV_WORDS * 8,
+            raw@.len() == bi,
+        decreases PRCTL_AUXV_WORDS * 8 - bi,
+    {
+        raw.push(if bi < got.len() { got[bi] } else { 0u8 });
+        bi += 1;
+    }
+    let mut out: Vec<u64> = Vec::with_capacity(PRCTL_AUXV_WORDS);
+    let mut i: usize = 0;
+    while i < PRCTL_AUXV_WORDS - 2
+        invariant
+            i <= PRCTL_AUXV_WORDS - 2,
+            out@.len() == i,
+            raw@.len() == PRCTL_AUXV_WORDS * 8,
+        decreases PRCTL_AUXV_WORDS - 2 - i,
+    {
+        out.push(read_u64_le_at(&raw, i * 8));
+        i += 1;
+    }
+    out.push(0);
+    out.push(0);
+    Ok(out)
+}
+
 fn read_u64_le_at(b: &[u8], off: usize) -> (v: u64)
     requires off + 8 <= b@.len(),
 {
@@ -8970,12 +9042,17 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
             Ok(0)
         }
         35 => { // PR_SET_MM
-            const PR_SET_MM_START_BRK: u64 = 6;
-            const PR_SET_MM_BRK: u64 = 7;
+            const PR_SET_MM_START_CODE: u64 = 1;
+            const PR_SET_MM_ENV_END: u64 = 11;
+            const PR_SET_MM_START_STACK: u64 = 5;
             const PR_SET_MM_ARG_START: u64 = 8;
-            const PR_SET_MM_ARG_END: u64 = 9;
+            const PR_SET_MM_AUXV: u64 = 12;
+            const PR_SET_MM_EXE_FILE: u64 = 13;
             const PR_SET_MM_MAP: u64 = 14;
             const PR_SET_MM_MAP_SIZE: u64 = 15;
+            if arg5 != 0 || (arg4 != 0 && arg != PR_SET_MM_AUXV && arg != PR_SET_MM_MAP && arg != PR_SET_MM_MAP_SIZE) {
+                return Err(EINVAL);
+            }
             if arg == PR_SET_MM_MAP_SIZE {
                 let sz = 104u32;
                 return match write_val(arg3, &sz) {
@@ -8983,50 +9060,112 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
                     Err(e) => Err(efault(e)),
                 };
             }
-            let uns = p.ns.lock_irqsave().user.clone();
-            let cap_ok = crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SYS_RESOURCE)
-                || crate::nsproxy::ns_capable(&uns, crate::perm::CAP_CHECKPOINT_RESTORE);
-            require_cap(cap_ok)?;
+            let min_addr = crate::storage::MMAP_MIN_ADDR.load() as u64;
             let mm = p.mm.lock_irqsave().clone();
             if arg == PR_SET_MM_MAP {
+                // prctl_set_mm_map(): no capability, but for a new exe_fd
                 if arg4 != 104 { return Err(EINVAL); }
                 let mut raw = [0u8; 104];
                 if copy_from_user(&mut raw, arg3).is_err() { return Err(EFAULT); }
-                let start_brk = read_u64_le_at(&raw, 32);
-                let brk = read_u64_le_at(&raw, 40);
-                let arg_start = read_u64_le_at(&raw, 56);
-                let arg_end = read_u64_le_at(&raw, 64);
-                if start_brk >= crate::usermm::TASK_SIZE || brk >= crate::usermm::TASK_SIZE || brk < start_brk {
+                let mut v = [0u64; 11];
+                let mut vi: usize = 0;
+                while vi < 11
+                    decreases 11 - vi,
+                {
+                    v[vi] = read_u64_le_at(&raw, vi * 8);
+                    vi += 1;
+                }
+                if !prctl_mm_map_ok(&v, min_addr) {
                     return Err(EINVAL);
                 }
-                if arg_start >= crate::usermm::TASK_SIZE || arg_end >= crate::usermm::TASK_SIZE || arg_end < arg_start {
+                let auxv_ptr = read_u64_le_at(&raw, 88);
+                let auxv_size = vfs::vops::u32_from_le([raw[96], raw[97], raw[98], raw[99]]);
+                let exe_fd = vfs::vops::u32_from_le([raw[100], raw[101], raw[102], raw[103]]);
+                let new_auxv = if auxv_size != 0 {
+                    if auxv_ptr == 0 || auxv_size as usize > PRCTL_AUXV_WORDS * 8 {
+                        return Err(EINVAL);
+                    }
+                    Some(prctl_read_auxv(auxv_ptr, auxv_size as usize)?)
+                } else {
+                    None
+                };
+                if exe_fd != u32::MAX {
+                    // checkpoint_restore_ns_capable(); the exe link itself is
+                    // not replaced (PR_SET_MM_EXE_FILE is a listed gap)
+                    let uns = p.ns.lock_irqsave().user.clone();
+                    require_cap(crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SYS_ADMIN)
+                        || crate::nsproxy::ns_capable(&uns, crate::perm::CAP_CHECKPOINT_RESTORE))?;
+                }
+                {
+                    let mut g = mm.lock();
+                    g.start_code = v[0];
+                    g.end_code = v[1];
+                    g.start_data = v[2];
+                    g.end_data = v[3];
+                    g.brk_start = v[4];
+                    g.brk = v[5];
+                    g.start_stack = v[6];
+                    if let Some(a) = new_auxv {
+                        g.saved_auxv = a;
+                    }
+                }
+                p.arg_start.store(v[7]);
+                p.arg_end.store(v[8]);
+                p.env_start.store(v[9]);
+                p.env_end.store(v[10]);
+                return Ok(0);
+            }
+            // the single fields: capable(CAP_SYS_RESOURCE)
+            require_cap(crate::perm::has(crate::perm::CAP_SYS_RESOURCE))?;
+            if arg == PR_SET_MM_EXE_FILE {
+                return Ok(0);
+            }
+            if arg == PR_SET_MM_AUXV {
+                // prctl_set_auxv(): the whole vector, zero-filled, its last
+                // pair AT_NULL
+                if arg4 > (PRCTL_AUXV_WORDS * 8) as u64 {
                     return Err(EINVAL);
                 }
-                let mut g = mm.lock();
-                g.brk_start = start_brk;
-                g.brk = brk;
-                if arg_start != 0 && arg_end > arg_start {
-                    p.arg_start.store(arg_start);
-                    p.arg_end.store(arg_end);
-                }
+                let a = prctl_read_auxv(arg3, arg4 as usize)?;
+                mm.lock().saved_auxv = a;
                 return Ok(0);
             }
-            if arg >= 1 && arg <= 13 {
-                if arg3 >= crate::usermm::TASK_SIZE { return Err(EINVAL); }
-                let mut g = mm.lock();
-                if arg == PR_SET_MM_START_BRK {
-                    g.brk_start = arg3;
-                } else if arg == PR_SET_MM_BRK {
-                    if arg3 < g.brk_start { return Err(EINVAL); }
-                    g.brk = arg3;
-                } else if arg == PR_SET_MM_ARG_START {
-                    p.arg_start.store(arg3);
-                } else if arg == PR_SET_MM_ARG_END {
-                    p.arg_end.store(arg3);
-                }
-                return Ok(0);
+            if arg3 >= crate::usermm::TASK_SIZE || arg3 < min_addr {
+                return Err(EINVAL);
             }
-            Err(EINVAL)
+            if arg < PR_SET_MM_START_CODE || arg > PR_SET_MM_ENV_END {
+                return Err(EINVAL);
+            }
+            // prctl_set_mm(): the current fields with this one changed must
+            // pass validate_prctl_map_addr(); the stack, argument and
+            // environment fields need a mapping at or above the address
+            let mut g = mm.lock();
+            let mut v: [u64; 11] = [
+                g.start_code, g.end_code, g.start_data, g.end_data, g.brk_start, g.brk, g.start_stack,
+                p.arg_start.load(), p.arg_end.load(), p.env_start.load(), p.env_end.load(),
+            ];
+            v[(arg - 1) as usize] = arg3;
+            if !prctl_mm_map_ok(&v, min_addr) {
+                return Err(EINVAL);
+            }
+            if arg == PR_SET_MM_START_STACK || arg >= PR_SET_MM_ARG_START {
+                let mapped = g.find(arg3).is_some() || vfs::vops::btree_next_key_u64(&g.vmas, arg3).is_some();
+                if !mapped {
+                    return Err(EFAULT);
+                }
+            }
+            g.start_code = v[0];
+            g.end_code = v[1];
+            g.start_data = v[2];
+            g.end_data = v[3];
+            g.brk_start = v[4];
+            g.brk = v[5];
+            g.start_stack = v[6];
+            p.arg_start.store(v[7]);
+            p.arg_end.store(v[8]);
+            p.env_start.store(v[9]);
+            p.env_end.store(v[10]);
+            Ok(0)
         }
         55 => crate::numa_mm::prctl_tagged_addr(true, arg),
         56 => crate::numa_mm::prctl_tagged_addr(false, 0),

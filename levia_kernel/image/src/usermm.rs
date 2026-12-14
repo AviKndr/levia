@@ -7956,6 +7956,15 @@ pub struct Mm {
     pub brk_start: u64,
     pub brk: u64,
     pub start_stack: u64,
+    /// mm->saved_auxv: the auxiliary vector exec gave, or the one
+    /// PR_SET_MM_AUXV / PR_SET_MM_MAP set, for /proc/<pid>/auxv.
+    pub saved_auxv: Vec<u64>,
+    /// mm->start_code, end_code, start_data, end_data: from the main image's
+    /// PT_LOAD segments at exec, or from PR_SET_MM.
+    pub start_code: u64,
+    pub end_code: u64,
+    pub start_data: u64,
+    pub end_data: u64,
     pub mmap_hint: u64,
     pub(crate) free_hint: u64,
     pub vdso: u64,
@@ -8751,7 +8760,8 @@ impl Mm {
             zero_pages: BTreeMap::new(), swap_pages: BTreeMap::new(),
             thp_blocks: BTreeMap::new(), thp_subpages: BTreeMap::new(),
             vma_advice: BTreeMap::new(), committed_pages: 0,
-            brk_start: 0, brk: 0, start_stack: 0, mmap_hint, free_hint: mmap_hint, vdso: 0, uffd: None,
+            brk_start: 0, brk: 0, start_stack: 0, saved_auxv: Vec::new(),
+            start_code: 0, end_code: 0, start_data: 0, end_data: 0, mmap_hint, free_hint: mmap_hint, vdso: 0, uffd: None,
             cg_owner_pid: 0, cg_charged_bytes: 0, mlockall_flags: 0,
             guard_pages: BTreeMap::new(), poisoned_pages: BTreeSet::new(),
             poisoned_map: BTreeMap::new(),
@@ -11100,6 +11110,16 @@ impl Mm {
             }
         }
         true
+    }
+
+    /// reset_mm_hiwater_rss(): the peak becomes the resident set now.
+    pub(crate) fn reset_maxrss(&mut self) -> (r: usize)
+        ensures
+            final(self).maxrss_pages == r,
+    {
+        let r = self.resident_pages();
+        self.maxrss_pages = r;
+        r
     }
 
     #[verifier::exec_allows_no_decreases_clause]
@@ -14555,7 +14575,9 @@ impl Mm {
             zero_pages: BTreeMap::new(), swap_pages: BTreeMap::new(),
             thp_blocks: BTreeMap::new(), thp_subpages: BTreeMap::new(),
             vma_advice: BTreeMap::new(), committed_pages: 0,
-            brk_start: self.brk_start, brk: self.brk, start_stack: self.start_stack, mmap_hint: self.mmap_hint, free_hint: self.free_hint,
+            brk_start: self.brk_start, brk: self.brk, start_stack: self.start_stack, saved_auxv: self.saved_auxv.clone(),
+            start_code: self.start_code, end_code: self.end_code, start_data: self.start_data, end_data: self.end_data,
+            mmap_hint: self.mmap_hint, free_hint: self.free_hint,
             vdso: self.vdso, uffd: None, cg_owner_pid: 0, cg_charged_bytes: 0,
             mlockall_flags: 0, guard_pages: BTreeMap::new(), poisoned_pages: BTreeSet::new(),
             poisoned_map: BTreeMap::new(),

@@ -26,6 +26,7 @@
 #include <string.h>
 #include <linux/filter.h>
 #include <linux/futex.h>
+#include <link.h>
 #include <linux/netlink.h>
 #include <linux/seccomp.h>
 #include <linux/xfrm.h>
@@ -3821,6 +3822,296 @@ static void case_proc_map_files(void) {
     report_case("proc_map_files", ok, det);
 }
 
+/* /proc/<pid>/auxv, personality and environ, their modes and the
+ * task-directory listing, as fs/proc/base.c; PR_SET_MM_AUXV and PR_SET_MM_MAP
+ * replace the whole saved vector (stock 7.3, probes p74 to p76). */
+static long pe_read(const char *path, unsigned char *buf, long max) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -errno;
+    long n = read(fd, buf, max);
+    long e = n < 0 ? -errno : n;
+    close(fd);
+    return e;
+}
+static int pe_mode(const char *path) {
+    struct stat st;
+    return stat(path, &st) ? -errno : (int)(st.st_mode & 0177777);
+}
+static void case_proc_pid_entries(void) {
+    char det[512] = "";
+    int dl = 0, ok = 1;
+    extern char **environ;
+    static const struct { const char *n; int m; } modes[] = {
+        {"auxv", 0100400}, {"personality", 0100400}, {"clear_refs", 0100200}, {"environ", 0100400},
+        {"io", 0100400}, {"pagemap", 0100400}, {"syscall", 0100400}, {"mem", 0100600},
+    };
+    char p[160];
+    for (unsigned i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        snprintf(p, sizeof p, "/proc/self/%s", modes[i].n);
+        int m = pe_mode(p);
+        B40_CHK(m == modes[i].m, "mode %s=%o; ", modes[i].n, m);
+    }
+    /* auxv */
+    unsigned long w[128];
+    long n = pe_read("/proc/self/auxv", (unsigned char *)w, sizeof w);
+    int pagesz = 0, hwcap = 0;
+    for (long i = 0; i + 1 < n / 8; i += 2) {
+        if (w[i] == AT_PAGESZ) pagesz = w[i + 1] == (unsigned long)getpagesize();
+        if (w[i] == AT_HWCAP) hwcap = w[i + 1] == getauxval(AT_HWCAP);
+    }
+    B40_CHK(n >= 32 && n % 16 == 0 && w[n / 8 - 2] == 0 && pagesz && hwcap, "auxv n=%ld pagesz=%d hwcap=%d; ", n, pagesz, hwcap);
+    unsigned long v[6] = {AT_PAGESZ, 4096, AT_UID, 7, 0, 0};
+    int r = prctl(PR_SET_MM, PR_SET_MM_AUXV, (unsigned long)v, sizeof v, 0);
+    unsigned long w2[128];
+    long n2 = pe_read("/proc/self/auxv", (unsigned char *)w2, sizeof w2);
+    B40_CHK(r == 0 && n2 == 48 && !memcmp(w2, v, 48), "set_mm_auxv r=%d n=%ld; ", r, n2);
+    unsigned long one[2] = {AT_EUID, 9};
+    r = prctl(PR_SET_MM, PR_SET_MM_AUXV, (unsigned long)one, sizeof one, 0);
+    n2 = pe_read("/proc/self/auxv", (unsigned char *)w2, sizeof w2);
+    B40_CHK(r == 0 && n2 == 32 && w2[0] == AT_EUID && w2[1] == 9 && w2[2] == 0, "set_mm_auxv one pair r=%d n=%ld; ", r, n2);
+    static unsigned long big[64];
+    r = prctl(PR_SET_MM, PR_SET_MM_AUXV, (unsigned long)big, 432, 0);
+    errno = 0;
+    int r2 = prctl(PR_SET_MM, PR_SET_MM_AUXV, (unsigned long)big, 440, 0);
+    B40_CHK(r == 0 && r2 == -1 && errno == EINVAL, "auxv 432 r=%d, 440 r=%d errno=%d; ", r, r2, errno);
+    r = prctl(PR_SET_MM, PR_SET_MM_AUXV, (unsigned long)w, n, 0);
+    n2 = pe_read("/proc/self/auxv", (unsigned char *)w2, sizeof w2);
+    B40_CHK(r == 0 && n2 == n && !memcmp(w, w2, n), "auxv restore r=%d n=%ld; ", r, n2);
+    /* personality */
+    char pb[32] = "";
+    n = pe_read("/proc/self/personality", (unsigned char *)pb, sizeof pb - 1);
+    pb[n > 0 ? n : 0] = 0;
+    char want[32];
+    snprintf(want, sizeof want, "%08x\n", (unsigned)personality(0xffffffff));
+    B40_CHK(!strcmp(pb, want), "personality=%s; ", pb);
+    int oldp = personality(0xffffffff);
+    personality(ADDR_NO_RANDOMIZE);
+    n = pe_read("/proc/self/personality", (unsigned char *)pb, sizeof pb - 1);
+    pb[n > 0 ? n : 0] = 0;
+    personality(oldp);
+    B40_CHK(!strcmp(pb, "00040000\n"), "personality after set=%s; ", pb);
+    /* environ: the exec-time strings */
+    static char eb[65536];
+    n = pe_read("/proc/self/environ", (unsigned char *)eb, sizeof eb);
+    long wantn = 0;
+    int same = 1;
+    for (char **e = environ; *e; e++) {
+        if (n >= wantn + (long)strlen(*e) + 1 && strcmp(eb + wantn, *e)) same = 0;
+        wantn += strlen(*e) + 1;
+    }
+    B40_CHK(n == wantn && same, "environ n=%ld want=%ld same=%d; ", n, wantn, same);
+    /* the task directory: clear_refs and auxv, none of the tgid-only entries */
+    char t[96];
+    snprintf(t, sizeof t, "/proc/self/task/%d", getpid());
+    int seen = 0;
+    DIR *d = opendir(t);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (!strcmp(e->d_name, "clear_refs")) seen |= 1;
+            if (!strcmp(e->d_name, "auxv")) seen |= 2;
+            if (!strcmp(e->d_name, "personality")) seen |= 4;
+            if (!strcmp(e->d_name, "timerslack_ns") || !strcmp(e->d_name, "coredump_filter") ||
+                !strcmp(e->d_name, "autogroup") || !strcmp(e->d_name, "map_files") ||
+                !strcmp(e->d_name, "timens_offsets"))
+                seen |= 8;
+        }
+        closedir(d);
+    }
+    snprintf(p, sizeof p, "%s/timerslack_ns", t);
+    int tm = pe_mode(p);
+    snprintf(p, sizeof p, "%s/clear_refs", t);
+    int cm = pe_mode(p);
+    B40_CHK(seen == 7 && tm == -ENOENT && cm == 0100200, "task dir seen=%d timerslack=%d clear_refs=%o; ", seen, tm, cm);
+    /* an unprivileged task opens its own 0400 and 0600 files, not root's */
+    pid_t parent = getpid();
+    pid_t cp = fork();
+    if (cp == 0) {
+        int bad = 0;
+        if (setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(64);
+        prctl(PR_SET_DUMPABLE, 1);
+        unsigned char cb[64];
+        if (pe_read("/proc/self/auxv", cb, sizeof cb) <= 0) bad |= 1;
+        if (pe_read("/proc/self/personality", cb, sizeof cb) != 9) bad |= 2;
+        int mf = open("/proc/self/mem", O_RDWR);
+        if (mf < 0) bad |= 4; else close(mf);
+        char pp[64];
+        snprintf(pp, sizeof pp, "/proc/%d/auxv", parent);
+        if (pe_read(pp, cb, sizeof cb) != -EACCES) bad |= 8;
+        snprintf(pp, sizeof pp, "/proc/%d/personality", parent);
+        if (pe_read(pp, cb, sizeof cb) != -EACCES) bad |= 16;
+        _exit(bad);
+    }
+    int cst = 0;
+    waitpid(cp, &cst, 0);
+    B40_CHK(WIFEXITED(cst) && WEXITSTATUS(cst) == 0, "unprivileged bits=%d (1 own auxv, 2 own personality, 4 own mem rw, 8 root auxv, 16 root personality); ",
+            WIFEXITED(cst) ? WEXITSTATUS(cst) : -1);
+    report_case("proc_pid_entries", ok, det);
+}
+
+/* /proc/<pid>/clear_refs: clear_refs_write() reads at most 12 bytes as a C
+ * string, strips white space, takes kstrtoint() types 1 to 5, and 5 resets
+ * VmHWM to the resident set; no read; soft-dirty stays clear on arm64. */
+static long pe_hwm(void) {
+    static char b[4096];
+    long n = pe_read("/proc/self/status", (unsigned char *)b, sizeof b - 1);
+    if (n <= 0) return -1;
+    b[n] = 0;
+    char *h = strstr(b, "VmHWM:");
+    return h ? strtol(h + 6, NULL, 10) : -2;
+}
+static void case_proc_clear_refs(void) {
+    char det[512] = "";
+    int dl = 0, ok = 1;
+    static const struct { const char *s; int len; int want; } wr[] = {
+        {"4", 2, 2}, {" 3\n", 3, 3}, {"+2", 2, 2}, {"-1", 2, -EINVAL}, {"x", 1, -EINVAL}, {"1x", 2, -EINVAL},
+        {"1           x", 13, 12}, {"05", 2, 2}, {"0x1", 3, -EINVAL}, {"1\n\n", 3, 3}, {"99999999999", 11, -ERANGE},
+        {"0", 1, -EINVAL}, {"6", 1, -EINVAL},
+    };
+    int fd = open("/proc/self/clear_refs", O_WRONLY);
+    B40_CHK(fd >= 0, "open errno=%d; ", fd < 0 ? errno : 0);
+    for (unsigned i = 0; fd >= 0 && i < sizeof wr / sizeof wr[0]; i++) {
+        errno = 0;
+        long r = write(fd, wr[i].s, wr[i].len);
+        long got = r < 0 ? -errno : r;
+        B40_CHK(got == wr[i].want, "write #%u=%ld want %d; ", i, got, wr[i].want);
+    }
+    if (fd >= 0) close(fd);
+    fd = open("/proc/self/clear_refs", O_RDWR);
+    char c;
+    errno = 0;
+    long rr = fd >= 0 ? read(fd, &c, 1) : -2;
+    B40_CHK(fd >= 0 && rr == -1 && errno == EINVAL, "read fd=%d r=%ld errno=%d; ", fd, rr, errno);
+    if (fd >= 0) close(fd);
+    size_t len = 64 << 20;
+    char *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (size_t i = 0; m != MAP_FAILED && i < len; i += 4096) m[i] = 1;
+    long h0 = pe_hwm();
+    if (m != MAP_FAILED) munmap(m, len);
+    fd = open("/proc/self/clear_refs", O_WRONLY);
+    long w5 = fd >= 0 ? write(fd, "5", 1) : -2;
+    if (fd >= 0) close(fd);
+    long h1 = pe_hwm();
+    B40_CHK(h0 >= 65536 && w5 == 1 && h1 >= 0 && h1 < h0 - 32768, "VmHWM touched=%ld after5=%ld w5=%ld; ", h0, h1, w5);
+    char *pg = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    pg[0] = 1;
+    fd = open("/proc/self/clear_refs", O_WRONLY);
+    if (fd >= 0) { write(fd, "4", 2); close(fd); }
+    pg[0] = 2;
+    uint64_t ent = 0;
+    int pm = open("/proc/self/pagemap", O_RDONLY);
+    long pr = pm >= 0 ? pread(pm, &ent, 8, ((uintptr_t)pg / 4096) * 8) : -1;
+    if (pm >= 0) close(pm);
+    B40_CHK(pr == 8 && (ent >> 63 & 1) && !(ent >> 55 & 1), "pagemap r=%ld present=%d soft_dirty=%d; ", pr, (int)(ent >> 63 & 1), (int)(ent >> 55 & 1));
+    munmap(pg, 4096);
+    report_case("proc_clear_refs", ok, det);
+}
+
+/* /proc/<pid>/stat's code, data, brk, argument and environment addresses
+ * (fields 26, 27, 45 to 51), and PR_SET_MM_MAP: it needs no capability,
+ * takes those fields back, refuses one below mmap_min_addr, and sets the
+ * auxiliary vector; a single field takes CAP_SYS_RESOURCE. */
+static int pe_stat_fields(unsigned long f[53]) {
+    static char st[2048];
+    long sn = pe_read("/proc/self/stat", (unsigned char *)st, sizeof st - 1);
+    if (sn <= 0) return 0;
+    st[sn] = 0;
+    char *q = strrchr(st, ')');
+    if (!q) return 0;
+    q += 2;
+    memset(f, 0, 53 * sizeof f[0]);
+    /* field 3 is the state letter */
+    if (*q) q++;
+    while (*q == ' ') q++;
+    int k = 4;
+    while (*q && *q != '\n' && k < 53) {
+        f[k++] = strtoul(q, &q, 10);
+        while (*q == ' ') q++;
+    }
+    return k;
+}
+static int pe_first_phdrs(struct dl_phdr_info *info, size_t size, void *arg) {
+    unsigned long *xb = arg;
+    unsigned long sc = ~0UL, ec = 0, sd = 0, ed = 0;
+    (void)size;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD) continue;
+        unsigned long k = ph->p_vaddr;
+        if ((ph->p_flags & PF_X) && k < sc) sc = k;
+        if (sd < k) sd = k;
+        k = ph->p_vaddr + ph->p_filesz;
+        if ((ph->p_flags & PF_X) && ec < k) ec = k;
+        if (ed < k) ed = k;
+    }
+    xb[0] = sc + info->dlpi_addr; xb[1] = ec + info->dlpi_addr;
+    xb[2] = sd + info->dlpi_addr; xb[3] = ed + info->dlpi_addr; xb[4] = 1;
+    return 1; /* the main program comes first */
+}
+static void case_prctl_mm_map_and_stat(void) {
+    char det[512] = "";
+    int dl = 0, ok = 1;
+    extern char **environ;
+    unsigned long f[53];
+    int k = pe_stat_fields(f);
+    unsigned long code = (unsigned long)&case_prctl_mm_map_and_stat;
+    B40_CHK(k >= 53 && f[26] <= code && code < f[27], "code %lx not in %lx-%lx; ", code, f[26], f[27]);
+    /* load_elf_binary(): the lowest executable PT_LOAD starts the code, the
+     * highest PT_LOAD the data, file ends close them */
+    unsigned long xb[5] = {0};
+    dl_iterate_phdr(pe_first_phdrs, xb);
+    B40_CHK(xb[4] && f[26] == xb[0] && f[27] == xb[1] && f[45] == xb[2] && f[46] == xb[3],
+            "bounds %lx %lx %lx %lx want %lx %lx %lx %lx; ", f[26], f[27], f[45], f[46], xb[0], xb[1], xb[2], xb[3]);
+    B40_CHK(f[47] >= f[46] && f[47] <= (unsigned long)sbrk(0), "start_brk %lx end_data %lx brk %lx; ", f[47], f[46], (unsigned long)sbrk(0));
+    B40_CHK(f[48] && f[48] < f[49] && f[50] == f[49] && f[51] > f[50], "arg %lx-%lx env %lx-%lx; ", f[48], f[49], f[50], f[51]);
+    B40_CHK(!environ[0] || (unsigned long)environ[0] == f[50], "environ[0] %lx env_start %lx; ", (unsigned long)environ[0], f[50]);
+    struct prctl_mm_map mm;
+    memset(&mm, 0, sizeof mm);
+    mm.start_code = f[26]; mm.end_code = f[27]; mm.start_stack = f[28];
+    mm.start_data = f[45]; mm.end_data = f[46]; mm.start_brk = f[47]; mm.brk = (unsigned long)sbrk(0);
+    mm.arg_start = f[48]; mm.arg_end = f[49]; mm.env_start = f[50]; mm.env_end = f[51];
+    mm.exe_fd = (unsigned)-1;
+    unsigned long av[6] = {AT_PAGESZ, 4096, AT_EGID, 5, 0, 0};
+    unsigned long sav[128];
+    long sn = pe_read("/proc/self/auxv", (unsigned char *)sav, sizeof sav);
+    pid_t cp = fork();
+    if (cp == 0) {
+        /* unprivileged: the map works, a single field does not */
+        int bad = 0;
+        if (setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(64);
+        prctl(PR_SET_DUMPABLE, 1);
+        if (prctl(PR_SET_MM, PR_SET_MM_MAP, (unsigned long)&mm, sizeof mm, 0)) bad |= 1;
+        errno = 0;
+        if (prctl(PR_SET_MM, PR_SET_MM_START_BRK, mm.start_brk, 0, 0) == 0 || errno != EPERM) bad |= 2;
+        _exit(bad);
+    }
+    int cst = 0;
+    waitpid(cp, &cst, 0);
+    B40_CHK(WIFEXITED(cst) && WEXITSTATUS(cst) == 0, "unprivileged bits=%d (1 map, 2 single); ", WIFEXITED(cst) ? WEXITSTATUS(cst) : -1);
+    struct prctl_mm_map low = mm;
+    low.start_code = 4096;
+    errno = 0;
+    int r = prctl(PR_SET_MM, PR_SET_MM_MAP, (unsigned long)&low, sizeof low, 0);
+    B40_CHK(r == -1 && errno == EINVAL, "below mmap_min_addr r=%d errno=%d; ", r, errno);
+    struct prctl_mm_map rev = mm;
+    rev.arg_end = rev.arg_start - 1;
+    errno = 0;
+    r = prctl(PR_SET_MM, PR_SET_MM_MAP, (unsigned long)&rev, sizeof rev, 0);
+    B40_CHK(r == -1 && errno == EINVAL, "arg_end below arg_start r=%d errno=%d; ", r, errno);
+    mm.auxv = (__u64 *)av;
+    mm.auxv_size = sizeof av;
+    r = prctl(PR_SET_MM, PR_SET_MM_MAP, (unsigned long)&mm, sizeof mm, 0);
+    unsigned long w2[16];
+    long n2 = pe_read("/proc/self/auxv", (unsigned char *)w2, sizeof w2);
+    B40_CHK(r == 0 && n2 == 48 && !memcmp(w2, av, 48), "map auxv r=%d errno=%d n=%ld; ", r, r ? errno : 0, n2);
+    unsigned long g[53];
+    pe_stat_fields(g);
+    B40_CHK(g[26] == f[26] && g[27] == f[27] && g[45] == f[45] && g[47] == f[47] && g[48] == f[48] && g[51] == f[51],
+            "stat after map changed; ");
+    if (sn > 0) prctl(PR_SET_MM, PR_SET_MM_AUXV, (unsigned long)sav, sn, 0);
+    report_case("prctl_mm_map_and_stat", ok, det);
+}
+
 /* /proc/<pid>/cwd and /proc/<pid>/fd/N name a directory or file removed while
  * in use by the path it had when removed, with " (deleted)" (d_path of an
  * unlinked dentry), including after a rename. */
@@ -3979,6 +4270,9 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "dgram_pollout")) run_case("unix_dgram_pollout", case_unix_dgram_pollout);
     if (!only || strstr(only, "map_files")) run_case("proc_map_files", case_proc_map_files);
     if (!only || strstr(only, "fd_rename")) run_case("fd_link_follows_rename", case_fd_link_follows_rename);
+    if (!only || strstr(only, "pid_entries")) run_case("proc_pid_entries", case_proc_pid_entries);
+    if (!only || strstr(only, "clear_refs")) run_case("proc_clear_refs", case_proc_clear_refs);
+    if (!only || strstr(only, "mm_map")) run_case("prctl_mm_map_and_stat", case_prctl_mm_map_and_stat);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);
