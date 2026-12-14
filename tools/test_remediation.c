@@ -4088,6 +4088,24 @@ static void case_prctl_mm_map_and_stat(void) {
     int cst = 0;
     waitpid(cp, &cst, 0);
     B40_CHK(WIFEXITED(cst) && WEXITSTATUS(cst) == 0, "unprivileged bits=%d (1 map, 2 single); ", WIFEXITED(cst) ? WEXITSTATUS(cst) : -1);
+    /* a single field sets only its own: 5 start_stack, 6 start_brk, 7 brk */
+    unsigned long brk0 = (unsigned long)syscall(SYS_brk, 0);
+    unsigned long s1[53];
+    int rs = prctl(PR_SET_MM, PR_SET_MM_START_STACK, f[28] + 16, 0, 0);
+    pe_stat_fields(s1);
+    unsigned long b1 = (unsigned long)syscall(SYS_brk, 0);
+    B40_CHK(rs == 0 && s1[28] == f[28] + 16 && s1[47] == f[47] && b1 == brk0, "start_stack r=%d stack=%lx start_brk=%lx brk=%lx; ", rs, s1[28], s1[47], b1);
+    prctl(PR_SET_MM, PR_SET_MM_START_STACK, f[28], 0, 0);
+    rs = prctl(PR_SET_MM, PR_SET_MM_START_BRK, f[47] - 4096, 0, 0);
+    pe_stat_fields(s1);
+    b1 = (unsigned long)syscall(SYS_brk, 0);
+    B40_CHK(rs == 0 && s1[47] == f[47] - 4096 && s1[28] == f[28] && b1 == brk0, "start_brk r=%d start_brk=%lx stack=%lx brk=%lx; ", rs, s1[47], s1[28], b1);
+    prctl(PR_SET_MM, PR_SET_MM_START_BRK, f[47], 0, 0);
+    rs = prctl(PR_SET_MM, PR_SET_MM_BRK, brk0 + 4096, 0, 0);
+    pe_stat_fields(s1);
+    b1 = (unsigned long)syscall(SYS_brk, 0);
+    B40_CHK(rs == 0 && b1 == brk0 + 4096 && s1[47] == f[47] && s1[28] == f[28], "brk r=%d brk=%lx start_brk=%lx stack=%lx; ", rs, b1, s1[47], s1[28]);
+    prctl(PR_SET_MM, PR_SET_MM_BRK, brk0, 0, 0);
     struct prctl_mm_map low = mm;
     low.start_code = 4096;
     errno = 0;

@@ -9144,7 +9144,10 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
                 g.start_code, g.end_code, g.start_data, g.end_data, g.brk_start, g.brk, g.start_stack,
                 p.arg_start.load(), p.arg_end.load(), p.env_start.load(), p.env_end.load(),
             ];
-            v[(arg - 1) as usize] = arg3;
+            // the options' numbers are not the fields' order: 5 is
+            // start_stack, 6 start_brk, 7 brk
+            let slot: usize = if arg == PR_SET_MM_START_STACK { 6 } else if arg == 6 { 4 } else if arg == 7 { 5 } else { (arg - 1) as usize };
+            v[slot] = arg3;
             if !prctl_mm_map_ok(&v, min_addr) {
                 return Err(EINVAL);
             }
