@@ -179,14 +179,14 @@ Measured from the tree by `tools/check-doc-claims.py`; CI fails when this table 
 | Measure | Value |
 |---|---|
 | Rust source files under `levia_kernel/` | 267 (248 non-test) |
-| Lines in them | 397,827 |
+| Lines in them | 398,745 |
 | Subsystem crate directories (`levia_kernel/crates/`) | 16 |
 | Bazel `rust_library` / `rust_test` targets | 20 / 19 |
 | Crates the Verus gate covers | 18 |
-| `exec` functions in `verus!` | 10,684 |
+| `exec` functions in `verus!` | 10,687 |
 | …of which have no `ensures` | 7,149 (ratchet: may only fall) |
-| `ensures` clauses | 4,123 |
-| `proof` / `spec` functions | 411 / 1,152 |
+| `ensures` clauses | 4,138 |
+| `proof` / `spec` functions | 423 / 1,165 |
 | Named contracts (`verus/contracts.policy`) | 78 |
 | `#[verifier::external_body]` (audited TCB) | 14 |
 | Loops/recursion exempt from `decreases` | 217 |
@@ -202,8 +202,8 @@ Measured from the tree by `tools/check-doc-claims.py`; CI fails when this table 
 
 Measured shortfalls, not roadmap items; [PLAN.md](PLAN.md) has the full list with evidence.
 
-- **ABI parity is incomplete.** On images b93–b96 the differential suites (gVisor syscall tests and kselftests, about 2,177 cases) found no case that passes on stock Linux 7.3 and fails on Levia, in ten runs ([`docs/results/2026-12-13/b96.md`](docs/results/2026-12-13/b96.md)). They cover only what those tests exercise. LTP's syscalls list, last run on b81, had 15 tests that pass on stock and fail on Levia ([`docs/results/2026-12-10/ltp-b81.md`](docs/results/2026-12-10/ltp-b81.md)), and probes have found differences that no suite tests (the items below). Where the suites did disagree, [`docs/diff-suites-triage.md`](docs/diff-suites-triage.md) (b81) groups the cases by root cause.
-- **Scheduling differs from Linux under CPU load.** When a waker and the thread it wakes are pinned to one CPU, Levia runs the woken thread before the waker returns from the wakeup, every time; stock Linux 7.3 almost never does when idle, and about a third of the time with busy tasks ([`docs/results/2026-12-13/b95.md`](docs/results/2026-12-13/b95.md)). With 12 CPU-bound tasks on 2 CPUs, kselftest `seccomp_bpf`'s `tsync_vs_dead_thread_leader` failed in 2 of 8 runs on b96 (0 of 5 on stock), and the whole binary took 8.5–9.6 s against stock's 5.1 s ([`docs/results/2026-12-13/b96.md`](docs/results/2026-12-13/b96.md)). Neither cause is established.
+- **ABI parity is incomplete.** On images b93–b96 and b98 the differential suites (gVisor syscall tests and kselftests, about 2,177 cases) found no case that passes on stock Linux 7.3 and fails on Levia, in thirteen runs ([`docs/results/2026-12-13/b98.md`](docs/results/2026-12-13/b98.md)). They cover only what those tests exercise. In LTP's syscalls and socket lists on b98, the one test that passes on stock and not on Levia is `delete_module02`, which needs loadable modules (b81 had 15 such tests: [`docs/results/2026-12-10/ltp-b81.md`](docs/results/2026-12-10/ltp-b81.md)). Probes have found differences that no suite tests (the items below). Where the suites did disagree, [`docs/diff-suites-triage.md`](docs/diff-suites-triage.md) (b81) groups the cases by root cause.
+- **Scheduling differs from Linux under CPU load.** When a waker and the thread it wakes are pinned to one CPU, Levia runs the woken thread before the waker returns from the wakeup, every time; stock Linux 7.3 almost never does when idle, and about a third of the time with busy tasks ([`docs/results/2026-12-13/b95.md`](docs/results/2026-12-13/b95.md)). With 12 CPU-bound tasks on 2 CPUs, kselftest `seccomp_bpf`'s `tsync_vs_dead_thread_leader` failed in 1 of 8 runs on b98 and 2 of 8 on b96 (0 of 5 on stock), and the whole binary took 8.5–9.7 s against stock's 5.1 s ([`docs/results/2026-12-13/b98.md`](docs/results/2026-12-13/b98.md)). Neither cause is established.
 - **A tracer can see a traced process's exit after its parent.** A tracer's `wait()` reports the exit of a task it traces, but the task's real parent can reap the zombie first; Linux holds the zombie for the tracer. A traced leader that exits before its other threads is reported once the whole process has exited.
 - **SELinux boots permissive.** The kernel starts with `enforce = 0`, has no `enforcing=` command-line parser, and has no AVC cache; the Android images pass `androidboot.selinux=permissive`. Policy is enforced only after something writes `1` to `/sys/fs/selinux/enforce`.
 - **Some per-task state is per process.** Credentials, securebits and seccomp filters are per thread, as in Linux, but ambient capabilities, `no_new_privs` and the parent-death signal are shared by a process's threads.
