@@ -5816,14 +5816,18 @@ pub(crate) fn do_renameat2_path(v: &Arc<Vfs>, ob: Loc, o: &str, nb: Loc, n: &str
         v.rename(ob, o, &n_abs)?;
     }
     if let (Some(sf), Some(df)) = (src_full, dst_full) {
+        // Vfs::id() and fs_id() can sleep: take them before the spinlock.
+        let ns_id = v.id();
         if let Some(l) = moved_src {
+            let fid = v.fs_id(l);
             let mut g = MOVED_NAMES.lock_irqsave_inv();
-            g.borrow_mut().note(v.id(), v.fs_id(l), l.ino, mark, sf.clone(), df.clone());
+            g.borrow_mut().note(ns_id, fid, l.ino, mark, sf.clone(), df.clone());
             g.unlock();
         }
         if let Some(l) = moved_dst {
+            let fid = v.fs_id(l);
             let mut g = MOVED_NAMES.lock_irqsave_inv();
-            g.borrow_mut().note(v.id(), v.fs_id(l), l.ino, mark, df, sf);
+            g.borrow_mut().note(ns_id, fid, l.ino, mark, df, sf);
             g.unlock();
         }
     }
