@@ -1606,15 +1606,26 @@ impl Socket for Unix {
 
     #[verifier::exec_allows_no_decreases_clause]
     fn release(&self) {
-        let (peer, mut backlog, bound_abs, node, rx, had_unread) = {
+        let (peer, mut backlog, bound_abs, node, rx, had_unread, waiters) = {
             let mut g = self.inner.lock_irqsave();
             let had_unread = g.stream.len() != 0 || !vfs::vops::vecdeque_is_empty(&g.rx);
             g.state = State::Closed;
             g.stream = crate::process::PipeRing::new();
             let rx = vfs::vops::mem_replace(&mut g.rx, VecDeque::new());
+            g.rx_bytes = 0;
             let bl = vfs::vops::mem_replace(&mut g.backlog, VecDeque::new());
-            (g.peer.take(), bl, g.bound_abstract.take(), g.bound_at.take(), rx, had_unread)
+            let w = vfs::vops::mem_replace(&mut g.poll_waiters, Vec::new());
+            (g.peer.take(), bl, g.bound_abstract.take(), g.bound_at.take(), rx, had_unread, w)
         };
+        // unix_release_sock(): wake_up_interruptible_all(&u->peer_wait), so a
+        // sender polling for room here sees this socket gone.
+        let mut wi: usize = 0;
+        while wi < waiters.len()
+            decreases waiters@.len() - wi,
+        {
+            if let Some(w) = waiters[wi].upgrade() { w.common.wake(); }
+            wi += 1;
+        }
         if let Some(p) = upgrade_peer(&peer) {
             if self.ty != SOCK_DGRAM {
                 if had_unread {

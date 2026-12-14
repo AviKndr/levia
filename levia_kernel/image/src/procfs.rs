@@ -2605,15 +2605,16 @@ impl ProcFs {
                                 Err(_) => false,
                             };
                             if linked_file {
-                                // A file that still has a link, which a rename
-                                // moved after it was opened: where the rename took
-                                // it, as d_path follows the dentry. Files opened
-                                // later were opened by their own names.
-                                let g = crate::syscall_fs::MOVED_NAMES.lock_irqsave_inv();
-                                let moved = g.borrow().find_entry(ns_id, fid, loc.ino);
-                                g.unlock();
-                                if let Some((mp, mark)) = moved {
-                                    if f.file_id < mark {
+                                // A file that still has a link, whose name a
+                                // rename moved after it was opened: where renames
+                                // took that name, as d_path follows the dentry.
+                                // Other links, and files opened later, keep the
+                                // names they were opened by.
+                                if let Some(op) = &f.path {
+                                    let g = crate::syscall_fs::MOVED_NAMES.lock_irqsave_inv();
+                                    let moved = g.borrow().find_to(ns_id, fid, loc.ino, op.as_str(), f.file_id);
+                                    g.unlock();
+                                    if let Some(mp) = moved {
                                         return Ok(mp);
                                     }
                                 }

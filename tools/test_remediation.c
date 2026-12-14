@@ -3596,7 +3596,8 @@ static void case_unix_dgram_sender_wakes_on_drain(void) {
 /* unix_dgram_poll(): a full datagram or seqpacket queue is not writable, and
  * stays so after one message is taken (unix_writable(): at most a quarter of
  * the room in use). A sender polling a receiver that is not connected back to
- * it is woken when the receiver takes a message (unix_dgram_peer_wake_me()). */
+ * it is woken when the receiver takes a message (unix_dgram_peer_wake_me()),
+ * or closes (unix_release_sock() wakes peer_wait). */
 static void case_unix_dgram_pollout(void) {
     char det[256] = "";
     int dl = 0, ok = 1;
@@ -3618,7 +3619,9 @@ static void case_unix_dgram_pollout(void) {
     }
     struct sockaddr_un a = {.sun_family = AF_UNIX};
     strcpy(a.sun_path, "/tmp/rm_dp_srv");
-    for (int use_epoll = 0; use_epoll < 2; use_epoll++) {
+    for (int sub = 0; sub < 3; sub++) {
+        /* 0: poll, 1: epoll, 2: epoll and the receiver closes instead of reading */
+        int use_epoll = sub >= 1;
         int s = dq_server(&a), c = socket(AF_UNIX, SOCK_DGRAM, 0);
         connect(c, (struct sockaddr *)&a, sizeof a);
         int n = dq_count(c, NULL);
@@ -3626,6 +3629,8 @@ static void case_unix_dgram_pollout(void) {
         if (pipe(pfd)) { ok = 0; break; }
         pid_t pid = fork();
         if (pid == 0) {
+            /* the receiver is the parent's alone, so its close releases it */
+            close(s);
             struct timespec t0, t1;
             clock_gettime(CLOCK_MONOTONIC, &t0);
             int rv, rev = 0;
@@ -3647,13 +3652,19 @@ static void case_unix_dgram_pollout(void) {
         }
         usleep(300000);
         char rb[16];
-        recv(s, rb, sizeof rb, 0);
+        if (sub == 2) {
+            close(s);
+            s = -1;
+        } else {
+            recv(s, rb, sizeof rb, 0);
+        }
         int msg[3] = {0, 0, 0};
         if (read(pfd[0], msg, sizeof msg) != sizeof msg) msg[0] = -9;
         waitpid(pid, NULL, 0);
         B40_CHK(n == 11 && msg[0] == 1 && (msg[1] & POLLOUT) && msg[2] < 2000, "%s queued=%d rv=%d rev=0x%x ms=%d; ",
-                use_epoll ? "epoll" : "poll", n, msg[0], msg[1], msg[2]);
-        close(s); close(c); close(pfd[0]); close(pfd[1]);
+                sub == 2 ? "epoll_close" : use_epoll ? "epoll" : "poll", n, msg[0], msg[1], msg[2]);
+        if (s >= 0) close(s);
+        close(c); close(pfd[0]); close(pfd[1]);
         unlink(a.sun_path);
     }
     report_case("unix_dgram_pollout", ok, det);
@@ -3695,6 +3706,15 @@ static void case_fd_link_follows_rename(void) {
     fdl_get(e1, l, sizeof l);
     fdl_get(e2, l2, sizeof l2);
     B40_CHK(rx == 0 && strcmp(l, "/tmp/rm_rn/e2") == 0 && strcmp(l2, "/tmp/rm_rn/e1") == 0, "exchange rc=%d %s %s; ", rx, l, l2);
+    /* a rename moves one link: a file opened by another link keeps that name */
+    int h = open("/tmp/rm_rn/h", O_CREAT | O_RDWR, 0644);
+    link("/tmp/rm_rn/h", "/tmp/rm_rn/h2");
+    int h2 = open("/tmp/rm_rn/h2", O_RDWR);
+    rename("/tmp/rm_rn/h", "/tmp/rm_rn/hz");
+    char l3[256];
+    fdl_get(h, l, sizeof l);
+    fdl_get(h2, l3, sizeof l3);
+    B40_CHK(strcmp(l, "/tmp/rm_rn/hz") == 0 && strcmp(l3, "/tmp/rm_rn/h2") == 0, "hard_link %s %s; ", l, l3);
     /* a file opened after the rename, by its new name, keeps it */
     int a2 = open("/tmp/rm_rn/sub/c", O_RDWR);
     fdl_get(a2, l, sizeof l);
@@ -3705,7 +3725,8 @@ static void case_fd_link_follows_rename(void) {
     rename("/tmp/rm_rn/d1", "/tmp/rm_rn/d2");
     fdl_get(dd, l, sizeof l);
     B40_CHK(strstr(l, "(deleted)") == NULL, "dir_renamed=%s; ", l);
-    close(a); close(a2); close(x); close(x2); close(e1); close(e2); close(dd);
+    close(a); close(a2); close(x); close(x2); close(e1); close(e2); close(dd); close(h); close(h2);
+    unlink("/tmp/rm_rn/hz"); unlink("/tmp/rm_rn/h2");
     unlink("/tmp/rm_rn/sub/c"); unlink("/tmp/rm_rn/y"); unlink("/tmp/rm_rn/x");
     unlink("/tmp/rm_rn/e1"); unlink("/tmp/rm_rn/e2"); unlink("/tmp/rm_rn/d2/f");
     rmdir("/tmp/rm_rn/d2"); rmdir("/tmp/rm_rn/sub"); rmdir("/tmp/rm_rn");
