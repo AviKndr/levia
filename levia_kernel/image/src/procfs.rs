@@ -2924,14 +2924,13 @@ fn proc_auxv_bytes(words: &Vec<u64>) -> (out: Vec<u8>)
 {
     let mut out: Vec<u8> = Vec::new();
     let mut i: usize = 0;
-    let mut k: usize = 0;
     let mut ended = false;
     while i + 1 < words.len() && !ended
         invariant
-            i == 2 * k,
-            out@.len() == 16 * k,
+            i % 2 == 0,
+            out@.len() == 8 * i,
             i <= words@.len(),
-            ended ==> k >= 1,
+            ended ==> i >= 2,
         decreases words@.len() - i,
     {
         let key = words[i];
@@ -2941,15 +2940,18 @@ fn proc_auxv_bytes(words: &Vec<u64>) -> (out: Vec<u8>)
             ended = true;
         }
         i += 2;
-        k += 1;
     }
     if !ended {
         vfs::vops::vec_extend_from_slice(&mut out, &vfs::vops::u64_to_le(0));
         vfs::vops::vec_extend_from_slice(&mut out, &vfs::vops::u64_to_le(0));
-        k += 1;
     }
-    assert(out@.len() >= 16);
-    assert((16 * k) % 16 == 0) by (nonlinear_arith);
+    proof {
+        assert(out@.len() == 8 * i || out@.len() == 8 * i + 16);
+        assert(out@.len() % 16 == 0) by (nonlinear_arith)
+            requires
+                out@.len() == 8 * i || out@.len() == 8 * i + 16,
+                i % 2 == 0;
+    }
     out
 }
 
