@@ -70,6 +70,10 @@ contract abi crates/image_proc process.rs close_range
 contract abi crates/image_proc process.rs alloc_with_limit
 contract abi image src/syscall_mm.rs sys_munmap
 contract abi image src/syscall_mm.rs sys_mprotect
+contract security image src/syscall_mm.rs vma_mprotect_write_bytes_one
+contract security crates/vfs runtime.rs check_rename_not_descendant
+contract security image src/drm.rs drm_mmap_owner_check
+contract security image src/nsproxy.rs ns_cap_step
 contract abi image src/syscall_mm.rs sys_mseal
 contract abi crates/image_io uffd.rs validate_uffd_register
 contract abi crates/image_io uffd.rs validate_uffd_rwp

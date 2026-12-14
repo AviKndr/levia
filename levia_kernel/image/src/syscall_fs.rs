@@ -5218,7 +5218,7 @@ pub(crate) fn do_unlinkat_path(v: &Arc<Vfs>, b: Loc, p: &str, flags: u32) -> R {
                     let ns_id = v.id();
                     let fid = v.fs_id(tl);
                     let mut g = DEAD_NAMES.lock_irqsave_inv();
-                    g.borrow_mut().note(ns_id, fid, tl.ino, full);
+                    g.borrow_mut().note(ns_id, fid, tl.ino, 0, full);
                     g.unlock();
                 }
             }
@@ -5273,7 +5273,7 @@ pub(crate) fn do_unlinkat_path(v: &Arc<Vfs>, b: Loc, p: &str, flags: u32) -> R {
                         let ns_id = v.id();
                         let fid = v.fs_id(tl);
                         let mut g = DEAD_NAMES.lock_irqsave_inv();
-                        g.borrow_mut().note(ns_id, fid, tl.ino, full);
+                        g.borrow_mut().note(ns_id, fid, tl.ino, 0, full);
                         g.unlock();
                     }
                 }
@@ -5769,10 +5769,48 @@ pub(crate) fn do_renameat2_path(v: &Arc<Vfs>, ob: Loc, o: &str, nb: Loc, n: &str
     } else {
         None
     };
+    // Non-directories the rename moves, to record where they went.
+    let moved_src = match v.resolve(ob, o, false) {
+        Ok(l) => match v.stat(l) {
+            Ok(a) => if vfs::is_dir(a.mode) { None } else { Some(l) },
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
+    let moved_dst = if flags & 2 != 0 {
+        match v.resolve(nb, n, false) {
+            Ok(l) => match v.stat(l) {
+                Ok(a) => if vfs::is_dir(a.mode) { None } else { Some(l) },
+                Err(_) => None,
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     if flags & 2 != 0 {
         v.rename_exchange(ob, o, &n_abs)?;
     } else {
         v.rename(ob, o, &n_abs)?;
+    }
+    let mark = crate::process::NEXT_FILE_ID.load();
+    let moves = [(moved_src, nb, n), (moved_dst, ob, o)];
+    let mut mi: usize = 0;
+    while mi < 2
+        decreases 2usize - mi,
+    {
+        let (ml, to_b, to_p) = moves[mi];
+        if let Some(l) = ml {
+            if let Ok((dl, nm)) = v.resolve_parent(to_b, to_p) {
+                if let Ok(pp) = v.path_of(dl) {
+                    let full = join_slash_path(&pp, &nm);
+                    let mut g = MOVED_NAMES.lock_irqsave_inv();
+                    g.borrow_mut().note(v.id(), v.fs_id(l), l.ino, mark, full);
+                    g.unlock();
+                }
+            }
+        }
+        mi += 1;
     }
     if let Some((old_info, new_par_loc)) = pre {
         let new_par = match &new_par_loc {
@@ -8806,6 +8844,9 @@ pub struct DeadName {
     pub ns: u64,
     pub fid: usize,
     pub ino: u64,
+    /// The next file id when the record was made: files with a lower id were
+    /// open before it.
+    pub mark: u64,
     pub path: String,
 }
 
@@ -8834,7 +8875,7 @@ impl DeadNames {
 
     /// Record that inode (ns, fid, ino) was removed from `path`. An older
     /// record of the same inode goes; past DEAD_NAMES_MAX the oldest goes.
-    pub fn note(&mut self, ns: u64, fid: usize, ino: u64, path: String)
+    pub fn note(&mut self, ns: u64, fid: usize, ino: u64, mark: u64, path: String)
         requires
             old(self).wf(),
         ensures
@@ -8842,6 +8883,7 @@ impl DeadNames {
             final(self).entries@.len() >= 1,
             spec_dead_name_is(final(self).entries@.last(), ns, fid, ino),
             final(self).entries@.last().path@ == path@,
+            final(self).entries@.last().mark == mark,
             forall|i: int| 0 <= i < final(self).entries@.len() - 1
                 ==> !spec_dead_name_is(#[trigger] final(self).entries@[i], ns, fid, ino),
     {
@@ -8875,7 +8917,7 @@ impl DeadNames {
             }
         }
         let ghost pre = self.entries@;
-        self.entries.push(DeadName { ns, fid, ino, path });
+        self.entries.push(DeadName { ns, fid, ino, mark, path });
         proof {
             assert forall|k: int| 0 <= k < self.entries@.len() - 1 implies !spec_dead_name_is(#[trigger] self.entries@[k], ns, fid, ino) by {
                 assert(self.entries@[k] == pre[k]);
@@ -8908,6 +8950,33 @@ impl DeadNames {
         }
         None
     }
+
+    /// The path and mark recorded for inode (ns, fid, ino).
+    pub fn find_entry(&self, ns: u64, fid: usize, ino: u64) -> (r: Option<(String, u64)>)
+        ensures
+            r.is_some() ==> exists|i: int| 0 <= i < self.entries@.len()
+                && spec_dead_name_is(#[trigger] self.entries@[i], ns, fid, ino)
+                && self.entries@[i].mark == r.unwrap().1,
+            r.is_none() ==> forall|i: int| 0 <= i < self.entries@.len()
+                ==> !spec_dead_name_is(#[trigger] self.entries@[i], ns, fid, ino),
+    {
+        let mut i: usize = 0;
+        while i < self.entries.len()
+            invariant
+                0 <= i <= self.entries@.len(),
+                forall|k: int| 0 <= k < i ==> !spec_dead_name_is(#[trigger] self.entries@[k], ns, fid, ino),
+            decreases self.entries@.len() - i,
+        {
+            if self.entries[i].ns == ns && self.entries[i].fid == fid && self.entries[i].ino == ino {
+                proof {
+                    assert(spec_dead_name_is(self.entries@[i as int], ns, fid, ino));
+                }
+                return Some((self.entries[i].path.clone(), self.entries[i].mark));
+            }
+            i += 1;
+        }
+        None
+    }
 }
 
 pub struct DeadNamesInv;
@@ -8921,6 +8990,14 @@ impl sync::spin::LockInv<DeadNames> for DeadNamesInv {
 exec static DEAD_NAMES_CLASS: LockClass = LockClass::new("dead_names");
 pub exec static DEAD_NAMES: SpinLock<DeadNames, DeadNamesInv> =
     SpinLock::new_inv(&DEAD_NAMES_CLASS, DeadNames::new());
+
+/// Where a rename last took a non-directory, by inode, for the links in
+/// /proc/<pid>/fd: d_path follows the dentry, and a file here keeps only the
+/// name it was opened by. A record's mark limits it to files open before the
+/// rename. Same bounds as DEAD_NAMES.
+exec static MOVED_NAMES_CLASS: LockClass = LockClass::new("moved_names");
+pub exec static MOVED_NAMES: SpinLock<DeadNames, DeadNamesInv> =
+    SpinLock::new_inv(&MOVED_NAMES_CLASS, DeadNames::new());
 
 exec static XATTR_CLASS: LockClass = LockClass::new("xattr");
 exec static XATTRS: SpinLock<BTreeMap<(usize, u64), BTreeMap<String, Vec<u8>>>> = SpinLock::new(&XATTR_CLASS, BTreeMap::new());

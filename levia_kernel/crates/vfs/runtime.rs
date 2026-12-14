@@ -2542,16 +2542,39 @@ impl Vfs {
         }
     }
 
-    fn check_rename_not_descendant(fs: &FsHandle, fs_root: Ino, mnt_root: Ino, anc: Ino, mut ino: Ino) -> Result<()> {
+    /// rename(2)'s loop check (lock_rename()/d_ancestor()): EINVAL if `anc`,
+    /// the directory being moved, is `ino` or one of the directories walked
+    /// up through from it, the new parent, to the mount's or filesystem's root.
+    fn check_rename_not_descendant(fs: &FsHandle, fs_root: Ino, mnt_root: Ino, anc: Ino, ino0: Ino) -> (res: Result<()>)
+        ensures
+            ino0 == anc ==> res == Err::<(), i32>(EINVAL),
+            res.is_err() ==> res == Err::<(), i32>(EINVAL),
+            res.is_ok() ==> exists|chain: Seq<Ino>| chain.len() >= 1 && chain[0] == ino0
+                && (forall|i: int| 0 <= i < chain.len() ==> #[trigger] chain[i] != anc),
+    {
+        let mut ino = ino0;
+        let ghost mut walked: Seq<Ino> = Seq::empty();
         let mut step: usize = 0;
         while step < 4096
-            invariant 0 <= step <= 4096,
+            invariant
+                0 <= step <= 4096,
+                walked.len() == step,
+                step > 0 ==> walked[0] == ino0,
+                step == 0 ==> ino == ino0,
+                forall|i: int| 0 <= i < walked.len() ==> #[trigger] walked[i] != anc,
             decreases 4096 - step,
         {
             if ino == anc {
                 return Err(EINVAL);
             }
+            proof {
+                walked = walked.push(ino);
+            }
             if ino == mnt_root || ino == fs_root {
+                proof {
+                    assert(walked.len() >= 1 && walked[0] == ino0);
+                    assert(forall|i: int| 0 <= i < walked.len() ==> #[trigger] walked[i] != anc);
+                }
                 return Ok(());
             }
             let p = match fs.lookup(ino, "..") {
@@ -2559,6 +2582,10 @@ impl Vfs {
                 Err(_) => return Err(EINVAL),
             };
             if p == ino {
+                proof {
+                    assert(walked.len() >= 1 && walked[0] == ino0);
+                    assert(forall|i: int| 0 <= i < walked.len() ==> #[trigger] walked[i] != anc);
+                }
                 return Ok(());
             }
             ino = p;

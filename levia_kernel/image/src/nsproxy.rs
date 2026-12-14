@@ -778,27 +778,70 @@ pub fn ns_capable(target: &Arc<UserNs>, cap: u32) -> bool {
         Some(u) => u,
         None => current().user,
     };
+    let has_cap = (c.cap_eff & (1u64 << (cap as u64))) != 0;
     let mut ns = target.clone();
     loop
         invariant
             cap < 64u32,
         decreases ns.level,
     {
-        if ns.id == mine.id {
-            return (c.cap_eff & (1u64 << (cap as u64))) != 0;
-        }
-        if ns.level <= mine.level {
-            return false;
+        let parent = match &ns.parent {
+            Some(p) => Some((p.id, p.level)),
+            None => None,
+        };
+        match ns_cap_step(ns.id, ns.level, ns.owner, parent, mine.id, mine.level, c.euid, has_cap) {
+            Some(r) => return r,
+            None => {}
         }
         match ns.parent.clone() {
             Some(p) if p.level < ns.level => {
-                if p.id == mine.id && ns.owner == c.euid {
-                    return true;
-                }
                 ns = p;
             }
             _ => return false,
         }
+    }
+}
+
+/// One level of cap_capable()'s walk up from the target's user namespace
+/// `ns`: Some(answer) once decided, None to go on to its parent. In the
+/// caller's own namespace its effective set decides; a namespace at or above
+/// the caller's level that is not the caller's gives nothing; a child of the
+/// caller's namespace created by the caller's euid gives everything.
+pub fn ns_cap_step(
+    ns_id: u32,
+    ns_level: u32,
+    ns_owner: u32,
+    parent: Option<(u32, u32)>,
+    mine_id: u32,
+    mine_level: u32,
+    euid: u32,
+    has_cap: bool,
+) -> (r: Option<bool>)
+    ensures
+        ns_id == mine_id ==> r == Some(has_cap),
+        (ns_id != mine_id && ns_level <= mine_level) ==> r == Some(false),
+        r == Some(true) ==> (ns_id == mine_id && has_cap) || (ns_id != mine_id && ns_level > mine_level
+            && parent.is_some() && parent.unwrap().0 == mine_id && parent.unwrap().1 < ns_level && ns_owner == euid),
+        r.is_none() ==> ns_id != mine_id && ns_level > mine_level && parent.is_some()
+            && parent.unwrap().1 < ns_level && !(parent.unwrap().0 == mine_id && ns_owner == euid),
+{
+    if ns_id == mine_id {
+        return Some(has_cap);
+    }
+    if ns_level <= mine_level {
+        return Some(false);
+    }
+    match parent {
+        Some((pid, plevel)) => {
+            if plevel >= ns_level {
+                Some(false)
+            } else if pid == mine_id && ns_owner == euid {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        None => Some(false),
     }
 }
 

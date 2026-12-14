@@ -4668,6 +4668,21 @@ impl DrmFile {
     }
 }
 
+/// drm_gem_mmap()'s ownership test: an open DRM file maps a GEM object only
+/// through a handle it holds for it (drm_vma_node_is_allowed()), else EACCES.
+pub fn drm_mmap_owner_check(handles: &GemHandleTable, obj_id: u64) -> (r: Result<(), i32>)
+    requires
+        handles.wf(),
+    ensures
+        r.is_ok() <==> handles.spec_has_obj(obj_id),
+        r.is_err() ==> r == Err::<(), i32>(vfs::errno::EACCES),
+{
+    match handles.find_by_obj(obj_id) {
+        Some(_) => Ok(()),
+        None => Err(vfs::errno::EACCES),
+    }
+}
+
 pub fn mmap_chr(dev: &vfs::CharDeviceHandle, off: u64, len: u64) -> Option<Result<(&'static str, Arc<Vec<Shared<Frame>>>, usize), i32>> {
     let id = dev.dev_id()?;
     if id & DRM_DEV_ID_TAG == 0 { return None; }
@@ -4723,12 +4738,12 @@ pub fn mmap_chr(dev: &vfs::CharDeviceHandle, off: u64, len: u64) -> Option<Resul
     }
     let allowed = {
         let hg = f.handles.lock_inv();
-        let ok = hg.borrow().find_by_obj(gem.meta.obj_id).is_some();
+        let ok = drm_mmap_owner_check(hg.borrow(), gem.meta.obj_id);
         hg.unlock();
         ok
     };
-    if !allowed {
-        return Some(Err(vfs::errno::EACCES));
+    if let Err(e) = allowed {
+        return Some(Err(e));
     }
     Some(match validate_gem_mmap_range(gem.mmap_offset, gem.size, gem.pages.len(), off, len) {
         Ok(pfn_off) => Ok(("[drm]", gem.pages.clone(), pfn_off)),

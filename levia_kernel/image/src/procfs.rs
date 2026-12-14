@@ -1020,6 +1020,7 @@ fn fmt_mnt_opts(flags: u32) -> String {
 
 exec static NET_PATHS_CLASS: LockClass = LockClass::new("proc_sys_net");
 exec static MAPS_CUR_CLASS: LockClass = LockClass::new("proc_maps_cur");
+exec static MAP_NAMES_CLASS: LockClass = LockClass::new("proc_map_files");
 
 const FILES: [(&str, E); 37] = [
     ("attr", E::AttrDir), ("autogroup", E::Autogroup), ("cgroup", E::Cgroup), ("cmdline", E::Cmdline), ("comm", E::Comm), ("coredump_filter", E::CoredumpFilter), ("cwd", E::Cwd), ("environ", E::Environ), ("exe", E::Exe),
@@ -1396,6 +1397,103 @@ fn render_mounts_cached(vfs: &Vfs, is_mountinfo: bool) -> Arc<Vec<u8>> {
     arc
 }
 
+/// /proc/<pid>/map_files/<start>-<end> inodes: MAPF_BIT plus an id naming
+/// (pid, start, end) in `MapFileNames`; MAPF_TGT_BIT marks the inode a link
+/// resolves to when its file has no mount to point at (shared anonymous
+/// memory's shmem file).
+pub const MAPF_BIT: u64 = 1u64 << 59;
+pub const MAPF_TGT_BIT: u64 = 1u64 << 58;
+pub const MAPF_MAX: usize = 4096;
+
+/// The map_files names handed out, as (id, pid, start, end). Bounded: past
+/// MAPF_MAX the oldest goes, and its inode reads as gone (ENOENT).
+pub struct MapFileNames {
+    pub entries: Vec<(u64, u32, u64, u64)>,
+    pub next: u64,
+}
+
+impl MapFileNames {
+    pub open spec fn wf(&self) -> bool {
+        self.entries@.len() <= MAPF_MAX
+    }
+
+    pub const fn new() -> (r: MapFileNames)
+        ensures
+            r.wf(),
+            r.entries@.len() == 0,
+    {
+        MapFileNames { entries: Vec::new(), next: 1 }
+    }
+
+    /// The id naming (pid, start, end), given a new one if it has none.
+    pub fn intern(&mut self, pid: u32, start: u64, end: u64) -> (id: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            exists|i: int| 0 <= i < final(self).entries@.len() && (#[trigger] final(self).entries@[i]) == (id, pid, start, end),
+    {
+        let mut i: usize = 0;
+        while i < self.entries.len()
+            invariant
+                0 <= i <= self.entries@.len(),
+                self.wf(),
+            decreases self.entries@.len() - i,
+        {
+            let e = self.entries[i];
+            if e.1 == pid && e.2 == start && e.3 == end {
+                proof {
+                    assert(self.entries@[i as int] == (e.0, pid, start, end));
+                }
+                return e.0;
+            }
+            i += 1;
+        }
+        if self.entries.len() >= MAPF_MAX {
+            self.entries.remove(0);
+        }
+        let id = self.next;
+        self.next = if self.next < 0xffff_ffffu64 { self.next + 1 } else { 1 };
+        self.entries.push((id, pid, start, end));
+        proof {
+            assert(self.entries@[self.entries@.len() - 1] == (id, pid, start, end));
+        }
+        id
+    }
+
+    /// The (pid, start, end) named by `id`, if it is still held.
+    pub fn find(&self, id: u64) -> (r: Option<(u32, u64, u64)>)
+        ensures
+            r.is_some() ==> exists|i: int| 0 <= i < self.entries@.len()
+                && (#[trigger] self.entries@[i]) == (id, r.unwrap().0, r.unwrap().1, r.unwrap().2),
+    {
+        let mut i: usize = 0;
+        while i < self.entries.len()
+            invariant
+                0 <= i <= self.entries@.len(),
+            decreases self.entries@.len() - i,
+        {
+            let e = self.entries[i];
+            if e.0 == id {
+                proof {
+                    assert(self.entries@[i as int] == (id, e.1, e.2, e.3));
+                }
+                return Some((e.1, e.2, e.3));
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+pub struct MapFileNamesInv;
+
+impl sync::spin::LockInv<MapFileNames> for MapFileNamesInv {
+    open spec fn inv(t: &MapFileNames) -> bool {
+        t.wf()
+    }
+}
+
 pub struct ProcFs {
     sb_id: usize,
     base: Arc<SynthFs>,
@@ -1406,6 +1504,7 @@ pub struct ProcFs {
     proc_net_ino: Ino,
     net_paths: SpinLock<(BTreeMap<String, Ino>, BTreeMap<Ino, String>, u64)>,
     maps_cursor: SpinLock<(u64, u64, u64, u64, bool)>,
+    map_names: SpinLock<MapFileNames, MapFileNamesInv>,
 }
 
 impl ProcFs {
@@ -1427,6 +1526,7 @@ impl ProcFs {
             proc_net_ino,
             net_paths: SpinLock::new(&NET_PATHS_CLASS, (BTreeMap::new(), BTreeMap::new(), 1)),
             maps_cursor: SpinLock::new(&MAPS_CUR_CLASS, (0, 0, 0, 0, false)),
+            map_names: SpinLock::new_inv(&MAP_NAMES_CLASS, MapFileNames::new()),
         }
     }
 
@@ -1489,6 +1589,63 @@ impl ProcFs {
         g.0.insert(k.clone(), ino);
         g.1.insert(ino, k);
         ino
+    }
+
+    /// The inode of /proc/<pid>/map_files/<start>-<end>.
+    fn mapf_ino(&self, pid: u32, start: u64, end: u64) -> (ino: Ino)
+        ensures
+            (ino & MAPF_BIT) != 0,
+            (ino & MAPF_TGT_BIT) == 0,
+            (ino & DYN) == 0,
+    {
+        let mut g = self.map_names.lock_irqsave_inv();
+        let id = g.borrow_mut().intern(pid, start, end);
+        g.unlock();
+        let ino = MAPF_BIT | (id & 0xffff_ffffu64);
+        proof {
+            assert(((1u64 << 59) | (id & 0xffff_ffffu64)) & (1u64 << 59) != 0u64) by (bit_vector);
+            assert(((1u64 << 59) | (id & 0xffff_ffffu64)) & (1u64 << 58) == 0u64) by (bit_vector);
+            assert(((1u64 << 59) | (id & 0xffff_ffffu64)) & (1u64 << 62) == 0u64) by (bit_vector);
+        }
+        ino
+    }
+
+    /// For a map_files inode: the process, the file mapped at exactly
+    /// [start, end), whether the mapping may be written, the pid, and
+    /// whether this is the link's target rather than the link.
+    fn mapf_target(&self, ino: Ino) -> (r: Result<(Arc<Process>, Arc<crate::usermm::FileRef>, bool, u32, bool), i32>)
+        ensures
+            r.is_ok() ==> (ino & MAPF_BIT) != 0 && (ino & DYN) == 0,
+            r.is_ok() ==> r.unwrap().4 == ((ino & MAPF_TGT_BIT) != 0),
+    {
+        if ino & MAPF_BIT == 0 || ino & DYN != 0 {
+            return Err(ENOENT);
+        }
+        let id = ino & 0xffff_ffffu64;
+        let g = self.map_names.lock_irqsave_inv();
+        let named = g.borrow().find(id);
+        g.unlock();
+        let Some((pid, start, end)) = named else { return Err(ENOENT) };
+        let p = self.proc_of(pid)?;
+        let mm = p.mm.lock_irqsave().clone();
+        let found = {
+            let mg = mm.lock();
+            match mg.vmas.get(&start) {
+                Some(v) => {
+                    if v.end == end {
+                        match &v.file {
+                            Some((f, _)) => Some((f.clone(), v.may_write || (v.prot & 2u32) != 0)),
+                            None => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        };
+        let Some((f, wr)) = found else { return Err(ENOENT) };
+        Ok((p, f, wr, pid, ino & MAPF_TGT_BIT != 0))
     }
 
     fn procnet_entry(&self, rel: &str, net: &crate::net::ns::NetNs) -> Option<(bool, Vec<String>)> {
@@ -2437,12 +2594,38 @@ impl ProcFs {
                         Err(_) => {
                             // Removed while open: the path it had when removed,
                             // else the path it was opened by, with " (deleted)"
-                            // once its last link is gone.
+                            // once its last link is gone. A record is only for an
+                            // inode with no links left: a file that still has one
+                            // can only match a record left by an earlier inode
+                            // with the same number.
                             let ns_id = ns.id();
                             let fid = ns.fs_id(*loc);
-                            let g = crate::syscall_fs::DEAD_NAMES.lock_irqsave_inv();
-                            let rec = g.borrow().find_path(ns_id, fid, loc.ino);
-                            g.unlock();
+                            let linked_file = match ns.stat(*loc) {
+                                Ok(a) => (a.mode & 0o170000) != 0o040000 && a.nlink > 0,
+                                Err(_) => false,
+                            };
+                            if linked_file {
+                                // A file that still has a link, which a rename
+                                // moved after it was opened: where the rename took
+                                // it, as d_path follows the dentry. Files opened
+                                // later were opened by their own names.
+                                let g = crate::syscall_fs::MOVED_NAMES.lock_irqsave_inv();
+                                let moved = g.borrow().find_entry(ns_id, fid, loc.ino);
+                                g.unlock();
+                                if let Some((mp, mark)) = moved {
+                                    if f.file_id < mark {
+                                        return Ok(mp);
+                                    }
+                                }
+                            }
+                            let rec = if linked_file {
+                                None
+                            } else {
+                                let g = crate::syscall_fs::DEAD_NAMES.lock_irqsave_inv();
+                                let r = g.borrow().find_path(ns_id, fid, loc.ino);
+                                g.unlock();
+                                r
+                            };
                             match rec {
                                 Some(mut s) => {
                                     s.push_str(" (deleted)");
@@ -2515,6 +2698,62 @@ impl ProcFs {
             _ => false,
         }
     }
+}
+
+/// "<start>-<end>" in hex without leading zeros, as dname_to_vma_addr()
+/// reads a map_files name.
+fn parse_map_files_name(b: &[u8]) -> (r: Option<(u64, u64)>)
+    ensures
+        r.is_some() ==> b@.len() >= 3,
+{
+    let mut vals: [u64; 2] = [0, 0];
+    let mut part: usize = 0;
+    let mut digits: usize = 0;
+    let mut i: usize = 0;
+    while i < b.len()
+        invariant
+            0 <= i <= b@.len(),
+            part <= 1,
+            digits <= 16,
+            i >= digits,
+            part == 1 ==> i >= digits + 2,
+        decreases b@.len() - i,
+    {
+        let c = b[i];
+        if c == b'-' {
+            if part == 1 || digits == 0 {
+                return None;
+            }
+            part = 1;
+            digits = 0;
+        } else {
+            let d: u64 = if c >= b'0' && c <= b'9' {
+                (c - b'0') as u64
+            } else if c >= b'a' && c <= b'f' {
+                (c - b'a') as u64 + 10
+            } else if c >= b'A' && c <= b'F' {
+                (c - b'A') as u64 + 10
+            } else {
+                return None;
+            };
+            if digits == 1 && vals[part] == 0 {
+                return None;
+            }
+            if digits >= 16 {
+                return None;
+            }
+            if vals[part] > 0x0fff_ffff_ffff_ffffu64 {
+                return None;
+            }
+            vals[part] = vals[part] * 16 + d;
+            digits += 1;
+        }
+        i += 1;
+    }
+    if part != 1 || digits == 0 {
+        return None;
+    }
+    Some((vals[0], vals[1]))
 }
 
 fn proc_ptrace_read_ok(p: &Arc<Process>) -> Result<(), i32> {
@@ -2840,6 +3079,26 @@ impl FileSystem for ProcFs {
                 if files.get_fd(fd as i32).is_err() { return Err(ENOENT); }
                 Ok(enc(pid, E::Fd, fd))
             }
+            (E::MapFiles, n) => {
+                // proc_map_files_lookup(): ptrace read access and a name
+                // "<start>-<end>" of a mapping with a file. Reading or following
+                // the link takes CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE.
+                let p = self.proc_of(pid)?;
+                proc_ptrace_read_ok(&p)?;
+                let Some((s0, e0)) = parse_map_files_name(n.as_bytes()) else { return Err(ENOENT) };
+                let mm = p.mm.lock_irqsave().clone();
+                let has_file = {
+                    let mg = mm.lock();
+                    match mg.vmas.get(&s0) {
+                        Some(vm) => vm.end == e0 && vm.file.is_some(),
+                        None => false,
+                    }
+                };
+                if !has_file {
+                    return Err(ENOENT);
+                }
+                Ok(self.mapf_ino(pid, s0, e0))
+            }
             (E::FdInfoDir, n) => {
                 let p = self.proc_of(pid)?;
                 proc_ptrace_read_ok(&p)?;
@@ -2895,6 +3154,23 @@ impl FileSystem for ProcFs {
             let Some((is_dir, _)) = self.procnet_entry(&rel, &net) else { return Err(ENOENT); };
             let mode = if is_dir { S_IFDIR | 0o555 } else { S_IFREG | 0o444 };
             return Ok(proc_attr(ino, mode, if is_dir { 2 } else { 1 }, 0, 0, 1024, 0));
+        }
+        if ino & MAPF_BIT != 0 && ino & DYN == 0 {
+            let (p, f, wr, _pid, tgt) = self.mapf_target(ino)?;
+            if tgt {
+                // the mapped file itself (shmem, which no mount reaches)
+                return f.fs.getattr(f.ino);
+            }
+            let dumpable = match p.prctl.lock_irqsave().get(&3) { Some(&v) => v == 0, None => true };
+            let (uid, gid) = if dumpable {
+                let cr = p.cred();
+                (cr.euid, cr.egid)
+            } else {
+                (0, 0)
+            };
+            let mut a = proc_attr(ino, S_IFLNK | 0o400 | (if wr { 0o200u32 } else { 0u32 }), 1, uid, gid, 0, 0);
+            a.size = 64;
+            return Ok(a);
         }
         let Some((pid, e, idx)) = dec(ino) else { return self.base.getattr(ino) };
         if e == E::NsInode {
@@ -3635,7 +3911,42 @@ impl FileSystem for ProcFs {
                 }
             }
             E::MapFiles => {
+                // proc_map_files_readdir(): one link per mapping with a file
                 proc_ptrace_read_ok(&p)?;
+                let mm = p.mm.lock_irqsave().clone();
+                let ranges = {
+                    let mg = mm.lock();
+                    let keys = vfs::vops::btree_keys(&mg.vmas);
+                    let mut rs: Vec<(u64, u64)> = Vec::new();
+                    let mut ki: usize = 0;
+                    while ki < keys.len()
+                        invariant
+                            0 <= ki <= keys@.len(),
+                        decreases keys@.len() - ki,
+                    {
+                        if let Some(vm) = mg.vmas.get(&keys[ki]) {
+                            if vm.file.is_some() {
+                                rs.push((vm.start, vm.end));
+                            }
+                        }
+                        ki += 1;
+                    }
+                    rs
+                };
+                let mut ri: usize = 0;
+                while ri < ranges.len()
+                    invariant
+                        0 <= ri <= ranges@.len(),
+                    decreases ranges@.len() - ri,
+                {
+                    let (s0, e0) = ranges[ri];
+                    let mut name = String::new();
+                    vfs::vops::push_hex_u64(&mut name, s0);
+                    name.push('-');
+                    vfs::vops::push_hex_u64(&mut name, e0);
+                    v.push(DirEntry { ino: self.mapf_ino(pid, s0, e0), name, dtype: 10 });
+                    ri += 1;
+                }
             }
             _ => return Err(ENOTDIR),
         }
@@ -3643,6 +3954,26 @@ impl FileSystem for ProcFs {
     }
 
     fn magic(&self, ino: Ino) -> Option<vfs::Magic> {
+        if ino & MAPF_BIT != 0 && ino & DYN == 0 {
+            // the mapped file, where a mount of its filesystem reaches it;
+            // else (shmem) an inode here that reports the file's attributes
+            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) && !crate::perm::has(40u32) {
+                return None;
+            }
+            let Ok((_p, f, _wr, _pid, tgt)) = self.mapf_target(ino) else { return None };
+            if tgt {
+                return None;
+            }
+            let loc = vfs::Loc { mnt: f.dev, ino: f.ino };
+            let same_fs = match self.ns.try_fs(loc) {
+                Some(fs) => fs.ptr_eq(&f.fs),
+                None => false,
+            };
+            if same_fs {
+                return Some(vfs::Magic::LocPath(loc, f.path.clone()));
+            }
+            return Some(vfs::Magic::Local(ino | MAPF_TGT_BIT));
+        }
         let (pid, e, idx) = dec(ino)?;
         match e {
             E::Ns => {
@@ -3704,6 +4035,20 @@ impl FileSystem for ProcFs {
     }
 
     fn readlink(&self, ino: Ino) -> vfs::Result<String> {
+        if ino & MAPF_BIT != 0 && ino & DYN == 0 {
+            // proc_map_files_get_link(): CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE
+            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) && !crate::perm::has(40u32) {
+                return Err(EPERM);
+            }
+            let (_p, f, _wr, _pid, tgt) = self.mapf_target(ino)?;
+            if tgt {
+                return Err(EINVAL);
+            }
+            if !f.path.is_empty() {
+                return Ok(f.path.clone());
+            }
+            return self.ns.path_of(vfs::Loc { mnt: f.dev, ino: f.ino });
+        }
         match dec(ino) { Some((pid, e, idx)) => self.link(pid, e, idx), None => self.base.readlink(ino) }
     }
 

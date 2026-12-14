@@ -140,7 +140,16 @@ fn vmas_any_splits(vmas: &BTreeMap<u64, Vma>, start: u64, end: u64) -> bool {
     false
 }
 
-fn vma_mprotect_write_bytes_one(v: &Vma, addr: u64, end: u64) -> Result<u64, i32> {
+/// The mprotect(PROT_WRITE) check for one mapping (mprotect_fixup()'s
+/// VM_MAYWRITE test, then a shared memfd's write seals): Ok with the bytes the
+/// change newly commits, or EACCES.
+fn vma_mprotect_write_bytes_one(v: &Vma, addr: u64, end: u64) -> (res: Result<u64, i32>)
+    ensures
+        !v.may_write ==> res == Err::<u64, i32>(EACCES),
+        res.is_err() ==> res == Err::<u64, i32>(EACCES),
+        (res.is_ok() && v.shared) ==> res.unwrap() == 0u64,
+        (res.is_ok() && (v.file.is_some() || v.special.is_some() || v.hugetlb || (v.prot & PROT_WRITE) != 0u32)) ==> res.unwrap() == 0u64,
+{
     if !v.may_write {
         return Err(EACCES);
     }

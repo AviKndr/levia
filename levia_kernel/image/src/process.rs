@@ -93,7 +93,8 @@ pub struct File {
     pub inotify_clean_gen: AtomicU64Cell,
 }
 
-exec static NEXT_FILE_ID: AtomicU64Cell = AtomicU64Cell::new(1);
+/// The id the next open file gets: every file open now has a lower one.
+pub exec static NEXT_FILE_ID: AtomicU64Cell = AtomicU64Cell::new(1);
 exec static FILE_POS_LOCK_CLASS: LockClass = LockClass::new("file_pos_lock");
 exec static DIR_CLASS: LockClass = LockClass::new("file_dir");
 exec static FILE_INO_CLASS: LockClass = LockClass::new("file_parent_ino");

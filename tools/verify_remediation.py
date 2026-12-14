@@ -95,6 +95,9 @@ EXPECTED_CASES = [
     "removed_paths_deleted",
     "unix_dgram_qlen",
     "unix_dgram_sender_wakes_on_drain",
+    "unix_dgram_pollout",
+    "proc_map_files",
+    "fd_link_follows_rename",
 ]
 
 

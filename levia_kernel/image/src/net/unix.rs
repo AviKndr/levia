@@ -185,6 +185,9 @@ struct Inner {
     peer_sec_ctx: Option<String>,
     last_msg_secctx: Option<String>,
     wr_lim: usize,                         // the stream sender's SO_SNDBUF at its last send
+    // Datagram senders whose poll() found this queue full, to wake when it
+    // drains (peer_wait in unix_dgram_peer_wake_me()). Each at most once.
+    poll_waiters: Vec<WeakShared<Unix>>,
 }
 
 pub struct Unix {
@@ -258,6 +261,7 @@ fn new_sock(ty: u32) -> Shared<Unix> {
             peer_sec_ctx: None,
             last_msg_secctx: None,
             wr_lim: usize::MAX,
+            poll_waiters: Vec::new(),
         }),
     });
     // sock_init_data(): sk_sndbuf starts at net.core.wmem_default itself (only
@@ -1516,7 +1520,7 @@ impl Socket for Unix {
         vfs::vops::drop_val(g);
         match peer {
             Some(p) => {
-                let pg = p.inner.lock_irqsave();
+                let mut pg = p.inner.lock_irqsave();
                 let out_lim = if self.ty == SOCK_STREAM { self.common.sndbuf.load_relaxed() as usize } else { p.limit() };
                 // unix_dgram_poll(): not writable while the peer's queue is
                 // past its max_dgram_qlen, unless we are that peer's peer.
@@ -1527,7 +1531,27 @@ impl Socket for Unix {
                     },
                     None => false,
                 };
-                if pg.rx_bytes < out_lim && qlen_ok { r |= POLLOUT; }
+                // unix_writable(): a datagram or seqpacket socket is writable
+                // only while at most a quarter of the room is in use, so a
+                // full queue is not reported writable after one dequeue.
+                let room_ok = if self.ty == SOCK_STREAM { pg.rx_bytes < out_lim } else { pg.rx_bytes <= out_lim / 4 };
+                if room_ok && qlen_ok {
+                    r |= POLLOUT;
+                } else if self.ty == SOCK_DGRAM {
+                    // unix_dgram_peer_wake_me(): ask the peer to wake us when
+                    // it takes a message; registered under its lock, so a
+                    // dequeue after this check finds us.
+                    let pgm = pg.borrow_mut();
+                    let mut have = false;
+                    let mut wi: usize = 0;
+                    while wi < pgm.poll_waiters.len()
+                        decreases pgm.poll_waiters@.len() - wi,
+                    {
+                        if WeakShared::ptr_eq(&pgm.poll_waiters[wi], &self.me) { have = true; }
+                        wi += 1;
+                    }
+                    if !have { pgm.poll_waiters.push(self.me.clone()); }
+                }
                 // unix_shutdown(): the peer's SHUT_RD sets our SEND_SHUTDOWN;
                 // with our receive side shut too, sk_shutdown == SHUTDOWN_MASK.
                 if self.ty != SOCK_DGRAM && rcv_shut && (own_shut_wr || pg.shut_rd) { r |= POLLHUP; }
@@ -1676,8 +1700,19 @@ impl Socket for Unix {
 
 impl Unix {
     fn wake_peer(&self) {
-        let p = upgrade_peer(&self.inner.lock_irqsave().peer);
+        let (p, waiters) = {
+            let mut g = self.inner.lock_irqsave();
+            let w = vfs::vops::mem_replace(&mut g.poll_waiters, Vec::new());
+            (upgrade_peer(&g.peer), w)
+        };
         if let Some(p) = p { p.common.wake(); }
+        let mut wi: usize = 0;
+        while wi < waiters.len()
+            decreases waiters@.len() - wi,
+        {
+            if let Some(w) = waiters[wi].upgrade() { w.common.wake(); }
+            wi += 1;
+        }
         self.common.wq.wake_all();
         self.common.hub.notify();
     }

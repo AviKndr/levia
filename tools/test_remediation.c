@@ -8,6 +8,7 @@
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
@@ -3473,17 +3474,19 @@ static void loopback_up(void) {
 /* net.unix.max_dgram_qlen (10): a sender that is not the receiver's peer may
  * queue one more than that (unix_recvq_full()), a socketpair only up to its
  * buffer; the sysctl takes effect for sockets made after it is written. */
-static int dq_count(int c, const struct sockaddr_un *a) {
-    char b[1] = {0};
+static int dq_count_sz(int c, const struct sockaddr_un *a, size_t sz) {
+    static char b[1024];
     int n = 0;
     while (n < 100000) {
-        ssize_t r = a ? sendto(c, b, 1, MSG_DONTWAIT, (const struct sockaddr *)a, sizeof *a)
-                      : send(c, b, 1, MSG_DONTWAIT);
+        ssize_t r = a ? sendto(c, b, sz, MSG_DONTWAIT, (const struct sockaddr *)a, sizeof *a)
+                      : send(c, b, sz, MSG_DONTWAIT);
         if (r < 0) break;
         n++;
     }
     return n;
 }
+
+static int dq_count(int c, const struct sockaddr_un *a) { return dq_count_sz(c, a, 1); }
 
 static int dq_server(const struct sockaddr_un *a) {
     int s = socket(AF_UNIX, SOCK_DGRAM, 0);
@@ -3511,6 +3514,13 @@ static void case_unix_dgram_qlen(void) {
     struct pollfd pf = {.fd = c, .events = POLLOUT};
     poll(&pf, 1, 0);
     B40_CHK(n == 11 && !(pf.revents & POLLOUT), "connected queued=%d pollout=%d; ", n, !!(pf.revents & POLLOUT));
+    close(c); close(s);
+    s = dq_server(&a); c = socket(AF_UNIX, SOCK_DGRAM, 0);
+    connect(c, (struct sockaddr *)&a, sizeof a);
+    n = dq_count_sz(c, NULL, 1024);
+    pf.revents = 0;
+    poll(&pf, 1, 0);
+    B40_CHK(n == 11 && !(pf.revents & POLLOUT), "connected 1k queued=%d pollout=%d; ", n, !!(pf.revents & POLLOUT));
     close(c); close(s);
     int sv[2];
     socketpair(AF_UNIX, SOCK_DGRAM, 0, sv);
@@ -3581,6 +3591,187 @@ static void case_unix_dgram_sender_wakes_on_drain(void) {
         unlink(a.sun_path);
     }
     report_case("unix_dgram_sender_wakes_on_drain", ok, det);
+}
+
+/* unix_dgram_poll(): a full datagram or seqpacket queue is not writable, and
+ * stays so after one message is taken (unix_writable(): at most a quarter of
+ * the room in use). A sender polling a receiver that is not connected back to
+ * it is woken when the receiver takes a message (unix_dgram_peer_wake_me()). */
+static void case_unix_dgram_pollout(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    int types[2] = {SOCK_DGRAM, SOCK_SEQPACKET};
+    for (int t = 0; t < 2; t++) {
+        int sv[2];
+        socketpair(AF_UNIX, types[t], 0, sv);
+        int n = dq_count(sv[0], NULL);
+        struct pollfd pf = {.fd = sv[0], .events = POLLOUT};
+        poll(&pf, 1, 0);
+        int full_out = !!(pf.revents & POLLOUT);
+        char rb[16];
+        recv(sv[1], rb, sizeof rb, 0);
+        pf.revents = 0;
+        poll(&pf, 1, 0);
+        B40_CHK(n > 11 && !full_out && !(pf.revents & POLLOUT), "%s pair queued=%d pollout full=%d after_one=%d; ",
+                t ? "seqpacket" : "dgram", n, full_out, !!(pf.revents & POLLOUT));
+        close(sv[0]); close(sv[1]);
+    }
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    strcpy(a.sun_path, "/tmp/rm_dp_srv");
+    for (int use_epoll = 0; use_epoll < 2; use_epoll++) {
+        int s = dq_server(&a), c = socket(AF_UNIX, SOCK_DGRAM, 0);
+        connect(c, (struct sockaddr *)&a, sizeof a);
+        int n = dq_count(c, NULL);
+        int pfd[2];
+        if (pipe(pfd)) { ok = 0; break; }
+        pid_t pid = fork();
+        if (pid == 0) {
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            int rv, rev = 0;
+            if (use_epoll) {
+                int ep = epoll_create1(0);
+                struct epoll_event ev = {.events = EPOLLOUT, .data.fd = c}, out;
+                epoll_ctl(ep, EPOLL_CTL_ADD, c, &ev);
+                rv = epoll_wait(ep, &out, 1, 3000);
+                if (rv > 0) rev = (int)out.events;
+            } else {
+                struct pollfd p = {.fd = c, .events = POLLOUT};
+                rv = poll(&p, 1, 3000);
+                rev = p.revents;
+            }
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            int msg[3] = {rv, rev, (int)((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000)};
+            if (write(pfd[1], msg, sizeof msg) != sizeof msg) _exit(1);
+            _exit(0);
+        }
+        usleep(300000);
+        char rb[16];
+        recv(s, rb, sizeof rb, 0);
+        int msg[3] = {0, 0, 0};
+        if (read(pfd[0], msg, sizeof msg) != sizeof msg) msg[0] = -9;
+        waitpid(pid, NULL, 0);
+        B40_CHK(n == 11 && msg[0] == 1 && (msg[1] & POLLOUT) && msg[2] < 2000, "%s queued=%d rv=%d rev=0x%x ms=%d; ",
+                use_epoll ? "epoll" : "poll", n, msg[0], msg[1], msg[2]);
+        close(s); close(c); close(pfd[0]); close(pfd[1]);
+        unlink(a.sun_path);
+    }
+    report_case("unix_dgram_pollout", ok, det);
+}
+
+static void fdl_get(int fd, char *out, size_t n) {
+    char p[64];
+    snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
+    ssize_t r = readlink(p, out, n - 1);
+    if (r < 0) snprintf(out, n, "ERR%d", errno); else out[r] = 0;
+}
+
+/* /proc/<pid>/fd/N follows a file through rename(), as d_path follows the
+ * dentry: the new name, across directories, and both sides of
+ * RENAME_EXCHANGE. A file opened after the rename keeps its name, and a file
+ * in a renamed directory is not " (deleted)". */
+static void case_fd_link_follows_rename(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    char l[256];
+    mkdir("/tmp/rm_rn", 0755);
+    mkdir("/tmp/rm_rn/sub", 0755);
+    int a = open("/tmp/rm_rn/a", O_CREAT | O_RDWR, 0644);
+    rename("/tmp/rm_rn/a", "/tmp/rm_rn/b");
+    fdl_get(a, l, sizeof l);
+    B40_CHK(strcmp(l, "/tmp/rm_rn/b") == 0, "renamed=%s; ", l);
+    rename("/tmp/rm_rn/b", "/tmp/rm_rn/sub/c");
+    fdl_get(a, l, sizeof l);
+    B40_CHK(strcmp(l, "/tmp/rm_rn/sub/c") == 0, "cross_dir=%s; ", l);
+    int x = open("/tmp/rm_rn/x", O_CREAT | O_RDWR, 0644);
+    rename("/tmp/rm_rn/x", "/tmp/rm_rn/y");
+    int x2 = open("/tmp/rm_rn/x", O_CREAT | O_RDWR, 0644);
+    fdl_get(x, l, sizeof l);
+    B40_CHK(strcmp(l, "/tmp/rm_rn/y") == 0, "name_reused=%s; ", l);
+    int e1 = open("/tmp/rm_rn/e1", O_CREAT | O_RDWR, 0644);
+    int e2 = open("/tmp/rm_rn/e2", O_CREAT | O_RDWR, 0644);
+    int rx = (int)syscall(SYS_renameat2, AT_FDCWD, "/tmp/rm_rn/e1", AT_FDCWD, "/tmp/rm_rn/e2", 2 /* RENAME_EXCHANGE */);
+    char l2[256];
+    fdl_get(e1, l, sizeof l);
+    fdl_get(e2, l2, sizeof l2);
+    B40_CHK(rx == 0 && strcmp(l, "/tmp/rm_rn/e2") == 0 && strcmp(l2, "/tmp/rm_rn/e1") == 0, "exchange rc=%d %s %s; ", rx, l, l2);
+    /* a file opened after the rename, by its new name, keeps it */
+    int a2 = open("/tmp/rm_rn/sub/c", O_RDWR);
+    fdl_get(a2, l, sizeof l);
+    B40_CHK(strcmp(l, "/tmp/rm_rn/sub/c") == 0, "opened_after=%s; ", l);
+    /* a file in a renamed directory still has a link: no " (deleted)" */
+    mkdir("/tmp/rm_rn/d1", 0755);
+    int dd = open("/tmp/rm_rn/d1/f", O_CREAT | O_RDWR, 0644);
+    rename("/tmp/rm_rn/d1", "/tmp/rm_rn/d2");
+    fdl_get(dd, l, sizeof l);
+    B40_CHK(strstr(l, "(deleted)") == NULL, "dir_renamed=%s; ", l);
+    close(a); close(a2); close(x); close(x2); close(e1); close(e2); close(dd);
+    unlink("/tmp/rm_rn/sub/c"); unlink("/tmp/rm_rn/y"); unlink("/tmp/rm_rn/x");
+    unlink("/tmp/rm_rn/e1"); unlink("/tmp/rm_rn/e2"); unlink("/tmp/rm_rn/d2/f");
+    rmdir("/tmp/rm_rn/d2"); rmdir("/tmp/rm_rn/sub"); rmdir("/tmp/rm_rn");
+    report_case("fd_link_follows_rename", ok, det);
+}
+
+/* /proc/<pid>/map_files: one link per mapping with a file, named
+ * "<start>-<end>" in hex. stat() follows it to the mapped file (CRIU's
+ * kerndat stats one for shared anonymous memory), readlink() gives the
+ * file's path, and a private anonymous mapping has none. */
+static void case_proc_map_files(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    long pg = sysconf(_SC_PAGESIZE);
+    char *sh = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    char *an = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int fd = open("/tmp/rm_mf", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    char z[4096] = {0};
+    if (fd < 0 || write(fd, z, sizeof z) != (ssize_t)sizeof z) ok = 0;
+    char *fm = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+    struct stat fst;
+    fstat(fd, &fst);
+    char n_sh[64], n_an[64], n_fm[64], p[160], l[256];
+    snprintf(n_sh, sizeof n_sh, "%lx-%lx", (unsigned long)sh, (unsigned long)sh + pg);
+    snprintf(n_an, sizeof n_an, "%lx-%lx", (unsigned long)an, (unsigned long)an + pg);
+    snprintf(n_fm, sizeof n_fm, "%lx-%lx", (unsigned long)fm, (unsigned long)fm + 4096);
+    struct stat st;
+    snprintf(p, sizeof p, "/proc/self/map_files/%s", n_sh);
+    int r = stat(p, &st);
+    B40_CHK(r == 0, "stat shared errno=%d; ", r ? errno : 0);
+    r = lstat(p, &st);
+    B40_CHK(r == 0 && S_ISLNK(st.st_mode), "lstat shared r=%d mode=%o; ", r, (unsigned)st.st_mode);
+    ssize_t n = readlink(p, l, sizeof l - 1);
+    if (n >= 0) l[n] = 0; else snprintf(l, sizeof l, "ERR%d", errno);
+    B40_CHK(strcmp(l, "/dev/zero (deleted)") == 0, "shared link=%s; ", l);
+    snprintf(p, sizeof p, "/proc/self/map_files/%s", n_fm);
+    r = stat(p, &st);
+    B40_CHK(r == 0 && st.st_ino == fst.st_ino && st.st_dev == fst.st_dev, "stat file r=%d ino=%lu/%lu; ", r,
+            (unsigned long)st.st_ino, (unsigned long)fst.st_ino);
+    n = readlink(p, l, sizeof l - 1);
+    if (n >= 0) l[n] = 0; else snprintf(l, sizeof l, "ERR%d", errno);
+    B40_CHK(strcmp(l, "/tmp/rm_mf") == 0, "file link=%s; ", l);
+    int of = open(p, O_RDONLY);
+    struct stat ost;
+    B40_CHK(of >= 0 && fstat(of, &ost) == 0 && ost.st_ino == fst.st_ino, "open file fd=%d errno=%d; ", of, of < 0 ? errno : 0);
+    if (of >= 0) close(of);
+    snprintf(p, sizeof p, "/proc/self/map_files/%s", n_an);
+    errno = 0;
+    r = lstat(p, &st);
+    B40_CHK(r < 0 && errno == ENOENT, "private anon r=%d errno=%d; ", r, errno);
+    int seen_sh = 0, seen_fm = 0, seen_an = 0;
+    DIR *d = opendir("/proc/self/map_files");
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d))) {
+            if (!strcmp(e->d_name, n_sh)) seen_sh = e->d_type == DT_LNK;
+            if (!strcmp(e->d_name, n_fm)) seen_fm = e->d_type == DT_LNK;
+            if (!strcmp(e->d_name, n_an)) seen_an = 1;
+        }
+        closedir(d);
+    }
+    B40_CHK(d && seen_sh && seen_fm && !seen_an, "readdir shared=%d file=%d anon=%d; ", seen_sh, seen_fm, seen_an);
+    munmap(sh, pg); munmap(an, pg); munmap(fm, 4096);
+    if (fd >= 0) close(fd);
+    unlink("/tmp/rm_mf");
+    report_case("proc_map_files", ok, det);
 }
 
 /* /proc/<pid>/cwd and /proc/<pid>/fd/N name a directory or file removed while
@@ -3738,6 +3929,9 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "removed_paths")) run_case("removed_paths_deleted", case_removed_paths_deleted);
     if (!only || strstr(only, "dgram_qlen")) run_case("unix_dgram_qlen", case_unix_dgram_qlen);
     if (!only || strstr(only, "dgram_drain")) run_case("unix_dgram_sender_wakes_on_drain", case_unix_dgram_sender_wakes_on_drain);
+    if (!only || strstr(only, "dgram_pollout")) run_case("unix_dgram_pollout", case_unix_dgram_pollout);
+    if (!only || strstr(only, "map_files")) run_case("proc_map_files", case_proc_map_files);
+    if (!only || strstr(only, "fd_rename")) run_case("fd_link_follows_rename", case_fd_link_follows_rename);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);
