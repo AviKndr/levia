@@ -1916,6 +1916,9 @@ impl Vfs {
                 }
                 *budget -= 1;
                 if let Some(m) = self.fs(next).magic(next.ino) {
+                    if let Magic::Err(e) = m {
+                        return Err(e);
+                    }
                     if resolve & (RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS) != 0 {
                         return Err(ELOOP);
                     }
@@ -1928,6 +1931,7 @@ impl Vfs {
                         Magic::Loc(l) => { cur = l; magic_path = None; }
                         Magic::LocPath(l, p) => { cur = l; magic_path = Some(p); }
                         Magic::Local(ino) => { cur = Loc { mnt: next.mnt, ino }; magic_path = None; }
+                        Magic::Err(e) => { return Err(e); }
                     }
                     if resolve & RESOLVE_NO_XDEV != 0 && cur.mnt != scope.mnt {
                         return Err(EXDEV);

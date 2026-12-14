@@ -725,13 +725,15 @@ pub struct FileRef {
     pub ino: Ino,
     pub dev: usize,
     pub path: alloc::string::String,
+    /// The file was open for writing (FMODE_WRITE).
+    pub fwrite: bool,
 }
 
 impl FileRef {
-    pub fn new(fs: vfs::FsHandle, ino: Ino, dev: usize, path: alloc::string::String) -> Arc<FileRef> {
+    pub fn new(fs: vfs::FsHandle, ino: Ino, dev: usize, path: alloc::string::String, fwrite: bool) -> Arc<FileRef> {
         fs.open_ref(ino);
         file_vma_track_inc(fs.sb_id(), ino);
-        Arc::new(FileRef { fs, ino, dev, path })
+        Arc::new(FileRef { fs, ino, dev, path, fwrite })
     }
 
     fn drop_inner(&mut self) {
@@ -1672,7 +1674,7 @@ pub fn hugetlb_anon_mapping(size: u64, n_huge_reserve: u64) -> Option<Arc<FileRe
     };
     let sa = vfs::SetAttr { mode: None, uid: None, gid: None, size: Some(size), atime: None, mtime: None };
     let _ = fs.setattr(ino, &sa);
-    let r = FileRef::new(fs.clone(), ino, mnt, String::from("/anon_hugepage (deleted)"));
+    let r = FileRef::new(fs.clone(), ino, mnt, String::from("/anon_hugepage (deleted)"), true);
     let _ = fs.unlink(root, &n);
     if n_huge_reserve > 0 {
         if hugetlb_op(HugetlbOp::ReserveInode(fs.sb_id(), ino, 0, n_huge_reserve)).is_err() {
@@ -6796,7 +6798,7 @@ pub fn shm_file(size: u64, name: &str) -> Option<(vfs::FsHandle, Ino)> {
 
 pub fn shm_mapping(size: u64) -> Option<Arc<FileRef>> {
     let (fs, ino) = shm_file(size, "/dev/zero (deleted)")?;
-    let r = FileRef::new(fs.clone(), ino, 0, alloc::string::String::from("/dev/zero (deleted)"));
+    let r = FileRef::new(fs.clone(), ino, 0, alloc::string::String::from("/dev/zero (deleted)"), true);
     fs.release(ino); // FileRef::new took its own
     Some(r)
 }

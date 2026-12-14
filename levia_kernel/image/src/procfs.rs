@@ -3156,7 +3156,7 @@ impl FileSystem for ProcFs {
             return Ok(proc_attr(ino, mode, if is_dir { 2 } else { 1 }, 0, 0, 1024, 0));
         }
         if ino & MAPF_BIT != 0 && ino & DYN == 0 {
-            let (p, f, wr, _pid, tgt) = self.mapf_target(ino)?;
+            let (p, f, _wr, _pid, tgt) = self.mapf_target(ino)?;
             if tgt {
                 // the mapped file itself (shmem, which no mount reaches)
                 return f.fs.getattr(f.ino);
@@ -3168,7 +3168,8 @@ impl FileSystem for ProcFs {
             } else {
                 (0, 0)
             };
-            let mut a = proc_attr(ino, S_IFLNK | 0o400 | (if wr { 0o200u32 } else { 0u32 }), 1, uid, gid, 0, 0);
+            // proc_map_files_instantiate(): the mapped file's f_mode
+            let mut a = proc_attr(ino, S_IFLNK | 0o400 | (if f.fwrite { 0o200u32 } else { 0u32 }), 1, uid, gid, 0, 0);
             a.size = 64;
             return Ok(a);
         }
@@ -3955,10 +3956,11 @@ impl FileSystem for ProcFs {
 
     fn magic(&self, ino: Ino) -> Option<vfs::Magic> {
         if ino & MAPF_BIT != 0 && ino & DYN == 0 {
-            // the mapped file, where a mount of its filesystem reaches it;
-            // else (shmem) an inode here that reports the file's attributes
+            // proc_map_files_get_link(): CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE.
+            // Then the mapped file, where a mount of its filesystem reaches
+            // it; else (shmem) an inode here that reports its attributes.
             if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) && !crate::perm::has(40u32) {
-                return None;
+                return Some(vfs::Magic::Err(EPERM));
             }
             let Ok((_p, f, _wr, _pid, tgt)) = self.mapf_target(ino) else { return None };
             if tgt {
@@ -4036,10 +4038,8 @@ impl FileSystem for ProcFs {
 
     fn readlink(&self, ino: Ino) -> vfs::Result<String> {
         if ino & MAPF_BIT != 0 && ino & DYN == 0 {
-            // proc_map_files_get_link(): CAP_SYS_ADMIN or CAP_CHECKPOINT_RESTORE
-            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) && !crate::perm::has(40u32) {
-                return Err(EPERM);
-            }
+            // proc_pid_readlink(): only the ptrace access checked at lookup;
+            // following the link is what needs a capability (magic()).
             let (_p, f, _wr, _pid, tgt) = self.mapf_target(ino)?;
             if tgt {
                 return Err(EINVAL);

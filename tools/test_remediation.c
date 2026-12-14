@@ -3752,6 +3752,32 @@ static void case_proc_map_files(void) {
     struct stat ost;
     B40_CHK(of >= 0 && fstat(of, &ost) == 0 && ost.st_ino == fst.st_ino, "open file fd=%d errno=%d; ", of, of < 0 ? errno : 0);
     if (of >= 0) close(of);
+    /* the link's mode is the mapped file's f_mode (open O_RDWR here) */
+    r = lstat(p, &st);
+    B40_CHK(r == 0 && (st.st_mode & 07777) == 0600, "lstat file mode=%o; ", r == 0 ? (unsigned)st.st_mode : 0u);
+    /* without capabilities: readlink and lstat work; following the link
+     * (stat, open) is EPERM, as proc_map_files_get_link() */
+    pid_t cp = fork();
+    if (cp == 0) {
+        int bad = 0;
+        if (setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)) _exit(64);
+        prctl(PR_SET_DUMPABLE, 1);
+        char cl[256];
+        ssize_t cn = readlink(p, cl, sizeof cl - 1);
+        if (cn < 0) bad |= 1; else { cl[cn] = 0; if (strcmp(cl, "/tmp/rm_mf")) bad |= 1; }
+        struct stat cst;
+        if (lstat(p, &cst)) bad |= 2;
+        errno = 0;
+        if (stat(p, &cst) == 0 || errno != EPERM) bad |= 4;
+        errno = 0;
+        int cf = open(p, O_RDONLY);
+        if (cf >= 0 || errno != EPERM) bad |= 8;
+        _exit(bad);
+    }
+    int cst2 = 0;
+    waitpid(cp, &cst2, 0);
+    B40_CHK(WIFEXITED(cst2) && WEXITSTATUS(cst2) == 0, "unprivileged bits=%d (1 readlink, 2 lstat, 4 stat, 8 open); ",
+            WIFEXITED(cst2) ? WEXITSTATUS(cst2) : -1);
     snprintf(p, sizeof p, "/proc/self/map_files/%s", n_an);
     errno = 0;
     r = lstat(p, &st);

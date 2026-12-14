@@ -594,7 +594,8 @@ fn load(mm: &mut Mm, o: &Opened, hdr: &[u8], bias: u64, pre_buf: Option<&[u8]>) 
     if ph.len() < ph_bytes {
         return Err(ENOEXEC_);
     }
-    let fref = FileRef::new(o.fs.clone(), o.ino, o.mnt, o.path.clone());
+    // execve opens the file for reading only
+    let fref = FileRef::new(o.fs.clone(), o.ino, o.mnt, o.path.clone(), false);
     let entry = bias.checked_add(eh.e_entry).ok_or(ENOEXEC_)?;
     let mut l = Loaded { entry, phdr: 0, phnum: eh.e_phnum as u64, base: bias, end: 0, interp: None };
     let mut first_load: Option<(u64, u64)> = None;

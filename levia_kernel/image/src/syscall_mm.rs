@@ -417,7 +417,7 @@ pub(crate) fn sys_mmap(addr: u64, len: u64, prot: u32, flags: u32, fd: i32, off:
                         Some(p) => p.clone(),
                         None => String::new(),
                     };
-                    (Some((usermm::FileRef::new(fs.clone(), loc.ino, loc.mnt, path), off)), None)
+                    (Some((usermm::FileRef::new(fs.clone(), loc.ino, loc.mnt, path, f.writable()), off)), None)
                 }
             }
             Kind::Chr { ns: chr_ns, loc, dev } => {

@@ -2416,6 +2416,8 @@ pub enum Magic {
     LocPath(Loc, String),
     /// An inode of the same filesystem instance.
     Local(Ino),
+    /// Following it fails with this errno (get_link() returning an error).
+    Err(i32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

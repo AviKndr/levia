@@ -1458,7 +1458,7 @@ pub fn sys_shmget(key: i32, size: u64, flg: u32) -> R {
         let key32 = key as u32;
         vfs::vops::push_hex_u64_padded(&mut p, key32 as u64, 8, false);
         p.push_str(" (deleted)");
-        let f = FileRef::new(fs.clone(), ino, 0, p);
+        let f = FileRef::new(fs.clone(), ino, 0, p, true);
         fs.release(ino);
         f
     };
