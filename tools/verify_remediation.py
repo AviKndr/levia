@@ -113,6 +113,7 @@ EXPECTED_CASES = [
     "vmsplice_large_iov",
     "prctl_tid_thp",
     "unix_dgram_peek_fds",
+    "ptrace_kill_wait",
     "coarse_clock_fresh",
 ]
 

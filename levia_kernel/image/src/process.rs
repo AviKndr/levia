@@ -2776,6 +2776,11 @@ pub struct Process {
     pub ptraced: SpinLock<Vec<u32>>,
     /// Exits of tasks this process traced, for its wait() (exit_notify()).
     pub ptrace_exits: SpinLock<Vec<PtraceExit>>,
+    /// Traced tasks between leaving TIDS and their exit report reaching
+    /// `ptrace_exits`, as `(pgid << 32) | tid`: until then this tracer's
+    /// wait() must block on them, not return ECHILD (exit_notify() leaves a
+    /// task ptraced until its tracer reaps it).
+    pub ptrace_pending: SpinLock<Vec<u64>>,
     /// The tracer to tell when this process is a zombie: its leader was
     /// traced by a task other than its parent.
     pub leader_tracer: AtomicU32Cell,
@@ -2918,6 +2923,7 @@ exec static P_STOP_WQ: LockClass = LockClass::new("proc.stop_wq");
 exec static P_PTRACE_SI: LockClass = LockClass::new("proc.ptrace_siginfo");
 exec static P_PTRACED: LockClass = LockClass::new("proc.ptraced");
 exec static P_PTRACE_EXITS: LockClass = LockClass::new("proc.ptrace_exits");
+exec static P_PTRACE_PENDING: LockClass = LockClass::new("proc.ptrace_pending");
 
 /// A traced task's exit, kept for its tracer's wait(): the task's host tid,
 /// its pid in the tracer's pid namespace, its process group, its wait status
@@ -3402,6 +3408,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         stop_wq: WaitQueue::with_class(&P_STOP_WQ),
         ptraced: SpinLock::new(&P_PTRACED, Vec::new()),
         ptrace_exits: SpinLock::new(&P_PTRACE_EXITS, Vec::new()),
+        ptrace_pending: SpinLock::new(&P_PTRACE_PENDING, Vec::new()),
         leader_tracer: AtomicU32Cell::new(0),
         cred: SpinLock::new(&P_CRED, cred),
         cred_uid: AtomicU32Cell::new(cred.uid),
@@ -4315,6 +4322,31 @@ fn vec_remove_u32(v: &mut Vec<u32>, target: u32) {
     *v = kept;
 }
 
+/// Drop the `ptrace_pending` notes for `tid` (the low 32 bits of each).
+fn vec_remove_pending_tid(v: &mut Vec<u64>, tid: u32)
+    ensures
+        final(v)@.len() <= old(v)@.len(),
+        forall|i: int| 0 <= i < final(v)@.len() ==> (#[trigger] final(v)@[i] & 0xffff_ffffu64) != (tid as u64),
+{
+    let mut kept: Vec<u64> = Vec::new();
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            0 <= i <= v@.len(),
+            v@ == old(v)@,
+            kept@.len() <= i,
+            forall|j: int| 0 <= j < kept@.len() ==> (#[trigger] kept@[j] & 0xffff_ffffu64) != (tid as u64),
+        decreases v@.len() - i,
+    {
+        let x = v[i];
+        if (x & 0xffff_ffffu64) != (tid as u64) {
+            kept.push(x);
+        }
+        i += 1;
+    }
+    *v = kept;
+}
+
 fn vec_remove_proc_by_pid(v: &mut Vec<Arc<Process>>, pid: u32) {
     let mut kept: Vec<Arc<Process>> = Vec::new();
     let mut i: usize = 0;
@@ -4443,6 +4475,23 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             empty
         }
     };
+    // The tracer's wait() must not find this thread gone before its exit
+    // report is queued: note it on the tracer before it leaves TIDS. The note
+    // goes once the report is queued, below, or at the zombie for a leader
+    // traced by another task.
+    let pend_tracer_pid = t.ptracer_pid.load();
+    let mut pend_tracer: Option<Arc<Process>> = None;
+    if pend_tracer_pid != 0 {
+        let rp = *p.parent.lock_irqsave();
+        if crate::ptrace::ptrace_exit_report(t.tid == p.pid, rp == pend_tracer_pid) != crate::ptrace::PTRACE_EXIT_NONE {
+            if let Some(tr) = find_process(pend_tracer_pid) {
+                let key: u64 = ((p.pgid.load() as u64) << 32u64) | (t.tid as u64);
+                tr.ptrace_pending.lock_irqsave().push(key);
+                pend_tracer = Some(tr);
+            }
+        }
+    }
+    let mut pend_deferred = false;
     TIDS.lock_irqsave().remove(&t.tid);
     // pidfs_exit(): a thread that is not the leader leaves its exit record on
     // its thread pidfds (the leader's comes with the process's). A thread
@@ -4469,9 +4518,16 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
                 crate::signal::send_process_info(&tracer, crate::signal::SIGCHLD, crate::signal::chld_info(t.tid, uid, status, 0));
             } else if how == crate::ptrace::PTRACE_EXIT_AT_ZOMBIE {
                 p.leader_tracer.store(old_tracer);
+                pend_deferred = old_tracer == pend_tracer_pid;
             }
             vec_remove_u32(&mut *tracer.ptraced.lock_irqsave(), t.tid);
             tracer.child_wq.wake_all();
+        }
+    }
+    if let Some(tr) = pend_tracer {
+        if !pend_deferred {
+            vec_remove_pending_tid(&mut *tr.ptrace_pending.lock_irqsave(), t.tid);
+            tr.child_wq.wake_all();
         }
     }
     crate::ptrace::clear_thread_meta(t.tid);
@@ -4788,6 +4844,7 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
                 let vpid = tracer.ns.lock_irqsave().pid.vpid_of(p.pid);
                 tracer.ptrace_exits.lock_irqsave().push(PtraceExit { tid: p.pid, vpid, pgid: p.pgid.load(), status, uid });
                 crate::signal::send_process_info(&tracer, crate::signal::SIGCHLD, crate::signal::chld_info(p.pid, uid, status, p.utime_ns.load()));
+                vec_remove_pending_tid(&mut *tracer.ptrace_pending.lock_irqsave(), p.pid);
                 tracer.child_wq.wake_all();
             }
         }
@@ -4880,6 +4937,7 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
             && (pid == -1 || pid > 0)
             && me.ptraced.lock_irqsave().borrow().is_empty()
             && me.ptrace_exits.lock_irqsave().borrow().is_empty()
+            && me.ptrace_pending.lock_irqsave().borrow().is_empty()
         {
             let mut ch = me.children.lock_irqsave();
             let ch_len: usize;
@@ -5053,7 +5111,31 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
             }
             (pv.len(), hit)
         };
-        if matching.is_empty() && matching_pt.is_empty() && pe_hit.is_none() { return Err(ECHILD); }
+        // Traced tasks whose exit report is on its way. Read after the reports
+        // above; a note goes only once its report is queued, so if no note
+        // matches, a report queued meanwhile shows in the length read below.
+        let (pend_len, pend_hit): (usize, bool) = {
+            let pg = me.ptrace_pending.lock_irqsave();
+            let pv = &*pg;
+            let mut hit = false;
+            let mut qi: usize = 0;
+            while qi < pv.len()
+                invariant 0 <= qi <= pv@.len(),
+                decreases pv@.len() - qi,
+            {
+                let key = pv[qi];
+                if wait_pid_matches(pid, (key & 0xffff_ffffu64) as u32, (key >> 32u64) as u32, me_pgid) {
+                    hit = true;
+                    break;
+                }
+                qi += 1;
+            }
+            (pv.len(), hit)
+        };
+        if matching.is_empty() && matching_pt.is_empty() && pe_hit.is_none() && !pend_hit {
+            if me.ptrace_exits.lock_irqsave().borrow().len() != pe_len { continue; }
+            return Err(ECHILD);
+        }
         // Linux wait_consider_task(): a reapable zombie only satisfies
         // WEXITED; without it the zombie leaves notask_error (ECHILD) set, so
         // when every candidate is a zombie nothing can ever be reported.
@@ -5269,6 +5351,7 @@ pub fn wait_opts(pid: i64, options: u32, nowait: bool) -> Result<(u32, i32, u64,
             };
             ch_hit || zombie_hit || pt_hit
                 || me.ptrace_exits.lock_irqsave().borrow().len() != pe_len
+                || me.ptrace_pending.lock_irqsave().borrow().len() != pend_len
                 || crate::signal::pending_for_current()
         });
     }

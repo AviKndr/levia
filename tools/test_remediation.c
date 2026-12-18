@@ -5189,6 +5189,53 @@ static void case_unix_dgram_peek_fds(void) {
     report_case("unix_dgram_peek_fds", ok, det);
 }
 
+/* A tracer that is not the parent kills its interrupted tracee and at once
+ * waits with wait4(-1, __WALL), as CRIU's pstree_wait() does after a dump.
+ * Linux keeps the dying tracee on the tracer's list until the tracer reaps it,
+ * so the wait returns it (killed by SIGKILL) and the next is ECHILD. On b109
+ * about a quarter of such waits returned ECHILD (p95.c: 78 and 84 of 300),
+ * and CRIU's dump hit BUG() in pstree_wait(). */
+static int pkw_one(int spin) {
+    pid_t v = fork();
+    if (v == 0) {
+        if (spin) { volatile unsigned long k = 0; for (;;) k++; }
+        for (;;) pause();
+    }
+    pid_t t = fork();
+    if (t == 0) {
+        int st;
+        if (ptrace(PTRACE_SEIZE, v, 0, 0)) _exit(10);
+        if (ptrace(PTRACE_INTERRUPT, v, 0, 0)) _exit(11);
+        if (waitpid(v, &st, __WALL) != v || !WIFSTOPPED(st)) _exit(12);
+        kill(v, SIGKILL);
+        pid_t w = wait4(-1, &st, __WALL, NULL);
+        if (w < 0) _exit(errno == ECHILD ? 20 : 21);
+        if (w != v) _exit(22);
+        if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) _exit(23);
+        if (wait4(-1, &st, __WALL, NULL) > 0) _exit(24);
+        _exit(0);
+    }
+    int st = 0, vst = 0;
+    waitpid(t, &st, 0);
+    pid_t r = waitpid(v, &vst, 0);
+    int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 100 + WTERMSIG(st);
+    if (rc == 0 && !(r == v && WIFSIGNALED(vst) && WTERMSIG(vst) == SIGKILL)) rc = 30;
+    return rc;
+}
+static void case_ptrace_kill_wait(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    for (int spin = 0; spin < 2; spin++) {
+        int bad = 0, first = 0;
+        for (int i = 0; i < 150; i++) {
+            int rc = pkw_one(spin);
+            if (rc) { if (!bad) first = rc; bad++; }
+        }
+        B40_CHK(bad == 0, "%s: %d/150 failed (first rc %d); ", spin ? "spin" : "pause", bad, first);
+    }
+    report_case("ptrace_kill_wait", ok, det);
+}
+
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
  * timekeeping update), busy or just after an idle sleep, and time() keeps up
  * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
@@ -5397,6 +5444,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "vmsplice_large_iov")) run_case("vmsplice_large_iov", case_vmsplice_large_iov);
     if (!only || strstr(only, "prctl_tid_thp")) run_case("prctl_tid_thp", case_prctl_tid_thp);
     if (!only || strstr(only, "unix_dgram_peek_fds")) run_case("unix_dgram_peek_fds", case_unix_dgram_peek_fds);
+    if (!only || strstr(only, "ptrace_kill_wait")) run_case("ptrace_kill_wait", case_ptrace_kill_wait);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
