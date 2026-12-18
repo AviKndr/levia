@@ -4684,6 +4684,100 @@ static void case_task_children(void) {
     report_case("task_children", ok, det);
 }
 
+/* A process that exits while its group stop still stands (its tracer
+ * resumed it without SIGCONT) does not count as a stopped member of the
+ * group its exit orphans, and is not continued: do_group_exit() sets
+ * signal->flags = SIGNAL_GROUP_EXIT, which clears SIGNAL_STOP_STOPPED, and
+ * prepare_signal() drops what is sent to an exiting group. Its parent, which
+ * is not the tracer, gets CLD_STOPPED and then CLD_EXITED, never
+ * CLD_CONTINUED. b103 sent its own group SIGHUP and SIGCONT and the parent
+ * CLD_CONTINUED (p83.c). */
+static void case_ptrace_gstop_exit(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    sigset_t chld, old;
+    sigemptyset(&chld);
+    sigaddset(&chld, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &chld, &old);
+    int go[2];
+    if (pipe(go) != 0) { report_case("ptrace_gstop_exit", 0, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        setpgid(0, 0);
+        prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+        close(go[1]);
+        char x;
+        if (read(go[0], &x, 1) != 1) _exit(3);
+        raise(SIGUSR1);
+        _exit(7);
+    }
+    close(go[0]);
+    setpgid(c, c);
+    int rp[2];
+    if (pipe(rp) != 0) { report_case("ptrace_gstop_exit", 0, "pipe"); return; }
+    pid_t r = fork();
+    if (r == 0) {
+        close(rp[0]);
+        int st, res = 0;
+        if (ptrace(PTRACE_ATTACH, c, 0, 0) != 0) res = 1;
+        else if (gs_wait(c, &st, __WALL, 2000) != 1 || !WIFSTOPPED(st)) res = 2;
+        else {
+            write(go[1], "g", 1);
+            ptrace(PTRACE_CONT, c, 0, 0);
+            if (gs_wait(c, &st, __WALL, 3000) != 1 || !WIFSTOPPED(st) || WSTOPSIG(st) != SIGUSR1) res = 3;
+            else {
+                ptrace(PTRACE_CONT, c, 0, (void *)(long)SIGSTOP);
+                if (gs_wait(c, &st, __WALL, 2000) != 1 || !WIFSTOPPED(st) || WSTOPSIG(st) != SIGSTOP) res = 4;
+                else {
+                    usleep(200000);
+                    ptrace(PTRACE_CONT, c, 0, 0);
+                    if (gs_wait(c, &st, __WALL, 2000) != 1 || !WIFEXITED(st) || WEXITSTATUS(st) != 7) res = 5;
+                }
+            }
+        }
+        char b = (char)res;
+        write(rp[1], &b, 1);
+        _exit(0);
+    }
+    close(go[1]);
+    close(rp[1]);
+    int n_stopped = 0, n_cont = 0, n_exit = 0, n_other = 0, done = 0;
+    long end = gs_now_ms() + 6000;
+    while (gs_now_ms() < end && !done) {
+        siginfo_t si;
+        struct timespec ts = {0, 5000000};
+        if (sigtimedwait(&chld, &si, &ts) > 0 && si.si_pid == c) {
+            if (si.si_code == CLD_STOPPED) n_stopped++;
+            else if (si.si_code == CLD_CONTINUED) n_cont++;
+            else if (si.si_code == CLD_EXITED) n_exit++;
+            else n_other++;
+        }
+        int st;
+        if (waitpid(c, &st, WNOHANG) == c) {
+            if (WIFEXITED(st) || WIFSIGNALED(st)) done = 1;
+        }
+    }
+    /* a SIGCHLD that came after the reap */
+    {
+        siginfo_t si;
+        struct timespec z = {0, 20000000};
+        while (sigtimedwait(&chld, &si, &z) > 0)
+            if (si.si_pid == c && si.si_code == CLD_CONTINUED) n_cont++;
+    }
+    char res = 9;
+    if (read(rp[0], &res, 1) != 1) res = 8;
+    close(rp[0]);
+    int st;
+    waitpid(r, &st, 0);
+    if (!done) { kill(c, SIGKILL); waitpid(c, &st, 0); }
+    sigprocmask(SIG_SETMASK, &old, NULL);
+    B40_CHK(res == 0, "tracer step %d failed; ", res);
+    B40_CHK(done, "child not reaped; ");
+    B40_CHK(n_cont == 0, "parent got CLD_CONTINUED %d time(s); ", n_cont);
+    B40_CHK(n_stopped >= 1, "parent got no CLD_STOPPED; ");
+    report_case("ptrace_gstop_exit", ok, det);
+}
+
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
  * timekeeping update), busy or just after an idle sleep, and time() keeps up
  * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
@@ -4886,6 +4980,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "tracer_exit")) run_case("ptrace_tracer_exit", case_ptrace_tracer_exit);
     if (!only || strstr(only, "orphan")) run_case("orphaned_pgrp", case_orphaned_pgrp);
     if (!only || strstr(only, "task_children")) run_case("task_children", case_task_children);
+    if (!only || strstr(only, "gstop_exit")) run_case("ptrace_gstop_exit", case_ptrace_gstop_exit);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);

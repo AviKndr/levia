@@ -163,7 +163,11 @@ fn handle_cont_or_kill(p: &Process, sig: u32) {
                 }
                 wi += 1;
             }
-            notify_parent_state(p, 0xffff);
+            // Linux reports CLD_CONTINUED from get_signal() of the continued
+            // process, which an exiting one never reaches.
+            if !p.exiting.load() {
+                notify_parent_state(p, 0xffff);
+            }
         }
     } else if is_stop_signal(sig) {
         // Stamped before it is queued, so a SIGCONT sent after this signal

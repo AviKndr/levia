@@ -4358,6 +4358,11 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
         let ths = p.threads.lock_irqsave();
         if !p.exiting.swap(true) {
             p.exit_status.store(code);
+            // do_group_exit(): signal->flags = SIGNAL_GROUP_EXIT, which ends
+            // the group stop's SIGNAL_STOP_STOPPED. A process its tracer
+            // resumed out of a group stop is no longer stopped once it exits:
+            // kill_orphaned_pgrp() does not count it, and nothing reports it.
+            p.stopped.store(false);
             let thr = ths.borrow();
             let mut ti: usize = 0;
             while ti < thr.len()

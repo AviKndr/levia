@@ -636,7 +636,9 @@ fn advance_timekeeper_ticks(cpu: usize, missed: u64, now_cnt: u64, mono_ns: u64)
     // coarse clocks are at most a tick old. b102 updated the page every 32
     // ticks, and only on the timekeeper, and CLOCK_REALTIME_COARSE read up to
     // 122 ms behind CLOCK_REALTIME (p85.c; stock: 7 ms). glibc's time() reads
-    // it, and pidfd_test's whole-second checks failed on that. While the
+    // it: across a 3 s wait it counted 2 s in 12 of 66 trials started 10 to
+    // 110 ms after a second boundary (p86.c; stock and b103: none), which
+    // pidfd_test's whole-second checks would fail on. While the
     // timekeeper's tick is stopped a ticking CPU keeps the page current, as
     // it does RT_COARSE; vdso::update() never moves it backwards.
     if is_tk || (tk < MAX_CPUS && CPU_TIME.on(tk).tick_stopped.load_relaxed()) {
