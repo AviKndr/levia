@@ -758,7 +758,11 @@ check_clean_log "$LOG2"
 banners="$(grep -ac "Linux version " "$LOG2" || echo 0)"
 [ "$banners" -ge 2 ] || { echo "FAIL - kexec expected >=2 boot banners, got $banners" >&2; exit 1; }
 grep -a -q "M12B_KEXEC_REBOOT_PASS" "$LOG2" || { echo "FAIL - missing M12B_KEXEC_REBOOT_PASS" >&2; exit 1; }
-echo "M12B_PASS: kexec_reboot banners=$banners"
+# Both kernels bring up all 4 CPUs: the kexec'd kernel's secondaries come back
+# from the old kernel's CPU_OFF (on HVF, CPU_OFF returns into the park loop).
+smp4="$(grep -ac "smp: Brought up 1 node, 4 CPUs" "$LOG2" || echo 0)"
+[ "$smp4" -ge 2 ] || { echo "FAIL - after kexec not all 4 CPUs came up (smp lines with 4 CPUs: $smp4)" >&2; grep -a "come online\|Brought up" "$LOG2" >&2; exit 1; }
+echo "M12B_PASS: kexec_reboot banners=$banners smp4=$smp4"
 
 # ---- Boot 3: TCG max,pauth-impdef=on ARMv8.4-A+ full-ISA smoke (BTI/PAC/ECV/LSE/TLBIRANGE/KUnit) ----
 check_no_qemu

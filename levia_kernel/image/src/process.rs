@@ -4219,6 +4219,18 @@ pub fn promote_to_leader(p: &Arc<Process>, me: &Arc<Thread>) -> Arc<Thread> {
     if me.tid == p.pid {
         return me.clone();
     }
+    // de_thread(): the old leader, traced by another task, is released
+    // silently; its tracer gets no exit report for it, only a wake-up. Drop
+    // the report deferred to a zombie that will not come, and the tracer's
+    // note for it. (exec waits for mm_exiting to reach 0, so the old leader
+    // is past its ptrace exit block here.)
+    let lt = p.leader_tracer.swap(0);
+    if lt != 0 {
+        if let Some(tracer) = find_process(lt) {
+            vec_remove_pending_tid(&mut *tracer.ptrace_pending.lock_irqsave(), p.pid);
+            tracer.child_wq.wake_all();
+        }
+    }
     let old_tid = me.tid;
     let leader = new_thread(p.pid, p.clone(), me.sigmask.load());
     let me_own = *me.own_cred.lock_irqsave();

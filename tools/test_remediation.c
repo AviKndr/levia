@@ -5236,6 +5236,71 @@ static void case_ptrace_kill_wait(void) {
     report_case("ptrace_kill_wait", ok, det);
 }
 
+/* A tracer that is not the parent traces only the leader of a two-thread
+ * process, and the other thread execs. de_thread() releases the old leader
+ * silently (release_task() -> ptrace_unlink(): a wake-up and no status), so
+ * the tracer, with nothing else to wait for, gets ECHILD. On b110 the leader
+ * left a note for its exit report on the tracer that only the zombie stage
+ * removed; exec never gets there, so the tracer's wait blocked for good. */
+static int pel_go_fd = -1;
+static void *pel_thread(void *a) {
+    char c;
+    (void)a;
+    if (read(pel_go_fd, &c, 1) != 1) _exit(50);
+    char *av[] = {"test_remediation", "--pause-exec-child", NULL};
+    execv("/proc/self/exe", av);
+    _exit(51);
+}
+static void case_ptrace_exec_leader_wait(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    int go[2];
+    if (pipe(go)) { report_case("ptrace_exec_leader_wait", 0, "pipe failed"); return; }
+    pid_t p = fork();
+    if (p == 0) {
+        close(go[1]);
+        pel_go_fd = go[0];
+        pthread_t th;
+        if (pthread_create(&th, NULL, pel_thread, NULL)) _exit(52);
+        for (;;) pause();
+    }
+    close(go[0]);
+    pid_t t = fork();
+    if (t == 0) {
+        if (ptrace(PTRACE_SEIZE, p, 0, 0)) _exit(10);
+        if (write(go[1], "x", 1) != 1) _exit(11);
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        int events = 0;
+        for (;;) {
+            int st;
+            pid_t w = wait4(-1, &st, __WALL | WNOHANG, NULL);
+            if (w < 0) _exit(errno == ECHILD ? (events > 9 ? 9 : events) : 21);
+            if (w > 0) events++;
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            if (t1.tv_sec - t0.tv_sec > 5) _exit(30);
+            usleep(1000);
+        }
+    }
+    close(go[1]);
+    int st = 0;
+    waitpid(t, &st, 0);
+    int rc = WIFEXITED(st) ? WEXITSTATUS(st) : 100 + WTERMSIG(st);
+    B40_CHK(rc < 10, "tracer wait4(-1, __WALL) after the exec: rc %d (30 = still waiting after 5 s, 1-9 = statuses before ECHILD); ", rc);
+    char path[64], cmd[256] = "";
+    snprintf(path, sizeof path, "/proc/%d/cmdline", (int)p);
+    int fd = open(path, O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, cmd, sizeof cmd - 1) : -1;
+    if (fd >= 0) close(fd);
+    int execd = 0;
+    for (ssize_t i = 0; i + 1 < n; i++)
+        if (cmd[i] == 0 && strcmp(cmd + i + 1, "--pause-exec-child") == 0) execd = 1;
+    B40_CHK(execd, "the thread's exec did not complete (cmdline %zd bytes); ", n);
+    kill(p, SIGKILL);
+    waitpid(p, NULL, 0);
+    report_case("ptrace_exec_leader_wait", ok, det);
+}
+
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
  * timekeeping update), busy or just after an idle sleep, and time() keeps up
  * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
@@ -5347,6 +5412,9 @@ static void case_removed_paths_deleted(void) {
 
 int main(int argc, char **argv) {
     if (getenv("RM_EXEC_FD")) return rm_exec_report(argc, argv);
+    if (argc == 2 && strcmp(argv[1], "--pause-exec-child") == 0) {
+        for (;;) pause();
+    }
     if (argc == 2 && strcmp(argv[1], "--seccomp-exec-child") == 0) {
         long r = syscall(SYS_getppid);
         return r >= 0 ? 0 : errno;
@@ -5445,6 +5513,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "prctl_tid_thp")) run_case("prctl_tid_thp", case_prctl_tid_thp);
     if (!only || strstr(only, "unix_dgram_peek_fds")) run_case("unix_dgram_peek_fds", case_unix_dgram_peek_fds);
     if (!only || strstr(only, "ptrace_kill_wait")) run_case("ptrace_kill_wait", case_ptrace_kill_wait);
+    if (!only || strstr(only, "ptrace_exec_leader_wait")) run_case("ptrace_exec_leader_wait", case_ptrace_exec_leader_wait);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);

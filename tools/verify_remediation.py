@@ -114,6 +114,7 @@ EXPECTED_CASES = [
     "prctl_tid_thp",
     "unix_dgram_peek_fds",
     "ptrace_kill_wait",
+    "ptrace_exec_leader_wait",
     "coarse_clock_fresh",
 ]
 

@@ -1951,7 +1951,7 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     let off_ptr = (&crate::hotplug::OFF_RESULT[cpu]) as *const sync::hooks::AtomicI64Cell as u64;
                     let ret_ptr = (&crate::hotplug::CPU_OFF_RETURNED) as *const sync::hooks::AtomicUsizeCell as u64;
                     let res_ptr = (&crate::hotplug::CPU_OFF_RESUMED) as *const sync::hooks::AtomicUsizeCell as u64;
-                    hotplug_cpu_off_park(cpu, if hvc { 1 } else { 0 }, state_ptr, off_ptr, ret_ptr, res_ptr)
+                    hotplug_cpu_off_park(cpu, if hvc { 1 } else { 0 }, state_ptr, off_ptr, ret_ptr, res_ptr, (&raw const crate::smp::SECONDARY_BOOT.park) as u64)
                 }
                 0
             }
@@ -1966,19 +1966,16 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 (*b).pac_active = crate::boot::KERNEL_PAC_STATE.active;
                 (*b).apia_lo = crate::boot::KERNEL_PAC_STATE.key[0];
                 (*b).apia_hi = crate::boot::KERNEL_PAC_STATE.key[1];
+                (*b).park[0] = crate::mmu::boot_root_pa();
+                (*b).park[1] = crate::memory::v2p((&raw const (*b).park[4]) as u64);
+                (*b).park[2] = crate::memory::v2p(secondary_entry as usize as u64);
+                (*b).park[3] = crate::memory::v2p((&raw const kexec_trampoline_start) as u64);
                 0
             }
             ArchSchedOp::SmpCpuUpPrepare { cpu, stack_top } => {
                 let b = &raw mut crate::smp::SECONDARY_BOOT;
                 (*b).stacks[cpu] = stack_top;
-                let start = b as u64;
-                let len = core::mem::size_of::<crate::smp::BootParams>() as u64;
-                let mut p = crate::smp::cache_line_align_down(start);
-                while p < start + len {
-                    core::arch::asm!("dc cvac, {0}", in(reg) p, options(nostack));
-                    p += 64;
-                }
-                crate::sysreg::dsb_sy();
+                let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::DcCvacRange(b as u64, core::mem::size_of::<crate::smp::BootParams>() as u64), 0);
                 crate::memory::v2p(secondary_entry as usize as u64)
             }
             ArchSchedOp::BootFdtBlob { dtb_va, out_blob, out_total } => {
@@ -2038,8 +2035,10 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 off_res_ptr: u64,
                 ret_cnt_ptr: u64,
                 res_cnt_ptr: u64,
+                cold_ptr: u64,
             ) -> !;
             fn secondary_entry();
+            static kexec_trampoline_start: u8;
             fn rust_start();
             fn __zero_page_zva(dst: *mut u8);
             fn __copy_page_fast(dst: *mut u8, src: *const u8);

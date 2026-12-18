@@ -91,20 +91,6 @@ pub fn should_add_secondary_cpu(aff: u64, me: u64, n: usize) -> (add: bool)
     aff != me && is_valid_cpu(n)
 }
 
-pub fn cache_line_align_down(addr: u64) -> (aligned: u64)
-    ensures
-        aligned <= addr,
-        (aligned & 63u64) == 0u64,
-        addr - aligned < CACHE_LINE_SIZE,
-{
-    let a = addr & !63;
-    proof {
-        assert((a <= addr) && ((a & 63u64) == 0u64) && (addr - a < 64u64)) by (bit_vector)
-            requires a == (addr & !63u64);
-    }
-    a
-}
-
 pub fn encode_last_cpu_on(aff_before: i64, ret: i64) -> (packed: u64) {
     ((aff_before as u64) << 32) | (ret as u32 as u64)
 }
@@ -856,14 +842,28 @@ pub(crate) struct BootParams {
     pub(crate) pac_active: u64,         // offset 112: 1 if kernel FEAT_PAuth active
     pub(crate) apia_lo: u64,            // offset 120: boot kernel APIAKeyLo_EL1
     pub(crate) apia_hi: u64,            // offset 128: boot kernel APIAKeyHi_EL1
+    // offset 136, for hotplug_cpu_off_park (x6), all physical: boot_l0,
+    // &park[4] (an empty kexec segment list), secondary_entry,
+    // kexec_trampoline_start.
+    pub(crate) park: [u64; 8],
 }
 
 #[no_mangle]
 pub(crate) static mut SECONDARY_BOOT: BootParams = BootParams {
     mair: 0, tcr: 0, ttbr0: 0, ttbr1: 0, sctlr: 0, vbar: 0, stacks: [0; MAX_CPUS],
-    pac_active: 0, apia_lo: 0, apia_hi: 0,
+    pac_active: 0, apia_lo: 0, apia_hi: 0, park: [0; 8],
 };
 
+// hotplug_cpu_off_park: if CPU_OFF returns (HVF), the CPU waits for
+// STATE[cpu] == UP_REQUESTED and then enters secondary_entry the way PSCI
+// CPU_ON would, with the MMU and caches off, at its physical address: it goes
+// through kexec_trampoline_start with an empty segment list, running there
+// from the boot identity map (x6 = &SECONDARY_BOOT.park, which holds the
+// physical addresses). It does not continue on the
+// translation state it had before CPU_OFF: after a kexec its table walker
+// faulted on descriptors its own loads read as valid, even after TLBI (m12b
+// boot 2: CPU1 could not translate its new stack, PAR_EL1 0x80f), and CPUs
+// 1-3 never came back.
 core::arch::global_asm!(
     r#"
     .section .text, "ax", @progbits
@@ -872,10 +872,10 @@ core::arch::global_asm!(
 hotplug_cpu_off_park:
     bti     c
     // x0 = cpu, x1 = hvc (1=hvc, 0=smc), x2 = &STATE[cpu], x3 = &OFF_RESULT[cpu],
-    // x4 = &CPU_OFF_RETURNED, x5 = &CPU_OFF_RESUMED.
+    // x4 = &CPU_OFF_RETURNED, x5 = &CPU_OFF_RESUMED, x6 = &SECONDARY_BOOT.park.
     // Never touches [sp] or SP_EL0 after entry: if PSCI CPU_OFF returns (e.g.
     // across kexec under HVF) after the old boot stack / Task were overwritten,
-    // we wait on STATE[cpu] and branch directly to secondary_entry.
+    // we wait on STATE[cpu] and enter secondary_entry with the MMU off.
     msr     daifset, #0xf
     msr     sp_el0, xzr
     mov     x19, x0
@@ -883,42 +883,42 @@ hotplug_cpu_off_park:
     mov     x21, x3
     mov     x22, x4
     mov     x23, x5
-    mov     x24, x1
+    mov     x24, x6                 // x19-x30 survive the PSCI call (SMCCC)
     mov     x29, xzr
     mov     x30, xzr
     movz    x0, #0x0002
     movk    x0, #0x8400, lsl #16
-    mov     x1, xzr
     mov     x2, xzr
     mov     x3, xzr
-    cbz     x24, 1f
+    cbz     x1, 1f                  // CPU_OFF takes no arguments: x1 only picks the conduit
     hvc     #0
     b       2f
 1:
     smc     #0
 2:
-    tlbi    vmalle1
-    dsb     nsh
-    isb
     stlr    x0, [x21]
 3:
-    ldaxr   x6, [x22]
-    add     x6, x6, #1
-    stlxr   w7, x6, [x22]
+    ldaxr   x8, [x22]
+    add     x8, x8, #1
+    stlxr   w7, x8, [x22]
     cbnz    w7, 3b
 4:
-    ldar    x6, [x20]
-    cmp     x6, #3
+    ldar    x8, [x20]
+    cmp     x8, #3
     b.eq    5f
     wfe
     b       4b
 5:
-    ldaxr   x6, [x23]
-    add     x6, x6, #1
-    stlxr   w7, x6, [x23]
+    ldaxr   x8, [x23]
+    add     x8, x8, #1
+    stlxr   w7, x8, [x23]
     cbnz    w7, 5b
-    mov     x0, x19
-    b       secondary_entry
+    ldp     x11, x1, [x24]          // boot_l0 (maps P at P), empty segment list
+    ldp     x2, x9, [x24, #16]      // secondary_entry, kexec_trampoline_start
+    msr     ttbr0_el1, x11
+    isb
+    mov     x0, x19                 // the trampoline passes x0 on to x2
+    br      x9                      // physical: MMU, caches, PAC off there
 
     .balign 16
     .globl secondary_entry
