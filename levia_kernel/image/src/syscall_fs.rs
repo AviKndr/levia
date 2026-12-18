@@ -3167,31 +3167,67 @@ pub(crate) fn sys_vmsplice(fd: i32, iov: u64, cnt: usize, flags: u32) -> R {
         let (b, l) = iovs[ii];
         ii += 1;
         if l == 0 { continue; }
+        // vmsplice_to_pipe() / vmsplice_to_user(): only the first wait may block;
+        // after that the pipe takes (or gives) what it can, so an iovec longer
+        // than MAX_IO goes in MAX_IO chunks until it is done or the pipe is full
+        // (or empty). CRIU's parasite vmsplices up to 1,024 pages in one iovec.
+        let mut off: usize = 0;
+        let mut stop = false;
         if f.writable() {
-            let avail = p.room();
-            if total > 0 && avail == 0 { break; }
-            let want = if avail > 0 { l.min(avail) } else { l.min(p.capacity()) }.min(MAX_IO);
-            let mut k = vfs::vops::vec_zeroed(want);
-            if copy_from_user(&mut k, b).is_err() { return Err(EFAULT); }
-            match p.write_some(&k, nb) {
-                Ok(n) => {
-                    total = total.saturating_add(n);
-                    if n < l || p.room() == 0 { break; }
+            while off < l
+                invariant
+                    0 <= off <= l,
+                decreases l - off,
+            {
+                let avail = p.room();
+                if total > 0 && avail == 0 { stop = true; break; }
+                let cap = p.capacity();
+                let mut want = l - off;
+                if avail > 0 && want > avail { want = avail; }
+                if avail == 0 && want > cap { want = cap; }
+                if want > MAX_IO { want = MAX_IO; }
+                if want == 0 { stop = true; break; }
+                let src = match b.checked_add(off as u64) { Some(a) => a, None => return Err(EFAULT) };
+                let mut k = vfs::vops::vec_zeroed(want);
+                if copy_from_user(&mut k, src).is_err() {
+                    return if total > 0 { Ok(total as i64) } else { Err(EFAULT) };
                 }
-                Err(e) => return if total > 0 { Ok(total as i64) } else { Err(e) },
+                match p.write_some(&k, nb || total > 0) {
+                    Ok(n_raw) => {
+                        let n = if n_raw < want { n_raw } else { want };
+                        total = total.saturating_add(n);
+                        off += n;
+                        if n < want || p.room() == 0 { stop = true; break; }
+                    }
+                    Err(e) => return if total > 0 { Ok(total as i64) } else { Err(e) },
+                }
             }
         } else if f.readable() {
-            let mut k = vfs::vops::vec_zeroed(l.min(MAX_IO));
-            match p.read(&mut k, nb) {
-                Ok(n_raw) => {
-                    let n = n_raw.min(k.len());
-                    if copy_to_user(b, &k[..n]).is_err() { return Err(EFAULT); }
-                    total = total.saturating_add(n);
-                    if n < l { break; }
+            while off < l
+                invariant
+                    0 <= off <= l,
+                decreases l - off,
+            {
+                let mut want = l - off;
+                if want > MAX_IO { want = MAX_IO; }
+                let mut k = vfs::vops::vec_zeroed(want);
+                match p.read(&mut k, nb || total > 0) {
+                    Ok(n_raw) => {
+                        let mut n = if n_raw < want { n_raw } else { want };
+                        if n > k.len() { n = k.len(); }
+                        let dst = match b.checked_add(off as u64) { Some(a) => a, None => return Err(EFAULT) };
+                        if copy_to_user(dst, &k[..n]).is_err() {
+                            return if total > 0 { Ok(total as i64) } else { Err(EFAULT) };
+                        }
+                        total = total.saturating_add(n);
+                        off += n;
+                        if n < want { stop = true; break; }
+                    }
+                    Err(e) => return if total > 0 { Ok(total as i64) } else { Err(e) },
                 }
-                Err(e) => return if total > 0 { Ok(total as i64) } else { Err(e) },
             }
         } else { return Err(EBADF); }
+        if stop { break; }
     }
     Ok(total as i64)
 }

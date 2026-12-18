@@ -4957,6 +4957,80 @@ static void case_pac_regsets(void) {
     report_case("pac_regsets", ok, det);
 }
 
+/* vmsplice() with one iovec longer than 1 MiB, as CRIU's parasite pushes a
+ * memory area's pages into a page pipe (dump_pages(): up to 1,024 pages in one
+ * iovec, SPLICE_F_GIFT | SPLICE_F_NONBLOCK). Linux fills the pipe from the
+ * iovec until the pipe is full; b106 stopped each iovec at 1 MiB, so CRIU's
+ * dump failed with "Can't splice all pages to pipe (1048576/883)". The other
+ * way, vmsplice() from a pipe into one long iovec takes all that is buffered. */
+static void case_vmsplice_large_iov(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    long pg = sysconf(_SC_PAGESIZE);
+    const long np = 883;
+    char *m = mmap(NULL, np * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) { report_case("vmsplice_large_iov", 0, "mmap"); return; }
+    for (long i = 0; i < np; i++) memset(m + i * pg, (int)((i * 13 + 1) & 0xff), pg);
+    int p[2];
+    if (pipe(p)) { report_case("vmsplice_large_iov", 0, "pipe"); munmap(m, np * pg); return; }
+    long sz = fcntl(p[0], F_SETPIPE_SZ, 4L << 20);
+    struct iovec iov = {m, np * pg};
+    errno = 0;
+    long r = vmsplice(p[1], &iov, 1, SPLICE_F_GIFT | SPLICE_F_NONBLOCK);
+    B40_CHK(sz == (4L << 20) && r == np * pg, "to_pipe set=%ld r=%ld errno=%d; ", sz, r, errno);
+    char fn[64];
+    snprintf(fn, sizeof fn, "/tmp/vmsplice_large.%d", getpid());
+    int fd = open(fn, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    long out = 0;
+    while (fd >= 0 && r > 0 && out < r) {
+        long k = splice(p[0], NULL, fd, NULL, r - out, SPLICE_F_MOVE | SPLICE_F_NONBLOCK);
+        if (k <= 0) break;
+        out += k;
+    }
+    int same = out == np * pg;
+    char *b = malloc(pg);
+    for (long i = 0; same && i < np; i++) {
+        if (pread(fd, b, pg, i * pg) != pg || memcmp(b, m + i * pg, pg)) same = 0;
+    }
+    B40_CHK(same, "splice out=%ld contents differ; ", out);
+    if (fd >= 0) { close(fd); unlink(fn); }
+    close(p[0]);
+    close(p[1]);
+    /* a default 64 KiB pipe takes 16 pages and the call returns */
+    if (pipe(p) == 0) {
+        errno = 0;
+        r = vmsplice(p[1], &iov, 1, SPLICE_F_GIFT | SPLICE_F_NONBLOCK);
+        long dsz = fcntl(p[0], F_GETPIPE_SZ);
+        B40_CHK(r == dsz, "small pipe r=%ld size=%ld errno=%d; ", r, dsz, errno);
+        close(p[0]);
+        close(p[1]);
+    }
+    /* from a pipe holding 600 pages into one 3 MiB iovec */
+    if (pipe(p) == 0) {
+        fcntl(p[0], F_SETPIPE_SZ, 4L << 20);
+        long w = 0;
+        while (w < 600 * pg) {
+            long k = write(p[1], m + w, 600 * pg - w);
+            if (k <= 0) break;
+            w += k;
+        }
+        char *dst = mmap(NULL, 3L << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        struct iovec in = {dst, 3L << 20};
+        errno = 0;
+        r = vmsplice(p[0], &in, 1, SPLICE_F_NONBLOCK);
+        B40_CHK(w == 600 * pg && r == 600 * pg && !memcmp(dst, m, 600 * pg), "to_user wrote=%ld r=%ld errno=%d; ", w, r, errno);
+        errno = 0;
+        r = vmsplice(p[0], &in, 1, SPLICE_F_NONBLOCK);
+        B40_CHK(r == -1 && errno == EAGAIN, "empty to_user r=%ld errno=%d; ", r, errno);
+        munmap(dst, 3L << 20);
+        close(p[0]);
+        close(p[1]);
+    }
+    free(b);
+    munmap(m, np * pg);
+    report_case("vmsplice_large_iov", ok, det);
+}
+
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
  * timekeeping update), busy or just after an idle sleep, and time() keeps up
  * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
@@ -5162,6 +5236,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "gstop_exit")) run_case("ptrace_gstop_exit", case_ptrace_gstop_exit);
     if (!only || strstr(only, "proc_timers")) run_case("proc_timers", case_proc_timers);
     if (!only || strstr(only, "pac_regsets")) run_case("pac_regsets", case_pac_regsets);
+    if (!only || strstr(only, "vmsplice_large_iov")) run_case("vmsplice_large_iov", case_vmsplice_large_iov);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);

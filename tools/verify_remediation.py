@@ -110,6 +110,7 @@ EXPECTED_CASES = [
     "ptrace_gstop_exit",
     "proc_timers",
     "pac_regsets",
+    "vmsplice_large_iov",
     "coarse_clock_fresh",
 ]
 
