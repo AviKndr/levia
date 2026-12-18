@@ -2793,6 +2793,8 @@ pub struct Process {
     /// signal_struct.next_posix_timer_id: timer_create() takes IDs from this counter
     /// (masked to 0..INT_MAX, skipping IDs in use). Read and written under `timers`.
     pub timer_next_id: AtomicU32Cell,
+    /// Timers created so far: each PTimer's `seq`.
+    pub timer_seq: AtomicU64Cell,
     /// signal_struct.timer_create_restore_ids (PR_TIMER_CREATE_RESTORE_IDS): timer_create()
     /// creates the timer with the ID the caller passes in *created_timer_id.
     pub timer_restore_ids: AtomicBoolCell,
@@ -3415,7 +3417,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         ns_is_init_pid: AtomicBoolCell::new(ns_is_init_pid),
         ns_is_all_init: AtomicBoolCell::new(ns_is_all_init),
         posix_lock_bloom: AtomicU64Cell::new(0),
-        has_chroot: AtomicBoolCell::new(false), umask: AtomicU32Cell::new(fs_umask), itimers: SpinLock::new(&P_ITIMER, [(0, 0, 0); 3]), oom_score_adj: AtomicI32Cell::new(0), prctl: SpinLock::new(&P_PRCTL, BTreeMap::new()), sigq: SpinLock::new(&P_SIGQ, Vec::new()), timers: SpinLock::new(&P_TIMERS, BTreeMap::new()), timer_next_id: AtomicU32Cell::new(0), timer_restore_ids: AtomicBoolCell::new(false),
+        has_chroot: AtomicBoolCell::new(false), umask: AtomicU32Cell::new(fs_umask), itimers: SpinLock::new(&P_ITIMER, [(0, 0, 0); 3]), oom_score_adj: AtomicI32Cell::new(0), prctl: SpinLock::new(&P_PRCTL, BTreeMap::new()), sigq: SpinLock::new(&P_SIGQ, Vec::new()), timers: SpinLock::new(&P_TIMERS, BTreeMap::new()), timer_next_id: AtomicU32Cell::new(0), timer_seq: AtomicU64Cell::new(0), timer_restore_ids: AtomicBoolCell::new(false),
         ns: SpinLock::new(&P_NS, ns),
         landlock: SpinLock::new(&P_LANDLOCK, Vec::new()),
         selinux: SpinLock::new(&P_SELINUX, crate::selinux::ProcSecAttr::new()),

@@ -108,6 +108,7 @@ EXPECTED_CASES = [
     "orphaned_pgrp",
     "task_children",
     "ptrace_gstop_exit",
+    "proc_timers",
     "coarse_clock_fresh",
 ]
 

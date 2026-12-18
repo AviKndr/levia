@@ -88,6 +88,7 @@ enum E {
     Personality,
     ClearRefs,
     Children,
+    Timers,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -148,6 +149,7 @@ spec fn spec_e_to_u8(e: E) -> u8 {
         E::Personality => 47u8,
         E::ClearRefs => 48u8,
         E::Children => 49u8,
+        E::Timers => 50u8,
     }
 }
 
@@ -202,6 +204,7 @@ spec fn spec_u8_to_e(v: u8) -> Option<E> {
         47u8 => Some(E::Personality),
         48u8 => Some(E::ClearRefs),
         49u8 => Some(E::Children),
+        50u8 => Some(E::Timers),
         _ => None,
     }
 }
@@ -209,7 +212,7 @@ spec fn spec_u8_to_e(v: u8) -> Option<E> {
 fn e_to_u8(e: E) -> (r: u8)
     ensures
         r == spec_e_to_u8(e),
-        1 <= r && r <= 49,
+        1 <= r && r <= 50,
 {
     match e {
         E::PidDir => 1,
@@ -261,13 +264,14 @@ fn e_to_u8(e: E) -> (r: u8)
         E::Personality => 47,
         E::ClearRefs => 48,
         E::Children => 49,
+        E::Timers => 50,
     }
 }
 
 fn u8_to_e(v: u8) -> (r: Option<E>)
     ensures
         r == spec_u8_to_e(v),
-        r.is_some() <==> (1 <= v && v <= 49),
+        r.is_some() <==> (1 <= v && v <= 50),
 {
     match v {
         1 => Some(E::PidDir),
@@ -319,20 +323,21 @@ fn u8_to_e(v: u8) -> (r: Option<E>)
         47 => Some(E::Personality),
         48 => Some(E::ClearRefs),
         49 => Some(E::Children),
+        50 => Some(E::Timers),
         _ => None,
     }
 }
 
 proof fn lemma_e_u8_roundtrip(e: E)
     ensures
-        1 <= spec_e_to_u8(e) <= 49,
+        1 <= spec_e_to_u8(e) <= 50,
         spec_u8_to_e(spec_e_to_u8(e)) == Some(e),
 {
 }
 
 proof fn lemma_u8_e_roundtrip(v: u8)
     requires
-        1 <= v && v <= 49,
+        1 <= v && v <= 50,
     ensures
         spec_u8_to_e(v).is_some(),
         spec_e_to_u8(spec_u8_to_e(v).unwrap()) == v,
@@ -362,7 +367,7 @@ spec fn spec_dec(ino: Ino) -> Option<(u32, E, u32)> {
 proof fn lemma_enc_bv_props(pid: u32, e_u8: u8, idx: u32)
     requires
         pid <= PROC_PID_MAX,
-        1 <= e_u8 && e_u8 <= 49,
+        1 <= e_u8 && e_u8 <= 50,
         idx <= 0xffffu32,
     ensures
         (((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) & (1u64 << 62)) != 0,
@@ -373,7 +378,7 @@ proof fn lemma_enc_bv_props(pid: u32, e_u8: u8, idx: u32)
         ((((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) & (1u64 << 61)) == 0),
 {
     assert(
-        (pid <= 0x3f_ffffu32 && 1u8 <= e_u8 && e_u8 <= 49u8 && idx <= 0xffffu32) ==> (
+        (pid <= 0x3f_ffffu32 && 1u8 <= e_u8 && e_u8 <= 50u8 && idx <= 0xffffu32) ==> (
             (((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) & (1u64 << 62)) != 0u64
             && (((((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) >> 16) & 0xffu64) as u8) == e_u8
             && (((((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) >> 24) & 0x3f_ffffu64) as u32) == pid
@@ -1042,12 +1047,12 @@ exec static NET_PATHS_CLASS: LockClass = LockClass::new("proc_sys_net");
 exec static MAPS_CUR_CLASS: LockClass = LockClass::new("proc_maps_cur");
 exec static MAP_NAMES_CLASS: LockClass = LockClass::new("proc_map_files");
 
-const FILES: [(&str, E); 41] = [
+const FILES: [(&str, E); 42] = [
     ("attr", E::AttrDir), ("autogroup", E::Autogroup), ("auxv", E::Auxv), ("cgroup", E::Cgroup), ("children", E::Children), ("clear_refs", E::ClearRefs), ("cmdline", E::Cmdline), ("comm", E::Comm), ("coredump_filter", E::CoredumpFilter), ("cwd", E::Cwd), ("environ", E::Environ), ("exe", E::Exe),
     ("fd", E::FdDir), ("fdinfo", E::FdInfoDir), ("io", E::Io), ("limits", E::Limits), ("map_files", E::MapFiles), ("maps", E::Maps), ("mem", E::Mem),
     ("gid_map", E::GidMap), ("mountinfo", E::Mountinfo), ("mounts", E::Mounts), ("ns", E::NsDir), ("numa_maps", E::NumaMaps), ("oom_score", E::OomScore), ("oom_score_adj", E::OomScoreAdj),
     ("pagemap", E::Pagemap), ("personality", E::Personality), ("root", E::Root), ("sched", E::Sched), ("schedstat", E::Schedstat), ("setgroups", E::Setgroups), ("smaps", E::Smaps), ("stat", E::Stat), ("statm", E::Statm),
-    ("status", E::Status), ("syscall", E::Syscall), ("task", E::TaskDir), ("timens_offsets", E::TimensOffsets), ("timerslack_ns", E::TimerslackNs), ("uid_map", E::UidMap),
+    ("status", E::Status), ("syscall", E::Syscall), ("task", E::TaskDir), ("timens_offsets", E::TimensOffsets), ("timers", E::Timers), ("timerslack_ns", E::TimerslackNs), ("uid_map", E::UidMap),
 ];
 const ATTR_FILES: [&str; 6] = ["current", "exec", "fscreate", "keycreate", "prev", "sockcreate"];
 const NS: [&str; 10] = ["cgroup", "ipc", "mnt", "net", "pid", "pid_for_children", "time", "time_for_children", "user", "uts"];
@@ -1225,10 +1230,11 @@ fn proc_flat_net_contains(rel: &str) -> bool {
 fn proc_tgid_only(e: E) -> (r: bool)
     ensures
         r == (e == E::TaskDir || e == E::Autogroup || e == E::CoredumpFilter || e == E::MapFiles
-            || e == E::TimensOffsets || e == E::TimerslackNs),
+            || e == E::TimensOffsets || e == E::TimerslackNs || e == E::Timers),
 {
     match e {
-        E::TaskDir | E::Autogroup | E::CoredumpFilter | E::MapFiles | E::TimensOffsets | E::TimerslackNs => true,
+        E::TaskDir | E::Autogroup | E::CoredumpFilter | E::MapFiles | E::TimensOffsets | E::TimerslackNs
+            | E::Timers => true,
         _ => false,
     }
 }
@@ -2388,6 +2394,83 @@ impl ProcFs {
                         }
                         ci += 1;
                     }
+                }
+                vfs::vops::vec_from_slice(s.as_str().as_bytes())
+            }
+            E::Timers => {
+                // show_timer(), CONFIG_CHECKPOINT_RESTORE: each POSIX timer of
+                // the process, newest first (posix_timers is an hlist each new
+                // timer is added at the head of).
+                // (seq, id, signo, value, notify, tid, clock), copied under the lock
+                let rows: Vec<(u64, i32, u32, u64, i32, u32, u32)> = {
+                    let g = p.timers.lock_irqsave();
+                    let keys = vfs::vops::btree_keys(&*g);
+                    let mut out: Vec<(u64, i32, u32, u64, i32, u32, u32)> = Vec::new();
+                    let mut ki: usize = 0;
+                    while ki < keys.len()
+                        invariant 0 <= ki <= keys@.len(),
+                        decreases keys@.len() - ki,
+                    {
+                        if let Some(tm) = g.get(&keys[ki]) {
+                            out.push((tm.seq, keys[ki], tm.signo, tm.value, tm.notify, tm.tid, tm.clock));
+                        }
+                        ki += 1;
+                    }
+                    out
+                };
+                let mut s = String::new();
+                // seq values are distinct: each round lists the newest timer
+                // older than the one before.
+                let mut below: u64 = u64::MAX;
+                let mut round: usize = 0;
+                while round < rows.len()
+                    invariant 0 <= round <= rows@.len(),
+                    decreases rows@.len() - round,
+                {
+                    let mut best: usize = rows.len();
+                    let mut j: usize = 0;
+                    while j < rows.len()
+                        invariant
+                            0 <= j <= rows@.len(),
+                            best <= rows@.len(),
+                        decreases rows@.len() - j,
+                    {
+                        if rows[j].0 < below && (best == rows.len() || rows[j].0 > rows[best].0) {
+                            best = j;
+                        }
+                        j += 1;
+                    }
+                    if best >= rows.len() {
+                        break;
+                    }
+                    let (seq, id, signo, value, notify, tid, clock) = rows[best];
+                    // si_signo and it_clock are ints: a SIGEV_NONE timer keeps
+                    // the signal number it was given, and CPU clocks are negative.
+                    #[verifier::truncate]
+                    let signo_i = signo as i32;
+                    // process_cpu_timer_create() and thread_cpu_timer_create()
+                    // store PROCESS_CLOCK (-6) and THREAD_CLOCK (-2) for
+                    // CLOCK_PROCESS_CPUTIME_ID and CLOCK_THREAD_CPUTIME_ID.
+                    #[verifier::truncate]
+                    let clock_raw = clock as i32;
+                    let clock_i: i32 = if clock == 2 { -6 } else if clock == 3 { -2 } else { clock_raw };
+                    below = seq;
+                    round += 1;
+                    s.push_str("ID: ");
+                    vfs::vops::push_dec_i64(&mut s, id as i64);
+                    s.push_str("\nsignal: ");
+                    vfs::vops::push_dec_i64(&mut s, signo_i as i64);
+                    s.push('/');
+                    vfs::vops::push_hex_u64_padded(&mut s, value, 16, false);
+                    s.push_str("\nnotify: ");
+                    let base = notify & !4i32;
+                    s.push_str(if base == 1 { "none" } else if base == 2 { "thread" } else { "signal" });
+                    s.push_str(if (notify & 4i32) != 0 { "/tid." } else { "/pid." });
+                    let who = if (notify & 4i32) != 0 { tid } else { p.pid };
+                    vfs::vops::push_dec_u64(&mut s, self.pid_ns.vpid_of(who) as u64);
+                    s.push_str("\nClockID: ");
+                    vfs::vops::push_dec_i64(&mut s, clock_i as i64);
+                    s.push('\n');
                 }
                 vfs::vops::vec_from_slice(s.as_str().as_bytes())
             }

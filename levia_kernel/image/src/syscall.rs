@@ -4796,6 +4796,7 @@ fn sys_timer_create(clock: u32, sev: u64, out: u64) -> R {
         overrun: 0,
         last_overrun: 0,
         queued: false,
+        seq: p.timer_seq.fetch_add(1),
     });
     vfs::vops::drop_val(ts);
     match write_val(out, &id) {

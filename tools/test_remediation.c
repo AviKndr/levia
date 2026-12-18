@@ -4778,6 +4778,94 @@ static void case_ptrace_gstop_exit(void) {
     report_case("ptrace_gstop_exit", ok, det);
 }
 
+/* /proc/<pid>/timers (show_timer(), CONFIG_CHECKPOINT_RESTORE), which CRIU's
+ * dump reads for each process: per timer "ID: <id>", "signal: <signo>/<sigev
+ * value as 16 hex digits>", "notify: <signal|none|thread>/<pid|tid>.<pid>",
+ * "ClockID: <clock>", newest first; mode 0444; not in task directories; a
+ * forked child starts with none. b104 had no such file. */
+static int pt_mk(clockid_t c, int notify, int signo, unsigned long val, int tid, int null_sev) {
+    struct sigevent sev;
+    memset(&sev, 0, sizeof sev);
+    sev.sigev_notify = notify;
+    sev.sigev_signo = signo;
+    sev.sigev_value.sival_ptr = (void *)val;
+    sev._sigev_un._tid = tid;
+    int id = -1;
+    if (syscall(SYS_timer_create, c, null_sev ? NULL : &sev, &id) != 0) return -1;
+    return id;
+}
+static int pt_read(const char *path, char *b, int cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -errno;
+    int n = read(fd, b, cap - 1);
+    close(fd);
+    if (n < 0) return -errno;
+    b[n] = 0;
+    return n;
+}
+static void case_proc_timers(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    char b[2048], exp[2048];
+    int pid = getpid(), tid = (int)syscall(SYS_gettid);
+    int n0 = pt_read("/proc/self/timers", b, sizeof b);
+    B40_CHK(n0 == 0, "before any timer: %d; ", n0);
+    int a = pt_mk(CLOCK_REALTIME, 0, 0, 0, 0, 1);
+    int c = pt_mk(CLOCK_MONOTONIC, SIGEV_SIGNAL, SIGUSR1, 0x1234, 0, 0);
+    int d = pt_mk(CLOCK_BOOTTIME, SIGEV_NONE, 0, 0xabc, 0, 0);
+    int e = pt_mk(CLOCK_REALTIME, SIGEV_SIGNAL | SIGEV_THREAD_ID, SIGRTMIN, 0xdeadbeefcafeUL, tid, 0);
+    int f = pt_mk(CLOCK_MONOTONIC, SIGEV_THREAD, SIGUSR2, 0x77, 0, 0);
+    syscall(SYS_timer_delete, c);
+    int g = pt_mk(CLOCK_TAI, SIGEV_SIGNAL, SIGWINCH, 5, 0, 0);
+    int h = pt_mk(CLOCK_PROCESS_CPUTIME_ID, SIGEV_SIGNAL, SIGALRM, 0xffffffffffffffffUL, 0, 0);
+    B40_CHK(a >= 0 && c >= 0 && d >= 0 && e >= 0 && f >= 0 && g >= 0 && h >= 0, "timer_create %d %d %d %d %d %d %d; ", a, c, d, e, f, g, h);
+    int el = 0;
+    /* CLOCK_PROCESS_CPUTIME_ID reads back as PROCESS_CLOCK, -6 */
+    el += snprintf(exp + el, sizeof exp - el, "ID: %d\nsignal: %d/%016lx\nnotify: signal/pid.%d\nClockID: %d\n", h, SIGALRM, 0xffffffffffffffffUL, pid, -6);
+    el += snprintf(exp + el, sizeof exp - el, "ID: %d\nsignal: %d/%016lx\nnotify: signal/pid.%d\nClockID: %d\n", g, SIGWINCH, 5UL, pid, CLOCK_TAI);
+    el += snprintf(exp + el, sizeof exp - el, "ID: %d\nsignal: %d/%016lx\nnotify: thread/pid.%d\nClockID: %d\n", f, SIGUSR2, 0x77UL, pid, CLOCK_MONOTONIC);
+    el += snprintf(exp + el, sizeof exp - el, "ID: %d\nsignal: %d/%016lx\nnotify: signal/tid.%d\nClockID: %d\n", e, SIGRTMIN, 0xdeadbeefcafeUL, tid, CLOCK_REALTIME);
+    el += snprintf(exp + el, sizeof exp - el, "ID: %d\nsignal: %d/%016lx\nnotify: none/pid.%d\nClockID: %d\n", d, 0, 0xabcUL, pid, CLOCK_BOOTTIME);
+    el += snprintf(exp + el, sizeof exp - el, "ID: %d\nsignal: %d/%016lx\nnotify: signal/pid.%d\nClockID: %d\n", a, SIGALRM, (unsigned long)a, pid, CLOCK_REALTIME);
+    int n = pt_read("/proc/self/timers", b, sizeof b);
+    if (n < 0 || strcmp(b, exp) != 0) {
+        ok = 0;
+        dl += snprintf(det + dl, dl < (int)sizeof det ? sizeof det - dl : 0, "content n=%d [%.90s]; ", n, n > 0 ? b : "");
+    }
+    struct stat st;
+    B40_CHK(stat("/proc/self/timers", &st) == 0 && (st.st_mode & 07777) == 0444, "mode %o; ", (unsigned)(st.st_mode & 07777));
+    char path[64];
+    snprintf(path, sizeof path, "/proc/self/task/%d/timers", tid);
+    errno = 0;
+    int ts = stat(path, &st);
+    B40_CHK(ts != 0 && errno == ENOENT, "task timers stat=%d errno=%d; ", ts, errno);
+    int pp[2];
+    if (pipe(pp) == 0) {
+        pid_t k = fork();
+        if (k == 0) {
+            char cb[256];
+            int cn = pt_read("/proc/self/timers", cb, sizeof cb);
+            char x = cn == 0 ? 'e' : 'n';
+            write(pp[1], &x, 1);
+            _exit(0);
+        }
+        char x = '?';
+        read(pp[0], &x, 1);
+        int s;
+        waitpid(k, &s, 0);
+        close(pp[0]);
+        close(pp[1]);
+        B40_CHK(x == 'e', "forked child's timers not empty (%c); ", x);
+    }
+    syscall(SYS_timer_delete, a);
+    syscall(SYS_timer_delete, d);
+    syscall(SYS_timer_delete, e);
+    syscall(SYS_timer_delete, f);
+    syscall(SYS_timer_delete, g);
+    syscall(SYS_timer_delete, h);
+    report_case("proc_timers", ok, det);
+}
+
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
  * timekeeping update), busy or just after an idle sleep, and time() keeps up
  * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
@@ -4981,6 +5069,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "orphan")) run_case("orphaned_pgrp", case_orphaned_pgrp);
     if (!only || strstr(only, "task_children")) run_case("task_children", case_task_children);
     if (!only || strstr(only, "gstop_exit")) run_case("ptrace_gstop_exit", case_ptrace_gstop_exit);
+    if (!only || strstr(only, "proc_timers")) run_case("proc_timers", case_proc_timers);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);

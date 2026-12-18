@@ -1472,6 +1472,9 @@ pub struct PTimer {
     pub overrun: i32,
     pub last_overrun: i32,
     pub queued: bool,
+    /// The process's creation count when it was made: /proc/<pid>/timers
+    /// lists the newest first.
+    pub seq: u64,
 }
 
 pub fn clock_now_for(p: &Process, c: u32, creator_tid: u32) -> u64 {
