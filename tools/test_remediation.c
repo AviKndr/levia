@@ -4312,6 +4312,413 @@ static void case_sigcont_at_send(void) {
     report_case("sigcont_at_send", ok, det);
 }
 
+/* Batch 46. */
+static long gs_now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L; }
+static int gs_wait(pid_t c, int *st, int flags, int ms) {
+    long end = gs_now_ms() + ms;
+    for (;;) {
+        pid_t w = waitpid(c, st, flags | WNOHANG);
+        if (w == c) return 1;
+        if (w < 0) return -1;
+        if (gs_now_ms() >= end) return 0;
+        usleep(1000);
+    }
+}
+static char gs_state(pid_t pid, pid_t tid) {
+    char path[64], b[256];
+    snprintf(path, sizeof path, "/proc/%d/task/%d/stat", pid, tid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return '?';
+    int n = read(fd, b, sizeof b - 1);
+    close(fd);
+    if (n <= 0) return '?';
+    b[n] = 0;
+    char *q = strrchr(b, ')');
+    return q && q[1] ? q[2] : '?';
+}
+static void gs_reap_traced(pid_t c) {
+    int st;
+    kill(c, SIGKILL);
+    for (int i = 0; i < 20; i++) {
+        if (gs_wait(c, &st, __WALL, 500) != 1) break;
+        if (WIFEXITED(st) || WIFSIGNALED(st)) break;
+        ptrace(PTRACE_CONT, c, 0, 0);
+    }
+}
+static volatile long gs_spin;
+static void *gs_spinner(void *a) { (void)a; for (;;) gs_spin++; return NULL; }
+
+/* A traced process's group stop is a stop its tracer sees (do_jobctl_trap()):
+ * WSTOPSIG SIGSTOP in state 't', SIGCHLD with CLD_STOPPED, no siginfo
+ * (PTRACE_GETSIGINFO and PTRACE_SETSIGINFO are EINVAL), and the signal the
+ * tracer resumes with is dropped. A tracer that is the parent gets one report.
+ * An untraced sibling thread stays stopped after the tracer resumes the traced
+ * thread, until SIGCONT (p82.c). */
+static void case_ptrace_group_stop(void) {
+    char det[640] = "";
+    int dl = 0, ok = 1, st;
+    sigset_t chld, old;
+    sigemptyset(&chld);
+    sigaddset(&chld, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &chld, &old);
+    pid_t c = fork();
+    if (!c) {
+        setpgid(0, 0);
+        ptrace(PTRACE_TRACEME, 0, 0, 0);
+        raise(SIGUSR1);
+        _exit(7);
+    }
+    siginfo_t si;
+    struct timespec z = {0, 0}, w200 = {0, 200000000};
+    int r1 = gs_wait(c, &st, 0, 2000);
+    int s1 = (r1 == 1 && WIFSTOPPED(st)) ? WSTOPSIG(st) : -1;
+    while (sigtimedwait(&chld, &si, &z) > 0) {}
+    ptrace(PTRACE_CONT, c, 0, (void *)(long)SIGSTOP);
+    int r2 = gs_wait(c, &st, 0, 2000);
+    int s2 = (r2 == 1 && WIFSTOPPED(st)) ? WSTOPSIG(st) : -1, hi = r2 == 1 ? (st >> 16) : -1;
+    char stt = gs_state(c, c);
+    int code = -1, sts = -1;
+    if (sigtimedwait(&chld, &si, &w200) > 0) { code = si.si_code; sts = si.si_status; }
+    int again = waitpid(c, &st, WUNTRACED | WNOHANG);
+    siginfo_t gi;
+    memset(&gi, 0, sizeof gi);
+    errno = 0;
+    long g = ptrace(PTRACE_GETSIGINFO, c, 0, &gi);
+    int ge = g < 0 ? errno : 0;
+    errno = 0;
+    long ss = ptrace(PTRACE_SETSIGINFO, c, 0, &gi);
+    int se = ss < 0 ? errno : 0;
+    ptrace(PTRACE_CONT, c, 0, (void *)(long)SIGUSR2);
+    int r3 = gs_wait(c, &st, 0, 2000);
+    int ended = r3 == 1 && WIFEXITED(st) && WEXITSTATUS(st) == 7;
+    B40_CHK(s1 == SIGUSR1 && s2 == SIGSTOP && hi == 0 && stt == 't',
+            "trap: first=%d second=%d high=%d state=%c; ", s1, s2, hi, stt);
+    B40_CHK(code == CLD_STOPPED && sts == SIGSTOP, "sigchld code=%d status=%d; ", code, sts);
+    B40_CHK(again == 0, "second report=%d; ", again);
+    B40_CHK(g == -1 && ge == EINVAL && ss == -1 && se == EINVAL, "getsiginfo=%ld/%d setsiginfo=%ld/%d; ", g, ge, ss, se);
+    B40_CHK(ended, "resume with SIGUSR2: r=%d st=%#x; ", r3, st);
+    if (!ended) gs_reap_traced(c);
+    while (sigtimedwait(&chld, &si, &z) > 0) {}
+    sigprocmask(SIG_SETMASK, &old, NULL);
+
+    int pf[2];
+    if (pipe(pf) == 0) {
+        c = fork();
+        if (!c) {
+            close(pf[0]);
+            setpgid(0, 0);
+            ptrace(PTRACE_TRACEME, 0, 0, 0);
+            pthread_t th;
+            pthread_create(&th, NULL, gs_spinner, NULL);
+            pid_t sib = 0;
+            for (int k = 0; k < 200 && !sib; k++) {
+                char path[64];
+                for (pid_t q = getpid() + 1; q < getpid() + 64; q++) {
+                    snprintf(path, sizeof path, "/proc/self/task/%d", q);
+                    if (access(path, F_OK) == 0) { sib = q; break; }
+                }
+                if (!sib) usleep(1000);
+            }
+            write(pf[1], &sib, sizeof sib);
+            raise(SIGUSR1);
+            char rr = 'r';
+            write(pf[1], &rr, 1);
+            for (;;) pause();
+        }
+        close(pf[1]);
+        pid_t sib = 0;
+        read(pf[0], &sib, sizeof sib);
+        int b1 = gs_wait(c, &st, __WALL, 2000);
+        int t1 = (b1 == 1 && WIFSTOPPED(st)) ? WSTOPSIG(st) : -1;
+        ptrace(PTRACE_CONT, c, 0, (void *)(long)SIGSTOP);
+        int b2 = gs_wait(c, &st, __WALL, 2000);
+        int t2 = (b2 == 1 && WIFSTOPPED(st)) ? WSTOPSIG(st) : -1;
+        usleep(100000);
+        char m1 = gs_state(c, c), q1 = gs_state(c, sib);
+        ptrace(PTRACE_CONT, c, 0, 0);
+        struct pollfd pfd = {pf[0], POLLIN, 0};
+        int resumed = poll(&pfd, 1, 2000) == 1;
+        char x;
+        if (resumed) read(pf[0], &x, 1);
+        usleep(100000);
+        char m2 = gs_state(c, c), q2 = gs_state(c, sib);
+        kill(c, SIGCONT);
+        usleep(100000);
+        char q3 = gs_state(c, sib);
+        B40_CHK(sib > 0 && t1 == SIGUSR1 && t2 == SIGSTOP && m1 == 't' && q1 == 'T' && resumed
+                    && m2 != 't' && m2 != 'T' && q2 == 'T' && q3 != 'T',
+                "threads: sib=%d first=%d second=%d trapped main=%c sib=%c resumed=%d main=%c sib=%c after_cont sib=%c; ",
+                (int)sib, t1, t2, m1, q1, resumed, m2, q2, q3);
+        gs_reap_traced(c);
+        close(pf[0]);
+    }
+    report_case("ptrace_group_stop", ok, det);
+}
+
+/* A tracer that exits detaches its tracees (exit_ptrace()), so a tracee never
+ * stays in a ptrace stop for a tracer that is gone, even one it was entering
+ * as the tracer exited. Mode 0: the tracer resumes with PTRACE_SYSCALL and
+ * exits; mode 1, as seccomp_bpf's fixture: the tracee sends the tracer
+ * SIGUSR1 and the tracer leaves its wait loop. Busy tasks compete (p84.c). */
+#define TE_TRIES 160
+struct te_shm { volatile long cnt; volatile int delay; volatile int tracer; volatile int mode; };
+static volatile sig_atomic_t te_running = 1;
+static void te_usr1(int s) { (void)s; te_running = 0; }
+static void case_ptrace_tracer_exit(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    struct te_shm *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) { report_case("ptrace_tracer_exit", 0, "mmap failed"); return; }
+    pid_t sp[4];
+    for (int s = 0; s < 4; s++) if (!(sp[s] = fork())) { for (;;) {} }
+    int stuck[2] = {0, 0}, tries = TE_TRIES, i;
+    for (i = 0; i < tries && stuck[0] + stuck[1] < 2; i++) {
+        int mode = i & 1;
+        m->cnt = 0;
+        m->delay = (i / 2) % 200 * 20;
+        m->tracer = 0;
+        m->mode = mode;
+        int pf[2];
+        if (pipe(pf)) break;
+        pid_t c = fork();
+        if (!c) {
+            prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+            close(pf[0]);
+            char x = 'x';
+            write(pf[1], &x, 1);
+            close(pf[1]);
+            long after = 0;
+            for (;;) {
+                for (volatile int j = 0; j < m->delay; j++) {}
+                getppid();
+                m->cnt++;
+                if (m->mode == 1 && m->tracer && ++after == 3) kill(m->tracer, SIGUSR1);
+            }
+        }
+        close(pf[1]);
+        char x;
+        read(pf[0], &x, 1);
+        close(pf[0]);
+        pid_t r = fork();
+        if (!r) {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof sa);
+            sa.sa_handler = te_usr1;
+            sigaction(SIGUSR1, &sa, NULL);
+            int st;
+            if (ptrace(PTRACE_SEIZE, c, 0, PTRACE_O_TRACESYSGOOD) != 0) _exit(2);
+            if (ptrace(PTRACE_INTERRUPT, c, 0, 0) != 0) _exit(3);
+            if (waitpid(c, &st, __WALL) != c) _exit(4);
+            m->tracer = getpid();
+            ptrace(PTRACE_SYSCALL, c, 0, 0);
+            if (mode == 0) _exit(0);
+            while (te_running) {
+                if (waitpid(c, &st, __WALL) != c) continue;
+                if (WIFEXITED(st) || WIFSIGNALED(st)) _exit(0);
+                ptrace(PTRACE_SYSCALL, c, 0, 0);
+            }
+            _exit(0);
+        }
+        int st;
+        if (gs_wait(r, &st, 0, 3000) != 1) {
+            dl += snprintf(det + dl, dl < (int)sizeof det ? sizeof det - dl : 0, "tracer hung try=%d mode=%d; ", i, mode);
+            kill(r, SIGKILL);
+            waitpid(r, &st, 0);
+        }
+        usleep(20000);
+        long a = m->cnt;
+        usleep(40000);
+        long b = m->cnt;
+        if (a == b) {
+            stuck[mode]++;
+            dl += snprintf(det + dl, dl < (int)sizeof det ? sizeof det - dl : 0, "stuck try=%d mode=%d state=%c; ", i, mode, gs_state(c, c));
+        }
+        kill(c, SIGKILL);
+        waitpid(c, &st, 0);
+    }
+    for (int s = 0; s < 4; s++) { kill(sp[s], SIGKILL); waitpid(sp[s], NULL, 0); }
+    munmap((void *)m, 4096);
+    ok = stuck[0] + stuck[1] == 0;
+    dl += snprintf(det + dl, dl < (int)sizeof det ? sizeof det - dl : 0, "tries=%d", i);
+    report_case("ptrace_tracer_exit", ok, det);
+}
+
+/* The job-control stop signals do nothing in an orphaned process group;
+ * SIGSTOP always stops (get_signal()). An exit that orphans a process group
+ * with a stopped member sends it SIGHUP and then SIGCONT (kill_orphaned_pgrp();
+ * p83.c). */
+static int op_hup_fd;
+static void op_on_hup(int s) { (void)s; char x = 'H'; write(op_hup_fd, &x, 1); }
+static void case_orphaned_pgrp(void) {
+    char det[512] = "";
+    int dl = 0, ok = 1, st;
+    /* Linked: own group, parent in another group of the session. */
+    pid_t c = fork();
+    if (!c) { setpgid(0, 0); raise(SIGTSTP); _exit(7); }
+    int r = gs_wait(c, &st, WUNTRACED, 1000);
+    int linked_stop = r == 1 && WIFSTOPPED(st) && WSTOPSIG(st) == SIGTSTP;
+    kill(c, SIGKILL);
+    kill(c, SIGCONT);
+    waitpid(c, &st, 0);
+    /* Orphaned: a new session's leader and its child, in one group. */
+    int pr[2];
+    int orph_ok = 0, orph_code = -1;
+    if (pipe(pr) == 0) {
+        pid_t m = fork();
+        if (!m) {
+            close(pr[0]);
+            setsid();
+            pid_t k = fork();
+            if (!k) {
+                raise(SIGTSTP);
+                raise(SIGTTIN);
+                raise(SIGTTOU);
+                _exit(7);
+            }
+            int kst = 0;
+            int kr = gs_wait(k, &kst, WUNTRACED, 1000);
+            int code = kr != 1 ? 1 : WIFEXITED(kst) ? (WEXITSTATUS(kst) == 7 ? 0 : 2) : WIFSTOPPED(kst) ? 100 + WSTOPSIG(kst) : 3;
+            if (kr == 1 && WIFSTOPPED(kst)) { kill(k, SIGKILL); kill(k, SIGCONT); waitpid(k, &kst, 0); }
+            write(pr[1], &code, sizeof code);
+            _exit(0);
+        }
+        close(pr[1]);
+        if (read(pr[0], &orph_code, sizeof orph_code) == sizeof orph_code) orph_ok = orph_code == 0;
+        close(pr[0]);
+        waitpid(m, &st, 0);
+    }
+    B40_CHK(linked_stop, "linked group: TSTP r=%d st=%#x; ", r, st);
+    B40_CHK(orph_ok, "orphaned group: TSTP/TTIN/TTOU code=%d (0 ignored, 1xx stopped by xx); ", orph_code);
+    /* An exit that orphans a stopped group. */
+    int pf[2];
+    if (pipe(pf) == 0) {
+        pid_t m = fork();
+        if (!m) {
+            close(pf[0]);
+            pid_t k = fork();
+            if (!k) {
+                op_hup_fd = pf[1];
+                signal(SIGHUP, op_on_hup);
+                setpgid(0, 0);
+                raise(SIGSTOP);
+                char x = 'C';
+                write(pf[1], &x, 1);
+                _exit(0);
+            }
+            int kst;
+            waitpid(k, &kst, WUNTRACED);
+            _exit(0);
+        }
+        close(pf[1]);
+        waitpid(m, &st, 0);
+        char got[4] = "";
+        int g = 0;
+        long end = gs_now_ms() + 1500;
+        while (gs_now_ms() < end && g < 2) {
+            struct pollfd pfd = {pf[0], POLLIN, 0};
+            if (poll(&pfd, 1, 100) == 1) {
+                char x;
+                if (read(pf[0], &x, 1) == 1) got[g++] = x;
+                else break;
+            }
+        }
+        close(pf[0]);
+        B40_CHK(g == 2 && got[0] == 'H' && got[1] == 'C', "orphaning exit: got=%s; ", g ? got : "nothing");
+    }
+    report_case("orphaned_pgrp", ok, det);
+}
+
+/* /proc/<pid>/task/<tid>/children: "<pid> " for each child the thread forked,
+ * oldest first, zombies included until reaped; not in /proc/<pid>/ (CRIU's
+ * dump reads it: Track B on b102). */
+static void case_task_children(void) {
+    char det[512] = "";
+    int dl = 0, ok = 1, st;
+    char path[96], buf[256], want[128];
+    pid_t me = getpid();
+    pthread_t th;
+    int have_th = pthread_create(&th, NULL, sc_idle_thread, NULL) == 0;
+    usleep(20000);
+    pid_t c1 = fork();
+    if (!c1) { pause(); _exit(0); }
+    pid_t c2 = fork();
+    if (!c2) { _exit(0); }
+    usleep(50000); /* c2 is a zombie */
+    snprintf(path, sizeof path, "/proc/%d/task/%d/children", me, me);
+    int fd = open(path, O_RDONLY);
+    int n = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
+    if (fd >= 0) close(fd);
+    if (n >= 0) buf[n] = 0; else buf[0] = 0;
+    snprintf(want, sizeof want, "%d %d ", c1, c2);
+    B40_CHK(n >= 0 && strcmp(buf, want) == 0, "leader: n=%d got='%.100s' want='%.60s'; ", n, buf, want);
+    waitpid(c2, &st, 0);
+    fd = open(path, O_RDONLY);
+    n = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
+    if (fd >= 0) close(fd);
+    if (n >= 0) buf[n] = 0; else buf[0] = 0;
+    snprintf(want, sizeof want, "%d ", c1);
+    B40_CHK(n >= 0 && strcmp(buf, want) == 0, "after reap: got='%.100s' want='%.60s'; ", buf, want);
+    if (have_th) {
+        pid_t sib = 0;
+        for (pid_t q = me + 1; q < me + 4096 && !sib; q++) {
+            if (q == c1 || q == c2) continue;
+            snprintf(path, sizeof path, "/proc/%d/task/%d", me, q);
+            if (access(path, F_OK) == 0) sib = q;
+        }
+        snprintf(path, sizeof path, "/proc/%d/task/%d/children", me, sib);
+        fd = open(path, O_RDONLY);
+        n = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
+        if (fd >= 0) close(fd);
+        B40_CHK(sib > 0 && n == 0, "other thread %d: n=%d; ", (int)sib, n);
+    }
+    snprintf(path, sizeof path, "/proc/%d/children", me);
+    errno = 0;
+    int pfd = open(path, O_RDONLY);
+    B40_CHK(pfd < 0 && errno == ENOENT, "/proc/<pid>/children fd=%d errno=%d; ", pfd, errno);
+    if (pfd >= 0) close(pfd);
+    snprintf(path, sizeof path, "/proc/%d/task/%d/children", me, me);
+    struct stat sb;
+    B40_CHK(stat(path, &sb) == 0 && (sb.st_mode & 07777) == 0444, "mode %o; ", sb.st_mode & 07777);
+    kill(c1, SIGKILL);
+    waitpid(c1, &st, 0);
+    report_case("task_children", ok, det);
+}
+
+/* The coarse clocks are at most a tick behind (update_vsyscall() at every
+ * timekeeping update), busy or just after an idle sleep, and time() keeps up
+ * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
+ * to 122 ms behind (p85.c), and pidfd_test's whole-second checks failed. */
+static double cc_ts(clockid_t c) { struct timespec x; clock_gettime(c, &x); return x.tv_sec + x.tv_nsec / 1e9; }
+static void case_coarse_clock_fresh(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    double max_rt = 0, max_mono = 0;
+    int time_behind = 0, samples = 0;
+    for (int i = 0; i < 80; i++) {
+        if (i % 8 == 0) usleep(250000); else usleep(10000);
+        double r0 = cc_ts(CLOCK_REALTIME);
+        double rc = cc_ts(CLOCK_REALTIME_COARSE);
+        double m0 = cc_ts(CLOCK_MONOTONIC);
+        double mc = cc_ts(CLOCK_MONOTONIC_COARSE);
+        if (r0 - rc > max_rt) max_rt = r0 - rc;
+        if (m0 - mc > max_mono) max_mono = m0 - mc;
+        samples++;
+    }
+    /* time() against CLOCK_REALTIME across three second boundaries */
+    double end = cc_ts(CLOCK_MONOTONIC) + 3.0;
+    long tchecks = 0;
+    while (cc_ts(CLOCK_MONOTONIC) < end) {
+        double r0 = cc_ts(CLOCK_REALTIME);
+        time_t tt = time(NULL);
+        if ((double)tt < (double)(long)(r0 - 0.025)) time_behind++;
+        tchecks++;
+        if ((tchecks & 1023) == 0) usleep(20000);
+    }
+    B40_CHK(max_rt <= 0.025 && max_mono <= 0.025, "coarse lag realtime=%.4f monotonic=%.4f over %d; ", max_rt, max_mono, samples);
+    B40_CHK(time_behind == 0, "time() behind CLOCK_REALTIME by over 25 ms in %d of %ld reads; ", time_behind, tchecks);
+    report_case("coarse_clock_fresh", ok, det);
+}
+
 /* /proc/<pid>/cwd and /proc/<pid>/fd/N name a directory or file removed while
  * in use by the path it had when removed, with " (deleted)" (d_path of an
  * unlinked dentry), including after a rename. */
@@ -4475,6 +4882,11 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "mm_map")) run_case("prctl_mm_map_and_stat", case_prctl_mm_map_and_stat);
     if (!only || strstr(only, "buf_lock")) run_case("so_buf_lock", case_so_buf_lock);
     if (!only || strstr(only, "sigcont")) run_case("sigcont_at_send", case_sigcont_at_send);
+    if (!only || strstr(only, "group_stop")) run_case("ptrace_group_stop", case_ptrace_group_stop);
+    if (!only || strstr(only, "tracer_exit")) run_case("ptrace_tracer_exit", case_ptrace_tracer_exit);
+    if (!only || strstr(only, "orphan")) run_case("orphaned_pgrp", case_orphaned_pgrp);
+    if (!only || strstr(only, "task_children")) run_case("task_children", case_task_children);
+    if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

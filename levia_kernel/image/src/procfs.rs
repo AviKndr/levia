@@ -87,6 +87,7 @@ enum E {
     Auxv,
     Personality,
     ClearRefs,
+    Children,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,6 +147,7 @@ spec fn spec_e_to_u8(e: E) -> u8 {
         E::Auxv => 46u8,
         E::Personality => 47u8,
         E::ClearRefs => 48u8,
+        E::Children => 49u8,
     }
 }
 
@@ -199,6 +201,7 @@ spec fn spec_u8_to_e(v: u8) -> Option<E> {
         46u8 => Some(E::Auxv),
         47u8 => Some(E::Personality),
         48u8 => Some(E::ClearRefs),
+        49u8 => Some(E::Children),
         _ => None,
     }
 }
@@ -206,7 +209,7 @@ spec fn spec_u8_to_e(v: u8) -> Option<E> {
 fn e_to_u8(e: E) -> (r: u8)
     ensures
         r == spec_e_to_u8(e),
-        1 <= r && r <= 48,
+        1 <= r && r <= 49,
 {
     match e {
         E::PidDir => 1,
@@ -257,13 +260,14 @@ fn e_to_u8(e: E) -> (r: u8)
         E::Auxv => 46,
         E::Personality => 47,
         E::ClearRefs => 48,
+        E::Children => 49,
     }
 }
 
 fn u8_to_e(v: u8) -> (r: Option<E>)
     ensures
         r == spec_u8_to_e(v),
-        r.is_some() <==> (1 <= v && v <= 48),
+        r.is_some() <==> (1 <= v && v <= 49),
 {
     match v {
         1 => Some(E::PidDir),
@@ -314,20 +318,21 @@ fn u8_to_e(v: u8) -> (r: Option<E>)
         46 => Some(E::Auxv),
         47 => Some(E::Personality),
         48 => Some(E::ClearRefs),
+        49 => Some(E::Children),
         _ => None,
     }
 }
 
 proof fn lemma_e_u8_roundtrip(e: E)
     ensures
-        1 <= spec_e_to_u8(e) <= 48,
+        1 <= spec_e_to_u8(e) <= 49,
         spec_u8_to_e(spec_e_to_u8(e)) == Some(e),
 {
 }
 
 proof fn lemma_u8_e_roundtrip(v: u8)
     requires
-        1 <= v && v <= 48,
+        1 <= v && v <= 49,
     ensures
         spec_u8_to_e(v).is_some(),
         spec_e_to_u8(spec_u8_to_e(v).unwrap()) == v,
@@ -357,7 +362,7 @@ spec fn spec_dec(ino: Ino) -> Option<(u32, E, u32)> {
 proof fn lemma_enc_bv_props(pid: u32, e_u8: u8, idx: u32)
     requires
         pid <= PROC_PID_MAX,
-        1 <= e_u8 && e_u8 <= 48,
+        1 <= e_u8 && e_u8 <= 49,
         idx <= 0xffffu32,
     ensures
         (((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) & (1u64 << 62)) != 0,
@@ -368,7 +373,7 @@ proof fn lemma_enc_bv_props(pid: u32, e_u8: u8, idx: u32)
         ((((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) & (1u64 << 61)) == 0),
 {
     assert(
-        (pid <= 0x3f_ffffu32 && 1u8 <= e_u8 && e_u8 <= 48u8 && idx <= 0xffffu32) ==> (
+        (pid <= 0x3f_ffffu32 && 1u8 <= e_u8 && e_u8 <= 49u8 && idx <= 0xffffu32) ==> (
             (((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) & (1u64 << 62)) != 0u64
             && (((((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) >> 16) & 0xffu64) as u8) == e_u8
             && (((((1u64 << 62) | ((pid as u64) << 24) | ((e_u8 as u64) << 16) | ((idx as u64) & 0xffffu64)) >> 24) & 0x3f_ffffu64) as u32) == pid
@@ -1037,8 +1042,8 @@ exec static NET_PATHS_CLASS: LockClass = LockClass::new("proc_sys_net");
 exec static MAPS_CUR_CLASS: LockClass = LockClass::new("proc_maps_cur");
 exec static MAP_NAMES_CLASS: LockClass = LockClass::new("proc_map_files");
 
-const FILES: [(&str, E); 40] = [
-    ("attr", E::AttrDir), ("autogroup", E::Autogroup), ("auxv", E::Auxv), ("cgroup", E::Cgroup), ("clear_refs", E::ClearRefs), ("cmdline", E::Cmdline), ("comm", E::Comm), ("coredump_filter", E::CoredumpFilter), ("cwd", E::Cwd), ("environ", E::Environ), ("exe", E::Exe),
+const FILES: [(&str, E); 41] = [
+    ("attr", E::AttrDir), ("autogroup", E::Autogroup), ("auxv", E::Auxv), ("cgroup", E::Cgroup), ("children", E::Children), ("clear_refs", E::ClearRefs), ("cmdline", E::Cmdline), ("comm", E::Comm), ("coredump_filter", E::CoredumpFilter), ("cwd", E::Cwd), ("environ", E::Environ), ("exe", E::Exe),
     ("fd", E::FdDir), ("fdinfo", E::FdInfoDir), ("io", E::Io), ("limits", E::Limits), ("map_files", E::MapFiles), ("maps", E::Maps), ("mem", E::Mem),
     ("gid_map", E::GidMap), ("mountinfo", E::Mountinfo), ("mounts", E::Mounts), ("ns", E::NsDir), ("numa_maps", E::NumaMaps), ("oom_score", E::OomScore), ("oom_score_adj", E::OomScoreAdj),
     ("pagemap", E::Pagemap), ("personality", E::Personality), ("root", E::Root), ("sched", E::Sched), ("schedstat", E::Schedstat), ("setgroups", E::Setgroups), ("smaps", E::Smaps), ("stat", E::Stat), ("statm", E::Statm),
@@ -1228,6 +1233,18 @@ fn proc_tgid_only(e: E) -> (r: bool)
     }
 }
 
+/// The entries only tid_base_stuff has: /proc/<pid>/task/<tid>/ lists and
+/// looks them up, /proc/<pid>/ neither (CONFIG_PROC_CHILDREN's `children`).
+fn proc_tid_only(e: E) -> (r: bool)
+    ensures
+        r == (e == E::Children),
+{
+    match e {
+        E::Children => true,
+        _ => false,
+    }
+}
+
 /// The mode of a per-pid regular file, as fs/proc/base.c gives it.
 fn proc_pid_file_mode(e: E, idx: u32) -> (m: u32)
     ensures
@@ -1254,7 +1271,9 @@ fn proc_lookup_files(name: &str, allow_task_dir: bool) -> Option<E> {
         decreases FILES@.len() - i,
     {
         let (f, e) = FILES[i];
-        if (allow_task_dir || !proc_tgid_only(e)) && vfs::vops::str_eq(f, name) {
+        if (allow_task_dir || !proc_tgid_only(e)) && !(allow_task_dir && proc_tid_only(e))
+            && vfs::vops::str_eq(f, name)
+        {
             return Some(e);
         }
         i += 1;
@@ -1800,7 +1819,6 @@ impl ProcFs {
 
     fn state(p: &Process, tid: u32) -> char {
         if p.zombie.load() { return 'Z'; }
-        if p.stopped.load() { return 'T'; }
         let target = if tid != 0 { tid } else { p.pid };
         let thsg = p.threads.lock_irqsave();
         let ths = thsg.borrow();
@@ -1824,8 +1842,21 @@ impl ProcFs {
             Some(i) => Some(i),
             None => if tlen == 0 { None } else { Some(0) },
         };
-        if let Some(i) = idx {
-            if ths[i].ptrace_stopped.load() { return 't'; }
+        // A thread in a ptrace stop is 't'; a group stop is 'T', except for a
+        // traced thread its tracer resumed from its group-stop trap.
+        match idx {
+            Some(i) => {
+                if ths[i].ptrace_stopped.load() { return 't'; }
+                if p.stopped.load()
+                    && !(ths[i].ptracer_pid.load_relaxed() != 0
+                        && ths[i].gstop_trapped_seq.load() == p.gstop_seq.load())
+                {
+                    return 'T';
+                }
+            }
+            None => {
+                if p.stopped.load() { return 'T'; }
+            }
         }
         let running = match idx {
             Some(i) => {
@@ -2335,6 +2366,30 @@ impl ProcFs {
             E::ClearRefs => {
                 // proc_clear_refs_operations has no read
                 return Err(EINVAL);
+            }
+            E::Children => {
+                // children_seq_show(): "<pid> " for each child of the thread,
+                // oldest first, zombies included. Levia keeps children per
+                // process, so the leader's file lists them all and the other
+                // threads' files are empty; Linux lists a child under the
+                // thread that forked it.
+                let mut s = String::new();
+                if idx == p.pid {
+                    let kids = p.children.lock_irqsave().clone();
+                    let mut ci: usize = 0;
+                    while ci < kids.len()
+                        invariant 0 <= ci <= kids@.len(),
+                        decreases kids@.len() - ci,
+                    {
+                        let v = self.pid_ns.vpid_of(kids[ci].pid);
+                        if v != 0 {
+                            vfs::vops::push_dec_u64(&mut s, v as u64);
+                            s.push(' ');
+                        }
+                        ci += 1;
+                    }
+                }
+                vfs::vops::vec_from_slice(s.as_str().as_bytes())
             }
             E::NumaMaps => {
                 proc_ptrace_read_ok(&p)?;
@@ -4075,7 +4130,7 @@ impl FileSystem for ProcFs {
                     decreases FILES@.len() - fi,
                 {
                     let (n, x) = FILES[fi];
-                    if !(e == E::Task && proc_tgid_only(x)) {
+                    if !(e == E::Task && proc_tgid_only(x)) && !(e == E::PidDir && proc_tid_only(x)) {
                         v.push(DirEntry { ino: enc(p.pid, x, tid), name: String::from(n), dtype: if Self::is_dir(x) { 4 } else if Self::is_link(x) { 10 } else { 8 } });
                     }
                     fi += 1;

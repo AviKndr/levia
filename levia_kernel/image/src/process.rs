@@ -2656,6 +2656,13 @@ pub struct Thread {
     pub ptrace_siginfo: SpinLock<crate::signal::Info>,
     pub ptrace_wq: WaitQueue,
     pub ptrace_seized: AtomicBoolCell,
+    /// The process's `gstop_seq` when this thread last stopped for its tracer
+    /// as its part in a group stop (`do_jobctl_trap()`): a traced thread
+    /// does so once per group stop and runs on when its tracer resumes it.
+    pub gstop_trapped_seq: AtomicU64Cell,
+    /// In a group-stop trap of a tracee not seized, which has no siginfo:
+    /// PTRACE_GETSIGINFO and PTRACE_SETSIGINFO are EINVAL.
+    pub ptrace_no_siginfo: AtomicBoolCell,
     pub files_override: SpinLock<Option<Shared<FilesTable>>>,
     pub has_files_override: AtomicBoolCell,
     /// PF_EXITING: exit_thread() is past its PTRACE_EVENT_EXIT stop. TSYNC
@@ -2763,6 +2770,8 @@ pub struct Process {
     /// when the signal was already dequeued (Linux clears
     /// `JOBCTL_STOP_DEQUEUED`).
     pub stop_stamp: [AtomicU64Cell; 4],
+    /// Group stops begun in this process, counted as each begins.
+    pub gstop_seq: AtomicU64Cell,
     pub stop_wq: WaitQueue,
     pub ptraced: SpinLock<Vec<u32>>,
     /// Exits of tasks this process traced, for its wait() (exit_notify()).
@@ -3386,6 +3395,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         vfork_done: SpinLock::new(&P_VFORK_DONE, None), stopped: AtomicBoolCell::new(false),
         stop_sig: AtomicU32Cell::new(0), stop_reported: AtomicBoolCell::new(false), continued: AtomicBoolCell::new(false),
         cont_seq: AtomicU64Cell::new(0),
+        gstop_seq: AtomicU64Cell::new(0),
         stop_stamp: [AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0)],
         stop_wq: WaitQueue::with_class(&P_STOP_WQ),
         ptraced: SpinLock::new(&P_PTRACED, Vec::new()),
@@ -3498,6 +3508,8 @@ fn new_thread(tid: u32, p: Arc<Process>, sigmask: u64) -> Arc<Thread> {
         ptrace_siginfo: SpinLock::new(&P_PTRACE_SI, [0u8; 128]),
         ptrace_wq: WaitQueue::with_class(&P_PTRACE_WQ),
         ptrace_seized: AtomicBoolCell::new(false),
+        gstop_trapped_seq: AtomicU64Cell::new(0),
+        ptrace_no_siginfo: AtomicBoolCell::new(false),
         files_override: SpinLock::new(&T_FILES_OVR, None),
         has_files_override: AtomicBoolCell::new(false),
         exiting: AtomicBoolCell::new(false),
@@ -4711,6 +4723,42 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
                     if has_zombie {
                         init.child_wq.wake_all();
                         crate::signal::send_process(&init, crate::signal::SIGCHLD);
+                    }
+                }
+            }
+        }
+        // exit_notify(): a process group this exit orphans while one of its
+        // members is stopped gets SIGHUP and then SIGCONT (kill_orphaned_pgrp()):
+        // each child's group, the children now under their reaper, and this
+        // process's own group, without this process.
+        {
+            let my_pg = p.pgid.load();
+            let my_sid = p.sid.load();
+            let mut oi: usize = 0;
+            while oi < kids.len()
+                invariant 0 <= oi <= kids@.len(),
+                decreases kids@.len() - oi,
+            {
+                let kpg = kids[oi].pgid.load();
+                if kpg != my_pg && kids[oi].sid.load() == my_sid {
+                    let ms = crate::signal::pgrp_members(kpg);
+                    if crate::signal::pgrp_will_be_orphaned(&ms, kpg, 0)
+                        && crate::signal::pgrp_has_stopped(&ms, kpg)
+                    {
+                        crate::tty::signal_pgrp(kpg, crate::signal::SIGHUP);
+                        crate::tty::signal_pgrp(kpg, crate::signal::SIGCONT);
+                    }
+                }
+                oi += 1;
+            }
+            if let Some(par) = p.parent_proc() {
+                if par.pgid.load() != my_pg && par.sid.load() == my_sid {
+                    let ms = crate::signal::pgrp_members(my_pg);
+                    if crate::signal::pgrp_will_be_orphaned(&ms, my_pg, p.pid)
+                        && crate::signal::pgrp_has_stopped(&ms, my_pg)
+                    {
+                        crate::tty::signal_pgrp(my_pg, crate::signal::SIGHUP);
+                        crate::tty::signal_pgrp(my_pg, crate::signal::SIGCONT);
                     }
                 }
             }

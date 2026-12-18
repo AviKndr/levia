@@ -80,6 +80,44 @@ fn notify_parent_state(p: &Process, status: i32) {
     }
 }
 
+/// The processes in group `pgid`, with what will_become_orphaned_pgrp() and
+/// has_stopped_jobs() look at. A process whose parent is gone counts as
+/// init's child.
+pub fn pgrp_members(pgid: u32) -> (out: Vec<PgrpMember>)
+    ensures
+        forall|k: int| 0 <= k < out@.len() ==> (#[trigger] out@[k]).pgid == pgid,
+{
+    let procs = process::all_processes();
+    let mut out: Vec<PgrpMember> = Vec::new();
+    let mut i: usize = 0;
+    while i < procs.len()
+        invariant
+            0 <= i <= procs@.len(),
+            forall|k: int| 0 <= k < out@.len() ==> (#[trigger] out@[k]).pgid == pgid,
+        decreases procs@.len() - i,
+    {
+        let q = &procs[i];
+        if q.pgid.load() == pgid {
+            let (ppid, ppgid, psid) = match q.parent_proc() {
+                Some(pp) => (pp.pid, pp.pgid.load(), pp.sid.load()),
+                None => (1u32, 0u32, 0u32),
+            };
+            out.push(PgrpMember {
+                pgid,
+                pid: q.pid,
+                sid: q.sid.load(),
+                parent_pid: ppid,
+                parent_pgid: ppgid,
+                parent_sid: psid,
+                alive: !q.zombie.load(),
+                stopped: q.stopped.load(),
+            });
+        }
+        i += 1;
+    }
+    out
+}
+
 /// What prepare_signal() does when a signal is sent, before it is queued:
 /// SIGCONT ends a stop whatever the mask and drops queued stop signals, a stop
 /// signal drops a queued SIGCONT, and SIGKILL wakes a stopped process.
@@ -461,8 +499,74 @@ pub fn maybe_stop_current() {
         None => return,
     };
     let p = &t.process;
+    // do_jobctl_trap(): a traced thread takes part in a group stop by
+    // stopping for its tracer, once per group stop, with the stop signal as
+    // its code (and PTRACE_EVENT_STOP when seized). When the tracer resumes
+    // it, it runs while untraced threads stay stopped, and the signal the
+    // tracer resumes it with is dropped (p82.c).
+    if t.ptracer_pid.load_relaxed() != 0 {
+        let seq = p.gstop_seq.load();
+        if p.stopped.load()
+            && t.gstop_trapped_seq.load() != seq
+            && !has_fatal_signal(t.pending.load(), p.pending.load(), p.exiting.load())
+        {
+            t.gstop_trapped_seq.store(seq);
+            let sig = p.stop_sig.load();
+            let sig = if sig <= 64 { sig } else { SIGSTOP };
+            let seized = t.ptrace_seized.load();
+            let code = group_stop_trap_code(sig, seized);
+            if seized {
+                // ptrace_do_notify(): the stop signal, its code, and the
+                // tracee's pid and uid.
+                let mut si = info(sig, code as i32);
+                let self_vtid = p.ns.lock_irqsave().pid.vpid_of(t.tid);
+                crate::ptrace::ptrace_put_u32_le(&mut si, 16, self_vtid);
+                crate::ptrace::ptrace_put_u32_le(&mut si, 20, crate::nsproxy::uid_to_ns(crate::perm::current_uid()));
+                *t.ptrace_siginfo.lock_irqsave() = si;
+            }
+            t.ptrace_no_siginfo.store(!seized);
+            t.ptrace_stop_sig.store(code);
+            t.ptrace_stop_reported.store(false);
+            t.ptrace_resume_sig.store(0);
+            t.ptrace_stopped.store(true);
+            // No stop for a tracer that has exited (see ptrace_notify_event()).
+            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
+            if t.ptracer_pid.load() == 0 {
+                t.ptrace_stopped.store(false);
+            } else {
+                let tpid = t.ptracer_pid.load();
+                if let Some(tracer) = process::find_process(tpid) {
+                    let (sa_handler, sa_flags) = {
+                        let sh = tracer.sighand.lock_irqsave().clone();
+                        let act = sh.lock_irqsave()[SIGCHLD as usize];
+                        (act.sa_handler, act.sa_flags)
+                    };
+                    if should_send_chld_sig(sa_handler, sa_flags) {
+                        // do_notify_parent_cldstop(for_ptracer, CLD_STOPPED)
+                        let vpid = tracer.ns.lock_irqsave().pid.vpid_of(t.tid);
+                        let cinfo = chld_info(vpid, p.cred().uid, crate::process::encode_wait_stop(sig), p.utime_ns.load());
+                        send_process_info(&tracer, SIGCHLD, cinfo);
+                    }
+                    tracer.child_wq.wake_all();
+                }
+                while t.ptrace_stopped.load()
+                    && ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) == 0
+                {
+                    t.ptrace_wq.wait_until(|| {
+                        !t.ptrace_stopped.load()
+                            || ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) != 0
+                    });
+                }
+            }
+            t.ptrace_no_siginfo.store(false);
+            let _ = t.ptrace_resume_sig.swap(0);
+        }
+        if t.ptracer_pid.load() != 0 {
+            return;
+        }
+    }
     while should_continue_group_stop_wait(
-        p.stopped.load(),
+        p.stopped.load() && !(t.ptracer_pid.load_relaxed() != 0 && t.gstop_trapped_seq.load() == p.gstop_seq.load()),
         t.pending.load(),
         p.pending.load(),
         p.exiting.load(),
@@ -482,9 +586,12 @@ pub fn maybe_stop_current() {
 pub fn exit_work_pending() -> bool {
     let deliv = pending_for_current();
     match current_thread() {
+        // A traced thread that has trapped for this group stop runs on.
         Some(t) => has_exit_work(
             deliv,
-            t.process.stopped.load(),
+            t.process.stopped.load()
+                && !(t.ptracer_pid.load_relaxed() != 0
+                    && t.gstop_trapped_seq.load() == t.process.gstop_seq.load()),
             t.ptrace_stopped.load(),
         ),
         None => has_exit_work(deliv, false, false),
@@ -823,6 +930,12 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
             t.ptrace_stop_reported.store(false);
             t.ptrace_resume_sig.store(0);
             t.ptrace_stopped.store(true);
+            // No stop for a tracer that has exited (see ptrace_notify_event()).
+            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
+            if t.ptracer_pid.load() == 0 {
+                t.ptrace_stopped.store(false);
+                continue;
+            }
             let tpid = t.ptracer_pid.load();
             if let Some(tracer) = process::find_process(tpid) {
                 let (sa_handler, sa_flags) = {
@@ -883,52 +996,62 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
             }
         };
         let mut si = if from_own { dequeue(&t.sigq, &t.pending, sig) } else { dequeue(&p.sigq, &p.pending, sig) };
-        // A signal the tracer resumes with is acted on whatever was sent
-        // before it: stock stops for an injected SIGSTOP even after a SIGCONT
-        // (p81.c), so only a signal taken from the queue checks its stamp.
+        // A stop signal the tracer resumes with is checked against SIGCONTs
+        // sent since this stop began, not since the signal was sent: SIGCONT
+        // during a signal-delivery stop clears JOBCTL_STOP_DEQUEUED, which
+        // ptrace_signal() sets, but one sent before it does not (p81.c).
         let mut from_tracer = false;
+        let mut cont_snap: u64 = 0;
         if sig != SIGKILL && t.ptracer_pid.load_relaxed() != 0 {
             *t.ptrace_siginfo.lock_irqsave() = si;
             t.ptrace_stop_sig.store(sig);
             t.ptrace_stop_reported.store(false);
             t.ptrace_resume_sig.store(0);
+            cont_snap = p.cont_seq.load();
             t.ptrace_stopped.store(true);
-            let tpid = t.ptracer_pid.load();
-            if let Some(tracer) = process::find_process(tpid) {
-                let (sa_handler, sa_flags) = {
-                    let sh = tracer.sighand.lock_irqsave().clone();
-                    let act = sh.lock_irqsave()[SIGCHLD as usize];
-                    (act.sa_handler, act.sa_flags)
-                };
-                if should_send_chld_sig(sa_handler, sa_flags) {
-                    let vpid = tracer.ns.lock_irqsave().pid.vpid_of(t.tid);
-                    let cinfo = chld_trapped_info(vpid, p.cred().uid, sig, p.utime_ns.load());
-                    send_process_info(&tracer, SIGCHLD, cinfo);
+            // No stop for a tracer that has exited (see
+            // ptrace_notify_event()): the signal is acted on as if untraced.
+            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
+            if t.ptracer_pid.load() == 0 {
+                t.ptrace_stopped.store(false);
+            } else {
+                let tpid = t.ptracer_pid.load();
+                if let Some(tracer) = process::find_process(tpid) {
+                    let (sa_handler, sa_flags) = {
+                        let sh = tracer.sighand.lock_irqsave().clone();
+                        let act = sh.lock_irqsave()[SIGCHLD as usize];
+                        (act.sa_handler, act.sa_flags)
+                    };
+                    if should_send_chld_sig(sa_handler, sa_flags) {
+                        let vpid = tracer.ns.lock_irqsave().pid.vpid_of(t.tid);
+                        let cinfo = chld_trapped_info(vpid, p.cred().uid, sig, p.utime_ns.load());
+                        send_process_info(&tracer, SIGCHLD, cinfo);
+                    }
+                    tracer.child_wq.wake_all();
                 }
-                tracer.child_wq.wake_all();
+                while t.ptrace_stopped.load()
+                    && ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) == 0
+                {
+                    t.ptrace_wq.wait_until(|| {
+                        !t.ptrace_stopped.load()
+                            || ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) != 0
+                    });
+                }
+                if ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) != 0 {
+                    return Some(SIGKILL as i32);
+                }
+                if pre_restarted && regs.user_regs.pc != continue_addr.wrapping_sub(4) {
+                    handled_ret = None;
+                    pre_restarted = false;
+                }
+                let rsig = t.ptrace_resume_sig.swap(0);
+                if !valid_sig(rsig) {
+                    continue;
+                }
+                sig = rsig;
+                si = *t.ptrace_siginfo.lock_irqsave();
+                from_tracer = true;
             }
-            while t.ptrace_stopped.load()
-                && ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) == 0
-            {
-                t.ptrace_wq.wait_until(|| {
-                    !t.ptrace_stopped.load()
-                        || ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) != 0
-                });
-            }
-            if ((p.pending.load() | t.pending.load()) & bit(SIGKILL)) != 0 {
-                return Some(SIGKILL as i32);
-            }
-            if pre_restarted && regs.user_regs.pc != continue_addr.wrapping_sub(4) {
-                handled_ret = None;
-                pre_restarted = false;
-            }
-            let rsig = t.ptrace_resume_sig.swap(0);
-            if !valid_sig(rsig) {
-                continue;
-            }
-            sig = rsig;
-            si = *t.ptrace_siginfo.lock_irqsave();
-            from_tracer = true;
         }
         let act = {
             let h = p.sighand.lock_irqsave();
@@ -938,28 +1061,55 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
         match plan_signal_delivery(p.pid, sig, act.sa_handler) {
             DeliveryPlan::ContinueLoop => continue,
             DeliveryPlan::StopProcess { status } => {
+                // get_signal(): the job-control stop signals do nothing in an
+                // orphaned process group; SIGSTOP always stops.
+                if sig != SIGSTOP {
+                    let pg = p.pgid.load();
+                    let ms = pgrp_members(pg);
+                    if pgrp_will_be_orphaned(&ms, pg, 0) {
+                        continue;
+                    }
+                }
                 // A SIGCONT sent after this signal ends the stop, even one sent
                 // between its dequeue and here, which found nothing stopped:
                 // do_signal_stop() gives up once SIGCONT has cleared
                 // JOBCTL_STOP_DEQUEUED.
-                if !from_tracer && is_stop_signal(sig) && p.cont_seq.load() != p.stop_stamp[(sig - SIGSTOP) as usize].load() {
+                let stamp = if !is_stop_signal(sig) {
+                    0u64
+                } else if from_tracer {
+                    cont_snap
+                } else {
+                    p.stop_stamp[(sig - SIGSTOP) as usize].load()
+                };
+                if is_stop_signal(sig) && p.cont_seq.load() != stamp {
                     continue;
                 }
+                // A tracer that is the real parent hears of the stop from its
+                // group-stop trap, not as a group stop: Linux sends the real
+                // parent CLD_STOPPED only for an untraced or reparented task.
+                let tpid_now = t.ptracer_pid.load();
+                let traced_by_parent = tpid_now != 0 && match p.parent_proc() {
+                    Some(pp) => pp.pid == tpid_now,
+                    None => false,
+                };
                 p.stop_sig.store(sig);
-                p.stop_reported.store(false);
+                p.stop_reported.store(traced_by_parent);
                 p.continued.store(false);
+                let _ = p.gstop_seq.fetch_add(1);
                 p.stopped.store(true);
                 let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
                 // A SIGCONT that saw `stopped` still false resumed nothing, so
                 // check again; a sibling may already sleep on `stopped`.
-                if !from_tracer && is_stop_signal(sig) && p.cont_seq.load() != p.stop_stamp[(sig - SIGSTOP) as usize].load() {
+                if is_stop_signal(sig) && p.cont_seq.load() != stamp {
                     if p.stopped.swap(false) {
                         p.stop_sig.store(0);
                         p.stop_wq.wake_all();
                     }
                     continue;
                 }
-                notify_parent_state(p, status);
+                if !traced_by_parent {
+                    notify_parent_state(p, status);
+                }
                 let ths = p.threads.lock_irqsave().clone();
                 let mut ti: usize = 0;
                 while ti < ths.len()
@@ -977,21 +1127,8 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
                     }
                     ti += 1;
                 }
-                while should_continue_group_stop_wait(
-                    p.stopped.load(),
-                    0,
-                    p.pending.load(),
-                    false,
-                ) {
-                    p.stop_wq.wait_until(|| {
-                        !should_continue_group_stop_wait(
-                            p.stopped.load(),
-                            0,
-                            p.pending.load(),
-                            false,
-                        )
-                    });
-                }
+                // Stopped here, or, traced, trapped for the tracer.
+                maybe_stop_current();
                 continue;
             }
             DeliveryPlan::Terminate { status, try_core } => {

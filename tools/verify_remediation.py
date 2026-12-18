@@ -103,6 +103,11 @@ EXPECTED_CASES = [
     "prctl_mm_map_and_stat",
     "so_buf_lock",
     "sigcont_at_send",
+    "ptrace_group_stop",
+    "ptrace_tracer_exit",
+    "orphaned_pgrp",
+    "task_children",
+    "coarse_clock_fresh",
 ]
 
 

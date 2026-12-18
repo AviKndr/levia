@@ -795,15 +795,19 @@ fn split_vdso_time(s: u128, shift: u32) -> (u64, u64) {
 }
 
 /// update_vsyscall(): the clocks as of now, each under its sequence count
-/// (vdso_write_begin/end). Called by the timekeeper CPU at every tick and
-/// when the wall clock is set; serialised by being one CPU's, or with
-/// interrupts off.
+/// (vdso_write_begin/end). Called at every tick by the timekeeper CPU, or by
+/// a ticking CPU while the timekeeper's tick is stopped, and when the wall
+/// clock is set; serialised by TIME_FRAME. A tick's update older than the
+/// page's is dropped, so the coarse clocks never go backwards.
 pub fn update(now_cnt: u64) {
     let tf_g = TIME_FRAME.lock_irqsave();
     let tf: &Frame = match *tf_g {
         Some(ref f) => &**f,
         None => return,
     };
+    if now_cnt != 0 && now_cnt < LAST_UPDATE.load() {
+        return;
+    }
     let init_static = !VDSO_STATIC_INIT.load_relaxed();
     let (c0, mult, shift) = if now_cnt != 0 {
         #[verifier::truncate]

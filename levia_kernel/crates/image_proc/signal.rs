@@ -1716,6 +1716,88 @@ pub fn sigq_remove_mask(q: &mut Vec<(u32, Info)>, mask: u64)
     *q = out;
 }
 
+/// A process as will_become_orphaned_pgrp() and has_stopped_jobs() see it.
+#[derive(Clone, Copy)]
+pub struct PgrpMember {
+    pub pgid: u32,
+    pub pid: u32,
+    pub sid: u32,
+    pub parent_pid: u32,
+    pub parent_pgid: u32,
+    pub parent_sid: u32,
+    pub alive: bool,
+    pub stopped: bool,
+}
+
+/// `m` ties group `pgid` to the rest of its session: a live member other than
+/// `ignored` whose parent is not init and sits in another group of the same
+/// session.
+pub open spec fn spec_pgrp_link(m: PgrpMember, pgid: u32, ignored: u32) -> bool {
+    m.pgid == pgid && m.alive && m.pid != ignored && m.parent_pid != 1u32
+        && m.parent_pgid != pgid && m.parent_sid == m.sid
+}
+
+/// will_become_orphaned_pgrp(): no member but `ignored` ties group `pgid` to
+/// another group of its session. The job-control stop signals do nothing in
+/// such a group, and an exit that orphans one with a stopped member sends it
+/// SIGHUP and SIGCONT.
+pub fn pgrp_will_be_orphaned(ms: &Vec<PgrpMember>, pgid: u32, ignored: u32) -> (yes: bool)
+    ensures
+        yes <==> (forall|k: int| 0 <= k < ms@.len() ==> !spec_pgrp_link(#[trigger] ms@[k], pgid, ignored)),
+{
+    let n = ms.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == ms@.len(),
+            forall|k: int| 0 <= k < i ==> !spec_pgrp_link(#[trigger] ms@[k], pgid, ignored),
+        decreases n - i,
+    {
+        let m = ms[i];
+        if m.pgid == pgid && m.alive && m.pid != ignored && m.parent_pid != 1u32
+            && m.parent_pgid != pgid && m.parent_sid == m.sid
+        {
+            assert(spec_pgrp_link(ms@[i as int], pgid, ignored));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// has_stopped_jobs(): some member of group `pgid` is stopped.
+pub fn pgrp_has_stopped(ms: &Vec<PgrpMember>, pgid: u32) -> (yes: bool)
+    ensures
+        yes <==> (exists|k: int| 0 <= k < ms@.len() && (#[trigger] ms@[k]).pgid == pgid && ms@[k].stopped),
+{
+    let n = ms.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == ms@.len(),
+            forall|k: int| 0 <= k < i ==> !((#[trigger] ms@[k]).pgid == pgid && ms@[k].stopped),
+        decreases n - i,
+    {
+        if ms[i].pgid == pgid && ms[i].stopped {
+            assert(ms@[i as int].pgid == pgid && ms@[i as int].stopped);
+            return true;
+        }
+        i += 1;
+    }
+    true && false
+}
+
+/// The code a group-stop trap reports (do_jobctl_trap()): the stop signal,
+/// with PTRACE_EVENT_STOP above it for a seized tracee.
+pub const fn group_stop_trap_code(sig: u32, seized: bool) -> (code: u32)
+    requires sig <= 64,
+    ensures code == if seized { sig | (128u32 << 8u32) } else { sig },
+{
+    if seized { sig | (128u32 << 8u32) } else { sig }
+}
+
 pub const fn prepare_force_sig(
     sig: u32,
     sa_handler: usize,

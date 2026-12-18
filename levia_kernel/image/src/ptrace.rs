@@ -70,7 +70,7 @@ fn ptrace_set_trace(id: u32, step: bool, syscall: bool) {
     map.insert(id, m);
 }
 
-fn ptrace_put_u32_le(buf: &mut [u8; 128], off: usize, v: u32)
+pub(crate) fn ptrace_put_u32_le(buf: &mut [u8; 128], off: usize, v: u32)
     requires
         off + 4 <= 128,
 {
@@ -279,6 +279,20 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
     th.ptrace_stop_reported.store(false);
     th.ptrace_resume_sig.store(0);
     th.ptrace_stopped.store(true);
+    // A tracer that exits detaches its tracees (exit_ptrace()), so none stays
+    // stopped for it. Its exit clears ptracer_pid and then ptrace_stopped
+    // (process.rs): with this store before the reread, either the reread
+    // sees the tracer gone or that clearing comes after the store and ends
+    // the stop. b98 and b101 each showed a tracee left in tracing stop with
+    // TracerPid 0 after its tracer exited (ptrace.skip_after).
+    let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
+    if th.ptracer_pid.load() == 0 {
+        th.ptrace_stopped.store(false);
+        if is_syscall_stop {
+            ptrace_set_event_msg(th.tid, 0);
+        }
+        return;
+    }
 
     if let Some(tracer) = process::find_process(tpid) {
         let (ign, nocldstop) = {
@@ -515,6 +529,10 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
             Ok(i as i64)
         }
         PTRACE_GETSIGINFO => {
+            // A group-stop trap of a tracee not seized has no siginfo.
+            if target_th.ptrace_no_siginfo.load() {
+                return Err(EINVAL);
+            }
             let si = *target_th.ptrace_siginfo.lock_irqsave();
             copy_to_user(data, &si).map_err(|_| EFAULT)?;
             Ok(0)
@@ -522,6 +540,9 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
         PTRACE_SETSIGINFO => {
             let mut si = [0u8; 128];
             copy_from_user(&mut si, data).map_err(|_| EFAULT)?;
+            if target_th.ptrace_no_siginfo.load() {
+                return Err(EINVAL);
+            }
             *target_th.ptrace_siginfo.lock_irqsave() = si;
             Ok(0)
         }
