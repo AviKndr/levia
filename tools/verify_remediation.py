@@ -109,6 +109,7 @@ EXPECTED_CASES = [
     "task_children",
     "ptrace_gstop_exit",
     "proc_timers",
+    "pac_regsets",
     "coarse_clock_fresh",
 ]
 

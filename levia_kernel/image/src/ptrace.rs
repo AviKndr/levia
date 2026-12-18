@@ -847,6 +847,115 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
                         regs: &pt_regs,
                     });
                 }
+            } else if addr == NT_ARM_PAC_MASK || addr == NT_ARM_PAC_ENABLED_KEYS
+                || addr == NT_ARM_PACA_KEYS || addr == NT_ARM_PACG_KEYS
+            {
+                // pac_mask_get(), pac_enabled_keys_get/set(), pac_address_keys_get/set(),
+                // pac_generic_keys_get/set(): EINVAL without pointer authentication.
+                if crate::sched::arch_sched_op(crate::sched::ArchSchedOp::KernelPacStatus) == 0 {
+                    return Err(EINVAL);
+                }
+                if addr == NT_ARM_PAC_MASK {
+                    // ptrauth_user_pac_mask(): bits 54 to 48 (48-bit user addresses,
+                    // TBI on), the same for data and instructions. No set.
+                    if request == PTRACE_SETREGSET {
+                        return Err(EOPNOTSUPP);
+                    }
+                    let m = vfs::vops::u64_to_le(0x007f_0000_0000_0000u64);
+                    let mut raw: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                    let mut k: usize = 0;
+                    while k < 16
+                        invariant 0 <= k <= 16, raw@.len() == k,
+                        decreases 16 - k,
+                    {
+                        raw.push(m[k % 8]);
+                        k += 1;
+                    }
+                    ptrace_copy_prefix_to_user(iov.iov_base, &raw, len)?;
+                } else if addr == NT_ARM_PAC_ENABLED_KEYS {
+                    // Levia keeps all four address keys enabled (PR_PAC_APIAKEY |
+                    // APIBKEY | APDAKEY | APDBKEY); a write that disables one is
+                    // refused, where Linux would apply it.
+                    let cur = vfs::vops::u64_to_le(0xfu64);
+                    if request == PTRACE_GETREGSET {
+                        ptrace_copy_prefix_to_user(iov.iov_base, &cur, len)?;
+                    } else if len == USER_PAC_ENABLED_SIZE {
+                        let in_buf = ptrace_read_prefix_from_user(iov.iov_base, len)?;
+                        let v = vfs::vops::u64_from_le([
+                            in_buf[0], in_buf[1], in_buf[2], in_buf[3],
+                            in_buf[4], in_buf[5], in_buf[6], in_buf[7],
+                        ]);
+                        if v != 0xf {
+                            return Err(EINVAL);
+                        }
+                    }
+                } else {
+                    // The keys as user_pac_*_keys lays them out: each __uint128_t
+                    // little endian, low word first, in pac_keys' order (APIA, APIB,
+                    // APDA, APDB, then APGA).
+                    let first: usize = if addr == NT_ARM_PACA_KEYS { 0 } else { 8 };
+                    let words: usize = if addr == NT_ARM_PACA_KEYS { 8 } else { 2 };
+                    let mut raw: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                    let mut w: usize = 0;
+                    while w < words
+                        invariant
+                            0 <= w <= words,
+                            words <= 8,
+                            first + words <= 10,
+                            raw@.len() == w * 8,
+                        decreases words - w,
+                    {
+                        let b = vfs::vops::u64_to_le(target_th.pac_keys[first + w].load());
+                        let mut k: usize = 0;
+                        while k < 8
+                            invariant
+                                0 <= k <= 8,
+                                raw@.len() == w * 8 + k,
+                            decreases 8 - k,
+                        {
+                            raw.push(b[k]);
+                            k += 1;
+                        }
+                        w += 1;
+                    }
+                    if request == PTRACE_GETREGSET {
+                        ptrace_copy_prefix_to_user(iov.iov_base, &raw, len)?;
+                    } else {
+                        // A short write replaces the keys it covers and keeps the rest.
+                        let in_buf = ptrace_read_prefix_from_user(iov.iov_base, len)?;
+                        let mut bi: usize = 0;
+                        while bi < len
+                            invariant
+                                0 <= bi <= len,
+                                len <= raw@.len(),
+                                in_buf@.len() == len,
+                                raw@.len() == words * 8,
+                            decreases len - bi,
+                        {
+                            vfs::vops::vec_set(&mut raw, bi, in_buf[bi]);
+                            bi += 1;
+                        }
+                        let mut w2: usize = 0;
+                        while w2 < words
+                            invariant
+                                0 <= w2 <= words,
+                                words <= 8,
+                                first + words <= 10,
+                                raw@.len() == words * 8,
+                            decreases words - w2,
+                        {
+                            let o = w2 * 8;
+                            let v = vfs::vops::u64_from_le([
+                                raw[o], raw[o + 1], raw[o + 2], raw[o + 3],
+                                raw[o + 4], raw[o + 5], raw[o + 6], raw[o + 7],
+                            ]);
+                            target_th.pac_keys[first + w2].store(v);
+                            w2 += 1;
+                        }
+                        // A new key ID: the next switch to the thread installs them.
+                        target_th.pac_key_id.store(crate::process::PAC_KEY_SEQ.fetch_add(1));
+                    }
+                }
             } else {
                 let task = target_th.task_get().ok_or(ESRCH)?;
                 let frame = task.user_frame();

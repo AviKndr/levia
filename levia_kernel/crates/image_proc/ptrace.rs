@@ -140,6 +140,20 @@ pub const NT_PRFPREG: u64 = 2;
 pub const NT_ARM_TLS: u64 = 0x401;
 /// The syscall number a tracer may change at a syscall stop (arm64 `regs->syscallno`).
 pub const NT_ARM_SYSTEM_CALL: u64 = 0x404;
+/// FEAT_PAuth regsets (arch/arm64/kernel/ptrace.c): the bits a PAC takes (read only),
+/// the four address keys, the generic key, and which address keys are enabled.
+pub const NT_ARM_PAC_MASK: u64 = 0x406;
+pub const NT_ARM_PACA_KEYS: u64 = 0x407;
+pub const NT_ARM_PACG_KEYS: u64 = 0x408;
+pub const NT_ARM_PAC_ENABLED_KEYS: u64 = 0x40a;
+/// struct user_pac_mask: two u64s.
+pub const USER_PAC_MASK_SIZE: usize = 16;
+/// struct user_pac_address_keys: four __uint128_t.
+pub const USER_PACA_KEYS_SIZE: usize = 64;
+/// struct user_pac_generic_keys: one __uint128_t.
+pub const USER_PACG_KEYS_SIZE: usize = 16;
+/// The enabled-keys regset is one long.
+pub const USER_PAC_ENABLED_SIZE: usize = 8;
 #[allow(dead_code)]
 pub const USER_PT_REGS_X_COUNT: usize = 31;
 pub const USER_PT_REGS_SP_OFF: usize = 248;
@@ -212,12 +226,18 @@ pub const fn regset_copy_len(iov_len: u64, max_len: usize) -> (len: usize)
 pub const fn validate_regset_request(addr: u64, iov_len: u64) -> (res: Result<usize, i32>)
     ensures
         res.is_ok() <==> (addr == NT_PRSTATUS || addr == NT_PRFPREG || addr == NT_ARM_TLS
-            || (addr == NT_ARM_SYSTEM_CALL && iov_len % (USER_SYSCALL_SIZE as u64) == 0u64)),
+            || (addr == NT_ARM_SYSTEM_CALL && iov_len % (USER_SYSCALL_SIZE as u64) == 0u64)
+            || ((addr == NT_ARM_PAC_MASK || addr == NT_ARM_PAC_ENABLED_KEYS) && iov_len % 8u64 == 0u64)
+            || ((addr == NT_ARM_PACA_KEYS || addr == NT_ARM_PACG_KEYS) && iov_len % 16u64 == 0u64)),
         res.is_ok() ==> (
             (addr == NT_PRSTATUS ==> res.unwrap() <= USER_PT_REGS_SIZE)
             && (addr == NT_PRFPREG ==> res.unwrap() <= USER_FPSIMD_SIZE)
             && (addr == NT_ARM_TLS ==> res.unwrap() <= USER_TLS_SIZE)
             && (addr == NT_ARM_SYSTEM_CALL ==> res.unwrap() <= USER_SYSCALL_SIZE)
+            && (addr == NT_ARM_PAC_MASK ==> res.unwrap() <= USER_PAC_MASK_SIZE)
+            && (addr == NT_ARM_PACA_KEYS ==> res.unwrap() <= USER_PACA_KEYS_SIZE)
+            && (addr == NT_ARM_PACG_KEYS ==> res.unwrap() <= USER_PACG_KEYS_SIZE)
+            && (addr == NT_ARM_PAC_ENABLED_KEYS ==> res.unwrap() <= USER_PAC_ENABLED_SIZE)
             && (res.unwrap() as u64) <= iov_len
         ),
         res.is_err() ==> res.unwrap_err() == EINVAL,
@@ -234,6 +254,24 @@ pub const fn validate_regset_request(addr: u64, iov_len: u64) -> (res: Result<us
             Err(EINVAL)
         } else {
             Ok(regset_copy_len(iov_len, USER_SYSCALL_SIZE))
+        }
+    } else if addr == NT_ARM_PAC_MASK || addr == NT_ARM_PAC_ENABLED_KEYS {
+        // entries of 8 bytes
+        if iov_len % 8 != 0 {
+            Err(EINVAL)
+        } else if addr == NT_ARM_PAC_MASK {
+            Ok(regset_copy_len(iov_len, USER_PAC_MASK_SIZE))
+        } else {
+            Ok(regset_copy_len(iov_len, USER_PAC_ENABLED_SIZE))
+        }
+    } else if addr == NT_ARM_PACA_KEYS || addr == NT_ARM_PACG_KEYS {
+        // entries of 16 bytes (__uint128_t)
+        if iov_len % 16 != 0 {
+            Err(EINVAL)
+        } else if addr == NT_ARM_PACA_KEYS {
+            Ok(regset_copy_len(iov_len, USER_PACA_KEYS_SIZE))
+        } else {
+            Ok(regset_copy_len(iov_len, USER_PACG_KEYS_SIZE))
         }
     } else {
         Err(EINVAL)

@@ -3071,7 +3071,7 @@ pub fn set_last_pid(val: u32) -> Result<(), i32> {
     Ok(())
 }
 
-exec static PAC_KEY_SEQ: AtomicU64Cell = AtomicU64Cell::new(1);
+pub(crate) exec static PAC_KEY_SEQ: AtomicU64Cell = AtomicU64Cell::new(1);
 
 impl Thread {
     pub fn task_get(&self) -> Option<Arc<Task>> {

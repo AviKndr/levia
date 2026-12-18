@@ -4866,6 +4866,97 @@ static void case_proc_timers(void) {
     report_case("proc_timers", ok, det);
 }
 
+/* The arm64 pointer-authentication regsets, which CRIU's dump reads for each
+ * thread (save_pac_keys()) and its restore writes: NT_ARM_PAC_MASK (0x406,
+ * bits 54-48, no set: EOPNOTSUPP), NT_ARM_PACA_KEYS (0x407, four 128-bit
+ * keys), NT_ARM_PACG_KEYS (0x408), NT_ARM_PAC_ENABLED_KEYS (0x40a, 0xf).
+ * Lengths are whole entries and are clamped; a short key write keeps the
+ * other keys; a child whose own keys are written back runs on; and
+ * PR_PAC_GET_ENABLED_KEYS is 0xf. b105 refused every one with EINVAL. */
+static long pr_rs(int req, pid_t c, long type, void *buf, size_t len, size_t *out) {
+    struct iovec iov = {buf, len};
+    errno = 0;
+    long r = ptrace(req, c, (void *)type, &iov);
+    if (out) *out = iov.iov_len;
+    return r < 0 ? -errno : r;
+}
+static void case_pac_regsets(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    unsigned long hw = getauxval(AT_HWCAP);
+    if (!((hw >> 30) & 1)) { report_case("pac_regsets", 1, "no HWCAP_PACA"); return; }
+    errno = 0;
+    long ek = prctl(61, 0, 0, 0, 0);
+    B40_CHK(ek == 0xf, "PR_PAC_GET_ENABLED_KEYS=%ld errno=%d; ", ek, errno);
+    pid_t c = fork();
+    if (c == 0) {
+        ptrace(PTRACE_TRACEME, 0, 0, 0);
+        raise(SIGSTOP);
+        for (volatile int i = 0; i < 1000; i++) {}
+        _exit(42);
+    }
+    int st;
+    waitpid(c, &st, 0);
+    unsigned char b[256], orig[64], og[16], nk[64], p16[16], g[16];
+    size_t ol = 0;
+    long r;
+    memset(b, 0, sizeof b);
+    r = pr_rs(PTRACE_GETREGSET, c, 0x406, b, 16, &ol);
+    unsigned long dm, im;
+    memcpy(&dm, b, 8);
+    memcpy(&im, b + 8, 8);
+    B40_CHK(r == 0 && ol == 16 && dm == 0x7f000000000000UL && im == 0x7f000000000000UL, "mask r=%ld len=%zu %#lx %#lx; ", r, ol, dm, im);
+    r = pr_rs(PTRACE_GETREGSET, c, 0x406, b, 12, &ol);
+    B40_CHK(r == -EINVAL, "mask len12 r=%ld; ", r);
+    r = pr_rs(PTRACE_GETREGSET, c, 0x406, b, 64, &ol);
+    B40_CHK(r == 0 && ol == 16, "mask len64 r=%ld len=%zu; ", r, ol);
+    r = pr_rs(PTRACE_SETREGSET, c, 0x406, b, 16, &ol);
+    B40_CHK(r == -EOPNOTSUPP, "mask set r=%ld; ", r);
+    memset(orig, 0, sizeof orig);
+    r = pr_rs(PTRACE_GETREGSET, c, 0x407, orig, 64, &ol);
+    int nonzero = 0;
+    for (int i = 0; i < 64; i++) nonzero |= orig[i];
+    B40_CHK(r == 0 && ol == 64 && nonzero, "paca r=%ld len=%zu nz=%d; ", r, ol, nonzero);
+    r = pr_rs(PTRACE_GETREGSET, c, 0x407, b, 8, &ol);
+    B40_CHK(r == -EINVAL, "paca len8 r=%ld; ", r);
+    r = pr_rs(PTRACE_GETREGSET, c, 0x407, b, 32, &ol);
+    B40_CHK(r == 0 && ol == 32 && !memcmp(b, orig, 32), "paca len32 r=%ld len=%zu; ", r, ol);
+    r = pr_rs(PTRACE_GETREGSET, c, 0x407, b, 128, &ol);
+    B40_CHK(r == 0 && ol == 64, "paca len128 r=%ld len=%zu; ", r, ol);
+    memset(og, 0, sizeof og);
+    r = pr_rs(PTRACE_GETREGSET, c, 0x408, og, 16, &ol);
+    B40_CHK(r == 0 && ol == 16, "pacg r=%ld len=%zu; ", r, ol);
+    long en = 0;
+    r = pr_rs(PTRACE_GETREGSET, c, 0x40a, &en, 8, &ol);
+    B40_CHK(r == 0 && ol == 8 && en == 0xf, "enabled r=%ld val=%#lx; ", r, en);
+    for (int i = 0; i < 64; i++) nk[i] = (unsigned char)(i * 7 + 3);
+    r = pr_rs(PTRACE_SETREGSET, c, 0x407, nk, 64, &ol);
+    pr_rs(PTRACE_GETREGSET, c, 0x407, b, 64, &ol);
+    B40_CHK(r == 0 && !memcmp(b, nk, 64), "paca write r=%ld readback=%d; ", r, !memcmp(b, nk, 64));
+    memset(p16, 0x5a, sizeof p16);
+    size_t wl = 0;
+    r = pr_rs(PTRACE_SETREGSET, c, 0x407, p16, 16, &wl);
+    pr_rs(PTRACE_GETREGSET, c, 0x407, b, 64, &ol);
+    B40_CHK(r == 0 && wl == 16 && !memcmp(b, p16, 16) && !memcmp(b + 16, nk + 16, 48), "paca short write r=%ld len=%zu; ", r, wl);
+    memset(g, 0x33, sizeof g);
+    r = pr_rs(PTRACE_SETREGSET, c, 0x408, g, 16, &ol);
+    pr_rs(PTRACE_GETREGSET, c, 0x408, b, 16, &ol);
+    B40_CHK(r == 0 && !memcmp(b, g, 16), "pacg write r=%ld; ", r);
+    long e3 = 0x10;
+    r = pr_rs(PTRACE_SETREGSET, c, 0x40a, &e3, 8, &ol);
+    B40_CHK(r == -EINVAL, "enabled 0x10 r=%ld; ", r);
+    r = pr_rs(PTRACE_SETREGSET, c, 0x40a, &en, 8, &ol);
+    B40_CHK(r == 0, "enabled 0xf r=%ld; ", r);
+    r = pr_rs(PTRACE_SETREGSET, c, 0x407, orig, 64, &ol);
+    long r2 = pr_rs(PTRACE_SETREGSET, c, 0x408, og, 16, &ol);
+    B40_CHK(r == 0 && r2 == 0, "restore r=%ld,%ld; ", r, r2);
+    ptrace(PTRACE_CONT, c, 0, 0);
+    waitpid(c, &st, 0);
+    B40_CHK(WIFEXITED(st) && WEXITSTATUS(st) == 42, "child after own keys: status %#x; ", st);
+    if (!WIFEXITED(st) && !WIFSIGNALED(st)) { kill(c, SIGKILL); waitpid(c, &st, 0); }
+    report_case("pac_regsets", ok, det);
+}
+
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
  * timekeeping update), busy or just after an idle sleep, and time() keeps up
  * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
@@ -5070,6 +5161,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "task_children")) run_case("task_children", case_task_children);
     if (!only || strstr(only, "gstop_exit")) run_case("ptrace_gstop_exit", case_ptrace_gstop_exit);
     if (!only || strstr(only, "proc_timers")) run_case("proc_timers", case_proc_timers);
+    if (!only || strstr(only, "pac_regsets")) run_case("pac_regsets", case_pac_regsets);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);

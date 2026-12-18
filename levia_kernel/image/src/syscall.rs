@@ -8995,6 +8995,12 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
             p.timerslack_ns.store(val);
             Ok(0)
         }
+        // PR_PAC_GET_ENABLED_KEYS: Levia keeps all four address keys enabled.
+        61 => {
+            if arg != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 { return Err(EINVAL); }
+            if crate::sched::arch_sched_op(crate::sched::ArchSchedOp::KernelPacStatus) == 0 { return Err(EINVAL); }
+            Ok(0xf)
+        }
         PR_GET_TIMERSLACK => Ok(if p.prctl.lock_irqsave().contains_key(&PR_SET_TIMERSLACK) { prctl_get(&p, PR_SET_TIMERSLACK) } else { 50_000 } as i64),
         PR_SET_CHILD_SUBREAPER => { prctl_set(&p, opt, if arg != 0 { 1 } else { 0 }); Ok(0) }
         PR_GET_CHILD_SUBREAPER => {
