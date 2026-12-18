@@ -5089,6 +5089,106 @@ static void case_prctl_tid_thp(void) {
     report_case("prctl_tid_thp", ok, det);
 }
 
+/* CRIU's fdstore (criu/fdstore.c): an AF_UNIX datagram socket bound to an
+ * abstract name and connected to itself queues each fd as a 1-byte message
+ * with SCM_RIGHTS; fd n comes back with SO_PEEK_OFF = n and MSG_PEEK. A
+ * peek clones the message's fds (unix_peek_fds()) and moves the offset on by
+ * the bytes read; a plain read takes the message's length off it; a peek
+ * past the queue is EAGAIN. On b108 a peek returned no fds and left the
+ * offset alone, and restore stopped: "Unable to get a file descriptor with
+ * the 1 id". */
+static int udpf_send(int sk, int fd) {
+    char c = 'x';
+    struct iovec iov = {&c, 1};
+    char cb[CMSG_SPACE(sizeof(int))];
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cb; m.msg_controllen = sizeof cb;
+    struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+    h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS; h->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(h), &fd, sizeof fd);
+    return (int)sendmsg(sk, &m, 0);
+}
+static int udpf_recv(int sk, int flags, int *fd_out) {
+    char c = 0;
+    struct iovec iov = {&c, 1};
+    char cb[CMSG_SPACE(sizeof(int))];
+    struct msghdr m;
+    memset(&m, 0, sizeof m);
+    m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = cb; m.msg_controllen = sizeof cb;
+    *fd_out = -1;
+    int r = (int)recvmsg(sk, &m, flags | MSG_DONTWAIT);
+    if (r < 0) return -errno;
+    struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+    if (h && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS) memcpy(fd_out, CMSG_DATA(h), sizeof(int));
+    return r;
+}
+static int udpf_off(int sk) {
+    int po = -99;
+    socklen_t pl = sizeof po;
+    getsockopt(sk, SOL_SOCKET, SO_PEEK_OFF, &po, &pl);
+    return po;
+}
+static void case_unix_dgram_peek_fds(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    int sk = socket(AF_UNIX, SOCK_DGRAM, 0);
+    struct sockaddr_un ad;
+    memset(&ad, 0, sizeof ad);
+    ad.sun_family = AF_UNIX;
+    int al = snprintf(ad.sun_path, sizeof ad.sun_path, "X/rm-fdstore-%d", getpid()) + (int)sizeof(ad.sun_family);
+    ad.sun_path[0] = 0;
+    int bi = bind(sk, (struct sockaddr *)&ad, al);
+    int co = connect(sk, (struct sockaddr *)&ad, al);
+    B40_CHK(sk >= 0 && bi == 0 && co == 0, "setup sk=%d bind=%d connect=%d errno=%d; ", sk, bi, co, errno);
+    const char *paths[3] = {"/proc/self/stat", "/dev/null", "/proc/self/status"};
+    ino_t ino[3];
+    int orig1 = -1;
+    for (int i = 0; i < 3; i++) {
+        int f = open(paths[i], O_RDONLY);
+        struct stat st;
+        fstat(f, &st);
+        ino[i] = st.st_ino;
+        int s = udpf_send(sk, f);
+        B40_CHK(s == 1, "send %d r=%d errno=%d; ", i, s, errno);
+        if (i == 1) orig1 = f; else close(f);
+    }
+    int order[5] = {0, 1, 2, 0, 1};
+    for (int k = 0; k < 5; k++) {
+        int id = order[k], fd = -1;
+        setsockopt(sk, SOL_SOCKET, SO_PEEK_OFF, &id, sizeof id);
+        int r = udpf_recv(sk, MSG_PEEK, &fd);
+        int match = 0;
+        if (fd >= 0) {
+            struct stat st;
+            fstat(fd, &st);
+            match = st.st_ino == ino[id];
+            if (id == 1) {
+                /* the same open file description: an offset set on one shows on the other */
+                lseek(orig1, 0, SEEK_SET);
+                match = match && fcntl(fd, F_GETFL) == fcntl(orig1, F_GETFL);
+            }
+            close(fd);
+        }
+        int po = udpf_off(sk);
+        B40_CHK(r == 1 && match && po == id + 1, "peek id=%d r=%d fd=%d match=%d off_after=%d; ", id, r, fd, match, po);
+    }
+    int fd = -1;
+    int r = udpf_recv(sk, 0, &fd);
+    int po = udpf_off(sk);
+    struct stat st;
+    int m0 = fd >= 0 && fstat(fd, &st) == 0 && st.st_ino == ino[0];
+    B40_CHK(r == 1 && m0 && po == 1, "read r=%d match=%d off_after=%d; ", r, m0, po);
+    if (fd >= 0) close(fd);
+    int ten = 10;
+    setsockopt(sk, SOL_SOCKET, SO_PEEK_OFF, &ten, sizeof ten);
+    r = udpf_recv(sk, MSG_PEEK, &fd);
+    B40_CHK(r == -EAGAIN, "peek past queue r=%d; ", r);
+    if (orig1 >= 0) close(orig1);
+    close(sk);
+    report_case("unix_dgram_peek_fds", ok, det);
+}
+
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
  * timekeeping update), busy or just after an idle sleep, and time() keeps up
  * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
@@ -5296,6 +5396,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "pac_regsets")) run_case("pac_regsets", case_pac_regsets);
     if (!only || strstr(only, "vmsplice_large_iov")) run_case("vmsplice_large_iov", case_vmsplice_large_iov);
     if (!only || strstr(only, "prctl_tid_thp")) run_case("prctl_tid_thp", case_prctl_tid_thp);
+    if (!only || strstr(only, "unix_dgram_peek_fds")) run_case("unix_dgram_peek_fds", case_unix_dgram_peek_fds);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);

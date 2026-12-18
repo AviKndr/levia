@@ -112,6 +112,7 @@ EXPECTED_CASES = [
     "pac_regsets",
     "vmsplice_large_iov",
     "prctl_tid_thp",
+    "unix_dgram_peek_fds",
     "coarse_clock_fresh",
 ]
 

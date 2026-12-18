@@ -26,6 +26,23 @@ pub use image_net::unix::*;
 
 verus! {
 
+/// sk_peek_offset_bwd(): a datagram read without MSG_PEEK takes its length
+/// off SO_PEEK_OFF; an unset offset (negative) stays unset.
+const fn peek_off_after_read(poff: i32, len: usize) -> (v: i32)
+    ensures
+        poff < 0 ==> v == poff,
+        poff >= 0 && (poff as int) > (len as int) ==> v as int == poff as int - len as int,
+        poff >= 0 && (poff as int) <= (len as int) ==> v == 0i32,
+{
+    if poff < 0 {
+        poff
+    } else if (poff as usize) > len {
+        ((poff as usize) - len) as i32
+    } else {
+        0
+    }
+}
+
 struct Msg {
     inline: [u8; 128],
     inline_len: u8,
@@ -727,6 +744,7 @@ impl Unix {
                         }
                         gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, full);
                         vfs::vops::drop_val(g);
+                        self.common.peek_off.store(peek_off_after_read(self.common.peek_off.load_relaxed(), full));
                         self.wake_peer();
                         self.note_ipc_recv(n);
                         return Ok((n, full, r0, rex));
@@ -762,6 +780,7 @@ impl Unix {
                         }
                         gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, full);
                         vfs::vops::drop_val(g);
+                        self.common.peek_off.store(peek_off_after_read(self.common.peek_off.load_relaxed(), full));
                         self.wake_peer();
                         self.note_ipc_recv(n);
                         return Ok((n, full, r0, rex));
@@ -1305,32 +1324,78 @@ impl Socket for Unix {
         }
         if self.ty != SOCK_STREAM {
             if peek {
-                let (n, full, from_addr, mcred, msec) = {
+                // unix_dgram_recvmsg() with MSG_PEEK. With SO_PEEK_OFF set, skip
+                // whole messages while the offset covers them and start that far
+                // into the next (EAGAIN past the queue, as udp.rs does). Return
+                // clones of the message's fds (unix_peek_fds()): CRIU's fdstore
+                // keeps fds queued on a socket and reads fd n back this way. Then
+                // move the offset on by the bytes read (sk_peek_offset_fwd()).
+                let poff = self.common.peek_off.load_relaxed();
+                let (n, full, from_addr, rights, mcred, msec) = {
                     let gref = g.borrow();
-                    let Some(front) = vfs::vops::vecdeque_front(&gref.rx) else {
+                    if gref.rx.len() == 0 {
                         let pcred = gref.peer_cred;
                         vfs::vops::drop_val(g);
                         return Ok((0, 0, None, Vec::new(), pcred));
-                    };
+                    }
+                    let mut idx: usize = 0;
+                    let mut skip: usize = 0;
+                    if poff >= 0 {
+                        let mut rem = poff as usize;
+                        while idx < gref.rx.len()
+                            invariant
+                                0 <= idx <= gref.rx@.len(),
+                            decreases gref.rx@.len() - idx,
+                        {
+                            let ml = gref.rx[idx].len();
+                            if rem < ml || (rem == 0 && ml == 0) { break; }
+                            rem -= ml;
+                            idx += 1;
+                        }
+                        skip = rem;
+                    }
+                    if idx >= gref.rx.len() {
+                        vfs::vops::drop_val(g);
+                        return Err(EAGAIN);
+                    }
+                    let front = &gref.rx[idx];
                     let fl = front.len();
-                    let n = min_usize(buf.len(), fl);
+                    let avail = if skip <= fl { fl - skip } else { 0 };
+                    let n = min_usize(buf.len(), avail);
                     if n > 0 {
                         let src = front.payload();
-                        vfs::vops::slice_copy(&mut buf[..n], &src[..n]);
+                        vfs::vops::slice_copy(&mut buf[..n], &src[skip..skip + n]);
                     }
                     let from_addr = if self.ty == SOCK_DGRAM {
                         Some(if front.from.is_empty() { af_unix_unnamed() } else { vfs::vops::vec_from_slice(&front.from) })
                     } else {
                         None
                     };
+                    let mut rights: Vec<Shared<File>> = Vec::new();
+                    let mut ri: usize = 0;
+                    while ri < front.rights_extra.len()
+                        invariant
+                            0 <= ri <= front.rights_extra@.len(),
+                        decreases front.rights_extra@.len() - ri,
+                    {
+                        rights.push(front.rights_extra[ri].clone());
+                        ri += 1;
+                    }
+                    if let Some(r) = &front.right0 {
+                        rights.push(r.clone());
+                    }
                     let res_cred = match front.cred { Some(c) => Some(c), None => gref.peer_cred };
-                    (n, fl, from_addr, res_cred, front.sec_ctx.clone())
+                    (n, avail, from_addr, rights, res_cred, front.sec_ctx.clone())
                 };
                 if let Some(sc) = msec {
                     g.borrow_mut().last_msg_secctx = Some(sc);
                 }
                 vfs::vops::drop_val(g);
-                return Ok((n, full, from_addr, Vec::new(), mcred));
+                if poff >= 0 {
+                    let nv = (poff as usize).saturating_add(n);
+                    self.common.peek_off.store(if nv > (i32::MAX as usize) { i32::MAX } else { nv as i32 });
+                }
+                return Ok((n, full, from_addr, rights, mcred));
             } else {
                 let Some(mut m) = g.borrow_mut().rx.pop_front() else {
                     let pcred = g.borrow().peer_cred;
@@ -1361,6 +1426,7 @@ impl Socket for Unix {
                     res_cred
                 };
                 vfs::vops::drop_val(g);
+                self.common.peek_off.store(peek_off_after_read(self.common.peek_off.load_relaxed(), full));
                 self.wake_peer();
                 self.note_ipc_recv(n);
                 return Ok((n, full, from_addr, rights, res_cred));
