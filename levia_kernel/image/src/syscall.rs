@@ -8995,6 +8995,37 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
             p.timerslack_ns.store(val);
             Ok(0)
         }
+        // PR_GET_TID_ADDRESS (CONFIG_CHECKPOINT_RESTORE): the calling thread's
+        // clear_child_tid, which CRIU's parasite saves for each thread.
+        40 => {
+            let t = match current_thread() {
+                Some(x) => x,
+                None => return Err(EINVAL),
+            };
+            let v: u64 = t.clear_child_tid.load();
+            match write_val(arg, &v) {
+                Ok(_) => Ok(0),
+                Err(_) => Err(EFAULT),
+            }
+        }
+        // PR_SET_THP_DISABLE: MMF_DISABLE_THP_COMPLETELY, or with
+        // PR_THP_DISABLE_EXCEPT_ADVISED (2) MMF_DISABLE_THP_EXCEPT_ADVISED; flags
+        // only when disabling. Kept in the prctl map, which fork copies and
+        // execve keeps (MMF_INIT_MASK); Linux keeps it per mm, so a CLONE_VM
+        // child that changes it does not change its parent here.
+        41 => {
+            if arg4 != 0 || arg5 != 0 { return Err(EINVAL); }
+            if (arg == 0 && arg3 != 0) || (arg3 & !2u64) != 0 { return Err(EINVAL); }
+            let v: u64 = if arg == 0 { 0 } else if arg3 != 0 { 3 } else { 1 };
+            prctl_set(&p, 41, v);
+            Ok(0)
+        }
+        // PR_GET_THP_DISABLE: 0, 1, or 1 | PR_THP_DISABLE_EXCEPT_ADVISED.
+        42 => {
+            if arg != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 { return Err(EINVAL); }
+            let v = prctl_get(&p, 41);
+            Ok(if v == 1 { 1 } else if v == 3 { 3 } else { 0 })
+        }
         // PR_PAC_GET_ENABLED_KEYS: Levia keeps all four address keys enabled.
         61 => {
             if arg != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 { return Err(EINVAL); }

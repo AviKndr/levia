@@ -5031,6 +5031,64 @@ static void case_vmsplice_large_iov(void) {
     report_case("vmsplice_large_iov", ok, det);
 }
 
+/* PR_GET_TID_ADDRESS, which CRIU's parasite calls for every thread it dumps
+ * (dump_thread_common(): "Unable to get the clear_child_tid address" on b107),
+ * and PR_SET/GET_THP_DISABLE, whose value dump_misc() saves and restore sets.
+ * Values and errors as stock 7.3 gives them (p92.c); fork keeps THP-disable. */
+static int ptt_child(void *arg) {
+    unsigned long v = 0;
+    long r = prctl(40, &v, 0, 0, 0);
+    return (r == 0 && v == (unsigned long)arg) ? 0 : 1;
+}
+static void case_prctl_tid_thp(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    static int tw;
+    syscall(SYS_set_tid_address, &tw);
+    unsigned long v = 0;
+    errno = 0;
+    long r = prctl(40, &v, 1, 1, 1);
+    B40_CHK(r == 0 && v == (unsigned long)&tw, "tid r=%ld errno=%d match=%d; ", r, errno, v == (unsigned long)&tw);
+    errno = 0;
+    r = prctl(40, (void *)8, 0, 0, 0);
+    B40_CHK(r == -1 && errno == EFAULT, "tid bad ptr r=%ld errno=%d; ", r, errno);
+    static char stk[65536];
+    static int ctid;
+    pid_t cc = clone(ptt_child, stk + sizeof stk, CLONE_CHILD_CLEARTID | SIGCHLD, &ctid, NULL, NULL, &ctid);
+    int st = -1;
+    if (cc > 0) waitpid(cc, &st, 0);
+    B40_CHK(cc > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0, "cleartid child status=%#x; ", st);
+    errno = 0;
+    long g = prctl(42, 0, 0, 0, 0);
+    B40_CHK(g == 0, "thp get0=%ld errno=%d; ", g, errno);
+    long s = prctl(41, 1, 0, 0, 0);
+    g = prctl(42, 0, 0, 0, 0);
+    B40_CHK(s == 0 && g == 1, "thp set1=%ld get=%ld; ", s, g);
+    s = prctl(41, 1, 2, 0, 0);
+    g = prctl(42, 0, 0, 0, 0);
+    B40_CHK(s == 0 && g == 3, "thp except_advised=%ld get=%ld; ", s, g);
+    errno = 0; s = prctl(41, 1, 4, 0, 0);
+    B40_CHK(s == -1 && errno == EINVAL, "thp flag4=%ld; ", s);
+    errno = 0; s = prctl(41, 0, 2, 0, 0);
+    B40_CHK(s == -1 && errno == EINVAL, "thp clear_with_flag=%ld; ", s);
+    errno = 0; s = prctl(41, 1, 0, 1, 0);
+    B40_CHK(s == -1 && errno == EINVAL, "thp arg4=%ld; ", s);
+    s = prctl(41, 2, 0, 0, 0);
+    g = prctl(42, 0, 0, 0, 0);
+    B40_CHK(s == 0 && g == 1, "thp set2=%ld get=%ld; ", s, g);
+    errno = 0; g = prctl(42, 1, 0, 0, 0);
+    B40_CHK(g == -1 && errno == EINVAL, "thp get_arg=%ld; ", g);
+    pid_t c = fork();
+    if (c == 0) _exit(prctl(42, 0, 0, 0, 0) == 1 ? 0 : 1);
+    st = -1;
+    waitpid(c, &st, 0);
+    B40_CHK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "thp fork child status=%#x; ", st);
+    s = prctl(41, 0, 0, 0, 0);
+    g = prctl(42, 0, 0, 0, 0);
+    B40_CHK(s == 0 && g == 0, "thp clear=%ld get=%ld; ", s, g);
+    report_case("prctl_tid_thp", ok, det);
+}
+
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
  * timekeeping update), busy or just after an idle sleep, and time() keeps up
  * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
@@ -5237,6 +5295,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "proc_timers")) run_case("proc_timers", case_proc_timers);
     if (!only || strstr(only, "pac_regsets")) run_case("pac_regsets", case_pac_regsets);
     if (!only || strstr(only, "vmsplice_large_iov")) run_case("vmsplice_large_iov", case_vmsplice_large_iov);
+    if (!only || strstr(only, "prctl_tid_thp")) run_case("prctl_tid_thp", case_prctl_tid_thp);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
