@@ -2756,6 +2756,13 @@ pub struct Process {
     pub stop_sig: AtomicU32Cell,
     pub stop_reported: AtomicBoolCell,
     pub continued: AtomicBoolCell,
+    /// SIGCONTs sent to this process, counted when each is sent.
+    pub cont_seq: AtomicU64Cell,
+    /// `cont_seq` when SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU were last sent.
+    /// A stop whose signal was sent before a later SIGCONT is abandoned, even
+    /// when the signal was already dequeued (Linux clears
+    /// `JOBCTL_STOP_DEQUEUED`).
+    pub stop_stamp: [AtomicU64Cell; 4],
     pub stop_wq: WaitQueue,
     pub ptraced: SpinLock<Vec<u32>>,
     /// Exits of tasks this process traced, for its wait() (exit_notify()).
@@ -3378,6 +3385,8 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         cpu_affinity: AtomicU64Cell::new(crate::smp::online_mask()),
         vfork_done: SpinLock::new(&P_VFORK_DONE, None), stopped: AtomicBoolCell::new(false),
         stop_sig: AtomicU32Cell::new(0), stop_reported: AtomicBoolCell::new(false), continued: AtomicBoolCell::new(false),
+        cont_seq: AtomicU64Cell::new(0),
+        stop_stamp: [AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0), AtomicU64Cell::new(0)],
         stop_wq: WaitQueue::with_class(&P_STOP_WQ),
         ptraced: SpinLock::new(&P_PTRACED, Vec::new()),
         ptrace_exits: SpinLock::new(&P_PTRACE_EXITS, Vec::new()),

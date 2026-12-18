@@ -1773,6 +1773,7 @@ fn rcv_passive_syn(
     let c = new_sock(net.clone(), lfam);
     c.common.rcvbuf.store(l.common.rcvbuf.load());
     c.common.sndbuf.store(l.common.sndbuf.load());
+    c.common.userlocks.store(l.common.userlocks.load());
     c.ip.ttl.store(l.ip.ttl.load());
     c.ip6.hops.store(l.ip6.hops.load());
     c.ip6.v6only.store(l.ip6.v6only.load());

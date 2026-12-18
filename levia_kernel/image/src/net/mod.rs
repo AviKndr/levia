@@ -332,6 +332,9 @@ pub struct Common {
     pub sndtimeo: AtomicU64Cell,
     pub rcvbuf: AtomicU32Cell,
     pub sndbuf: AtomicU32Cell,
+    /// sk_userlocks' SOCK_SNDBUF_LOCK (1) and SOCK_RCVBUF_LOCK (2): set by
+    /// SO_SNDBUF and SO_RCVBUF, read and written by SO_BUF_LOCK.
+    pub userlocks: AtomicU32Cell,
     pub reuseaddr: AtomicBoolCell,
     pub reuseport: AtomicBoolCell,
     pub keepalive: AtomicBoolCell,
@@ -384,6 +387,7 @@ impl Common {
             sndtimeo: AtomicU64Cell::new(0),
             rcvbuf: AtomicU32Cell::new(min_u32(rdef, 425984)),
             sndbuf: AtomicU32Cell::new(min_u32(sdef, 425984)),
+            userlocks: AtomicU32Cell::new(0),
             reuseaddr: AtomicBoolCell::new(false),
             reuseport: AtomicBoolCell::new(false),
             keepalive: AtomicBoolCell::new(false),
@@ -2562,6 +2566,8 @@ const SO_ZEROCOPY: u32 = 60;
 const SO_BINDTOIFINDEX: u32 = 62;
 const SO_PASSPIDFD: u32 = 76;
 const SO_PEERPIDFD: u32 = 77;
+const SO_BUF_LOCK: u32 = 72;
+const SOCK_BUF_LOCK_MASK: u32 = 3;
 const SO_PASSRIGHTS: u32 = 83;
 
 fn set_bool_sockopt(x: &AtomicBoolCell, v: &[u8]) -> R {
@@ -2642,6 +2648,7 @@ pub fn sys_setsockopt(fd: i32, level: u32, name: u32, val: u64, len: u32) -> R {
             let max_s = max_u32(wm_max.saturating_mul(2), 4096);
             let x = packet::decode_sockopt_i32(&v, false)?;
             c.sndbuf.store(min_u32(clamp_sndbuf(x), max_s));
+            c.userlocks.fetch_or(1);
             Ok(0)
         }
         SO_RCVBUF => {
@@ -2649,18 +2656,28 @@ pub fn sys_setsockopt(fd: i32, level: u32, name: u32, val: u64, len: u32) -> R {
             let max_r = max_u32(rm_max.saturating_mul(2), 2048);
             let x = packet::decode_sockopt_i32(&v, false)?;
             c.rcvbuf.store(min_u32(clamp_rcvbuf(x), max_r));
+            c.userlocks.fetch_or(2);
             Ok(0)
         }
         SO_SNDBUFFORCE => {
             if !crate::nsproxy::ns_capable(&c.ns.owner, crate::perm::CAP_NET_ADMIN) { return Err(EPERM); }
             let x = packet::decode_sockopt_i32(&v, false)?;
             c.sndbuf.store(clamp_sndbuf(x));
+            c.userlocks.fetch_or(1);
             Ok(0)
         }
         SO_RCVBUFFORCE => {
             if !crate::nsproxy::ns_capable(&c.ns.owner, crate::perm::CAP_NET_ADMIN) { return Err(EPERM); }
             let x = packet::decode_sockopt_i32(&v, false)?;
             c.rcvbuf.store(clamp_rcvbuf(x));
+            c.userlocks.fetch_or(2);
+            Ok(0)
+        }
+        SO_BUF_LOCK => {
+            // sk_setsockopt(): only the two buffer locks
+            let x = packet::decode_sockopt_i32(&v, false)?;
+            if (x as u32) & !SOCK_BUF_LOCK_MASK != 0 { return Err(EINVAL); }
+            c.userlocks.store((c.userlocks.load() & !SOCK_BUF_LOCK_MASK) | (x as u32));
             Ok(0)
         }
         SO_PRIORITY => { c.priority.store(packet::decode_sockopt_i32(&v, false)? as u32); Ok(0) }
@@ -2805,6 +2822,7 @@ fn kernel_getsockopt_val(s: &SocketHandle, level: u32, name: u32, len: i32, val:
         SO_PEEK_OFF => Ok(opt_i32(c.peek_off.load())),
         SO_SNDBUF => Ok(opt_i32(c.sndbuf.load() as i32)),
         SO_RCVBUF => Ok(opt_i32(c.rcvbuf.load() as i32)),
+        SO_BUF_LOCK => Ok(opt_i32((c.userlocks.load() & SOCK_BUF_LOCK_MASK) as i32)),
         SO_PRIORITY => Ok(opt_i32(c.priority.load() as i32)),
         SO_MARK => Ok(opt_i32(c.mark.load() as i32)),
         SO_RCVLOWAT => Ok(opt_i32(c.rcvlowat.load() as i32)),
@@ -2882,7 +2900,9 @@ fn kernel_getsockopt_val(s: &SocketHandle, level: u32, name: u32, len: i32, val:
             if pid == 0 { return Err(ENODATA); }
             Ok(opt_i32(crate::anon::alloc_pidfd_for(pid)? as i32))
         }
-        _ => s.getopt(level, name),
+        // sk_getsockopt(): an option it does not know is ENOPROTOOPT for every
+        // family; no protocol answers a SOL_SOCKET get.
+        _ => Err(ENOPROTOOPT),
     }
 }
 

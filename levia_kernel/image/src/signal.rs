@@ -80,10 +80,21 @@ fn notify_parent_state(p: &Process, status: i32) {
     }
 }
 
+/// What prepare_signal() does when a signal is sent, before it is queued:
+/// SIGCONT ends a stop whatever the mask and drops queued stop signals, a stop
+/// signal drops a queued SIGCONT, and SIGKILL wakes a stopped process.
 fn handle_cont_or_kill(p: &Process, sig: u32) {
     if sig == SIGCONT {
+        // Counted first: a stop signal already dequeued, whose stop has not
+        // begun, sees this and abandons the stop (see StopProcess).
+        let _ = p.cont_seq.fetch_add(1);
+        let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
         let stop_bits = stop_signals_mask();
-        let _ = p.pending.fetch_and(!stop_bits);
+        {
+            let mut g = p.sigq.lock_irqsave();
+            sigq_remove_mask(&mut *g, stop_bits);
+            let _ = p.pending.fetch_and(!stop_bits);
+        }
         let ths = p.threads.lock_irqsave().clone();
         let mut ti: usize = 0;
         while ti < ths.len()
@@ -91,7 +102,11 @@ fn handle_cont_or_kill(p: &Process, sig: u32) {
                 0 <= ti <= ths@.len(),
             decreases ths.len() - ti,
         {
-            let _ = ths[ti].pending.fetch_and(!stop_bits);
+            {
+                let mut g = ths[ti].sigq.lock_irqsave();
+                sigq_remove_mask(&mut *g, stop_bits);
+                let _ = ths[ti].pending.fetch_and(!stop_bits);
+            }
             ti += 1;
         }
         if p.stopped.swap(false) {
@@ -111,6 +126,31 @@ fn handle_cont_or_kill(p: &Process, sig: u32) {
                 wi += 1;
             }
             notify_parent_state(p, 0xffff);
+        }
+    } else if is_stop_signal(sig) {
+        // Stamped before it is queued, so a SIGCONT sent after this signal
+        // has a higher count than its stamp.
+        let k = (sig - SIGSTOP) as usize;
+        p.stop_stamp[k].store(p.cont_seq.load());
+        let cont_bit = bit(SIGCONT);
+        {
+            let mut g = p.sigq.lock_irqsave();
+            sigq_remove_mask(&mut *g, cont_bit);
+            let _ = p.pending.fetch_and(!cont_bit);
+        }
+        let ths = p.threads.lock_irqsave().clone();
+        let mut ti: usize = 0;
+        while ti < ths.len()
+            invariant
+                0 <= ti <= ths@.len(),
+            decreases ths.len() - ti,
+        {
+            {
+                let mut g = ths[ti].sigq.lock_irqsave();
+                sigq_remove_mask(&mut *g, cont_bit);
+                let _ = ths[ti].pending.fetch_and(!cont_bit);
+            }
+            ti += 1;
         }
     } else if sig == SIGKILL {
         p.stopped.store(false);
@@ -843,6 +883,10 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
             }
         };
         let mut si = if from_own { dequeue(&t.sigq, &t.pending, sig) } else { dequeue(&p.sigq, &p.pending, sig) };
+        // A signal the tracer resumes with is acted on whatever was sent
+        // before it: stock stops for an injected SIGSTOP even after a SIGCONT
+        // (p81.c), so only a signal taken from the queue checks its stamp.
+        let mut from_tracer = false;
         if sig != SIGKILL && t.ptracer_pid.load_relaxed() != 0 {
             *t.ptrace_siginfo.lock_irqsave() = si;
             t.ptrace_stop_sig.store(sig);
@@ -884,6 +928,7 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
             }
             sig = rsig;
             si = *t.ptrace_siginfo.lock_irqsave();
+            from_tracer = true;
         }
         let act = {
             let h = p.sighand.lock_irqsave();
@@ -893,10 +938,27 @@ fn deliver_signal_loop(regs: &mut PtRegs, mut handled_ret: Option<i64>) -> Optio
         match plan_signal_delivery(p.pid, sig, act.sa_handler) {
             DeliveryPlan::ContinueLoop => continue,
             DeliveryPlan::StopProcess { status } => {
+                // A SIGCONT sent after this signal ends the stop, even one sent
+                // between its dequeue and here, which found nothing stopped:
+                // do_signal_stop() gives up once SIGCONT has cleared
+                // JOBCTL_STOP_DEQUEUED.
+                if !from_tracer && is_stop_signal(sig) && p.cont_seq.load() != p.stop_stamp[(sig - SIGSTOP) as usize].load() {
+                    continue;
+                }
                 p.stop_sig.store(sig);
                 p.stop_reported.store(false);
                 p.continued.store(false);
                 p.stopped.store(true);
+                let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
+                // A SIGCONT that saw `stopped` still false resumed nothing, so
+                // check again; a sibling may already sleep on `stopped`.
+                if !from_tracer && is_stop_signal(sig) && p.cont_seq.load() != p.stop_stamp[(sig - SIGSTOP) as usize].load() {
+                    if p.stopped.swap(false) {
+                        p.stop_sig.store(0);
+                        p.stop_wq.wake_all();
+                    }
+                    continue;
+                }
                 notify_parent_state(p, status);
                 let ths = p.threads.lock_irqsave().clone();
                 let mut ti: usize = 0;

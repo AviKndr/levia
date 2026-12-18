@@ -4130,6 +4130,188 @@ static void case_prctl_mm_map_and_stat(void) {
     report_case("prctl_mm_map_and_stat", ok, det);
 }
 
+/* SO_BUF_LOCK (72) reads and writes sk_userlocks' two buffer locks, which
+ * SO_SNDBUF and SO_RCVBUF set and an accepted socket inherits (CRIU's kerndat
+ * refuses any error but ENOPROTOOPT). A SOL_SOCKET option the kernel does not
+ * know is ENOPROTOOPT for every family. */
+static int sb_get(int s, int opt, int *v) {
+    socklen_t l = sizeof(*v);
+    errno = 0;
+    return getsockopt(s, SOL_SOCKET, opt, v, &l) ? -errno : 0;
+}
+static void case_so_buf_lock(void) {
+    char det[512] = "";
+    int dl = 0, ok = 1, v = -1, r;
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    r = sb_get(s, 72, &v);
+    B40_CHK(r == 0 && v == 0, "fresh r=%d v=%d; ", r, v);
+    int sz = 65536;
+    setsockopt(s, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+    v = -1; r = sb_get(s, 72, &v);
+    B40_CHK(r == 0 && v == 1, "after_sndbuf r=%d v=%d; ", r, v);
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+    v = -1; r = sb_get(s, 72, &v);
+    B40_CHK(r == 0 && v == 3, "after_rcvbuf r=%d v=%d; ", r, v);
+    int x = 0;
+    errno = 0; r = setsockopt(s, SOL_SOCKET, 72, &x, sizeof x) ? -errno : 0;
+    v = -1; sb_get(s, 72, &v);
+    B40_CHK(r == 0 && v == 0, "set0 r=%d now=%d; ", r, v);
+    x = 4;
+    errno = 0; r = setsockopt(s, SOL_SOCKET, 72, &x, sizeof x) ? -errno : 0;
+    B40_CHK(r == -EINVAL, "set4 r=%d; ", r);
+    x = 2;
+    errno = 0; r = setsockopt(s, SOL_SOCKET, 72, &x, sizeof x) ? -errno : 0;
+    v = -1; sb_get(s, 72, &v);
+    B40_CHK(r == 0 && v == 2, "set2 r=%d now=%d; ", r, v);
+    errno = 0; r = setsockopt(s, SOL_SOCKET, 72, &x, 2) ? -errno : 0;
+    B40_CHK(r == -EINVAL, "short r=%d; ", r);
+    close(s);
+    static const int kinds[][2] = {{AF_INET, SOCK_DGRAM}, {AF_INET, SOCK_STREAM}, {AF_INET6, SOCK_DGRAM}, {AF_UNIX, SOCK_STREAM}};
+    for (unsigned k = 0; k < sizeof kinds / sizeof kinds[0]; k++) {
+        int u = socket(kinds[k][0], kinds[k][1], 0);
+        char b[64];
+        socklen_t bl = sizeof b;
+        errno = 0; int g32 = getsockopt(u, SOL_SOCKET, 32, b, &bl) ? errno : 0;
+        bl = sizeof b;
+        errno = 0; int g999 = getsockopt(u, SOL_SOCKET, 999, b, &bl) ? errno : 0;
+        B40_CHK(u >= 0 && g32 == ENOPROTOOPT && g999 == ENOPROTOOPT, "unknown fam=%d type=%d get32=%d get999=%d; ", kinds[k][0], kinds[k][1], g32, g999);
+        if (u >= 0) close(u);
+    }
+    /* accept() copies the listener's locks; lo may start down */
+    int ctl = socket(AF_INET, SOCK_DGRAM, 0);
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    strcpy(ifr.ifr_name, "lo");
+    if (ctl >= 0 && ioctl(ctl, SIOCGIFFLAGS, &ifr) == 0 && !(ifr.ifr_flags & IFF_UP)) {
+        ifr.ifr_flags |= IFF_UP;
+        ioctl(ctl, SIOCSIFFLAGS, &ifr);
+    }
+    if (ctl >= 0) close(ctl);
+    for (int mode = 0; mode < 3; mode++) {
+        int ls = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        if (mode == 1) setsockopt(ls, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz);
+        if (mode == 2) { int two = 2; setsockopt(ls, SOL_SOCKET, 72, &two, sizeof two); }
+        struct sockaddr_in a = {.sin_family = AF_INET};
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t al = sizeof a;
+        int br = bind(ls, (struct sockaddr *)&a, sizeof a);
+        getsockname(ls, (struct sockaddr *)&a, &al);
+        int lr = listen(ls, 1);
+        int c = socket(AF_INET, SOCK_STREAM, 0);
+        int cr = connect(c, (struct sockaddr *)&a, sizeof a);
+        struct pollfd p = {.fd = ls, .events = POLLIN};
+        int pr = poll(&p, 1, 2000);
+        int as = pr > 0 ? accept(ls, NULL, NULL) : -1;
+        v = -1;
+        if (as >= 0) sb_get(as, 72, &v);
+        int want = mode == 0 ? 0 : mode == 1 ? 1 : 2;
+        B40_CHK(br == 0 && lr == 0 && cr == 0 && as >= 0 && v == want, "accept mode=%d bind=%d listen=%d connect=%d poll=%d accepted=%d locks=%d want %d; ", mode, br, lr, cr, pr, as >= 0, v, want);
+        if (as >= 0) close(as);
+        close(c);
+        close(ls);
+    }
+    report_case("so_buf_lock", ok, det);
+}
+
+/* prepare_signal(): SIGCONT ends a stop when it is sent, whatever the mask,
+ * including a stop whose signal was dequeued but not yet acted on; a stop
+ * signal drops a pending SIGCONT, and SIGCONT drops pending stop signals.
+ * pidfd_test's recycled-pid test sends SIGSTOP and SIGCONT back to back to a
+ * child inside glibc's fork, with every signal blocked. */
+static unsigned long sc_shdpnd(pid_t p) {
+    char path[64], l[256];
+    snprintf(path, sizeof path, "/proc/%d/status", p);
+    FILE *f = fopen(path, "r");
+    unsigned long v = ~0UL;
+    if (!f) return v;
+    while (fgets(l, sizeof l, f))
+        if (!strncmp(l, "ShdPnd:", 7)) v = strtoul(l + 7, NULL, 16);
+    fclose(f);
+    return v;
+}
+static int sc_reap(pid_t c, int ms) {
+    int st;
+    for (int i = 0; i < ms; i++) {
+        if (waitpid(c, &st, WNOHANG) == c) return 1;
+        usleep(1000);
+    }
+    return 0;
+}
+static void *sc_idle_thread(void *a) {
+    (void)a;
+    for (;;) pause();
+    return NULL;
+}
+static void case_sigcont_at_send(void) {
+    char det[512] = "";
+    int dl = 0, ok = 1, st;
+    const unsigned long cont = 1UL << (SIGCONT - 1), tstp = 1UL << (SIGTSTP - 1);
+    int pf[2];
+    if (pipe(pf) == 0) {
+        pid_t c = fork();
+        if (!c) {
+            sigset_t all;
+            sigfillset(&all);
+            sigprocmask(SIG_BLOCK, &all, NULL);
+            char x;
+            read(pf[0], &x, 1);
+            _exit(0);
+        }
+        usleep(50000);
+        kill(c, SIGCONT);
+        usleep(20000);
+        unsigned long p1 = sc_shdpnd(c);
+        kill(c, SIGSTOP);
+        waitpid(c, &st, WUNTRACED);
+        unsigned long p2 = sc_shdpnd(c);
+        kill(c, SIGTSTP);
+        usleep(20000);
+        unsigned long p3 = sc_shdpnd(c);
+        kill(c, SIGCONT);
+        usleep(20000);
+        unsigned long p4 = sc_shdpnd(c);
+        B40_CHK((p1 & cont) && !(p2 & cont) && (p3 & tstp) && !(p3 & cont) && (p4 & cont) && !(p4 & tstp),
+                "pending after_cont=%#lx after_stop=%#lx after_tstp=%#lx after_cont2=%#lx; ", p1, p2, p3, p4);
+        write(pf[1], "x", 1);
+        if (!sc_reap(c, 2000)) { kill(c, SIGKILL); waitpid(c, &st, 0); }
+        close(pf[0]);
+        close(pf[1]);
+    }
+    /* blk 0: nothing blocked; 1: every signal blocked; 2: a second thread */
+    for (int blk = 0; blk < 3; blk++) {
+        int stuck = 0, n = 400, i;
+        for (i = 0; i < n && stuck < 2; i++) {
+            if (pipe(pf)) break;
+            pid_t c = fork();
+            if (!c) {
+                sigset_t all;
+                sigfillset(&all);
+                if (blk == 1) sigprocmask(SIG_BLOCK, &all, NULL);
+                if (blk == 2) {
+                    pthread_t th;
+                    pthread_create(&th, NULL, sc_idle_thread, NULL);
+                }
+                close(pf[1]);
+                char x;
+                while (read(pf[0], &x, 1) < 0) {}
+                _exit(0);
+            }
+            close(pf[0]);
+            if (i & 1) usleep(i % 7 * 10);
+            kill(c, SIGSTOP);
+            kill(c, SIGCONT);
+            close(pf[1]);
+            if (!sc_reap(c, 1000)) {
+                stuck++;
+                kill(c, SIGKILL);
+                waitpid(c, &st, 0);
+            }
+        }
+        B40_CHK(stuck == 0 && i == n, "race blocked=%d stuck=%d after %d; ", blk, stuck, i);
+    }
+    report_case("sigcont_at_send", ok, det);
+}
+
 /* /proc/<pid>/cwd and /proc/<pid>/fd/N name a directory or file removed while
  * in use by the path it had when removed, with " (deleted)" (d_path of an
  * unlinked dentry), including after a rename. */
@@ -4291,6 +4473,8 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "pid_entries")) run_case("proc_pid_entries", case_proc_pid_entries);
     if (!only || strstr(only, "clear_refs")) run_case("proc_clear_refs", case_proc_clear_refs);
     if (!only || strstr(only, "mm_map")) run_case("prctl_mm_map_and_stat", case_prctl_mm_map_and_stat);
+    if (!only || strstr(only, "buf_lock")) run_case("so_buf_lock", case_so_buf_lock);
+    if (!only || strstr(only, "sigcont")) run_case("sigcont_at_send", case_sigcont_at_send);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
         run_case("keyring_systemd_exec_flow", case_keyring_systemd_exec_flow);

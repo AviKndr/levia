@@ -1687,6 +1687,35 @@ pub fn dequeue_sigq_entry(q: &mut Vec<(u32, Info)>, sig: u32) -> (out: (Info, bo
     (taken, false)
 }
 
+/// Drop every queued entry whose signal is in `mask`, as prepare_signal()'s
+/// flush_sigqueue_mask() does when SIGCONT meets queued stop signals or a stop
+/// signal meets a queued SIGCONT.
+pub fn sigq_remove_mask(q: &mut Vec<(u32, Info)>, mask: u64)
+    ensures
+        final(q).len() <= old(q).len(),
+        forall|k: int| 0 <= k < final(q).len() ==> (spec_sig_bit((#[trigger] final(q)[k]).0) & mask) == 0u64,
+{
+    let n = q.len();
+    let mut out: Vec<(u32, Info)> = Vec::new();
+    let mut k: usize = 0;
+    while k < n
+        invariant
+            0 <= k <= n,
+            n == q.len(),
+            out.len() <= k,
+            forall|m: int| 0 <= m < out.len() ==> (spec_sig_bit((#[trigger] out[m]).0) & mask) == 0u64,
+        decreases n - k,
+    {
+        let s = q[k].0;
+        if (bit(s) & mask) == 0 {
+            let si = q[k].1;
+            out.push((s, si));
+        }
+        k += 1;
+    }
+    *q = out;
+}
+
 pub const fn prepare_force_sig(
     sig: u32,
     sa_handler: usize,

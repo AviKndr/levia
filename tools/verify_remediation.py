@@ -101,6 +101,8 @@ EXPECTED_CASES = [
     "proc_pid_entries",
     "proc_clear_refs",
     "prctl_mm_map_and_stat",
+    "so_buf_lock",
+    "sigcont_at_send",
 ]
 
 
