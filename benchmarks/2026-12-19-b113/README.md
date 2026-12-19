@@ -110,4 +110,4 @@ Stock 7.3's median moved by more than 3% between the two runs in 10 of the 45 ro
 
 - These are QEMU guests on one laptop, not hardware. Timings come from inside the guest.
 - b81's caveats about the seven syscall-entry shortcuts and about cross-task wakeups on an idle machine still apply.
-- The 45 batches between b81 and b113 fixed correctness and security bugs; none was aimed at a benchmark. Which batch moved which metric was not measured.
+- The 45 batches between b81 and b113 fixed correctness and security bugs; none was aimed at a benchmark. Which batch moved which metric was not measured, with one exception. `proc_self_stat` opens, reads and closes `/proc/self/stat`, and a separate probe (`docs/results/2026-12-18/b105-b113.md`) puts the slowdown in opening it: 2,160 ns on b113 against 720 on stock, with b104 no faster, so it came before batch 48.
