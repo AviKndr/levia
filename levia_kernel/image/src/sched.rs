@@ -2569,6 +2569,13 @@ pub struct CpuSched {
     pub sys_ns: AtomicU64Cell,
     pub ticks: AtomicU64Cell,
     pub(crate) last_switch_ns: AtomicU64Cell,
+    /// Odd while last_switch_ns, acct_task and that task's runtime_ns
+    /// change (on this CPU, IRQs off); Task::runtime retries meanwhile.
+    pub(crate) acct_seq: AtomicU64Cell,
+    /// The task whose time runs from last_switch_ns: 0 (ids start at 1)
+    /// between schedule()'s accounting and its pick, when prev's
+    /// runtime_ns is final.
+    pub(crate) acct_task: AtomicU64Cell,
     pub(crate) rq_len: AtomicUsizeCell,
     pub(crate) rq_max_rt_prio: AtomicI32Cell,
     pub(crate) min_vruntime: AtomicU64Cell,
@@ -2608,6 +2615,8 @@ const fn new_cpu_sched(rq_class: &'static LockClass, parked_class: &'static Lock
         sys_ns: AtomicU64Cell::new(0),
         ticks: AtomicU64Cell::new(0),
         last_switch_ns: AtomicU64Cell::new(0),
+        acct_seq: AtomicU64Cell::new(0),
+        acct_task: AtomicU64Cell::new(0),
         rq_len: AtomicUsizeCell::new(0),
         rq_max_rt_prio: AtomicI32Cell::new(0),
         min_vruntime: AtomicU64Cell::new(0),
@@ -2686,12 +2695,30 @@ pub fn try_current() -> Option<&'static Task> {
 
 impl Task {
     /// task_sched_runtime(): the time run so far, including the slice now
-    /// running if it is on a CPU (runtime_ns moves only at a switch).
+    /// running. runtime_ns moves at a switch and, for SCHED_NORMAL, at each
+    /// tick; acct_seq makes runtime_ns, acct_task and last_switch_ns one
+    /// snapshot. Read apart, a tick between them lost its slice, and
+    /// CLOCK_PROCESS_CPUTIME_ID went back by a tick.
     pub fn runtime(&self) -> u64 {
-        let r = self.runtime_ns.load();
-        if !self.on_cpu.load() { return r; }
-        let since = CPUS.on(self.cpu.load()).last_switch_ns.load();
-        r.saturating_add(delta_ns(crate::time::now_ns(), since))
+        let mut r = self.runtime_ns.load();
+        let mut tries: u32 = 0;
+        while tries < 1_000_000
+            invariant
+                tries <= 1_000_000,
+            decreases 1_000_000 - tries,
+        {
+            let c = CPUS.on(self.cpu.load());
+            let s1 = c.acct_seq.load();
+            r = self.runtime_ns.load();
+            let mine = c.acct_task.load() == self.id;
+            let since = c.last_switch_ns.load();
+            let now = crate::time::now_ns();
+            if (s1 & 1) == 0 && c.acct_seq.load() == s1 {
+                return if mine { r.saturating_add(delta_ns(now, since)) } else { r };
+            }
+            tries += 1;
+        }
+        r
     }
 }
 
@@ -3690,6 +3717,7 @@ pub fn init_idle(cpu: usize) {
     c.cur_dl_deadline.store(u64::MAX);
     c.cur_vruntime.store(0);
     c.last_switch_ns.store(crate::time::now_ns());
+    c.acct_task.store(idle.id);
     let idle_ptr = arch_sched_op(ArchSchedOp::TaskAsPtr { t: &idle });
     let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteSpEl0, idle_ptr);
     crate::exceptions::ENTRY_CPU[idx].entry_task.store(idle_ptr);
@@ -4529,12 +4557,18 @@ pub fn schedule() {
             }
         }
     }
+    // now is read inside the odd section: a runtime() reader that saw it
+    // even took its time before this, so prev's final runtime_ns is never
+    // below what it returned.
+    c.acct_seq.fetch_add(1);
     let now = crate::time::now_ns();
     c.watchdog_touch_ns.store_relaxed(now);
     let prev_sw = c.last_switch_ns.load_relaxed();
-    c.last_switch_ns.store_relaxed(now);
     let ran = delta_ns(now, prev_sw);
-    prev.runtime_ns.fetch_add_relaxed(ran);
+    c.last_switch_ns.store(now);
+    prev.runtime_ns.fetch_add(ran);
+    c.acct_task.store(0);
+    c.acct_seq.fetch_add(1);
     if !prev.idle {
         c.busy_ns.fetch_add_relaxed(ran);
         if ran > 0 {
@@ -5007,6 +5041,7 @@ pub fn schedule() {
         schedutil_update_cluster(cpu);
     }
 
+    c.acct_task.store(next.id);
     if next.id == prev.id {
         let _ = arch_sched_op(ArchSchedOp::CurPreemptSub);
         irq_restore(flags);
@@ -5386,10 +5421,13 @@ pub fn tick() {
             c.need_resched.store(true);
         } else {
             if cur_cls == SCHED_CLASS_FAIR {
+                c.acct_seq.fetch_add(1);
+                let tnow = crate::time::now_ns();
                 let lsw = c.last_switch_ns.load_relaxed();
-                c.last_switch_ns.store_relaxed(now);
-                let ran_t = delta_ns(now, lsw);
-                cur.runtime_ns.fetch_add_relaxed(ran_t);
+                let ran_t = delta_ns(tnow, lsw);
+                c.last_switch_ns.store(tnow);
+                cur.runtime_ns.fetch_add(ran_t);
+                c.acct_seq.fetch_add(1);
                 c.busy_ns.fetch_add_relaxed(ran_t);
                 let ag_en = SCHED_AUTOGROUP_ENABLED.load() != 0;
                 let mut dv = autogroup_weighted_delta(

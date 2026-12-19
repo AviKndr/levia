@@ -5301,6 +5301,50 @@ static void case_ptrace_exec_leader_wait(void) {
     report_case("ptrace_exec_leader_wait", ok, det);
 }
 
+/* The CPU-time clocks never go back. Linux's task_sched_runtime() reads a
+ * task's runtime under its run queue's lock. b111 read runtime_ns and the
+ * CPU's last switch time apart: a tick between the two reads moved its slice
+ * into runtime_ns after the first one, and the clock fell by one tick
+ * (inconsistency-check: CLOCK_PROCESS_CPUTIME_ID back 3,995,376 ns). */
+static volatile int cpm_stop;
+static void *cpm_spin(void *a) { (void)a; while (!cpm_stop) { } return NULL; }
+static long cpm_back(clockid_t id, double secs, long long *worst, long *reads) {
+    struct timespec a, b, t0, t;
+    long back = 0, n = 0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    clock_gettime(id, &a);
+    for (;;) {
+        clock_gettime(id, &b);
+        long long d = (long long)(b.tv_sec - a.tv_sec) * 1000000000LL + (b.tv_nsec - a.tv_nsec);
+        if (d < 0) { back++; if (-d > *worst) *worst = -d; }
+        a = b;
+        if ((++n & 1023) == 0) {
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            if ((t.tv_sec - t0.tv_sec) + (t.tv_nsec - t0.tv_nsec) / 1e9 > secs) break;
+        }
+    }
+    *reads = n;
+    return back;
+}
+static void case_cputime_monotonic(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    long long w1 = 0, w2 = 0, w3 = 0;
+    long n1 = 0, n2 = 0, n3 = 0;
+    long b1 = cpm_back(CLOCK_PROCESS_CPUTIME_ID, 1.2, &w1, &n1);
+    long b2 = cpm_back(CLOCK_THREAD_CPUTIME_ID, 1.2, &w2, &n2);
+    pthread_t th;
+    cpm_stop = 0;
+    int pe = pthread_create(&th, NULL, cpm_spin, NULL);
+    long b3 = pe == 0 ? cpm_back(CLOCK_PROCESS_CPUTIME_ID, 1.2, &w3, &n3) : -1;
+    cpm_stop = 1;
+    if (pe == 0) pthread_join(th, NULL);
+    B40_CHK(b1 == 0, "process clock back %ld of %ld reads (worst %lld ns); ", b1, n1, w1);
+    B40_CHK(b2 == 0, "thread clock back %ld of %ld reads (worst %lld ns); ", b2, n2, w2);
+    B40_CHK(b3 == 0, "process clock with a spinning thread back %ld of %ld reads (worst %lld ns); ", b3, n3, w3);
+    report_case("cputime_monotonic", ok, det);
+}
+
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
  * timekeeping update), busy or just after an idle sleep, and time() keeps up
  * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
@@ -5514,6 +5558,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "unix_dgram_peek_fds")) run_case("unix_dgram_peek_fds", case_unix_dgram_peek_fds);
     if (!only || strstr(only, "ptrace_kill_wait")) run_case("ptrace_kill_wait", case_ptrace_kill_wait);
     if (!only || strstr(only, "ptrace_exec_leader_wait")) run_case("ptrace_exec_leader_wait", case_ptrace_exec_leader_wait);
+    if (!only || strstr(only, "cputime_monotonic")) run_case("cputime_monotonic", case_cputime_monotonic);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);

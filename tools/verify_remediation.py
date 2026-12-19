@@ -115,6 +115,7 @@ EXPECTED_CASES = [
     "unix_dgram_peek_fds",
     "ptrace_kill_wait",
     "ptrace_exec_leader_wait",
+    "cputime_monotonic",
     "coarse_clock_fresh",
 ]
 
