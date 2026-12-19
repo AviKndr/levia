@@ -2741,6 +2741,10 @@ pub struct Process {
     pub exe_loc: SpinLock<Option<vfs::Loc>>,
     pub start_ns: u64,
     pub utime_ns: AtomicU64Cell,
+    /// Odd while an exiting thread moves its runtime into utime_ns and leaves
+    /// threads (under the threads lock); cpu_ns() retries meanwhile, as
+    /// thread_group_cputime() does on sig->stats_lock.
+    pub(crate) acct_seq: AtomicU64Cell,
     pub cutime_ns: AtomicU64Cell,
     pub stime_ns: AtomicU64Cell,
     pub cstime_ns: AtomicU64Cell,
@@ -3249,22 +3253,39 @@ impl Process {
         }
     }
 
-    /// CPU time of the whole process: the threads gone plus those running.
+    /// CPU time of the whole process: the threads gone plus those running,
+    /// read as one snapshot of acct_seq. Read apart, a thread that left
+    /// threads before its runtime reached utime_ns was missing from both,
+    /// and the clock fell by that thread's whole runtime.
     pub fn cpu_ns(&self) -> u64 {
-        let ths = self.threads.lock_irqsave().clone();
-        let mut live: u64 = 0;
-        let mut i: usize = 0;
-        while i < ths.len()
+        let mut total: u64 = self.utime_ns.load();
+        let mut tries: u32 = 0;
+        while tries < 1_000_000
             invariant
-                0 <= i <= ths@.len(),
-            decreases ths@.len() - i,
+                tries <= 1_000_000,
+            decreases 1_000_000 - tries,
         {
-            if let Some(k) = ths[i].task_get() {
-                live = live.saturating_add(k.runtime());
+            let s1 = self.acct_seq.load();
+            let ths = self.threads.lock_irqsave().clone();
+            let mut live: u64 = 0;
+            let mut i: usize = 0;
+            while i < ths.len()
+                invariant
+                    0 <= i <= ths@.len(),
+                decreases ths@.len() - i,
+            {
+                if let Some(k) = ths[i].task_get() {
+                    live = live.saturating_add(k.runtime());
+                }
+                i += 1;
             }
-            i += 1;
+            total = self.utime_ns.load().saturating_add(live);
+            if (s1 & 1) == 0 && self.acct_seq.load() == s1 {
+                return total;
+            }
+            tries += 1;
         }
-        self.utime_ns.load().saturating_add(live)
+        total
     }
 
     pub fn refresh_maxrss(&self) -> u64 {
@@ -3388,7 +3409,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         arg_start: AtomicU64Cell::new(0), arg_end: AtomicU64Cell::new(0),
         env_start: AtomicU64Cell::new(0), env_end: AtomicU64Cell::new(0),
         exe: SpinLock::new(&P_EXE, String::new()), exe_loc: SpinLock::new(&P_EXE_LOC, None), start_ns: crate::time::now_ns(),
-        utime_ns: AtomicU64Cell::new(0), cutime_ns: AtomicU64Cell::new(0),
+        utime_ns: AtomicU64Cell::new(0), acct_seq: AtomicU64Cell::new(0), cutime_ns: AtomicU64Cell::new(0),
         stime_ns: AtomicU64Cell::new(0), cstime_ns: AtomicU64Cell::new(0),
         rlimit_stack: AtomicU64Cell::new(crate::usermm::STACK_MAX), rlimit_as: AtomicU64Cell::new(u64::MAX), rlimit_nofile: AtomicU64Cell::new(NOFILE as u64),
         rlimit_fsize: AtomicU64Cell::new(u64::MAX),
@@ -4459,9 +4480,15 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
     if tsr != 0 { let _ = p.syscr.fetch_add(tsr); }
     let tsw = t.syscw.load_relaxed();
     if tsw != 0 { let _ = p.syscw.fetch_add(tsw); }
-    let last = {
+    // __exit_signal(): the thread's runtime moves into utime_ns as it leaves
+    // threads, in one acct_seq section, so cpu_ns() counts it once. The time
+    // it runs from here to the end of exit is added below.
+    let (last, rt0) = {
         let mut th = p.threads.lock_irqsave();
-        if th.borrow().len() == 1 && th.borrow()[0].tid == t.tid {
+        p.acct_seq.fetch_add(1);
+        let r0 = sched::current().runtime();
+        p.utime_ns.fetch_add(r0);
+        let lst = if th.borrow().len() == 1 && th.borrow()[0].tid == t.tid {
             th.borrow_mut().clear();
             p.thread_count.store(0);
             true
@@ -4485,7 +4512,9 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             *th.borrow_mut() = kept;
             p.thread_count.store(cnt);
             empty
-        }
+        };
+        p.acct_seq.fetch_add(1);
+        (lst, r0)
     };
     // The tracer's wait() must not find this thread gone before its exit
     // report is queued: note it on the tracer before it leaves TIDS. The note
@@ -4883,7 +4912,7 @@ pub fn exit_thread(code: i32, group: bool) -> ! {
             parent.child_wq.wake_all();
         }
     }
-    p.utime_ns.fetch_add(sched::current().runtime());
+    p.utime_ns.fetch_add(sched::current().runtime().saturating_sub(rt0));
     sched::preempt_disable();
     sched::current().set_thread(None);
     // A kernel thread from here: switch to the empty TTBR0 before dropping

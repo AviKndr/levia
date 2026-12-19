@@ -5345,6 +5345,63 @@ static void case_cputime_monotonic(void) {
     report_case("cputime_monotonic", ok, det);
 }
 
+/* CLOCK_PROCESS_CPUTIME_ID does not go back as threads exit: Linux moves an
+ * exiting thread's runtime into the group's sum as it unhashes the thread,
+ * under sig->stats_lock (__exit_signal()). b112 took the thread off the list
+ * early in exit and added its runtime at the end, so meanwhile the clock
+ * lacked it (p97: back 191 times in 4 s, by up to 50 ms). */
+static volatile int cte_stop;
+static void *cte_burn(void *a) {
+    long ms = (long)a;
+    struct timespec t0, t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t0);
+    do { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); }
+    while ((t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000 < ms);
+    return NULL;
+}
+static void *cte_spawner(void *a) {
+    long *exited = a;
+    unsigned s = 1;
+    while (!cte_stop) {
+        pthread_t th[2];
+        int made[2];
+        for (int i = 0; i < 2; i++) {
+            s = s * 1103515245 + 12345;
+            made[i] = pthread_create(&th[i], NULL, cte_burn, (void *)(long)(10 + (s >> 16) % 41)) == 0;
+        }
+        for (int i = 0; i < 2; i++) if (made[i]) { pthread_join(th[i], NULL); (*exited)++; }
+    }
+    return NULL;
+}
+static void case_cputime_thread_exit(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    long exited = 0, back = 0, n = 0;
+    long long worst = 0;
+    pthread_t sp;
+    cte_stop = 0;
+    int pe = pthread_create(&sp, NULL, cte_spawner, &exited);
+    struct timespec a, b, t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &a);
+    for (;;) {
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &b);
+        long long d = (long long)(b.tv_sec - a.tv_sec) * 1000000000LL + (b.tv_nsec - a.tv_nsec);
+        if (d < 0) { back++; if (-d > worst) worst = -d; }
+        a = b;
+        if ((++n & 1023) == 0) {
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            if ((t.tv_sec - t0.tv_sec) + (t.tv_nsec - t0.tv_nsec) / 1e9 > 2.0) break;
+        }
+    }
+    cte_stop = 1;
+    if (pe == 0) pthread_join(sp, NULL);
+    B40_CHK(pe == 0, "pthread_create %d; ", pe);
+    B40_CHK(exited >= 20, "only %ld threads exited; ", exited);
+    B40_CHK(back == 0, "process clock back %ld of %ld reads (worst %lld ns) as %ld threads exited; ", back, n, worst, exited);
+    report_case("cputime_thread_exit", ok, det);
+}
+
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
  * timekeeping update), busy or just after an idle sleep, and time() keeps up
  * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
@@ -5559,6 +5616,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "ptrace_kill_wait")) run_case("ptrace_kill_wait", case_ptrace_kill_wait);
     if (!only || strstr(only, "ptrace_exec_leader_wait")) run_case("ptrace_exec_leader_wait", case_ptrace_exec_leader_wait);
     if (!only || strstr(only, "cputime_monotonic")) run_case("cputime_monotonic", case_cputime_monotonic);
+    if (!only || strstr(only, "cputime_thread_exit")) run_case("cputime_thread_exit", case_cputime_thread_exit);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);

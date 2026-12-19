@@ -116,6 +116,7 @@ EXPECTED_CASES = [
     "ptrace_kill_wait",
     "ptrace_exec_leader_wait",
     "cputime_monotonic",
+    "cputime_thread_exit",
     "coarse_clock_fresh",
 ]
 
