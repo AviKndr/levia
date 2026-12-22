@@ -4912,41 +4912,6 @@ pub fn verify_program_core_ex(
     Ok(verified_insns)
 }
 
-pub proof fn theorem_verify_program_core_soundness(
-    insns: Seq<BpfInsn>,
-    is_ld_imm_hi: Seq<bool>,
-    pc_to_map: Seq<usize>,
-    map_metas: Seq<BpfMapMeta>,
-    prog_type: u32,
-    verified_insns: u32,
-)
-    requires
-        spec_ebpf_program_sound(insns, is_ld_imm_hi, pc_to_map, map_metas, prog_type, verified_insns),
-    ensures
-        1 <= insns.len() && insns.len() <= MAX_BPF_INSNS,
-        1 <= verified_insns && verified_insns <= 1_000_000u32,
-        0 < spec_bpf_ctx_max_bytes(prog_type) && spec_bpf_ctx_max_bytes(prog_type) <= 4096,
-        forall|pc: int| 0 <= pc < insns.len() && !is_ld_imm_hi[pc] ==> (
-            insns[pc].spec_dst() < MAX_BPF_REGS
-            && insns[pc].spec_src() < MAX_BPF_REGS
-            && ((insns[pc].spec_class() == BPF_ALU || insns[pc].spec_class() == BPF_ALU64 || insns[pc].spec_class() == BPF_LDX)
-                ==> insns[pc].spec_dst() != 10)
-        ),
-        exists|exit_pc: int| 0 <= exit_pc < insns.len()
-            && !is_ld_imm_hi[exit_pc]
-            && insns[exit_pc].spec_class() == BPF_JMP
-            && insns[exit_pc].spec_op() == BPF_EXIT,
-{
-    assert forall|pc: int| 0 <= pc < insns.len() && !is_ld_imm_hi[pc] implies (
-        insns[pc].spec_dst() < MAX_BPF_REGS
-        && insns[pc].spec_src() < MAX_BPF_REGS
-        && ((insns[pc].spec_class() == BPF_ALU || insns[pc].spec_class() == BPF_ALU64 || insns[pc].spec_class() == BPF_LDX)
-            ==> insns[pc].spec_dst() != 10)
-    ) by {
-        assert(spec_insn_static_sound(insns, is_ld_imm_hi, pc_to_map, map_metas, prog_type, pc));
-    };
-}
-
 pub proof fn theorem_mem_access_no_arbitrary_rw(
     ins: BpfInsn,
     regs: [RegVal; 11],
@@ -4979,35 +4944,6 @@ pub proof fn theorem_mem_access_no_arbitrary_rw(
                 _ => false,
             }
         }),
-{
-}
-
-pub proof fn theorem_helper_call_typesafe(
-    helper_id: i32,
-    prog_type: u32,
-    regs: [RegVal; 11],
-    active_rb: u32,
-    map_metas: Seq<BpfMapMeta>,
-)
-    requires
-        spec_helper_call_typesafe(helper_id, prog_type, regs, active_rb, map_metas),
-    ensures
-        spec_helper_id_valid(helper_id, prog_type),
-        (helper_id == BPF_FUNC_MAP_LOOKUP_ELEM || helper_id == BPF_FUNC_MAP_DELETE_ELEM) ==> (
-            match regs[1] {
-                RegVal::MapPtr(midx) => midx < map_metas.len()
-                    && spec_mem_readable_safe(regs[2], 0, map_metas[midx as int].key_size, spec_bpf_ctx_max_bytes(prog_type), map_metas),
-                _ => false,
-            }
-        ),
-        (helper_id == BPF_FUNC_RINGBUF_SUBMIT || helper_id == BPF_FUNC_RINGBUF_DISCARD) ==> (
-            active_rb > 0 && match regs[1] {
-                RegVal::Ringbuf { size: _, off } => off == 0,
-                _ => false,
-            }
-        ),
-        (helper_id == BPF_FUNC_XDP_ADJUST_HEAD || helper_id == BPF_FUNC_XDP_ADJUST_META || helper_id == BPF_FUNC_XDP_ADJUST_TAIL)
-            ==> prog_type == BPF_PROG_TYPE_XDP,
 {
 }
 

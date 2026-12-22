@@ -49,6 +49,7 @@ mod exceptions;
 mod fanotify;
 mod fuse;
 mod futex;
+mod gem;
 mod hotplug;
 mod input;
 mod io_uring;
