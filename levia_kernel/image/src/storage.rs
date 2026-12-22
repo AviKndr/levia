@@ -2587,8 +2587,9 @@ fn fmt_proc_uptime() -> String {
 fn fmt_proc_meminfo() -> String {
     let st = crate::usermm::meminfo_stats();
     let hp = read_hugetlb_pool(false);
-    let active_kb = (st.anon_pages_kb / 2).saturating_add(st.cached_kb / 2);
-    let inactive_kb = (st.anon_pages_kb.saturating_sub(st.anon_pages_kb / 2)).saturating_add(st.cached_kb.saturating_sub(st.cached_kb / 2));
+    // Anonymous and shmem pages are not aged: all of them are active.
+    let active_anon_kb = st.anon_pages_kb.saturating_add(st.shmem_kb);
+    let active_kb = active_anon_kb.saturating_add(st.active_file_kb);
     let mut s = vfs::vops::string_with_capacity(1536);
     push_meminfo_kb(&mut s, "MemTotal:       ", st.total_kb);
     push_meminfo_kb(&mut s, "MemFree:        ", st.free_kb);
@@ -2597,7 +2598,11 @@ fn fmt_proc_meminfo() -> String {
     push_meminfo_kb(&mut s, "Cached:         ", st.cached_kb);
     s.push_str("SwapCached:            0 kB\n");
     push_meminfo_kb(&mut s, "Active:         ", active_kb);
-    push_meminfo_kb(&mut s, "Inactive:       ", inactive_kb);
+    push_meminfo_kb(&mut s, "Inactive:       ", st.inactive_file_kb);
+    push_meminfo_kb(&mut s, "Active(anon):   ", active_anon_kb);
+    s.push_str("Inactive(anon):        0 kB\n");
+    push_meminfo_kb(&mut s, "Active(file):   ", st.active_file_kb);
+    push_meminfo_kb(&mut s, "Inactive(file): ", st.inactive_file_kb);
     push_meminfo_kb(&mut s, "Dirty:          ", st.dirty_kb);
     s.push_str("Writeback:             0 kB\n");
     push_meminfo_kb(&mut s, "AnonPages:      ", st.anon_pages_kb);
@@ -3006,15 +3011,39 @@ fn fmt_proc_vmallocinfo() -> String {
     s
 }
 
+/// The LRU sizes and refaults that /proc/vmstat and /proc/zoneinfo both show.
+fn push_lru_stats(s: &mut String, st: &crate::usermm::MeminfoStats, sep: &str) {
+    let ev = &crate::usermm::VM_EVENTS;
+    let rows: [(&str, u64); 8] = [
+        ("nr_inactive_anon ", 0),
+        ("nr_active_anon ", st.anon_pages_kb.saturating_add(st.shmem_kb) / 4),
+        ("nr_inactive_file ", st.inactive_file_kb / 4),
+        ("nr_active_file ", st.active_file_kb / 4),
+        ("workingset_refault_anon ", ev.refault_anon.load_relaxed()),
+        ("workingset_refault_file ", ev.refault_file.load_relaxed()),
+        ("nr_file_pages ", st.cached_kb / 4),
+        ("nr_shmem ", st.shmem_kb / 4),
+    ];
+    let mut i: usize = 0;
+    while i < 8
+        invariant 0 <= i <= 8,
+        decreases 8 - i,
+    {
+        s.push_str(sep);
+        s.push_str(rows[i].0);
+        vfs::vops::push_dec_u64(s, rows[i].1);
+        i += 1;
+    }
+}
+
 fn fmt_proc_vmstat() -> String {
     let st = crate::usermm::meminfo_stats();
     let mut s = String::new();
     s.push_str("nr_free_pages ");
     vfs::vops::push_dec_u64(&mut s, st.free_kb / 4);
+    push_lru_stats(&mut s, &st, "\n");
     s.push_str("\nnr_anon_pages ");
     vfs::vops::push_dec_u64(&mut s, st.anon_pages_kb / 4);
-    s.push_str("\nnr_file_pages ");
-    vfs::vops::push_dec_u64(&mut s, st.cached_kb / 4);
     s.push_str("\nnr_dirty ");
     vfs::vops::push_dec_u64(&mut s, st.dirty_kb / 4);
     s.push_str("\nnr_mapped ");
@@ -3033,7 +3062,8 @@ fn fmt_proc_vmstat() -> String {
     vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgfault.load_relaxed());
     s.push_str("\npgmajfault ");
     vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgmajfault.load_relaxed());
-    s.push_str("\npgscan_direct ");
+    // there is no kswapd: whoever needs the memory reclaims it
+    s.push_str("\npgsteal_kswapd 0\npgscan_kswapd 0\npgscan_direct ");
     vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgscan.load_relaxed());
     s.push_str("\npgsteal_direct ");
     vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgsteal.load_relaxed());
@@ -3042,22 +3072,34 @@ fn fmt_proc_vmstat() -> String {
 }
 
 fn fmt_proc_zoneinfo() -> String {
-    let (free_kb, _) = crate::memory::meminfo();
+    let st = crate::usermm::meminfo_stats();
     let (base_pfn, total_pages) = crate::memory::with_zone!(|z| (z.base_pfn(), z.nr_pages()));
-    let min_p = calc_min_free_kbytes(crate::memory::total_kb()) / 4;
-    let mut s = String::from("Node 0, zone   Normal\n  pages free     ");
-    vfs::vops::push_dec_u64(&mut s, (free_kb / 4) as u64);
-    s.push_str("\n        min      ");
-    vfs::vops::push_dec_u64(&mut s, min_p);
-    s.push_str("\n        low      ");
-    vfs::vops::push_dec_u64(&mut s, min_p * 5 / 4);
-    s.push_str("\n        high     ");
-    vfs::vops::push_dec_u64(&mut s, min_p * 3 / 2);
-    s.push_str("\n        spanned  ");
-    vfs::vops::push_dec_u64(&mut s, total_pages as u64);
-    s.push_str("\n        present  ");
-    vfs::vops::push_dec_u64(&mut s, total_pages as u64);
-    s.push_str("\n  start_pfn:           ");
+    // the levels the allocator itself goes by
+    let (min_p, low_p, high_p) = crate::usermm::zone_watermarks();
+    let mut s = String::from("Node 0, zone   Normal\n  per-node stats");
+    push_lru_stats(&mut s, &st, "\n      ");
+    s.push_str("\n  pages free     ");
+    vfs::vops::push_dec_u64(&mut s, st.free_kb / 4);
+    let rows: [(&str, u64); 6] = [
+        ("\n        min      ", min_p as u64),
+        ("\n        low      ", low_p as u64),
+        ("\n        high     ", high_p as u64),
+        ("\n        spanned  ", total_pages as u64),
+        ("\n        present  ", total_pages as u64),
+        ("\n        managed  ", total_pages as u64),
+    ];
+    let mut i: usize = 0;
+    while i < 6
+        invariant 0 <= i <= 6,
+        decreases 6 - i,
+    {
+        s.push_str(rows[i].0);
+        vfs::vops::push_dec_u64(&mut s, rows[i].1);
+        i += 1;
+    }
+    s.push_str("\n        protection: (0)\n      nr_free_pages ");
+    vfs::vops::push_dec_u64(&mut s, st.free_kb / 4);
+    s.push_str("\n      nr_free_cma  0\n  pagesets\n  start_pfn:           ");
     vfs::vops::push_dec_u64(&mut s, base_pfn as u64);
     s.push('\n');
     s

@@ -6105,6 +6105,123 @@ static void case_big_io_fragmented(void) {
     report_case("big_io_fragmented", ok, det);
 }
 
+/* cache_refaults: what a userspace memory killer (Android's lmkd) needs to see
+ * the file cache thrash: page scans and refaults in /proc/vmstat, the file LRU
+ * and the watermarks in /proc/zoneinfo, and memory PSI events. Needs an ext4
+ * disk at /dev/vda; without one the case says so and passes nothing. */
+static long crf_vmstat(const char *name) {
+    char l[256];
+    long v = -1;
+    FILE *f = fopen("/proc/vmstat", "r");
+    if (!f) return -1;
+    while (fgets(l, sizeof l, f)) {
+        char n[128];
+        long x;
+        if (sscanf(l, "%127s %ld", n, &x) == 2 && !strcmp(n, name)) { v = x; break; }
+    }
+    fclose(f);
+    return v;
+}
+static long crf_scans(void) { return crf_vmstat("pgscan_direct") + crf_vmstat("pgscan_kswapd"); }
+/* parsed the way lmkd does: node counters first, then each zone's fields */
+static int crf_zoneinfo(long *file, long *high) {
+    char l[256], n[128];
+    long x;
+    int in_node = 0, inact = 0, act = 0;
+    FILE *f = fopen("/proc/zoneinfo", "r");
+    if (!f) return -1;
+    *file = *high = 0;
+    while (fgets(l, sizeof l, f)) {
+        if (!strncmp(l, "Node", 4)) in_node = 0;
+        else if (strstr(l, "per-node stats")) in_node = 1;
+        else if (strstr(l, "pages free")) in_node = 0;
+        else if (sscanf(l, "%127s %ld", n, &x) == 2) {
+            if (in_node && !strcmp(n, "nr_inactive_file")) { *file += x; inact = 1; }
+            if (in_node && !strcmp(n, "nr_active_file")) { *file += x; act = 1; }
+            if (!in_node && !strcmp(n, "high")) *high += x;
+        }
+    }
+    fclose(f);
+    return inact && act ? 0 : -1;
+}
+static long crf_psi(void) {
+    char b[256] = "";
+    int fd = open("/proc/pressure/memory", O_RDONLY);
+    if (fd < 0) return -1;
+    if (read(fd, b, sizeof b - 1) < 0) b[0] = 0;
+    close(fd);
+    char *p = strstr(b, "total=");
+    return p ? atol(p + 6) : -1;
+}
+static void case_cache_refaults(void) {
+    enum { FILE_MB = 400 };
+    static char block[1 << 20];
+    char det[420] = "";
+    int dl = 0, ok = 1, events = 0;
+    const char *mp = "/tmp/rm_crf";
+    mkdir("/tmp", 0777);
+    mkdir(mp, 0755);
+    if (mount("/dev/vda", mp, "ext4", 0, NULL)) {
+        snprintf(det, sizeof det, "no ext4 disk at /dev/vda (errno %d)", errno);
+        report_case("cache_refaults", 0, det);
+        return;
+    }
+    int fd = open("/tmp/rm_crf/f", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    int bad = fd < 0;
+    for (int i = 0; !bad && i < FILE_MB; i++) {
+        memset(block, i + 1, sizeof block);
+        bad = write(fd, block, sizeof block) != sizeof block;
+    }
+    if (bad || fsync(fd)) { report_case("cache_refaults", 0, "write"); umount(mp); return; }
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    /* dropped on request, not reclaimed: reading it back is no refault */
+    long r0 = crf_vmstat("workingset_refault_file");
+    for (int i = 0; i < 32; i++) if (pread(fd, block, sizeof block, (off_t)i << 20) != sizeof block) bad++;
+    long r1 = crf_vmstat("workingset_refault_file");
+    B40_CHK(r0 >= 0 && r1 - r0 < 512, "refaults %ld -> %ld without reclaim; ", r0, r1);
+    long zf = 0, high = 0, lru = crf_vmstat("nr_inactive_file") + crf_vmstat("nr_active_file");
+    int z = crf_zoneinfo(&zf, &high);
+    B40_CHK(!z && zf >= 8192 && lru >= 8192 && high > 0, "zoneinfo %d file LRU %ld high %ld, vmstat file LRU %ld; ", z, zf, high, lru);
+    struct pollfd psi = { open("/proc/pressure/memory", O_RDWR | O_NONBLOCK), POLLPRI, 0 };
+    B40_CHK(psi.fd >= 0 && write(psi.fd, "some 70000 1000000", 19) == 19, "PSI trigger errno %d; ", errno);
+    size_t hog = (size_t)(mbc_field("\nMemAvailable:") / 1024 - 200) << 20;
+    char *m = mmap(NULL, hog, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    for (size_t i = 0; m != MAP_FAILED && i < hog; i += 4096) m[i] = 1;
+    long s0 = crf_scans(), p0 = crf_psi(), min_free = 1L << 40;
+    r0 = crf_vmstat("workingset_refault_file");
+    volatile unsigned char *map = mmap(NULL, (size_t)FILE_MB << 20, PROT_READ, MAP_SHARED, fd, 0);
+    double t0 = cc_ts(CLOCK_MONOTONIC);
+    for (int pass = 0; pass < 2 || cc_ts(CLOCK_MONOTONIC) - t0 < 4; pass++) {
+        for (int i = 0; i < FILE_MB; i++) {
+            if (pass & 1) for (int o = 0; o < 1 << 20; o += 4096) bad += map[((size_t)i << 20) + o] != (unsigned char)(i + 1);
+            else bad += pread(fd, block, sizeof block, (off_t)i << 20) != sizeof block || block[4096] != (char)(i + 1);
+            if (i % 8 == 0) {
+                long fr = crf_vmstat("nr_free_pages");
+                if (fr < min_free) min_free = fr;
+                if (poll(&psi, 1, 0) == 1 && (psi.revents & POLLPRI)) events++;
+            }
+        }
+    }
+    double el = cc_ts(CLOCK_MONOTONIC) - t0;
+    long p1 = crf_psi();
+    r1 = crf_vmstat("workingset_refault_file");
+    long s1 = crf_scans();
+    crf_zoneinfo(&zf, &high);
+    munmap((void *)map, (size_t)FILE_MB << 20);
+    if (m != MAP_FAILED) munmap(m, hog);
+    close(psi.fd);
+    close(fd);
+    unlink("/tmp/rm_crf/f");
+    umount(mp);
+    B40_CHK(bad == 0, "%d bad reads; ", bad);
+    B40_CHK(r1 - r0 > 20000, "refaults +%ld; ", r1 - r0);
+    B40_CHK(s1 - s0 > 20000, "scans +%ld; ", s1 - s0);
+    B40_CHK(min_free < high, "free never under the high watermark: %ld, %ld; ", min_free, high);
+    B40_CHK(events > 0 && events <= el + 2, "%d PSI events in %.1f s, stalled %ld us; ", events, el, p1 - p0);
+    if (ok) snprintf(det, sizeof det, "refaults +%ld scans +%ld events %d in %.1f s, stalled %ld us, free %ld of high %ld", r1 - r0, s1 - s0, events, el, p1 - p0, min_free, high);
+    report_case("cache_refaults", ok, det);
+}
+
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
  * timekeeping update), busy or just after an idle sleep, and time() keeps up
  * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
@@ -6322,6 +6439,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "rlimit_cpu_threads")) run_case("rlimit_cpu_threads", case_rlimit_cpu_threads);
     if (!only || strstr(only, "ebpf_checker_refusals")) run_case("ebpf_checker_refusals", case_ebpf_checker_refusals);
     if (!only || strstr(only, "meminfo_busy_cache")) run_case("meminfo_busy_cache", case_meminfo_busy_cache);
+    if (!only || strstr(only, "cache_refaults")) run_case("cache_refaults", case_cache_refaults);
     if (!only || strstr(only, "xattr_error_order")) run_case("xattr_error_order", case_xattr_error_order);
     if (!only || strstr(only, "binder_oneway_read")) run_case("binder_oneway_read", case_binder_oneway_read);
     if (!only || strstr(only, "big_io_fragmented")) run_case("big_io_fragmented", case_big_io_fragmented);

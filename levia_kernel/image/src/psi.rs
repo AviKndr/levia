@@ -35,7 +35,10 @@ struct PsiAcc {
 }
 
 impl PsiAcc {
-    const fn empty(now_ns: u64) -> Self {
+    const fn empty(now_ns: u64) -> (s: Self)
+        ensures
+            s.some_total_ns == 0 && s.full_total_ns == 0 && s.last_decay_ns == now_ns,
+    {
         PsiAcc {
             some_total_ns: 0,
             full_total_ns: 0,
@@ -150,7 +153,10 @@ exec static PROC_CPU_INO: AtomicU64Cell = AtomicU64Cell::new(0);
 exec static PROC_MEM_INO: AtomicU64Cell = AtomicU64Cell::new(0);
 exec static PROC_IO_INO: AtomicU64Cell = AtomicU64Cell::new(0);
 
-const fn res_code(res: PsiResource) -> u8 {
+const fn res_code(res: PsiResource) -> (r: u8)
+    ensures
+        r <= 2,
+{
     match res {
         PsiResource::Cpu => 0,
         PsiResource::Memory => 1,
@@ -275,6 +281,63 @@ pub fn total_us_for(res: PsiResource, cg_id: u64, full: bool) -> u64 {
     total_us_raw(res, cg_id, full)
 }
 
+/// Tasks waiting for memory now, and since when the time at least one of them
+/// waited has not been counted yet.
+struct MemStall {
+    tasks: u32,
+    since_ns: u64,
+}
+
+impl MemStall {
+    fn enter(&mut self, now_ns: u64)
+        ensures
+            old(self).tasks < u32::MAX ==> final(self).tasks == old(self).tasks + 1,
+            old(self).tasks > 0 ==> final(self).since_ns == old(self).since_ns,
+            old(self).tasks == 0 ==> final(self).since_ns == now_ns,
+    {
+        if self.tasks == 0 {
+            self.since_ns = now_ns;
+        }
+        self.tasks = self.tasks.saturating_add(1);
+    }
+
+    /// The time to count: overlapping waits count once.
+    fn leave(&mut self, now_ns: u64) -> (span_ns: u64)
+        ensures
+            old(self).tasks > 0 ==> final(self).tasks == old(self).tasks - 1,
+            span_ns <= now_ns,
+            old(self).tasks > 0 && now_ns >= old(self).since_ns ==> old(self).since_ns + span_ns == now_ns && final(self).since_ns == now_ns,
+    {
+        if self.tasks == 0 {
+            return 0;
+        }
+        self.tasks -= 1;
+        let span = now_ns.saturating_sub(self.since_ns);
+        if now_ns > self.since_ns {
+            self.since_ns = now_ns;
+        }
+        span
+    }
+}
+
+exec static MEM_STALL_CLASS: LockClass = LockClass::new("psi_memstall");
+exec static MEM_STALL: SpinLock<MemStall> = SpinLock::new(&MEM_STALL_CLASS, MemStall { tasks: 0, since_ns: 0 });
+
+/// The current task begins to wait for memory (Linux's psi_memstall_enter()).
+pub fn memstall_enter() {
+    let now = crate::time::now_ns();
+    MEM_STALL.lock_irqsave().enter(now);
+}
+
+/// Ends what memstall_enter() began. The time counts as "full" when no other
+/// task runs or waits to run as it ends.
+pub fn memstall_leave() {
+    let now = crate::time::now_ns();
+    let span = MEM_STALL.lock_irqsave().leave(now);
+    let full = if crate::sched::others_runnable() { 0 } else { span };
+    record_stall_ns(PsiResource::Memory, crate::cgroup::current_v2_id(), span, full);
+}
+
 pub fn record_stall_ns(res: PsiResource, cg_id: u64, some_ns: u64, full_ns: u64) {
     if some_ns == 0 && full_ns == 0 {
         return;
@@ -324,8 +387,19 @@ pub fn record_stall_ns(res: PsiResource, cg_id: u64, some_ns: u64, full_ns: u64)
         let trig_opt = *st.trigger.lock_irqsave();
         if let Some(trig) = trig_opt {
             let cur_us = total_us_raw(st.res, st.cg_id, trig.full);
+            let w_ns = trig.window_us.saturating_mul(1000u64);
+            // Only what was lost within one window counts, and it is reported once.
+            if now.saturating_sub(st.window_start_ns.load_relaxed()) >= w_ns {
+                let this_us = if trig.full { full_ns / 1000 } else { some_ns / 1000 };
+                st.window_start_ns.store(now);
+                st.last_base_us.store(cur_us.saturating_sub(this_us));
+            }
             let base_us = st.last_base_us.load_relaxed();
-            if cur_us.saturating_sub(base_us) >= trig.stall_us {
+            if cur_us.saturating_sub(base_us) >= trig.stall_us
+                && now.saturating_sub(st.last_report_ns.load_relaxed()) >= w_ns
+            {
+                st.last_base_us.store(cur_us);
+                st.last_report_ns.store(now);
                 st.triggered.store(true);
                 let _ = st.edge_gen.fetch_add(1);
                 st.hub.notify();

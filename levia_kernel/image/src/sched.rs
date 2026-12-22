@@ -1888,6 +1888,26 @@ pub fn take_cpu_stall_pending_ns() -> u64 {
     sum
 }
 
+/// Is there a task that runs or waits to run, besides the caller?
+pub fn others_runnable() -> bool {
+    let mut busy: usize = 0;
+    let mut i: usize = 0;
+    while i < MAX_CPUS
+        invariant 0 <= busy <= i <= MAX_CPUS,
+        decreases MAX_CPUS - i,
+    {
+        let cs = CPUS.on(i);
+        if cs.rq_len.load_relaxed() > 0 {
+            return true;
+        }
+        if cs.cur_busy.load_relaxed() {
+            busy += 1;
+        }
+        i += 1;
+    }
+    busy > 1
+}
+
 // ---- current task, preemption -----------------------------------------------
 
 /// The running task, from SP_EL0 -- where arm64 Linux keeps `current`, and

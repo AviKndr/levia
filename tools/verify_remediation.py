@@ -122,6 +122,7 @@ EXPECTED_CASES = [
     "ebpf_program_results",
     "ebpf_atomics",
     "meminfo_busy_cache",
+    "cache_refaults",
     "xattr_error_order",
     "binder_oneway_read",
     "big_io_fragmented",
@@ -149,6 +150,15 @@ def make_overlay_initrd(base_initrd, probe_bin, autorun_script, out_initrd):
                 shutil.copyfileobj(bf, out_f)
             with open(ovl_gz, "rb") as of:
                 shutil.copyfileobj(of, out_f)
+
+
+def make_data_disk(path):
+    """An empty 768 MB ext4 disk (sparse) for the cases that need a file system with a device under it."""
+    mke2fs = shutil.which("mke2fs") or "/opt/homebrew/opt/e2fsprogs/sbin/mke2fs"
+    if os.path.exists(path):
+        os.unlink(path)
+    subprocess.run([mke2fs, "-q", "-t", "ext4", "-F", path, "768M"], check=True)
+    return ["-drive", f"file={path},format=raw,if=none,id=rmd0,discard=unmap", "-device", "virtio-blk-pci,drive=rmd0"]
 
 
 def main():
@@ -186,6 +196,7 @@ def main():
         "qemu-system-aarch64", "-M", "virt", *accel, "-smp", "4", "-m", "4096", "-nographic",
         "-kernel", args.kernel, "-initrd", initrd_path,
         "-append", "console=ttyAMA0 root=/dev/ram0 rw rdinit=/init panic=-1",
+        *make_data_disk(os.path.join(VM_OUT, "remediation-data.ext4")),
     ]
     t0 = time.time()
     try:
