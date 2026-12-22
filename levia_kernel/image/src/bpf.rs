@@ -36,7 +36,7 @@ use verus_erase::verus;
 pub use image_sec::bpf::{
     branch_target, compute_prog_tag, eval_alu32_word, eval_alu64_word, eval_end_word, eval_jmp_cond_word, eval_movsx_word,
     in_mem_region, insn_mem_bytes, jit_calc_order, lpm_prefix_matches, validate_btf_bytes,
-    validate_map_create, BpfInsn, BpfMapMeta, BPF_ABS, BPF_ADD, BPF_ALU, BPF_ALU64, BPF_ANY,
+    validate_map_create, BpfInsn, BpfMapMeta, BPF_ABS, BPF_ADD, BPF_ALU, BPF_ALU64,
     BPF_ATOMIC, BPF_ATOMIC_CMPXCHG, BPF_ATOMIC_FETCH, BPF_ATOMIC_XCHG, BPF_BTF_GET_FD_BY_ID,
     BPF_BTF_LOAD, BPF_CALL, BPF_CGROUP_DEVICE, BPF_CGROUP_GETSOCKOPT, BPF_CGROUP_INET4_BIND,
     BPF_CGROUP_INET4_CONNECT, BPF_CGROUP_INET6_BIND, BPF_CGROUP_INET6_CONNECT,
@@ -1887,7 +1887,7 @@ impl BpfMap {
                         Some(i) => write_percpu_cpu(m[i].1.as_slice(), c, val, vsz),
                         None => {
                             if m.len() >= max_e { return Err(E2BIG); }
-                            let mut per = make_zero_percpu(ncpus, vsz);
+                            let per = make_zero_percpu(ncpus, vsz);
                             write_percpu_cpu(per.as_slice(), c, val, vsz);
                             m.push((vec_from_slice(key), per));
                             #[verifier::truncate]
@@ -1928,7 +1928,7 @@ impl BpfMap {
                             write_percpu_cpu(map[i].1.1.as_slice(), c, val, vsz);
                         }
                         None => {
-                            let mut per = make_zero_percpu(ncpus, vsz);
+                            let per = make_zero_percpu(ncpus, vsz);
                             write_percpu_cpu(per.as_slice(), c, val, vsz);
                             map.push((vec_from_slice(key), (*seq, per)));
                         }
