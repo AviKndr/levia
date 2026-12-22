@@ -5661,11 +5661,149 @@ static void case_ebpf_program_results(void) {
     report_case("ebpf_program_results", ok, det);
 }
 
+static double cc_ts(clockid_t c) { struct timespec x; clock_gettime(c, &x); return x.tv_sec + x.tv_nsec / 1e9; }
+
+/* /proc/meminfo while other CPUs keep the page cache busy: Cached, Mapped and
+ * MemAvailable must not drop because its lock is taken. b104 read Cached=0
+ * and Mapped=0 on Android that way. */
+static volatile int mbc_stop;
+static void *mbc_churn(void *arg) {
+    char path[64];
+    static char buf[1 << 16];
+    snprintf(path, sizeof(path), "/tmp/rm_mbc%d", (int)(long)arg);
+    while (!mbc_stop) {
+        int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0600);
+        if (fd < 0) break;
+        for (int i = 0; i < 16; i++) if (write(fd, buf, sizeof(buf)) < 0) break;
+        /* faults on a shared mapping take the page cache's lock */
+        volatile char *m = mmap(NULL, 1 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (m != MAP_FAILED) {
+            for (int i = 0; i < 1 << 20; i += 4096) m[i] = 1;
+            munmap((void *)m, 1 << 20);
+        }
+        close(fd);
+    }
+    unlink(path);
+    return NULL;
+}
+static long mbc_field(const char *name) {
+    char buf[4096];
+    int m = open("/proc/meminfo", O_RDONLY);
+    ssize_t n = read(m, buf, sizeof(buf) - 1);
+    close(m);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    char *c = strstr(buf, name);
+    return c ? atol(c + strlen(name)) : -1;
+}
+static void case_meminfo_busy_cache(void) {
+    char det[320] = "";
+    int dl = 0, ok = 1, reads = 0, low = 0;
+    long c0 = mbc_field("\nCached:"), s0 = mbc_field("\nShmem:"), min = -1;
+    mkdir("/tmp", 0777);
+    int fd = open("/tmp/rm_mbc_keep", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    static char block[1 << 20];
+    memset(block, 1, sizeof(block));
+    for (int i = 0; i < 16; i++) if (write(fd, block, sizeof(block)) != sizeof(block)) { report_case("meminfo_busy_cache", 0, "write"); return; }
+    /* the rootfs is a tmpfs: its pages are Shmem, and Cached with it */
+    long c1 = mbc_field("\nCached:"), s1 = mbc_field("\nShmem:");
+    B40_CHK(c1 - c0 >= 16000 && s1 - s0 >= 16000, "16384 kB written to tmpfs: Cached +%ld Shmem +%ld; ", c1 - c0, s1 - s0);
+    volatile char *map = mmap(NULL, 16 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map != MAP_FAILED) for (int i = 0; i < 16 << 20; i += 4096) map[i] = 2;
+    long quiet = mbc_field("\nCached:");
+    pthread_t th[3];
+    mbc_stop = 0;
+    for (long i = 0; i < 3; i++) pthread_create(&th[i], NULL, mbc_churn, (void *)i);
+    double end = cc_ts(CLOCK_MONOTONIC) + 4.0;
+    while (cc_ts(CLOCK_MONOTONIC) < end) {
+        long kb = mbc_field("\nCached:");
+        if (min < 0 || kb < min) min = kb;
+        if (kb < quiet - 1024) low++;
+        reads++;
+    }
+    mbc_stop = 1;
+    for (int i = 0; i < 3; i++) pthread_join(th[i], NULL);
+    close(fd);
+    unlink("/tmp/rm_mbc_keep");
+    if (map != MAP_FAILED) munmap((void *)map, 16 << 20);
+    long s2 = mbc_field("\nShmem:");
+    B40_CHK(reads > 100 && low == 0, "%d of %d reads under the quiet %ld kB cached, lowest %ld; ", low, reads, quiet, min);
+    B40_CHK(s2 - s0 <= 2048, "Shmem +%ld after the unlink; ", s2 - s0);
+    report_case("meminfo_busy_cache", ok, det);
+}
+
+/* Reads and writes of 1 MiB while free memory has only scattered pages: every
+ * other page of an anonymous mapping is given back, and writers blocked on full
+ * pipes use up the larger blocks. The kernel must manage with small buffers.
+ * b113 needed each buffer in one piece: it evicted the page cache for it, and
+ * then panicked (seen on Android as launches that took 7 s, then a dead VM). */
+struct frag_writer { int fd; ssize_t ret; int err; };
+static void *frag_write(void *arg) {
+    struct frag_writer *w = arg;
+    static char src[1 << 20];
+    w->ret = write(w->fd, src, sizeof(src));
+    w->err = errno;
+    close(w->fd);
+    return NULL;
+}
+static void case_big_io_fragmented(void) {
+    enum { WRITERS = 200, PUNCH_MB = 256 };
+    static struct frag_writer w[WRITERS];
+    static int rfd[WRITERS];
+    static pthread_t th[WRITERS];
+    static char data[1 << 20], back[1 << 20];
+    char det[320] = "";
+    int dl = 0, ok = 1, started = 0, short_pipe = 0, bad_file = 0, err = 0;
+    mkdir("/tmp", 0777);
+    int fd = open("/tmp/rm_frag", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    if (fd < 0 || write(fd, data, sizeof(data)) != sizeof(data)) { report_case("big_io_fragmented", 0, "setup"); return; }
+    size_t hog = (size_t)(mbc_field("\nMemAvailable:") / 1024 - 192) << 20;
+    char *m = mmap(NULL, hog, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (m == MAP_FAILED) { report_case("big_io_fragmented", 0, "mmap"); return; }
+    madvise(m, hog, MADV_NOHUGEPAGE);
+    for (size_t i = 0; i < hog; i += 4096) m[i] = 1;
+    for (size_t i = 0; i < (size_t)PUNCH_MB << 20; i += 8192) madvise(m + i, 4096, MADV_DONTNEED);
+    long free_kb = mbc_field("\nMemFree:");
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 65536);
+    for (; started < WRITERS; started++) {
+        int p[2];
+        if (pipe(p)) break;
+        rfd[started] = p[0];
+        w[started].fd = p[1];
+        if (pthread_create(&th[started], &at, frag_write, &w[started])) { close(p[0]); close(p[1]); break; }
+    }
+    usleep(300000);
+    for (int i = 0; i < 64; i++) {
+        memset(data, i + 1, sizeof(data));
+        struct iovec v[2] = { { back, 1 << 19 }, { back + (1 << 19), 1 << 19 } };
+        ssize_t a = pwrite(fd, data, sizeof(data), 0);
+        ssize_t b = i & 1 ? syscall(__NR_preadv, fd, v, 2UL, 0UL, 0UL) : pread(fd, back, sizeof(back), 0);
+        if (a != sizeof(data) || b != sizeof(back) || memcmp(data, back, sizeof(data))) { bad_file++; err = errno; }
+    }
+    for (int i = 0; i < started; i++) {
+        size_t got = 0;
+        ssize_t n;
+        while ((n = read(rfd[i], back, sizeof(back))) > 0) got += n;
+        pthread_join(th[i], NULL);
+        close(rfd[i]);
+        if (got != 1 << 20 || w[i].ret != 1 << 20) { short_pipe++; err = w[i].err; }
+    }
+    munmap(m, hog);
+    close(fd);
+    unlink("/tmp/rm_frag");
+    B40_CHK(started == WRITERS, "%d of %d writers started; ", started, WRITERS);
+    B40_CHK(bad_file == 0, "%d of 64 file round trips failed (errno %d); ", bad_file, err);
+    B40_CHK(short_pipe == 0, "%d of %d pipe writes short (errno %d); ", short_pipe, started, err);
+    if (ok) snprintf(det, sizeof det, "%zu MB held, %ld MB free in pieces", hog >> 20, free_kb / 1024);
+    report_case("big_io_fragmented", ok, det);
+}
+
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
  * timekeeping update), busy or just after an idle sleep, and time() keeps up
  * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
  * to 122 ms behind (p85.c), and pidfd_test's whole-second checks failed. */
-static double cc_ts(clockid_t c) { struct timespec x; clock_gettime(c, &x); return x.tv_sec + x.tv_nsec / 1e9; }
 static void case_coarse_clock_fresh(void) {
     char det[256] = "";
     int dl = 0, ok = 1;
@@ -5878,6 +6016,8 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "cputime_thread_exit")) run_case("cputime_thread_exit", case_cputime_thread_exit);
     if (!only || strstr(only, "rlimit_cpu_threads")) run_case("rlimit_cpu_threads", case_rlimit_cpu_threads);
     if (!only || strstr(only, "ebpf_checker_refusals")) run_case("ebpf_checker_refusals", case_ebpf_checker_refusals);
+    if (!only || strstr(only, "meminfo_busy_cache")) run_case("meminfo_busy_cache", case_meminfo_busy_cache);
+    if (!only || strstr(only, "big_io_fragmented")) run_case("big_io_fragmented", case_big_io_fragmented);
     if (!only || strstr(only, "ebpf_program_results")) run_case("ebpf_program_results", case_ebpf_program_results);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {

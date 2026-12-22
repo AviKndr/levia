@@ -3284,6 +3284,8 @@ fn check_subprogs(insns: &[BpfInsn], is_ld_imm_hi: &[bool], log: &mut Vec<u8>) -
     requires
         1 <= insns@.len() && insns@.len() <= MAX_BPF_INSNS,
         is_ld_imm_hi@.len() == insns@.len(),
+    ensures
+        res.is_err() ==> res == Err::<(), i32>(EINVAL),
 {
     let n = insns.len();
     let starts = subprog_starts(insns, is_ld_imm_hi);

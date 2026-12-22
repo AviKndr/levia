@@ -1051,7 +1051,38 @@ struct State {
     next: Ino,
     open_total: usize,
     max_pages: Option<usize>,
-    used_pages: usize,
+    used_pages: UsedPages,
+}
+
+/// Pages held by every tmpfs-like file system: NR_SHMEM, which /proc/meminfo
+/// shows as Shmem and as part of Cached.
+pub exec static SHMEM_PAGES: AtomicUsizeCell = AtomicUsizeCell::new(0);
+
+/// One file system's page count, kept in SHMEM_PAGES too until it is dropped.
+struct UsedPages {
+    n: usize,
+}
+
+impl UsedPages {
+    fn set(&mut self, n: usize)
+        ensures
+            final(self).n == n,
+    {
+        let old = self.n;
+        self.n = n;
+        if n > old {
+            let _ = SHMEM_PAGES.fetch_add(n - old);
+        } else if n < old {
+            let _ = SHMEM_PAGES.fetch_sub(old - n);
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Drop for UsedPages {
+    fn drop(&mut self) {
+        let _ = SHMEM_PAGES.fetch_sub(self.n);
+    }
 }
 
 fn maybe_free(st: &mut State, ino: Ino)
@@ -1078,7 +1109,8 @@ fn maybe_free(st: &mut State, ino: Ino)
             return;
         }
         if let Some(Node { body: Body::File(p), .. }) = st.nodes.remove(&cur) {
-            st.used_pages = sub_used_pages(st.used_pages, p.pages.len());
+            let left = sub_used_pages(st.used_pages.n, p.pages.len());
+            st.used_pages.set(left);
         }
         // A removed directory going away lets go of its parent, which may
         // be a removed directory itself that only this one kept.
@@ -1275,7 +1307,7 @@ impl RamFs {
         RamFs {
             sb_id: alloc_sb_id(),
             name,
-            st: RwSem::new(&RAMFS_CLASS, State { nodes, next: 2, open_total: 0, max_pages: None, used_pages: 0 }),
+            st: RwSem::new(&RAMFS_CLASS, State { nodes, next: 2, open_total: 0, max_pages: None, used_pages: UsedPages { n: 0 } }),
             clock: Arc::new(ZeroRamFsClock),
             mount_refs: AtomicUsizeCell::new(0),
         }
@@ -1316,7 +1348,7 @@ impl RamFs {
         RamFs {
             sb_id: alloc_sb_id(),
             name,
-            st: RwSem::new(&RAMFS_CLASS, State { nodes, next: 2, open_total: 0, max_pages, used_pages: 0 }),
+            st: RwSem::new(&RAMFS_CLASS, State { nodes, next: 2, open_total: 0, max_pages, used_pages: UsedPages { n: 0 } }),
             clock: Arc::new(FnRamFsClock { f: clock }),
             mount_refs: AtomicUsizeCell::new(0),
         }
@@ -1351,7 +1383,7 @@ impl RamFs {
         RamFs {
             sb_id: alloc_sb_id(),
             name,
-            st: RwSem::new(&RAMFS_CLASS, State { nodes, next: 2, open_total: 0, max_pages, used_pages: 0 }),
+            st: RwSem::new(&RAMFS_CLASS, State { nodes, next: 2, open_total: 0, max_pages, used_pages: UsedPages { n: 0 } }),
             clock: Arc::new(FnRamFsNsClock { f: clock }),
             mount_refs: AtomicUsizeCell::new(0),
         }
@@ -1831,7 +1863,7 @@ impl FileSystem for RamFs {
         let st = &mut *st_guard;
         let (now, now_ns) = self.clock.now_timespec();
         let max_p = st.max_pages;
-        let mut used = st.used_pages;
+        let mut used = st.used_pages.n;
         {
             let n = match st.nodes.get_mut(&ino) {
                 Some(n) => n,
@@ -2016,7 +2048,7 @@ impl FileSystem for RamFs {
             n.mtime_ns = now_ns;
             n.ctime_ns = now_ns;
         }
-        st.used_pages = used;
+        st.used_pages.set(used);
         Ok(Some(len))
     }
 
@@ -2107,7 +2139,7 @@ impl FileSystem for RamFs {
         let st = &mut *st_guard;
         let (now, now_ns) = self.clock.now_timespec();
         let max_p = st.max_pages;
-        let mut used = st.used_pages;
+        let mut used = st.used_pages.n;
         let old = {
             let n = match st.nodes.get_mut(&ino) {
                 Some(n) => n,
@@ -2137,7 +2169,7 @@ impl FileSystem for RamFs {
             n.ctime_ns = now_ns;
             old
         };
-        st.used_pages = used;
+        st.used_pages.set(used);
         Ok(Some(old))
     }
 
@@ -2170,7 +2202,7 @@ impl FileSystem for RamFs {
         let st = &mut *st_guard;
         let (now, now_ns) = self.clock.now_timespec();
         let max_p = st.max_pages;
-        let mut used = st.used_pages;
+        let mut used = st.used_pages.n;
         {
             let n = match st.nodes.get_mut(&ino) {
                 Some(n) => n,
@@ -2264,7 +2296,7 @@ impl FileSystem for RamFs {
             n.mtime_ns = now_ns;
             n.ctime_ns = now_ns;
         }
-        st.used_pages = used;
+        st.used_pages.set(used);
         Ok(true)
     }
 
@@ -2458,7 +2490,7 @@ impl FileSystem for RamFs {
         let st = &mut *st_guard;
         let (now, now_ns) = self.clock.now_timespec();
         let max_p = st.max_pages;
-        let mut used = st.used_pages;
+        let mut used = st.used_pages.n;
         let written = {
             let n = match st.nodes.get_mut(&ino) {
                 Some(n) => n,
@@ -2476,7 +2508,7 @@ impl FileSystem for RamFs {
             n.ctime_ns = now_ns;
             w
         };
-        st.used_pages = used;
+        st.used_pages.set(used);
         Ok(written)
     }
 
@@ -2981,7 +3013,7 @@ impl FileSystem for RamFs {
         let _mut_guard = ramfs_begin_mut();
         let st = &mut *st_guard;
         let (now, now_ns) = self.clock.now_timespec();
-        let mut used = st.used_pages;
+        let mut used = st.used_pages.n;
         {
             let n = match st.nodes.get_mut(&ino) {
                 Some(n) => n,
@@ -3010,7 +3042,7 @@ impl FileSystem for RamFs {
                 }
             }
         }
-        st.used_pages = used;
+        st.used_pages.set(used);
         Ok(())
     }
 
@@ -3042,7 +3074,8 @@ impl FileSystem for RamFs {
                 n.ctime_ns = now_ns;
                 freed
             };
-            st.used_pages = sub_used_pages(st.used_pages, freed);
+            let left = sub_used_pages(st.used_pages.n, freed);
+            st.used_pages.set(left);
             return Ok(());
         }
 
@@ -3076,7 +3109,7 @@ impl FileSystem for RamFs {
                 _ => return Err(EINVAL),
             }
         };
-        if !can_alloc_pages(st.used_pages, missing, st.max_pages) {
+        if !can_alloc_pages(st.used_pages.n, missing, st.max_pages) {
             return Err(ENOSPC);
         }
         let mut new_pages: Vec<(usize, Vec<u8>)> = Vec::with_capacity(missing);
@@ -3134,7 +3167,8 @@ impl FileSystem for RamFs {
                 n.ctime_ns = now_ns;
             }
         }
-        st.used_pages = st.used_pages.saturating_add(added);
+        let grown = st.used_pages.n.saturating_add(added);
+        st.used_pages.set(grown);
         Ok(())
     }
 
@@ -3259,7 +3293,7 @@ impl FileSystem for RamFs {
             0x858458f6
         };
         let bsize = if self.name == "hugetlbfs" { 2 * 1024 * 1024 } else { 4096 };
-        build_ramfs_statfs(fs_type, bsize, st.max_pages, st.used_pages, st.nodes.len())
+        build_ramfs_statfs(fs_type, bsize, st.max_pages, st.used_pages.n, st.nodes.len())
     }
 
     fn open_ref(&self, ino: Ino) {

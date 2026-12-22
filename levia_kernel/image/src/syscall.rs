@@ -3462,7 +3462,11 @@ fn read_u16_le_at(b: &[u8], off: usize) -> (v: u16)
     vfs::vops::u16_from_le([b[off], b[off + 1]])
 }
 
-fn div_rem_euclid_1e9(x: i128) -> (i64, i64) {
+fn div_rem_euclid_1e9(x: i128) -> (r: (i64, i64))
+    ensures
+        0 <= r.1 < 1_000_000_000,
+        i64::MIN <= x <= i64::MAX ==> x == r.0 * 1_000_000_000 + r.1,
+{
     let mut q = x / 1_000_000_000i128;
     let mut r = x % 1_000_000_000i128;
     if r < 0 {

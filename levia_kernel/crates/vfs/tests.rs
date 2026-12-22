@@ -2280,3 +2280,30 @@ fn pidfs_mount_reports_the_pidfd_dev() {
     let other = v.mount_detached(FsHandle::new(Arc::new(RamFs::new("ramfs"))), 1, "none", false);
     assert_ne!(v.mount_dev(other), PIDFS_DEV);
 }
+
+#[test]
+fn paged_vec_keeps_order_across_blocks() {
+    use crate::vops::{btree_keys_in_range_u64, PagedVec, PAGED_VEC_BLOCK};
+    let n = PAGED_VEC_BLOCK * 3 + 7;
+    let mut v: PagedVec<u64> = PagedVec::new();
+    assert!(v.is_empty() && v.get(0).is_none());
+    for i in 0..n { v.push(i as u64 * 3); }
+    assert_eq!(v.len(), n);
+    for i in 0..n { assert_eq!(v.get(i), Some(&(i as u64 * 3))); }
+    assert!(v.get(n).is_none());
+    // the blocks hold every entry once
+    let mut seen: Vec<u64> = Vec::new();
+    let mut b = 0;
+    while let Some(blk) = v.block(b) { seen.extend(blk.iter()); b += 1; }
+    assert_eq!(seen, (0..n as u64).map(|i| i * 3).collect::<Vec<_>>());
+    let mut left = n;
+    while let Some(blk) = v.pop_block() { left -= blk.len(); assert_eq!(v.len(), left); }
+    assert_eq!(left, 0);
+    v.push(1);
+    v.clear();
+    assert!(v.is_empty() && v.block(0).is_none());
+
+    let m: alloc::collections::BTreeMap<u64, ()> = (0..1000u64).map(|k| (k * 4096, ())).collect();
+    btree_keys_in_range_u64(&m, 4096, 4096 * 900, &mut v);
+    assert_eq!((v.len(), v.get(0), v.get(898)), (899, Some(&4096), Some(&(4096 * 899))));
+}

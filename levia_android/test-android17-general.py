@@ -72,6 +72,26 @@ class SuiteRecorder:
         return {"target": self.target, "passed": passed, "failed": failed, "checks": self.checks}
 
 
+def save_hang_evidence(vm: AndroidVM, name: str, why: str) -> None:
+    """What the guest was doing when a step hung or lost its beacon. The console
+    has none of it: launches, ANRs and low-memory kills go to logcat."""
+    out_dir = os.environ.get("LEVIA_A17_CRASH_DIR")
+    if not out_dir:
+        return
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, f"{name}-hang.txt"), "w", encoding="utf-8") as f:
+        f.write(f"why: {why}\n")
+        for cmd in ("ps -AT -o PID,TID,PPID,S,WCHAN:24,PCY,CMDLINE:40,NAME", "cat /proc/meminfo /proc/pressure/*",
+                    "dumpsys activity activities | head -120", "dumpsys activity lru | head -60",
+                    # Every thread's native stack: who holds the lock, and what they wait for.
+                    "debuggerd -b $(pidof system_server)", "debuggerd -b $(pidof surfaceflinger)",
+                    "ls -la /data/anr", "cat $(ls -t /data/anr/* | head -1)", "logcat -b all -d -t 6000"):
+            try:
+                f.write(f"\n===== {cmd}\n{vm.adb('shell', cmd, timeout=30).stdout}")
+            except subprocess.TimeoutExpired:
+                f.write(f"\n===== {cmd}\ntimed out after 30 s\n")
+
+
 def run_target(target_name: str, selftest_bin: str, binder_bin: str, sec_bin: str) -> dict:
     print(f"\n==================== GENERAL ANDROID 17 TEST SUITE: {target_name} ====================")
     is_lineage = target_name == "levia-on-lineage24"
@@ -240,6 +260,8 @@ def run_target(target_name: str, selftest_bin: str, binder_bin: str, sec_bin: st
             _tg, bc = srv.wait_beacon(expected_tag=tag, timeout_s=20.0)
             if bc:
                 jelly_beacons.append(bc)
+            else:
+                save_hang_evidence(vm, f"{target_name}-jelly-{mode}{idx}", f"no beacon {tag} in 20 s")
         rec.check(
             "6_graphics_apps",
             "jelly_cold_warm_beacons",
@@ -349,6 +371,9 @@ def run_target(target_name: str, selftest_bin: str, binder_bin: str, sec_bin: st
         rec.check("1_boot", "zero_kernel_dangers_final", not danger, f"MemFree={final_mi.get('MemFree')} MemAvail={final_mi.get('MemAvailable')}")
         rec.check("1_boot", "zero_non_bt_crashes_final", bad_n == 0,
                   f"bad_crashes={bad_n} bluetooth_excluded={bt_excluded}" + (f" sample={bad_lines[0]}" if bad_lines else ""))
+    except subprocess.TimeoutExpired as e:
+        save_hang_evidence(vm, target_name, str(e))
+        raise
     finally:
         srv.close()
         vm.close()

@@ -17,6 +17,7 @@ use sync::shared::{Shared, WeakShared};
 use sync::spin::SpinLock;
 use uapi::PtRegs;
 use vfs::vops;
+use vfs::vops::PagedVec;
 use vfs::{FileSystem, Ino};
 
 #[cfg(verus_keep_ghost)]
@@ -96,29 +97,14 @@ fn user_attrs(prot: u32) -> (a: Attrs)
     Attrs(a)
 }
 
-fn pt_unmap_batch_lockless(pt: &mut PageTables, vas: &Vec<u64>) {
-    let (zb, znp, zva) = crate::memory::zone_geom();
-    if znp == 0 {
-        return;
-    }
-    let mut cached_2m: u64 = u64::MAX;
-    let mut cached_l3: Option<usize> = None;
-    let mut pi: usize = 0;
-    while pi < vas.len()
-        invariant
-            0 <= pi <= vas@.len(),
-        decreases vas@.len() - pi,
+fn pt_unmap_batch_lockless(pt: &mut PageTables, vas: &PagedVec<u64>) {
+    let mut bi: usize = 0;
+    while bi < usize::MAX
+        decreases usize::MAX - bi,
     {
-        let va = vas[pi];
-        let b2m = va & !(HUGE_PAGE_SIZE - 1);
-        if b2m != cached_2m {
-            cached_2m = b2m;
-            cached_l3 = pt.find_l3_table_geom(zb, znp, zva, va);
-        }
-        if let Some(l3) = cached_l3 {
-            pt.write_l3_entry_geom(zb, znp, zva, l3, va, 0);
-        }
-        pi += 1;
+        let Some(b) = vas.block(bi) else { return };
+        pt_unmap_slice_lockless(pt, b.as_slice());
+        bi += 1;
     }
 }
 
@@ -465,7 +451,14 @@ fn pt_map_pfn_slice_fast(
     }
 }
 
-fn cow_ro_prot(prot: u32) -> (res: u32) {
+fn cow_ro_prot(prot: u32) -> (res: u32)
+    ensures
+        res & PROT_WRITE == 0,
+        prot & (PROT_READ | PROT_WRITE | PROT_EXEC) != 0 ==> res & PROT_READ == PROT_READ,
+{
+    proof {
+        assert((prot & !2u32) & 2u32 == 0 && ((prot & !2u32) | 1u32) & 2u32 == 0 && ((prot & !2u32) | 1u32) & 1u32 == 1u32) by (bit_vector);
+    }
     if (prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) != 0u32 {
         (prot & !PROT_WRITE) | PROT_READ
     } else {
@@ -1575,13 +1568,13 @@ pub fn hugetlb_op(op: HugetlbOp) -> Result<HugetlbPool, i32> {
                     let mut vas_to_unmap: Vec<u64> = Vec::new();
                     let mut priv_hps: BTreeMap<u64, ()> = BTreeMap::new();
                     {
-                        let mut pkeys: Vec<u64> = Vec::new();
+                        let mut pkeys: PagedVec<u64> = PagedVec::new();
                         g.pages.collect_all_keys(&mut pkeys);
                         let mut pki: usize = 0;
                         while pki < pkeys.len()
-                            decreases pkeys@.len() - pki,
+                            decreases pkeys.count() - pki,
                         {
-                            let va = pkeys[pki];
+                            let Some(&va) = pkeys.get(pki) else { break };
                             if let Some(v) = g.find(va) {
                                 if v.hugetlb {
                                     if let Some((ref f, off)) = v.file {
@@ -3295,7 +3288,7 @@ pub fn punch_file_cache_and_unmap(fs: &vfs::FsHandle, ino: Ino, from_off: u64, e
             m.try_lock()
         };
         let Some(mut g) = g_opt else { continue };
-        let mut doomed: Vec<u64> = Vec::new();
+        let mut doomed: PagedVec<u64> = PagedVec::new();
         {
             let vkeys = vops::btree_keys(&g.vmas);
             let mut vki: usize = 0;
@@ -3325,14 +3318,14 @@ pub fn punch_file_cache_and_unmap(fs: &vfs::FsHandle, ino: Ino, from_off: u64, e
                                 va_hi = ve;
                             }
                             if va_hi > va_lo {
-                                let mut cand: Vec<u64> = Vec::new();
+                                let mut cand: PagedVec<u64> = PagedVec::new();
                                 g.pages.collect_keys_in_range(va_lo, va_hi, &mut cand);
                                 let mut ci: usize = 0;
                                 while ci < cand.len()
-                                    invariant 0 <= ci <= cand@.len(),
-                                    decreases cand@.len() - ci,
+                                    invariant 0 <= ci <= cand.count(),
+                                    decreases cand.count() - ci,
                                 {
-                                    let va = cand[ci];
+                                    let Some(&va) = cand.get(ci) else { break };
                                     ci += 1;
                                     let drop_it = if v_shared {
                                         true
@@ -3347,16 +3340,7 @@ pub fn punch_file_cache_and_unmap(fs: &vfs::FsHandle, ino: Ino, from_off: u64, e
                                     }
                                 }
                                 if !g.zero_pages.is_empty() {
-                                    let mut zcand: Vec<u64> = Vec::new();
-                                    vops::btree_keys_in_range_u64(&g.zero_pages, va_lo, va_hi, &mut zcand);
-                                    let mut zi: usize = 0;
-                                    while zi < zcand.len()
-                                        invariant 0 <= zi <= zcand@.len(),
-                                        decreases zcand@.len() - zi,
-                                    {
-                                        doomed.push(zcand[zi]);
-                                        zi += 1;
-                                    }
+                                    vops::btree_keys_in_range_u64(&g.zero_pages, va_lo, va_hi, &mut doomed);
                                 }
                             }
                         }
@@ -3366,10 +3350,11 @@ pub fn punch_file_cache_and_unmap(fs: &vfs::FsHandle, ino: Ino, from_off: u64, e
         }
         let mut di: usize = 0;
         while di < doomed.len()
-            invariant 0 <= di <= doomed@.len(),
-            decreases doomed@.len() - di,
+            invariant 0 <= di <= doomed.count(),
+            decreases doomed.count() - di,
         {
-            g.unmap_frame(doomed[di]);
+            let Some(&va) = doomed.get(di) else { break };
+            g.unmap_frame(va);
             di += 1;
         }
     }
@@ -4407,13 +4392,46 @@ enum ReclaimAct {
     Gone,
 }
 
-pub fn page_cache_reclaim(target: usize) -> usize {
-    if target == 0 { return 0; }
+/// Pages reclaimed in one go: the lists of what was evicted then fit in one
+/// page each. Memory is short here, so they must not grow.
+const RECLAIM_BATCH: usize = 128;
+const RECLAIM_EVICT_MAX: usize = 160;
+
+pub fn page_cache_reclaim(target: usize) -> (reclaimed: usize)
+    ensures
+        target == 0 ==> reclaimed == 0,
+{
+    let mut reclaimed: usize = 0;
+    let mut rounds: usize = 0;
+    while reclaimed < target && rounds < 65536
+        invariant
+            target == 0 ==> reclaimed == 0,
+        decreases 65536 - rounds,
+    {
+        rounds += 1;
+        let rem = target - reclaimed;
+        let want = if rem < RECLAIM_BATCH { rem } else { RECLAIM_BATCH };
+        let (got, evicted) = page_cache_reclaim_batch(want);
+        reclaimed = reclaimed.saturating_add(got);
+        // A batch that evicts nothing found nothing left to evict.
+        if evicted == 0 && got == 0 {
+            break;
+        }
+    }
+    reclaimed
+}
+
+/// Returns pages given back to the allocator, and page-cache entries evicted.
+fn page_cache_reclaim_batch(target: usize) -> (r: (usize, usize))
+    ensures
+        target == 0 ==> r == (0usize, 0usize),
+{
+    if target == 0 { return (0, 0); }
     let psi_t0 = crate::time::now_ns();
     let lru_cap = pc_lru_cap(pc_max_pages());
     let mut reclaimed = 0usize;
-    let mut freed: Vec<Shared<Frame>> = Vec::new();
-    let mut evicted_keys: Vec<(usize, Ino, u64)> = Vec::new();
+    let mut freed: Vec<Shared<Frame>> = Vec::with_capacity(RECLAIM_EVICT_MAX);
+    let mut evicted_keys: Vec<(usize, Ino, u64)> = Vec::with_capacity(RECLAIM_EVICT_MAX);
     let mut flush_list: Vec<(usize, Ino, u64, vfs::FsHandle, Shared<Frame>)> = Vec::new();
     let pc_guard = if crate::sched::locks_held() == 0 {
         Some(PAGE_CACHE.lock_irqsave())
@@ -4433,7 +4451,7 @@ pub fn page_cache_reclaim(target: usize) -> usize {
             decreases max_scan1 - li,
         {
             li += 1;
-            if reclaimed >= target || live_seen >= live_budget { break; }
+            if reclaimed >= target || live_seen >= live_budget || evicted_keys.len() >= RECLAIM_EVICT_MAX { break; }
             let Some((fp, ino, po)) = pc.lru.pop_front() else { break };
             let act = match pc.spaces.get_mut(&(fp, ino)) {
                 None => ReclaimAct::Gone,
@@ -4506,7 +4524,7 @@ pub fn page_cache_reclaim(target: usize) -> usize {
     if reclaimed < target {
         let mut chunk: usize = 0;
         let mut lru_empty = false;
-        while chunk < 32 && reclaimed < target && !lru_empty
+        while chunk < 32 && reclaimed < target && !lru_empty && evicted_keys.len() < RECLAIM_EVICT_MAX
             invariant
                 0usize <= chunk <= 32usize,
             decreases 32usize - chunk,
@@ -4525,7 +4543,7 @@ pub fn page_cache_reclaim(target: usize) -> usize {
                 } else {
                     let max_scan2 = if max_total2 < 16384 { max_total2 } else { 16384 };
                     let mut li2: usize = 0;
-                    while li2 < max_scan2 && reclaimed < target
+                    while li2 < max_scan2 && reclaimed < target && evicted_keys.len() < RECLAIM_EVICT_MAX
                         invariant
                             0 <= li2 <= max_scan2,
                         decreases max_scan2 - li2,
@@ -4613,7 +4631,7 @@ pub fn page_cache_reclaim(target: usize) -> usize {
             let max_m = pc.mapped_lru.len();
             let max_scan3 = if max_m < 16384 { max_m } else { 16384 };
             let mut li3: usize = 0;
-            while li3 < max_scan3 && reclaimed < target
+            while li3 < max_scan3 && reclaimed < target && evicted_keys.len() < RECLAIM_EVICT_MAX
                 invariant
                     0 <= li3 <= max_scan3,
                 decreases max_scan3 - li3,
@@ -4739,7 +4757,7 @@ pub fn page_cache_reclaim(target: usize) -> usize {
             );
         }
     }
-    reclaimed
+    (reclaimed, evicted_keys.len())
 }
 
 fn reclaim_mm_anon_pages(g: &mut Mm, target: usize, reclaimed: &mut usize, buf: &mut [u8; PAGE as usize]) {
@@ -4748,16 +4766,16 @@ fn reclaim_mm_anon_pages(g: &mut Mm, target: usize, reclaimed: &mut usize, buf: 
     }
     let limit = target - *reclaimed;
     let mut cand: Vec<u64> = Vec::new();
-    let mut pkeys: Vec<u64> = Vec::new();
+    let mut pkeys: PagedVec<u64> = PagedVec::new();
     g.pages.collect_all_keys(&mut pkeys);
     let mut pki: usize = 0;
     while pki < pkeys.len()
         invariant
-            0 <= pki <= pkeys@.len(),
-        decreases pkeys@.len() - pki,
+            0 <= pki <= pkeys.count(),
+        decreases pkeys.count() - pki,
     {
         if cand.len() >= limit { break; }
-        let va = pkeys[pki];
+        let Some(&va) = pkeys.get(pki) else { break };
         pki += 1;
         let eligible_sc = match g.pages.get_with_rc(&va) {
             Some((_, sc)) => sc == 1,
@@ -5467,13 +5485,13 @@ fn ksm_unmerge_all() {
                     let Some(mut g) = m.try_lock() else { break };
                     let mut last_va: Option<u64> = None;
                     {
-                        let mut pkeys: Vec<u64> = Vec::new();
+                        let mut pkeys: PagedVec<u64> = PagedVec::new();
                         g.pages.collect_all_keys(&mut pkeys);
                         let mut pki: usize = 0;
                         while pki < pkeys.len()
-                            decreases pkeys@.len() - pki,
+                            decreases pkeys.count() - pki,
                         {
-                            let va = pkeys[pki];
+                            let Some(&va) = pkeys.get(pki) else { break };
                             pki += 1;
                             if va < cursor || va >= e { continue; }
                             last_va = Some(va);
@@ -5543,7 +5561,7 @@ fn ksm_count_total_cands(mms: &Vec<WeakShared<Mutex<Mm>>>) -> usize {
         mi += 1;
         let Some(g) = m.try_lock() else { continue };
         let vkeys = vfs::vops::btree_keys(&g.vmas);
-        let mut pkeys: Vec<u64> = Vec::new();
+        let mut pkeys: PagedVec<u64> = PagedVec::new();
         g.pages.collect_all_keys(&mut pkeys);
         let mut vki: usize = 0;
         while vki < vkeys.len()
@@ -5557,10 +5575,10 @@ fn ksm_count_total_cands(mms: &Vec<WeakShared<Mutex<Mm>>>) -> usize {
             if ksm_vma_is_mergeable(v, adv) {
                 let mut pki: usize = 0;
                 while pki < pkeys.len()
-                    invariant 0 <= pki <= pkeys@.len(),
-                    decreases pkeys@.len() - pki,
+                    invariant 0 <= pki <= pkeys.count(),
+                    decreases pkeys.count() - pki,
                 {
-                    let pva = pkeys[pki];
+                    let Some(&pva) = pkeys.get(pki) else { break };
                     pki += 1;
                     if pva >= v.start && pva < v.end {
                         total_cands = total_cands.saturating_add(1);
@@ -5596,7 +5614,7 @@ fn ksm_scan_pass1(
         let Some(g) = m.try_lock() else { continue };
         let mm_id = g.id;
         let vkeys = vfs::vops::btree_keys(&g.vmas);
-        let mut pkeys: Vec<u64> = Vec::new();
+        let mut pkeys: PagedVec<u64> = PagedVec::new();
         g.pages.collect_all_keys(&mut pkeys);
         let mut vki: usize = 0;
         while vki < vkeys.len()
@@ -5612,10 +5630,10 @@ fn ksm_scan_pass1(
             }
             let mut pki: usize = 0;
             while pki < pkeys.len()
-                invariant 0 <= pki <= pkeys@.len(),
-                decreases pkeys@.len() - pki,
+                invariant 0 <= pki <= pkeys.count(),
+                decreases pkeys.count() - pki,
             {
-                let va = pkeys[pki];
+                let Some(&va) = pkeys.get(pki) else { break };
                 pki += 1;
                 if va < v.start || va >= v.end { continue; }
                 let Some((fr, sc)) = g.pages.get_with_rc(&va) else { continue };
@@ -5736,14 +5754,14 @@ fn ksm_scan_pass2(
                 let Some(mut g) = m.try_lock() else { break };
                 let mut last_va: Option<u64> = None;
                 {
-                    let mut pkeys: Vec<u64> = Vec::new();
+                    let mut pkeys: PagedVec<u64> = PagedVec::new();
                     g.pages.collect_all_keys(&mut pkeys);
                     let mut pki: usize = 0;
                     while pki < pkeys.len()
-                        invariant 0 <= pki <= pkeys@.len(),
-                        decreases pkeys@.len() - pki,
+                        invariant 0 <= pki <= pkeys.count(),
+                        decreases pkeys.count() - pki,
                     {
-                        let va = pkeys[pki];
+                        let Some(&va) = pkeys.get(pki) else { break };
                         pki += 1;
                         if va < cursor || va >= e { continue; }
                         let Some((fr, sc)) = g.pages.get_with_rc(&va) else { continue };
@@ -6368,94 +6386,43 @@ pub fn meminfo_stats() -> MeminfoStats {
     let (swap_total, swap_free) = crate::zram::swap_totals_kb();
     let (cached_p, dirty_p) = if PAGE_CACHE_TOTAL_SPACES.load_relaxed() == 0 {
         (0u64, 0u64)
-    } else if let Some(pc) = PAGE_CACHE.try_lock_irqsave() {
+    } else {
+        // Wait for the lock: a busy page cache is not an empty one, and
+        // userspace memory killers act on these numbers.
+        let pc = PAGE_CACHE.lock_irqsave();
         (pc.total_pages as u64, pc.dirty_pages as u64)
-    } else { (0, 0) };
-    let anon_p: u64;
-    let mapped_p: u64;
+    };
+    // tmpfs and memfd pages are kept by their file systems
+    let shmem_p = vfs::ramfs::SHMEM_PAGES.load_relaxed() as u64;
     let mut thp_p = 0u64;
     let mut pt_p = 0u64;
-    #[cfg(verus_keep_ghost)]
+    let mms = {
+        let reg = MM_REGISTRY.lock_irqsave();
+        vops::btree_entries(&*reg)
+    };
+    let mut mi: usize = 0;
+    while mi < mms.len()
+        decreases mms@.len() - mi,
     {
-        let mut ap = 0u64;
-        let mut mp = 0u64;
-        let mut mms: Vec<WeakShared<Mutex<Mm>>> = Vec::new();
-        if let Some(reg) = MM_REGISTRY.try_lock_irqsave() {
-            let rkeys = vops::btree_keys(&*reg);
-            let mut rki: usize = 0;
-            while rki < rkeys.len()
-                decreases rkeys@.len() - rki,
-            {
-                if let Some(w) = reg.get(&rkeys[rki]) {
-                    mms.push(w.clone());
-                }
-                rki += 1;
+        if let Some(m) = mms[mi].1.upgrade() {
+            // An mm that is busy (in a fault, say) is left out of these two.
+            if let Some(g) = m.try_lock() {
+                pt_p = pt_p.saturating_add(g.pt.tables as u64);
+                thp_p = thp_p.saturating_add((g.thp_blocks.len() as u64).saturating_mul(512).saturating_add(g.thp_subpages.len() as u64));
             }
         }
-        let mut mi: usize = 0;
-        while mi < mms.len()
-            decreases mms@.len() - mi,
-        {
-            let Some(m) = mms[mi].upgrade() else { mi += 1; continue };
-            mi += 1;
-            let Some(g) = m.try_lock() else { continue };
-            pt_p = pt_p.saturating_add(g.pt.tables as u64);
-            thp_p = thp_p.saturating_add((g.thp_blocks.len() as u64).saturating_mul(512).saturating_add(g.thp_subpages.len() as u64));
-            let fp = g.file_mapped_pages as u64;
-            let tot = g.pages.len() as u64;
-            mp = mp.saturating_add(fp);
-            ap = ap.saturating_add(tot.saturating_sub(fp));
-        }
-        mapped_p = mp;
-        anon_p = ap;
+        mi += 1;
     }
-    #[cfg(not(verus_keep_ghost))]
-    {
-        let mut fast_mms: [Option<WeakShared<Mutex<Mm>>>; 16] = [
-            None, None, None, None, None, None, None, None,
-            None, None, None, None, None, None, None, None,
-        ];
-        let mut fast_n: usize = 0;
-        let mut spill_mms: Vec<WeakShared<Mutex<Mm>>> = Vec::new();
-        if let Some(reg) = MM_REGISTRY.try_lock_irqsave() {
-            for w in reg.values() {
-                if fast_n < 16usize {
-                    fast_mms[fast_n] = Some(w.clone());
-                    fast_n += 1;
-                } else {
-                    spill_mms.push(w.clone());
-                }
-            }
-        }
-        let mut mi: usize = 0;
-        while mi < fast_n {
-            if let Some(w) = fast_mms[mi].take() {
-                if let Some(m) = w.upgrade() {
-                    if let Some(g) = m.try_lock() {
-                        pt_p = pt_p.saturating_add(g.pt.tables as u64);
-                        thp_p = thp_p.saturating_add((g.thp_blocks.len() as u64).saturating_mul(512).saturating_add(g.thp_subpages.len() as u64));
-                    }
-                }
-            }
-            mi += 1;
-        }
-        for w in spill_mms.into_iter() {
-            if let Some(m) = w.upgrade() {
-                if let Some(g) = m.try_lock() {
-                    pt_p = pt_p.saturating_add(g.pt.tables as u64);
-                    thp_p = thp_p.saturating_add((g.thp_blocks.len() as u64).saturating_mul(512).saturating_add(g.thp_subpages.len() as u64));
-                }
-            }
-        }
-        let fm = NR_FILE_MAPPED.load_relaxed();
-        mapped_p = if fm > cached_p { cached_p } else { fm };
-        anon_p = NR_ANON_MAPPED.load_relaxed();
-    }
+    let fm = NR_FILE_MAPPED.load_relaxed();
+    let file_p = cached_p.saturating_add(shmem_p);
+    let mapped_p = if fm > file_p { file_p } else { fm };
+    let anon_p = NR_ANON_MAPPED.load_relaxed();
     let oc_ratio = OVERCOMMIT_RATIO_FAST.load_relaxed();
     let oc_kbytes = OVERCOMMIT_KBYTES_FAST.load_relaxed();
     s.total_kb = total_kb;
     s.free_kb = free_kb as u64;
-    s.cached_kb = cached_p.saturating_mul(4);
+    s.cached_kb = cached_p.saturating_add(shmem_p).saturating_mul(4);
+    s.shmem_kb = shmem_p.saturating_mul(4);
     s.dirty_kb = dirty_p.saturating_mul(4);
     let avail_raw = (free_kb as u64)
         .saturating_add(cached_p.saturating_sub(dirty_p).saturating_mul(4))
@@ -6481,13 +6448,13 @@ pub fn smaps_vma_stats(mm: &Mm, v: &Vma) -> SmapsVmaStats {
     #[cfg(verus_keep_ghost)]
     {
         if !mm.pages.is_empty() {
-            let mut pkeys: Vec<u64> = Vec::new();
+            let mut pkeys: PagedVec<u64> = PagedVec::new();
             mm.pages.collect_keys_in_range(v.start, v.end, &mut pkeys);
             let mut pki: usize = 0;
             while pki < pkeys.len()
-                decreases pkeys@.len() - pki,
+                decreases pkeys.count() - pki,
             {
-                let va = pkeys[pki];
+                let Some(&va) = pkeys.get(pki) else { break };
                 pki += 1;
                 if let Some((fr, sc_raw_u)) = mm.pages.get_with_rc(&va) {
                     s.rss_kb = s.rss_kb.saturating_add(4);
@@ -6673,7 +6640,8 @@ pub fn sync_range(mm: &mut Mm, start: u64, end: u64, unmapping: bool) {
     if start >= end || mm.pages.is_empty() || PAGE_CACHE_DIRTY_PAGES.load_relaxed() == 0 {
         return;
     }
-    let mut has_shared_file = false;
+    // Only the shared file mappings can hold pages to write back.
+    let mut spans: Vec<(u64, u64)> = Vec::new();
     {
         let mut vkeys: Vec<u64> = Vec::new();
         mm.collect_overlapping_vma_keys(start, end, &mut vkeys);
@@ -6684,71 +6652,89 @@ pub fn sync_range(mm: &mut Mm, start: u64, end: u64, unmapping: bool) {
         {
             if let Some(v) = mm.vmas.get(&vkeys[vi]) {
                 if v.end > start && v.start < end && v.shared && v.may_write && !v.hugetlb && v.special.is_none() && v.file.is_some() {
-                    has_shared_file = true;
-                    break;
+                    let s = if v.start > start { v.start } else { start };
+                    let e = if v.end < end { v.end } else { end };
+                    spans.push((s, e));
                 }
             }
             vi += 1;
         }
     }
-    if !has_shared_file {
+    if spans.is_empty() {
         return;
     }
     let mut buf = [0u8; PAGE as usize];
-    let mut pkeys: Vec<u64> = Vec::new();
-    mm.pages.collect_keys_in_range(start, end, &mut pkeys);
-    let mut pki: usize = 0;
-    while pki < pkeys.len()
-        decreases pkeys@.len() - pki,
+    // 4 MiB of address space at a time, so the key list stays within a few
+    // pages: this also runs when a process exits because memory is short.
+    const WINDOW: u64 = 4_194_304;
+    let mut pkeys: PagedVec<u64> = PagedVec::new();
+    let mut si: usize = 0;
+    while si < spans.len()
+        decreases spans@.len() - si,
     {
-        let va = pkeys[pki];
-        pki += 1;
-        let Some((f_ref, sc_map)) = mm.pages.get_with_rc(&va) else { continue };
-        if unmapping && sc_map > 2 { continue; }
-        let f = f_ref.clone();
-        let Some((file_ref, foff, v_prot)) = (match mm.find(va) {
-            Some(v) if v.shared && v.may_write && !v.hugetlb && v.special.is_none() => match &v.file {
-                Some((fr, off)) => Some((fr.clone(), off.saturating_add(va.saturating_sub(v.start)), v.prot)),
-                None => None,
-            },
-            _ => None,
-        }) else { continue };
-        let fp = file_ref.fs.sb_id();
-        let is_dirty = {
-            let pc = PAGE_CACHE.lock_irqsave();
-            match pc.spaces.get(&(fp, file_ref.ino)) {
-                Some(sp) => match sp.entries.get(&foff) {
-                    Some(ent) => ent.dirty,
-                    None => true,
-                },
-                None => true,
-            }
-        };
-        if !is_dirty { continue; }
-        let Ok(a) = file_ref.fs.getattr(file_ref.ino) else { continue };
-        if foff >= a.size { continue; }
-        if !unmapping && (v_prot & PROT_WRITE) != 0 {
-            let ro_attrs = user_attrs(cow_ro_prot(v_prot));
-            if crate::memory::with_zone!(|z| mm.pt.protect(z, va, PAGE, ro_attrs)) {
-                mm.tlb_flush_page_fast(va);
-            }
-        }
-        let rem = (a.size - foff) as usize;
-        let n = if rem < PAGE as usize { rem } else { PAGE as usize };
-        f.read_bytes(0, &mut buf[..n]);
-        if file_ref.fs.write(file_ref.ino, foff, &buf[..n]).is_ok() {
-            // sc_map == PAGE_CACHE (+1) + mm.pages (+1) -> <= 2 means no other mm maps it.
-            let exclusive_to_mm = sc_map <= 2;
-            if exclusive_to_mm {
-                let mut pc_g = PAGE_CACHE.lock_irqsave();
-                let pc = &mut *pc_g;
-                if let Some(sp) = pc.spaces.get_mut(&(fp, file_ref.ino)) {
-                    if let Some(ent) = sp.entries.get_mut(&foff) {
-                        if ent.dirty {
-                            ent.dirty = false;
-                            sp.dirty_count = sp.dirty_count.saturating_sub(1);
-                            pc.dirty_pages = pc.dirty_pages.saturating_sub(1);
-                            pc_sync_dirty_atomic(pc);
+        let (mut win, span_end) = spans[si];
+        si += 1;
+        while win < span_end
+            decreases span_end - win,
+        {
+            let win_end = if span_end - win > WINDOW { win + WINDOW } else { span_end };
+            pkeys.clear();
+            mm.pages.collect_keys_in_range(win, win_end, &mut pkeys);
+            win = win_end;
+            let mut pki: usize = 0;
+            while pki < pkeys.len()
+                decreases pkeys.count() - pki,
+            {
+                let Some(&va) = pkeys.get(pki) else { break };
+                pki += 1;
+                let Some((f_ref, sc_map)) = mm.pages.get_with_rc(&va) else { continue };
+                if unmapping && sc_map > 2 { continue; }
+                let f = f_ref.clone();
+                let Some((file_ref, foff, v_prot)) = (match mm.find(va) {
+                    Some(v) if v.shared && v.may_write && !v.hugetlb && v.special.is_none() => match &v.file {
+                        Some((fr, off)) => Some((fr.clone(), off.saturating_add(va.saturating_sub(v.start)), v.prot)),
+                        None => None,
+                    },
+                    _ => None,
+                }) else { continue };
+                let fp = file_ref.fs.sb_id();
+                let is_dirty = {
+                    let pc = PAGE_CACHE.lock_irqsave();
+                    match pc.spaces.get(&(fp, file_ref.ino)) {
+                        Some(sp) => match sp.entries.get(&foff) {
+                            Some(ent) => ent.dirty,
+                            None => true,
+                        },
+                        None => true,
+                    }
+                };
+                if !is_dirty { continue; }
+                let Ok(a) = file_ref.fs.getattr(file_ref.ino) else { continue };
+                if foff >= a.size { continue; }
+                if !unmapping && (v_prot & PROT_WRITE) != 0 {
+                    let ro_attrs = user_attrs(cow_ro_prot(v_prot));
+                    if crate::memory::with_zone!(|z| mm.pt.protect(z, va, PAGE, ro_attrs)) {
+                        mm.tlb_flush_page_fast(va);
+                    }
+                }
+                let rem = (a.size - foff) as usize;
+                let n = if rem < PAGE as usize { rem } else { PAGE as usize };
+                f.read_bytes(0, &mut buf[..n]);
+                if file_ref.fs.write(file_ref.ino, foff, &buf[..n]).is_ok() {
+                    // sc_map == PAGE_CACHE (+1) + mm.pages (+1) -> <= 2 means no other mm maps it.
+                    let exclusive_to_mm = sc_map <= 2;
+                    if exclusive_to_mm {
+                        let mut pc_g = PAGE_CACHE.lock_irqsave();
+                        let pc = &mut *pc_g;
+                        if let Some(sp) = pc.spaces.get_mut(&(fp, file_ref.ino)) {
+                            if let Some(ent) = sp.entries.get_mut(&foff) {
+                                if ent.dirty {
+                                    ent.dirty = false;
+                                    sp.dirty_count = sp.dirty_count.saturating_sub(1);
+                                    pc.dirty_pages = pc.dirty_pages.saturating_sub(1);
+                                    pc_sync_dirty_atomic(pc);
+                                }
+                            }
                         }
                     }
                 }
@@ -6910,7 +6896,7 @@ impl Drop for RoRun {
 
 pub struct UnmapDeferred {
     pub inline_frames: [Option<Shared<Frame>>; 16],
-    pub extra_frames: Vec<Shared<Frame>>,
+    pub extra_frames: PagedVec<Shared<Frame>>,
     pub vma: Option<Vma>,
     pub inline_ro: Option<RoRun>,
     pub extra_ro: Vec<RoRun>,
@@ -6925,7 +6911,7 @@ impl UnmapDeferred {
                 None, None, None, None, None, None, None, None,
                 None, None, None, None, None, None, None, None,
             ],
-            extra_frames: Vec::new(),
+            extra_frames: PagedVec::new(),
             vma: None,
             inline_ro: None,
             extra_ro: Vec::new(),
@@ -7010,25 +6996,27 @@ pub fn drop_unmap_deferred(mut def: UnmapDeferred) {
             si += 1;
         }
         if !def.extra_frames.is_empty() {
-            for sf in def.extra_frames.drain(..) {
-                if Shared::strong_count(&sf) == 1 {
-                    match Shared::try_into_inner(sf) {
-                        Ok(mut f) => {
-                            if f.1.is_none() && f.2.is_none() && f.0 != 0 {
-                                batch[cnt] = p2v((f.0 as u64).wrapping_mul(PAGE));
-                                cnt += 1;
-                                f.0 = 0;
-                                if cnt == 64 {
-                                    let _ = VM_EVENTS.pgfree.fetch_add_relaxed(cnt as u64);
-                                    crate::memory::free_pages_batch_order0(&batch[..cnt]);
-                                    cnt = 0;
+            while let Some(blk) = def.extra_frames.pop_block() {
+                for sf in blk {
+                    if Shared::strong_count(&sf) == 1 {
+                        match Shared::try_into_inner(sf) {
+                            Ok(mut f) => {
+                                if f.1.is_none() && f.2.is_none() && f.0 != 0 {
+                                    batch[cnt] = p2v((f.0 as u64).wrapping_mul(PAGE));
+                                    cnt += 1;
+                                    f.0 = 0;
+                                    if cnt == 64 {
+                                        let _ = VM_EVENTS.pgfree.fetch_add_relaxed(cnt as u64);
+                                        crate::memory::free_pages_batch_order0(&batch[..cnt]);
+                                        cnt = 0;
+                                    }
                                 }
                             }
+                            Err(shared_f) => drop(shared_f),
                         }
-                        Err(shared_f) => drop(shared_f),
+                    } else {
+                        drop(sf);
                     }
-                } else {
-                    drop(sf);
                 }
             }
         }
@@ -7705,7 +7693,7 @@ impl PageMap {
         }
     }
 
-    pub(crate) fn collect_keys_in_range(&self, start: u64, end: u64, out: &mut Vec<u64>) {
+    pub(crate) fn collect_keys_in_range(&self, start: u64, end: u64, out: &mut PagedVec<u64>) {
         #[cfg(not(verus_keep_ghost))]
         {
             if self.count == 0 || start >= end { return; }
@@ -7813,11 +7801,10 @@ impl PageMap {
         (out, n)
     }
 
-    pub(crate) fn collect_all_keys(&self, out: &mut Vec<u64>) {
+    pub(crate) fn collect_all_keys(&self, out: &mut PagedVec<u64>) {
         #[cfg(not(verus_keep_ghost))]
         {
             if self.count == 0 { return; }
-            out.reserve(self.count);
             let mut hot_rem = match &self.hot {
                 Some((hck, hch)) => Some((*hck, hch)),
                 None => None,
@@ -7837,13 +7824,13 @@ impl PageMap {
         }
         #[cfg(verus_keep_ghost)]
         {
-            *out = vops::btree_keys(&self.inner);
+            vops::btree_keys_in_range_u64(&self.inner, 0, u64::MAX, out);
         }
     }
 
     #[cfg(not(verus_keep_ghost))]
     #[inline]
-    fn push_chunk_keys_range(ck: u64, ch: &Arc<PageChunk>, start: u64, end: u64, out: &mut Vec<u64>) {
+    fn push_chunk_keys_range(ck: u64, ch: &Arc<PageChunk>, start: u64, end: u64, out: &mut PagedVec<u64>) {
         let cbase = ck << 18u64;
         let sl_lo = if start > cbase { ((start - cbase) >> 12u64) as usize } else { 0usize };
         let cend = cbase.saturating_add(64u64 * PAGE);
@@ -7860,7 +7847,7 @@ impl PageMap {
 
     #[cfg(not(verus_keep_ghost))]
     #[inline]
-    fn push_chunk_keys_all(ck: u64, ch: &Arc<PageChunk>, out: &mut Vec<u64>) {
+    fn push_chunk_keys_all(ck: u64, ch: &Arc<PageChunk>, out: &mut PagedVec<u64>) {
         let cbase = ck << 18u64;
         for sl in 0..64usize {
             if ch.slots[sl].is_some() {
@@ -8685,12 +8672,13 @@ impl Mm {
         all_ok
     }
 
-    fn collect_vas_in_range(&self, start: u64, end: u64) -> Vec<u64> {
+    /// Every page of `start..end` with an entry in one of the page maps.
+    fn collect_vas_in_range(&self, start: u64, end: u64) -> PagedVec<u64> {
+        let mut out: PagedVec<u64> = PagedVec::new();
         if start >= end {
-            return Vec::new();
+            return out;
         }
         if end.saturating_sub(start) == PAGE {
-            let mut out = Vec::new();
             if self.pages.contains_key(&start)
                 || (!self.zero_pages.is_empty() && self.zero_pages.contains_key(&start))
                 || (!self.swap_pages.is_empty() && self.swap_pages.contains_key(&start))
@@ -8700,33 +8688,17 @@ impl Mm {
             }
             return out;
         }
-        let only_pages = self.zero_pages.is_empty() && self.swap_pages.is_empty() && self.thp_subpages.is_empty();
-        if only_pages {
-            let mut out = Vec::new();
-            self.pages.collect_keys_in_range(start, end, &mut out);
-            return out;
-        }
-        let mut set: BTreeMap<u64, ()> = BTreeMap::new();
-        let mut tmp: Vec<u64> = Vec::new();
-        self.pages.collect_keys_in_range(start, end, &mut tmp);
+        self.pages.collect_keys_in_range(start, end, &mut out);
         if !self.zero_pages.is_empty() {
-            vops::btree_keys_in_range_u64(&self.zero_pages, start, end, &mut tmp);
+            vops::btree_keys_in_range_u64(&self.zero_pages, start, end, &mut out);
         }
         if !self.swap_pages.is_empty() {
-            vops::btree_keys_in_range_u64(&self.swap_pages, start, end, &mut tmp);
+            vops::btree_keys_in_range_u64(&self.swap_pages, start, end, &mut out);
         }
         if !self.thp_subpages.is_empty() {
-            vops::btree_keys_in_range_u64(&self.thp_subpages, start, end, &mut tmp);
+            vops::btree_keys_in_range_u64(&self.thp_subpages, start, end, &mut out);
         }
-        let mut i: usize = 0;
-        while i < tmp.len()
-            invariant 0 <= i <= tmp@.len(),
-            decreases tmp@.len() - i,
-        {
-            set.insert(tmp[i], ());
-            i += 1;
-        }
-        vops::btree_keys(&set)
+        out
     }
 
     pub fn new() -> Option<MmRef> {
@@ -9685,20 +9657,17 @@ impl Mm {
                             {
                                 let mut vas = [0u64; 256];
                                 let mut n_vas: usize = 0;
-                                let mut tmp_v: Vec<u64> = Vec::new();
+                                let mut tmp_v: PagedVec<u64> = PagedVec::new();
                                 self.pages.collect_keys_in_range(start, end, &mut tmp_v);
                                 while n_vas < tmp_v.len() && n_vas < 256usize
-                                    invariant 0 <= n_vas <= tmp_v@.len(), n_vas <= 256usize,
+                                    invariant 0 <= n_vas <= tmp_v.count(), n_vas <= 256usize,
                                     decreases 256usize - n_vas,
                                 {
-                                    let kv = tmp_v[n_vas];
+                                    let Some(&kv) = tmp_v.get(n_vas) else { break };
                                     vas[n_vas] = kv;
                                     n_vas += 1;
                                 }
                                 if n_vas > 0 {
-                                    if n_vas > 16usize {
-                                        def.extra_frames.reserve(n_vas - 16usize);
-                                    }
                                     let mut in_frames: [Option<Shared<Frame>>; 16] = [
                                         None, None, None, None, None, None, None, None,
                                         None, None, None, None, None, None, None, None,
@@ -9954,12 +9923,11 @@ impl Mm {
         let mut touched_2m: Vec<u64> = Vec::new();
         let mut last_2m: u64 = u64::MAX;
         if bulk_tlbi {
-            def.extra_frames.reserve(to_unmap.len());
-            let mut pt_unmap_vas: Vec<u64> = Vec::with_capacity(to_unmap.len());
+            let mut pt_unmap_vas: PagedVec<u64> = PagedVec::new();
             let mut cg_uncharge_total = 0u64;
             let mut ui: usize = 0;
             while ui < to_unmap.len() {
-                let p = to_unmap[ui];
+                let Some(&p) = to_unmap.get(ui) else { break };
                 if reclaim_l3 {
                     let b2m = p & !(HUGE_PAGE_SIZE - 1);
                     if b2m != last_2m {
@@ -10003,7 +9971,7 @@ impl Mm {
         } else {
             let mut ui: usize = 0;
             while ui < to_unmap.len() {
-                let p = to_unmap[ui];
+                let Some(&p) = to_unmap.get(ui) else { break };
                 if reclaim_l3 {
                     let b2m = p & !(HUGE_PAGE_SIZE - 1);
                     if b2m != last_2m {
@@ -10126,9 +10094,10 @@ impl Mm {
             let to_unmap = self.collect_vas_in_range(start, end);
             let mut ui: usize = 0;
             while ui < to_unmap.len()
-                decreases to_unmap@.len() - ui,
+                decreases to_unmap.count() - ui,
             {
-                self.unmap_frame(to_unmap[ui]);
+                let Some(&va) = to_unmap.get(ui) else { break };
+                self.unmap_frame(va);
                 ui += 1;
             }
         }
@@ -10156,9 +10125,10 @@ impl Mm {
         let to_unmap = self.collect_vas_in_range(start, end);
         let mut ui: usize = 0;
         while ui < to_unmap.len()
-            decreases to_unmap@.len() - ui,
+            decreases to_unmap.count() - ui,
         {
-            self.unmap_frame(to_unmap[ui]);
+            let Some(&va) = to_unmap.get(ui) else { break };
+                self.unmap_frame(va);
             ui += 1;
         }
         let mut p = start;
@@ -10188,15 +10158,15 @@ impl Mm {
             return Err(vfs::errno::ENOMEM);
         }
         let root_pa = self.pt.root_pa();
-        let mut moved_pages: Vec<(u64, Shared<Frame>, bool)> = Vec::new();
+        let mut moved_pages: PagedVec<(u64, Shared<Frame>, bool)> = PagedVec::new();
         {
-            let mut pkeys: Vec<u64> = Vec::new();
+            let mut pkeys: PagedVec<u64> = PagedVec::new();
             self.pages.collect_keys_in_range(old, mv_end, &mut pkeys);
             let mut pki: usize = 0;
             while pki < pkeys.len()
-                decreases pkeys@.len() - pki,
+                decreases pkeys.count() - pki,
             {
-                let va = pkeys[pki];
+                let Some(&va) = pkeys.get(pki) else { break };
                 if va >= old && va < mv_end {
                     if let Some((f, sc)) = self.pages.get_with_rc(&va) {
                         moved_pages.push((va - old, f.clone(), sc > 1));
@@ -10205,26 +10175,28 @@ impl Mm {
                 pki += 1;
             }
         }
-        let mut moved_zero: Vec<u64> = Vec::new();
+        let mut moved_zero: PagedVec<u64> = PagedVec::new();
         {
-            let zkeys = vops::btree_keys(&self.zero_pages);
+            let mut zkeys: PagedVec<u64> = PagedVec::new();
+            vops::btree_keys_in_range_u64(&self.zero_pages, old, mv_end, &mut zkeys);
             let mut zki: usize = 0;
             while zki < zkeys.len()
-                decreases zkeys@.len() - zki,
+                decreases zkeys.count() - zki,
             {
-                let va = zkeys[zki];
+                let Some(&va) = zkeys.get(zki) else { break };
                 if va >= old && va < mv_end { moved_zero.push(va - old); }
                 zki += 1;
             }
         }
-        let mut moved_swap: Vec<(u64, u64)> = Vec::new();
+        let mut moved_swap: PagedVec<(u64, u64)> = PagedVec::new();
         {
-            let swkeys = vops::btree_keys(&self.swap_pages);
+            let mut swkeys: PagedVec<u64> = PagedVec::new();
+            vops::btree_keys_in_range_u64(&self.swap_pages, old, mv_end, &mut swkeys);
             let mut swki: usize = 0;
             while swki < swkeys.len()
-                decreases swkeys@.len() - swki,
+                decreases swkeys.count() - swki,
             {
-                let va = swkeys[swki];
+                let Some(&va) = swkeys.get(swki) else { break };
                 if va >= old && va < mv_end {
                     if let Some(&pte) = self.swap_pages.get(&va) {
                         moved_swap.push((va - old, pte));
@@ -10251,9 +10223,10 @@ impl Mm {
         }
         let mut pi: usize = 0;
         while pi < moved_pages.len()
-            decreases moved_pages@.len() - pi,
+            decreases moved_pages.count() - pi,
         {
-            let va = old.saturating_add(moved_pages[pi].0);
+            let Some(mp) = moved_pages.get(pi) else { break };
+            let va = old.saturating_add(mp.0);
             if let Some(rm) = self.pages_remove(va) {
                 rmap_remove_entry(rm.0, self.id, va);
             }
@@ -10272,9 +10245,10 @@ impl Mm {
         }
         let mut zi: usize = 0;
         while zi < moved_zero.len()
-            decreases moved_zero@.len() - zi,
+            decreases moved_zero.count() - zi,
         {
-            let va = old.saturating_add(moved_zero[zi]);
+            let Some(&mz) = moved_zero.get(zi) else { break };
+            let va = old.saturating_add(mz);
             self.zero_pages.remove(&va);
             let (zb, znp, zva) = crate::memory::zone_geom();
             if znp > 0 {
@@ -10291,9 +10265,10 @@ impl Mm {
         }
         let mut swi: usize = 0;
         while swi < moved_swap.len()
-            decreases moved_swap@.len() - swi,
+            decreases moved_swap.count() - swi,
         {
-            let va = old.saturating_add(moved_swap[swi].0);
+            let Some(ms) = moved_swap.get(swi) else { break };
+            let va = old.saturating_add(ms.0);
             self.swap_pages.remove(&va);
             let (zb, znp, zva) = crate::memory::zone_geom();
             if znp > 0 {
@@ -10379,11 +10354,12 @@ impl Mm {
         }
         let mut mpi: usize = 0;
         while mpi < moved_pages.len()
-            decreases moved_pages@.len() - mpi,
+            decreases moved_pages.count() - mpi,
         {
-            let off = moved_pages[mpi].0;
-            let f = moved_pages[mpi].1.clone();
-            let was_shared = moved_pages[mpi].2;
+            let Some(mp) = moved_pages.get(mpi) else { break };
+            let off = mp.0;
+            let f = mp.1.clone();
+            let was_shared = mp.2;
             mpi += 1;
             let tp = if !nv_may_write || shared_file || (!is_shared && (was_shared || f.is_file_backed())) {
                 cow_ro_prot(nv_prot)
@@ -10395,9 +10371,10 @@ impl Mm {
         let zpa = crate::sched::zero_page_pa();
         let mut mzi: usize = 0;
         while mzi < moved_zero.len()
-            decreases moved_zero@.len() - mzi,
+            decreases moved_zero.count() - mzi,
         {
-            let va = new.saturating_add(moved_zero[mzi]);
+            let Some(&mz) = moved_zero.get(mzi) else { break };
+            let va = new.saturating_add(mz);
             mzi += 1;
             if crate::memory::with_zone!(|z| self.pt.map(z, va, zpa, PAGE, user_attrs(cow_ro_prot(nv_prot)))) {
                 tlb_flush_page(va, root_pa);
@@ -10406,10 +10383,11 @@ impl Mm {
         }
         let mut mswi: usize = 0;
         while mswi < moved_swap.len()
-            decreases moved_swap@.len() - mswi,
+            decreases moved_swap.count() - mswi,
         {
-            let va = new.saturating_add(moved_swap[mswi].0);
-            let spte = moved_swap[mswi].1;
+            let Some(ms) = moved_swap.get(mswi) else { break };
+            let va = new.saturating_add(ms.0);
+            let spte = ms.1;
             mswi += 1;
             if crate::memory::with_zone!(|z| self.pt.write_l3_raw(z, va, spte)) {
                 self.swap_pages.insert(va, spte);
@@ -10573,21 +10551,18 @@ impl Mm {
                         let mut vas = [0u64; 64];
                         let mut n_vas: usize = 0;
                         {
-                            let mut tmp_v: Vec<u64> = Vec::new();
+                            let mut tmp_v: PagedVec<u64> = PagedVec::new();
                             self.pages.collect_keys_in_range(start, end, &mut tmp_v);
                             while n_vas < tmp_v.len() && n_vas < 64usize
-                                invariant 0 <= n_vas <= tmp_v@.len(), n_vas <= 64usize,
+                                invariant 0 <= n_vas <= tmp_v.count(), n_vas <= 64usize,
                                 decreases 64usize - n_vas,
                             {
-                                let kv = tmp_v[n_vas];
+                                let Some(&kv) = tmp_v.get(n_vas) else { break };
                                 vas[n_vas] = kv;
                                 n_vas += 1;
                             }
                         }
                         if n_vas > 0 {
-                            if n_vas > 16usize {
-                                def.extra_frames.reserve(n_vas - 16usize);
-                            }
                             let mut in_frames: [Option<Shared<Frame>>; 16] = [
                                 None, None, None, None, None, None, None, None,
                                 None, None, None, None, None, None, None, None,
@@ -10642,15 +10617,14 @@ impl Mm {
         }
         let to_zap = self.collect_vas_in_range(start, end);
         if to_zap.len() >= 2 {
-            def.extra_frames.reserve(to_zap.len());
-            let mut pt_unmap_vas: Vec<u64> = Vec::with_capacity(to_zap.len());
+            let mut pt_unmap_vas: PagedVec<u64> = PagedVec::new();
             let mut cg_uncharge_total = 0u64;
             let mut zi: usize = 0;
             while zi < to_zap.len()
-                invariant 0 <= zi <= to_zap@.len(),
-                decreases to_zap@.len() - zi,
+                invariant 0 <= zi <= to_zap.count(),
+                decreases to_zap.count() - zi,
             {
-                let va = to_zap[zi];
+                let Some(&va) = to_zap.get(zi) else { break };
                 zi += 1;
                 let (is_spec, is_sh) = match self.find(va) {
                     Some(v) => (v.special.is_some(), v.shared),
@@ -10704,9 +10678,9 @@ impl Mm {
         let root_pa = self.pt.root_pa();
         let mut zi: usize = 0;
         while zi < to_zap.len()
-            decreases to_zap@.len() - zi,
+            decreases to_zap.count() - zi,
         {
-            let va = to_zap[zi];
+            let Some(&va) = to_zap.get(zi) else { break };
             zi += 1;
             let (is_spec, is_sh) = match self.find(va) {
                 Some(v) => (v.special.is_some(), v.shared),
@@ -10976,7 +10950,7 @@ impl Mm {
                 }
             }
         }
-        let mut vas: Vec<u64> = Vec::new();
+        let mut vas: PagedVec<u64> = PagedVec::new();
         if !self.pages.is_empty() {
             self.pages.collect_keys_in_range(start, end, &mut vas);
         }
@@ -10988,7 +10962,7 @@ impl Mm {
         let mut cached_vma: Option<(u64, u64, bool, bool)> = None;
         let mut vi: usize = 0;
         while vi < vas.len() {
-            let va = vas[vi];
+            let Some(&va) = vas.get(vi) else { break };
             vi += 1;
             let eff = self.eff_prot_for(va, prot);
             let (shared_file, is_shared) = {
@@ -11202,15 +11176,15 @@ impl Mm {
         if !self.split_thp_range(start, end) {
             return Err(vfs::errno::ENOMEM);
         }
-        let mut pages: Vec<u64> = Vec::new();
+        let mut pages: PagedVec<u64> = PagedVec::new();
         self.pages.collect_keys_in_range(start, end, &mut pages);
         let root_pa = self.pt.root_pa();
         let mut buf = [0u8; PAGE as usize];
         let mut pi: usize = 0;
         while pi < pages.len()
-            decreases pages@.len() - pi,
+            decreases pages.count() - pi,
         {
-            let va = pages[pi];
+            let Some(&va) = pages.get(pi) else { break };
             pi += 1;
             let (skip, v_shared, v_has_file, v_special, v_prot) = match self.find(va) {
                 Some(v) => (
@@ -14388,13 +14362,14 @@ impl Mm {
                 None
             }
         }) else { return };
-        let mut mapped: Vec<u64> = Vec::new();
+        let mut mapped: PagedVec<u64> = PagedVec::new();
         self.pages.collect_keys_in_range(start, end, &mut mapped);
         let mut mi: usize = 0;
         while mi < mapped.len()
-            decreases mapped@.len() - mi,
+            decreases mapped.count() - mi,
         {
-            let _ = self.unmap_frame(mapped[mi]);
+            let Some(&va) = mapped.get(mi) else { break };
+            let _ = self.unmap_frame(va);
             mi += 1;
         }
     }
@@ -15422,6 +15397,29 @@ pub fn detach_boot_ttbr0() {
     st.unlock();
 }
 
+/// A zeroed transfer buffer of up to `want` bytes. When free memory runs low it
+/// asks for no more than the largest free block: evicting the page cache to
+/// join pages into a larger one costs more than extra transfers.
+pub fn io_buffer(want: usize) -> (v: Vec<u8>)
+    ensures
+        v@.len() <= want,
+        want > 0 ==> v@.len() > 0,
+        v@.len() == want || v@.len() >= 4096,
+        want % 4096 == 0 ==> v@.len() % 4096 == 0,
+{
+    if want > 4096 && crate::memory::ZONE_FREE_PAGES.load_relaxed() <= 65536 {
+        let max_ord = crate::memory::with_zone!(|z| mm::buddy::zone_max_free_order(z));
+        let max_bytes: usize = if max_ord < 10 { 4096usize << max_ord } else { 4_194_304 };
+        if max_bytes < want {
+            proof {
+                assert(max_ord < 10 ==> (4096usize << max_ord) % 4096 == 0 && (4096usize << max_ord) >= 4096) by (bit_vector);
+            }
+            return vops::vec_zeroed_upto(max_bytes);
+        }
+    }
+    vops::vec_zeroed_upto(want)
+}
+
 #[cfg_attr(not(verus_keep_ghost), inline(never))]
 fn populate_file_cache_chunk(
     f: &Arc<FileRef>,
@@ -15488,8 +15486,9 @@ fn populate_file_cache_chunk(
             return Ok(false);
         }
     }
-    let ra_len = ra_pages * PG;
-    let mut ra_buf = vops::vec_zeroed(ra_len);
+    let mut ra_buf = io_buffer(ra_pages * PG);
+    let ra_len = ra_buf.len();
+    ra_pages = ra_len / PG;
     let mut got_ra: usize = 0;
     {
         let ra_s: &mut [u8] = ra_buf.as_mut_slice();
@@ -15507,7 +15506,11 @@ fn populate_file_cache_chunk(
                     if step == 0 { break; }
                     got_ra += step;
                 }
-                Err(_) => return if count_majflt { Err(crate::signal::SIGBUS) } else { Ok(false) },
+                // Out of memory is not an I/O error: reclaim and fault again.
+                Err(e) if count_majflt => {
+                    return Err(if e == vfs::errno::ENOMEM { SIG_OOM_RETRY } else { crate::signal::SIGBUS });
+                }
+                Err(_) => return Ok(false),
             }
         }
     }

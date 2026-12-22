@@ -434,8 +434,14 @@ impl DmDevice {
             if batch_blks == 0 {
                 batch_blks = 1;
             }
+            // Fragmented memory: verify fewer blocks at a time.
+            let mut buf = crate::usermm::io_buffer(batch_blks.saturating_mul(bsz));
+            let fit_blks = buf.len() / bsz;
+            if fit_blks < batch_blks {
+                batch_blks = if fit_blks > 0 { fit_blks } else { 1 };
+            }
             let batch_bytes = batch_blks.saturating_mul(bsz);
-            let mut buf = vec_zeroed(batch_bytes);
+            vfs::vops::vec_resize(&mut buf, batch_bytes, 0u8);
             let disk_off = first_blk.saturating_mul(bsz64);
             match read_raw_rdev_part(tbl.data_rdev, tbl.data_part_off, disk_off, buf.as_mut_slice()) {
                 Ok(()) => {}

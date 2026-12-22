@@ -99,18 +99,34 @@ pub fn try_vec_zeroed(n: usize) -> (res: Option<Vec<u8>>)
     if n > 0 && v.try_reserve_exact(n).is_err() {
         return None;
     }
-    let mut i: usize = 0;
-    while i < n
-        invariant
-            0 <= i <= n,
-            v@.len() == i,
-            forall|k: int| 0 <= k < i ==> v@[k] == 0u8,
-        decreases n - i,
-    {
-        v.push(0u8);
-        i += 1;
-    }
+    vec_resize(&mut v, n, 0u8);
     Some(v)
+}
+
+/// A zeroed transfer buffer of `want` bytes, or a smaller one when memory is
+/// too fragmented for that: for loops that move data in as many steps as the
+/// buffer needs. Only the last resort, one page, may not fail.
+pub fn vec_zeroed_upto(want: usize) -> (v: Vec<u8>)
+    ensures
+        v@.len() <= want,
+        want > 0 ==> v@.len() > 0,
+        v@.len() == want || v@.len() >= 4096,
+        want % 4096 == 0 ==> v@.len() % 4096 == 0,
+{
+    let mut n = want;
+    while n > 4096
+        invariant
+            n <= want,
+            n == want || (n >= 4096 && n % 4096 == 0),
+        decreases n,
+    {
+        if let Some(v) = try_vec_zeroed(n) {
+            return v;
+        }
+        let pages = n / 8192;
+        n = if pages == 0 { 4096 } else { pages * 4096 };
+    }
+    vec_zeroed(n)
 }
 
 /// Fallible clone of byte slice `b` into a fresh `Vec<u8>` (`None` on OOM).
@@ -1655,9 +1671,132 @@ pub fn vecdeque_push_slice(q: &mut VecDeque<u8>, src: &[u8]) {
     }
 }
 
+/// A list that grows in blocks, for lists with an entry per page of a process.
+/// A `Vec` needs one contiguous block, and copies itself to grow: 8 MiB for the
+/// pages of a 4 GiB mapping, more than the page allocator hands out at once.
+pub struct PagedVec<T> {
+    blocks: Vec<Vec<T>>,
+    n: usize,
+}
+
+pub const PAGED_VEC_BLOCK: usize = 256;
+
+impl<T> PagedVec<T> {
+    pub closed spec fn count(&self) -> nat {
+        self.n as nat
+    }
+
+    pub closed spec fn block_count(&self) -> nat {
+        self.blocks@.len()
+    }
+
+    pub fn new() -> (s: Self)
+        ensures s.count() == 0,
+    {
+        PagedVec { blocks: Vec::new(), n: 0 }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub fn len(&self) -> (r: usize)
+        ensures r == self.count(),
+    {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> (r: bool)
+        ensures r == (self.count() == 0),
+    {
+        self.n == 0
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub fn push(&mut self, val: T)
+        ensures
+            old(self).count() < usize::MAX ==> final(self).count() == old(self).count() + 1,
+    {
+        let mut last = match self.blocks.pop() {
+            Some(b) if b.len() < PAGED_VEC_BLOCK => b,
+            Some(b) => {
+                self.blocks.push(b);
+                Vec::with_capacity(PAGED_VEC_BLOCK)
+            }
+            None => Vec::with_capacity(PAGED_VEC_BLOCK),
+        };
+        last.push(val);
+        self.blocks.push(last);
+        self.n = self.n.saturating_add(1);
+    }
+
+    /// Every block but the last is full.
+    #[cfg_attr(not(verus_keep_ghost), inline)]
+    pub fn get(&self, i: usize) -> (r: Option<&T>)
+        ensures
+            i >= self.count() ==> r.is_none(),
+    {
+        let b = i / PAGED_VEC_BLOCK;
+        let k = i % PAGED_VEC_BLOCK;
+        if i < self.n && b < self.blocks.len() && k < self.blocks[b].len() {
+            Some(&self.blocks[b][k])
+        } else {
+            None
+        }
+    }
+
+    /// Take the entries out a block at a time, last block first.
+    pub fn pop_block(&mut self) -> (r: Option<Vec<T>>)
+        ensures
+            r.is_none() == (old(self).block_count() == 0),
+            r.is_some() ==> final(self).block_count() == old(self).block_count() - 1,
+    {
+        match self.blocks.pop() {
+            Some(b) => {
+                self.n = self.n.saturating_sub(b.len());
+                Some(b)
+            }
+            None => None,
+        }
+    }
+
+    pub fn block(&self, b: usize) -> (r: Option<&Vec<T>>)
+        ensures
+            r.is_some() == (b < self.block_count()),
+    {
+        if b < self.blocks.len() { Some(&self.blocks[b]) } else { None }
+    }
+
+    pub fn clear(&mut self)
+        ensures
+            final(self).count() == 0,
+    {
+        self.n = 0;
+        self.blocks.clear();
+    }
+}
+
+/// Where `btree_keys_in_range_u64` puts the keys.
+pub trait KeySink {
+    spec fn keys(&self) -> nat;
+
+    fn put(&mut self, key: u64)
+        ensures
+            old(self).keys() < usize::MAX ==> final(self).keys() == old(self).keys() + 1;
+}
+
+impl KeySink for Vec<u64> {
+    open spec fn keys(&self) -> nat { self@.len() }
+
+    fn put(&mut self, key: u64) { self.push(key); }
+}
+
+impl KeySink for PagedVec<u64> {
+    open spec fn keys(&self) -> nat { self.count() }
+
+    fn put(&mut self, key: u64) { self.push(key); }
+}
+
 /// Push all keys `k` in `m` with `start <= k < end` into `out` in O(log N + K) time.
 #[cfg_attr(not(verus_keep_ghost), inline)]
-pub fn btree_keys_in_range_u64<V>(m: &BTreeMap<u64, V>, start: u64, end: u64, out: &mut Vec<u64>) {
+pub fn btree_keys_in_range_u64<V, S: KeySink>(m: &BTreeMap<u64, V>, start: u64, end: u64, out: &mut S) {
     if start >= end || m.is_empty() {
         return;
     }
@@ -1677,7 +1816,7 @@ pub fn btree_keys_in_range_u64<V>(m: &BTreeMap<u64, V>, start: u64, end: u64, ou
                 break;
             }
             if k >= start {
-                out.push(k);
+                out.put(k);
             }
             i += 1;
         }
@@ -1685,7 +1824,7 @@ pub fn btree_keys_in_range_u64<V>(m: &BTreeMap<u64, V>, start: u64, end: u64, ou
     #[cfg(not(verus_keep_ghost))]
     {
         for (&k, _) in m.range(start..end) {
-            out.push(k);
+            out.put(k);
         }
     }
 }

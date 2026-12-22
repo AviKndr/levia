@@ -2572,9 +2572,14 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, skip_pos_lo
         }
         return Ok(n);
     }
-    if !matches!(f.kind, Kind::Inode { .. }) || count <= MAX_IO {
-        let want = count.min(MAX_IO);
-        let mut k = take_io_buf(want);
+    // One transfer for a socket or a device. A file or a pipe takes several, when
+    // the data is longer than MAX_IO or no buffer of its size is free.
+    let is_inode = matches!(f.kind, Kind::Inode { .. });
+    let may_split = is_inode || matches!(f.kind, Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRW(_));
+    let want = count.min(MAX_IO);
+    let whole = if !may_split || count <= MAX_IO { take_io_buf(want, may_split) } else { None };
+    if whole.is_none() && !may_split { return Err(ENOMEM); }
+    if let Some(mut k) = whole {
         let n_raw = match do_read(f, &mut k.as_mut_slice()[..want], at) {
             Ok(v) => v,
             Err(e) => {
@@ -2597,7 +2602,7 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, skip_pos_lo
         return Ok(n as i64);
     }
     let total = clamp_rw_count(count);
-    let mut k = vfs::vops::vec_zeroed(MAX_IO);
+    let mut k = crate::usermm::io_buffer(want);
     let mut done = 0usize;
     while done < total
         invariant
@@ -2619,7 +2624,8 @@ fn sys_read_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, skip_pos_lo
                     return if done > 0 { Ok(done as i64) } else { Err(EFAULT) };
                 }
                 done += n;
-                if n < chunk { break; }
+                // a pipe read returns what it has: another could block
+                if n < chunk || !is_inode { break; }
             }
             Err(e) => return if done > 0 { Ok(done as i64) } else { Err(e) },
         }
@@ -2964,9 +2970,11 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
             }
         }
     }
-    if !matches!(f.kind, Kind::Inode { .. }) || count <= MAX_IO {
-        let want = count.min(MAX_IO);
-        let mut k = take_io_buf(want);
+    let may_split = matches!(f.kind, Kind::Inode { .. }) || matches!(f.kind, Kind::PipeRead(_) | Kind::PipeWrite(_) | Kind::PipeRW(_));
+    let want = count.min(MAX_IO);
+    let whole = if !may_split || count <= MAX_IO { take_io_buf(want, may_split) } else { None };
+    if whole.is_none() && !may_split { return Err(ENOMEM); }
+    if let Some(mut k) = whole {
         if copy_from_user(&mut k.as_mut_slice()[..want], ubuf).is_err() {
             put_io_buf(k);
             return Err(EFAULT);
@@ -2980,31 +2988,21 @@ fn sys_write_file(f: &File, ubuf: u64, count: usize, at: Option<u64>, noappend: 
         return Ok(res);
     }
     let total = clamp_rw_count(count);
-    let mut k = vfs::vops::vec_zeroed(MAX_IO);
+    let mut k = crate::usermm::io_buffer(want);
     let mut done = 0usize;
     while done < total
         invariant
             0 <= done <= total,
-            k@.len() == MAX_IO,
             count > 0usize ==> crate::uaccess::spec_access_ok(ubuf, count),
         decreases total - done,
     {
         let chunk = rw_chunk_len(total, done).min(k.len()).min(total - done);
         if chunk == 0 { break; }
         let off = checked_rw_at_offset(at, done);
-        let write_res = if chunk == k.len() {
-            if copy_from_user(&mut k, ubuf.saturating_add(done as u64)).is_err() {
-                return if done > 0 { Ok(done as i64) } else { Err(EFAULT) };
-            }
-            do_write_at(f, &k, off, noappend, skip_pos_lock)
-        } else {
-            let mut tail = vfs::vops::vec_zeroed(chunk);
-            if copy_from_user(&mut tail, ubuf.saturating_add(done as u64)).is_err() {
-                return if done > 0 { Ok(done as i64) } else { Err(EFAULT) };
-            }
-            do_write_at(f, &tail, off, noappend, skip_pos_lock)
-        };
-        match write_res {
+        if copy_from_user(&mut k.as_mut_slice()[..chunk], ubuf.saturating_add(done as u64)).is_err() {
+            return if done > 0 { Ok(done as i64) } else { Err(EFAULT) };
+        }
+        match do_write_at(f, &k[..chunk], off, noappend, skip_pos_lock) {
             Ok(0) => break,
             Ok(n_raw) => {
                 if n_raw <= 0 { break; }
@@ -3107,7 +3105,7 @@ pub(crate) fn sys_splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len
         (Some(a), Some(b)) => {
             if off_in != 0 || off_out != 0 { return Err(ESPIPE); }
             if a.ino == b.ino { return Err(EINVAL); }
-            let mut k = vfs::vops::vec_zeroed(len.min(b.room().max(1)));
+            let mut k = crate::usermm::io_buffer(len.min(b.room().max(1)));
             let n = a.read(&mut k, nb || fi.nonblock())?.min(k.len());
             if n == 0 { return Ok(0); }
             match b.write(&k[..n], nb || fo.nonblock()) {
@@ -3228,7 +3226,8 @@ pub(crate) fn sys_vmsplice(fd: i32, iov: u64, cnt: usize, flags: u32) -> R {
                 if want > MAX_IO { want = MAX_IO; }
                 if want == 0 { stop = true; break; }
                 let src = match b.checked_add(off as u64) { Some(a) => a, None => return Err(EFAULT) };
-                let mut k = vfs::vops::vec_zeroed(want);
+                let mut k = crate::usermm::io_buffer(want);
+                want = k.len();
                 if copy_from_user(&mut k, src).is_err() {
                     return if total > 0 { Ok(total as i64) } else { Err(EFAULT) };
                 }
@@ -3250,7 +3249,8 @@ pub(crate) fn sys_vmsplice(fd: i32, iov: u64, cnt: usize, flags: u32) -> R {
             {
                 let mut want = l - off;
                 if want > MAX_IO { want = MAX_IO; }
-                let mut k = vfs::vops::vec_zeroed(want);
+                let mut k = crate::usermm::io_buffer(want);
+                want = k.len();
                 match p.read(&mut k, nb || total > 0) {
                     Ok(n_raw) => {
                         let mut n = if n_raw < want { n_raw } else { want };
@@ -3360,7 +3360,7 @@ pub(crate) fn sys_readv(fd: i32, iov: u64, cnt: usize, at: Option<u64>) -> R {
             ii += 1;
         }
         if sum_len == 0 { return Ok(0); }
-        let mut k = vfs::vops::vec_zeroed(sum_len.min(IOV_BATCH));
+        let mut k = crate::usermm::io_buffer(sum_len.min(IOV_BATCH));
         let mut plan: Vec<(u64, usize)> = Vec::new();
         let mut seg_i = 0usize;
         let mut seg_off = 0usize;
@@ -3557,7 +3557,7 @@ pub(crate) fn sys_writev_opt(fd: i32, iov: u64, cnt: usize, at: Option<u64>, noa
             ii += 1;
         }
         if sum_len == 0 { return Ok(0); }
-        let mut k = vfs::vops::vec_zeroed(sum_len.min(IOV_BATCH));
+        let mut k = crate::usermm::io_buffer(sum_len.min(IOV_BATCH));
         let mut seg_i = 0usize;
         let mut seg_off = 0usize;
         let mut total = 0usize;
@@ -3601,53 +3601,28 @@ pub(crate) fn sys_writev_opt(fd: i32, iov: u64, cnt: usize, at: Option<u64>, noa
                 let rem = l - seg_off;
                 let take = rem.min(k.len() - chunk_len);
                 if take == 0 { break; }
-                let mut tmp = vfs::vops::vec_zeroed(take);
+                let _old_klen = k.len();
                 let mut got = take;
-                if copy_from_user(&mut tmp, b.wrapping_add(seg_off as u64)).is_err() {
+                if copy_from_user(&mut k.as_mut_slice()[chunk_len..chunk_len + take], b.wrapping_add(seg_off as u64)).is_err() {
                     got = 0;
                     let src0 = b.wrapping_add(seg_off as u64);
                     while got < take
                         invariant
                             0 <= got <= take,
-                            tmp@.len() == take,
+                            chunk_len + take <= k@.len(),
+                            k@.len() == _old_klen,
                         decreases take - got,
                     {
                         let addr = src0.wrapping_add(got as u64);
                         let to_pg = (4096u64 - (addr % 4096u64)) as usize;
                         let step = if take - got < to_pg { take - got } else { to_pg };
-                        let mut pbuf = vfs::vops::vec_zeroed(step);
-                        if copy_from_user(&mut pbuf, addr).is_err() {
+                        let at_k = chunk_len + got;
+                        if copy_from_user(&mut k.as_mut_slice()[at_k..at_k + step], addr).is_err() {
                             break;
-                        }
-                        let mut pj: usize = 0;
-                        while pj < step
-                            invariant
-                                0 <= pj <= step,
-                                pbuf@.len() == step,
-                                got + step <= take,
-                                tmp@.len() == take,
-                            decreases step - pj,
-                        {
-                            tmp[got + pj] = pbuf[pj];
-                            pj += 1;
                         }
                         got += step;
                     }
                     faulted = true;
-                }
-                let _old_klen = k.len();
-                let mut ci: usize = 0;
-                while ci < got
-                    invariant
-                        0 <= ci <= got,
-                        got <= take,
-                        tmp@.len() == take,
-                        chunk_len + take <= _old_klen,
-                        k@.len() == _old_klen,
-                    decreases got - ci,
-                {
-                    k[chunk_len + ci] = tmp[ci];
-                    ci += 1;
                 }
                 chunk_len += got;
                 if seg_off + got == l { seg_i += 1; seg_off = 0; } else { seg_off += got; }
@@ -4772,29 +4747,40 @@ exec static IO_SCRATCH: crate::percpu::PerCpu<SpinLock<IoScratch>> =
         SpinLock::new(&IO_SCRATCH_CLASS, IoScratch { a: None, b: None }),
     );
 
-fn take_io_buf(cap: usize) -> (res: Vec<u8>)
+/// A buffer of at least `cap` bytes, or none when memory is too fragmented.
+/// `may_split`: the caller can do with a smaller one from `io_buffer`, so do not
+/// evict the page cache to make room.
+fn take_io_buf(cap: usize, may_split: bool) -> (res: Option<Vec<u8>>)
     ensures
-        res@.len() >= cap,
+        res matches Some(v) ==> v@.len() >= cap,
 {
     if cap <= 65536 {
         let mut g = IO_SCRATCH.this().lock();
         let s = &mut *g;
         if let Some(v) = s.a.take() {
             if v.len() >= cap {
-                return v;
+                return Some(v);
             }
             s.a = Some(v);
         }
         if let Some(v) = s.b.take() {
             if v.len() >= cap {
-                return v;
+                return Some(v);
             }
             s.b = Some(v);
         }
         vfs::vops::drop_val(g);
-        return vfs::vops::vec_zeroed(65536);
     }
-    vfs::vops::vec_zeroed(cap)
+    let size = if cap <= 65536 { 65536 } else { cap };
+    if may_split {
+        let v = crate::usermm::io_buffer(size);
+        return if v.len() >= cap { Some(v) } else { None };
+    }
+    match vfs::vops::try_vec_zeroed(size) {
+        Some(v) => Some(v),
+        None if cap < size => vfs::vops::try_vec_zeroed(cap),
+        None => None,
+    }
 }
 
 fn put_io_buf(v: Vec<u8>) {
@@ -4938,7 +4924,11 @@ pub(crate) fn sys_sendfile(out: i32, inp: i32, offp: u64, count: usize) -> R {
     }
     let mut total = 0usize;
     let buf_cap = if count > 65536 { 65536usize } else if count == 0 { 1usize } else { count };
-    let mut buf = take_io_buf(buf_cap);
+    let mut buf = match take_io_buf(buf_cap, true) {
+        Some(v) => v,
+        None => crate::usermm::io_buffer(buf_cap),
+    };
+    let buf_cap = buf_cap.min(buf.len());
     let mut err_out: Option<i32> = None;
     while total < count
         invariant
@@ -6749,7 +6739,11 @@ pub(crate) fn sys_copy_file_range(fin: i32, offin: u64, fout: i32, offout: u64, 
         }
     }
     let buf_cap = if len > 65536 { 65536usize } else if len == 0 { 1usize } else { len };
-    let mut buf = take_io_buf(buf_cap);
+    let mut buf = match take_io_buf(buf_cap, true) {
+        Some(v) => v,
+        None => crate::usermm::io_buffer(buf_cap),
+    };
+    let buf_cap = buf_cap.min(buf.len());
     let mut err_out: Option<i32> = None;
     while done < len
         invariant

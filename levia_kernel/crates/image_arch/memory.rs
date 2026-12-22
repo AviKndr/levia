@@ -846,7 +846,106 @@ pub fn init(m: &crate::Machine, dtb: u64, dtb_size: u64, initrd: Option<(u64, u6
 
     let mi = make_mem_info(m.ram_size, free_pages, meta_bytes, reserved_before_meta);
     TOTAL_KB.store(mi.total_kb);
+    reserve_init(mi.total_kb);
     mi
+}
+
+// ---- large blocks kept for when memory is in pieces ---------------------------------
+//
+// The kernel heap is the linear map, so an allocation of several pages needs
+// them contiguous, and a `Vec` that cannot grow panics the kernel. Linux maps
+// scattered pages for such buffers (kvmalloc()). Here a few 1 MiB blocks are
+// set aside at boot, and used only after reclaim failed to make room.
+
+const RESERVE_REGIONS: usize = 4;
+const RESERVE_REGION_ORDER: usize = 10;
+const RESERVE_REGION_BYTES: usize = 4_194_304;
+const RESERVE_BLOCK_BYTES: usize = 1_048_576;
+
+exec static RESERVE_BASE: [AtomicUsizeCell; RESERVE_REGIONS] = [
+    AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0), AtomicUsizeCell::new(0),
+];
+/// One bit per 1 MiB block, set while it is in use.
+exec static RESERVE_USED: AtomicU32Cell = AtomicU32Cell::new(0);
+/// Allocations the reserve served since boot.
+pub exec static RESERVE_HITS: AtomicU32Cell = AtomicU32Cell::new(0);
+
+/// The block that `addr` starts, in a region at `base`.
+fn reserve_slot(region: usize, base: usize, addr: usize) -> (slot: Option<u32>)
+    ensures
+        slot matches Some(s) ==> region < RESERVE_REGIONS && base != 0 && s < 16
+            && s / 4 == region && addr == base + (s % 4) * RESERVE_BLOCK_BYTES,
+        region < RESERVE_REGIONS && base != 0 && addr == base ==> slot == Some((region * 4) as u32),
+{
+    if region >= RESERVE_REGIONS || base == 0 || addr < base || addr - base >= RESERVE_REGION_BYTES {
+        return None;
+    }
+    let off = addr - base;
+    if off % RESERVE_BLOCK_BYTES != 0 {
+        return None;
+    }
+    let k = off / RESERVE_BLOCK_BYTES;
+    assert(k < 4 && off == k * RESERVE_BLOCK_BYTES);
+    let slot = (region * 4 + k) as u32;
+    assert(slot / 4 == region && slot % 4 == k);
+    Some(slot)
+}
+
+fn reserve_init(total_kb: usize) {
+    let want: usize = if total_kb >= 2_000_000 { RESERVE_REGIONS } else if total_kb >= 500_000 { 1 } else { 0 };
+    let mut r: usize = 0;
+    while r < want
+        invariant
+            want <= RESERVE_REGIONS,
+        decreases want - r,
+    {
+        if let Some(va) = zone_alloc_order_va(RESERVE_REGION_ORDER) {
+            RESERVE_BASE[r].store(va as usize);
+        }
+        r += 1;
+    }
+}
+
+fn reserve_alloc(size: usize) -> (addr: Option<usize>)
+    ensures
+        addr matches Some(a) ==> a != 0 && size <= RESERVE_BLOCK_BYTES,
+{
+    if size > RESERVE_BLOCK_BYTES {
+        return None;
+    }
+    let mut s: u32 = 0;
+    while s < 16
+        invariant
+            size <= RESERVE_BLOCK_BYTES,
+        decreases 16 - s,
+    {
+        let base = RESERVE_BASE[(s / 4) as usize].load();
+        let bit = 1u32 << s;
+        if base != 0 && (RESERVE_USED.load() & bit) == 0 && (RESERVE_USED.fetch_or(bit) & bit) == 0 {
+            let _ = RESERVE_HITS.fetch_add(1);
+            return base.checked_add((s % 4) as usize * RESERVE_BLOCK_BYTES);
+        }
+        s += 1;
+    }
+    None
+}
+
+/// Whether `addr` was a block of the reserve, now free again.
+fn reserve_free(addr: usize) -> (freed: bool)
+    ensures
+        addr == 0 ==> !freed,
+{
+    let mut r: usize = 0;
+    while r < RESERVE_REGIONS
+        decreases RESERVE_REGIONS - r,
+    {
+        if let Some(s) = reserve_slot(r, RESERVE_BASE[r].load(), addr) {
+            let _ = RESERVE_USED.fetch_and(!(1u32 << s));
+            return true;
+        }
+        r += 1;
+    }
+    false
 }
 
 pub fn total_kb() -> usize {
@@ -1334,6 +1433,12 @@ pub fn global_alloc_bytes(orig_size: usize, align: usize) -> *mut u8 {
         }
     }
 
+    if size > PAGE_SIZE {
+        if let Some(addr) = reserve_alloc(size) {
+            return addr_to_ptr(addr);
+        }
+    }
+
     let (free_kb, slab_kb) = meminfo();
     let mut line = crate::console::KLine::new();
     line.push_str("kmalloc: ");
@@ -1435,6 +1540,9 @@ pub fn global_dealloc_bytes(ptr: *mut u8, orig_size: usize, align: usize) {
             st.unlock();
             return;
         }
+    }
+    if size > PAGE_SIZE && reserve_free(ptr as usize) {
+        return;
     }
     let mut st = lock_alloc_inv();
     {

@@ -174,37 +174,39 @@ impl<D: Disk> Ext4<D> {
                                     by (nonlinear_arith)
                                     requires p < self.blocks_count, bs == self.bs, bs > 0;
                             }
-                            let mut raw = try_vec_zeroed(k * bs)?;
-                            let off_b = p * (bs as u64);
-                            match self.disk.read_at(off_b, raw.as_mut_slice()) {
-                                Ok(()) => {}
-                                Err(e) => return Err(e),
-                            }
-                            let mut i: usize = 0;
-                            while i < k
-                                invariant
-                                    0 <= i <= k,
-                                    k <= 32,
-                                    p < self.blocks_count,
-                                    (k as u64) <= self.blocks_count - p,
-                                    raw@.len() == k * bs,
-                                    self.wf(),
-                                    bs == self.bs,
-                                    1024 <= bs && bs <= 65536,
-                                decreases k - i,
-                            {
-                                proof {
-                                    assert(
-                                        (i as int) * (bs as int) <= ((i + 1) as int) * (bs as int)
-                                        && ((i + 1) as int) * (bs as int) <= (k as int) * (bs as int)
-                                        && ((i + 1) as int) * (bs as int) - (i as int) * (bs as int) == (bs as int)
-                                    )
-                                        by (nonlinear_arith)
-                                        requires 0 <= i < k, bs > 0;
+                            // Readahead only helps: with no buffer for it, read the one block.
+                            if let Ok(mut raw) = try_vec_zeroed(k * bs) {
+                                let off_b = p * (bs as u64);
+                                match self.disk.read_at(off_b, raw.as_mut_slice()) {
+                                    Ok(()) => {}
+                                    Err(e) => return Err(e),
                                 }
-                                let blk_vec = slice_to_vec(&raw.as_slice()[i * bs..(i + 1) * bs]);
-                                self.cache_put(p + i as u64, blk_vec);
-                                i += 1;
+                                let mut i: usize = 0;
+                                while i < k
+                                    invariant
+                                        0 <= i <= k,
+                                        k <= 32,
+                                        p < self.blocks_count,
+                                        (k as u64) <= self.blocks_count - p,
+                                        raw@.len() == k * bs,
+                                        self.wf(),
+                                        bs == self.bs,
+                                        1024 <= bs && bs <= 65536,
+                                    decreases k - i,
+                                {
+                                    proof {
+                                        assert(
+                                            (i as int) * (bs as int) <= ((i + 1) as int) * (bs as int)
+                                            && ((i + 1) as int) * (bs as int) <= (k as int) * (bs as int)
+                                            && ((i + 1) as int) * (bs as int) - (i as int) * (bs as int) == (bs as int)
+                                        )
+                                            by (nonlinear_arith)
+                                            requires 0 <= i < k, bs > 0;
+                                    }
+                                    let blk_vec = slice_to_vec(&raw.as_slice()[i * bs..(i + 1) * bs]);
+                                    self.cache_put(p + i as u64, blk_vec);
+                                    i += 1;
+                                }
                             }
                         }
                     }
