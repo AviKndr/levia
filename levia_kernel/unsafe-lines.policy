@@ -24,4 +24,4 @@ crates/sync           2     0
 crates/uapi           0     0
 crates/vfs            0     0
 vdso                 84    67
-image              1643  2189
+image               878  2189

@@ -5715,9 +5715,15 @@ fn kms_scanout_obj_ids(s: u32) -> [u32; 5]
     [conn_id_for(s), enc_id_for(s), crtc_id_for(s), primary_plane_id_for(s), cursor_plane_id_for(s)]
 }
 
-fn u32_min(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
-fn u32_max(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
-fn i32_nonneg_u32(v: i32) -> u32 { if v < 0 { 0 } else { v as u32 } }
+fn u32_min(a: u32, b: u32) -> (r: u32)
+    ensures r <= a, r <= b, r == a || r == b,
+{ if a < b { a } else { b } }
+fn u32_max(a: u32, b: u32) -> (r: u32)
+    ensures r >= a, r >= b, r == a || r == b,
+{ if a > b { a } else { b } }
+fn i32_nonneg_u32(v: i32) -> (r: u32)
+    ensures v >= 0 ==> r == v, v < 0 ==> r == 0,
+{ if v < 0 { 0 } else { v as u32 } }
 
 impl DrmFile {
     fn ioctl_virtgpu(&self, sub: u32, arg: u64) -> R {

@@ -554,7 +554,11 @@ pub const fn should_requeue_fifo_front(policy: u32, cls: u8, yielded: bool, pree
     cls == SCHED_CLASS_RT && !yielded && preempted && policy_base(policy) == SCHED_FIFO
 }
 
-pub const fn can_pull_remote_rt(dying: bool, rt_throttled: bool, local_rt_score: i32) -> (pull: bool) {
+pub const fn can_pull_remote_rt(dying: bool, rt_throttled: bool, local_rt_score: i32) -> (pull: bool)
+    ensures
+        pull ==> !dying && !rt_throttled && local_rt_score < 100,
+        !pull ==> dying || rt_throttled || local_rt_score >= 100,
+{
     !dying && !rt_throttled && local_rt_score < 100
 }
 
@@ -634,7 +638,11 @@ pub const fn dl_next_or_default(is_idle: bool, cls: u8, dl_throttled: bool, dl_a
     }
 }
 
-pub const fn effective_task_mask(eff: u64, base: u64, online: u64) -> (mask: u64) {
+pub const fn effective_task_mask(eff: u64, base: u64, online: u64) -> (mask: u64)
+    ensures
+        mask == eff || mask == base,
+        (eff & online) != 0 || (base & online) != 0 ==> (mask & online) != 0,
+{
     if (eff & online) != 0 { eff } else { base }
 }
 
@@ -696,8 +704,6 @@ pub(crate) enum ArchSchedOp<'a> {
     ThreadFpRestore { addr: u64, vals: &'a [u128; 33] },
     ZeroPagePa,
     EmptyTablePa,
-    CurrentId,
-    CurrentRef { out: &'a mut Option<&'static Task> },
     TryCurrentRef { out: &'a mut Option<&'static Task> },
     CurrentArc { out: &'a mut Option<Arc<Task>> },
     TaskInitKernel { task: &'a Task, stack: u64, closure: Box<dyn TaskClosure> },
@@ -712,9 +718,6 @@ pub(crate) enum ArchSchedOp<'a> {
     TaskAsPtr { t: &'a Arc<Task> },
     TaskPtrAddr { p: *const Task },
     CpuSwitchRaw { prev: u64, next: u64, out: &'a mut u64 },
-    CurPreemptAdd,
-    CurPreemptSub,
-    CurPreemptGet,
     CompilerFenceSeqCst,
     HeldAlloc,
     HeldFree { addr: u64 },
@@ -734,35 +737,18 @@ pub(crate) enum ArchSchedOp<'a> {
     ThreadAsPtr { th: &'a Arc<crate::process::Thread> },
     ProcessAsPtr { p: &'a Arc<crate::process::Process> },
     CurThreadArc { out: &'a mut Option<Arc<crate::process::Thread>> },
-    CurProcessArc { out: &'a mut Option<Arc<crate::process::Process>> },
-    CurMmId,
-    CurFileGet { fd: i32, out: &'a mut Option<Result<sync::shared::Shared<crate::process::File>, i32>> },
-    CurPipeWrite1 { fd: i32, ch: u8, out: &'a mut Option<Result<usize, i32>> },
-    CurPipeRead1 { fd: i32, ubuf: u64, out: &'a mut (Option<Result<usize, i32>>, Option<(Arc<crate::process::Pipe>, bool)>) },
-    CurFilesFast { out: &'a mut Option<sync::shared::Shared<crate::process::FilesTable>> },
-    CurCwd { out: &'a mut Option<vfs::Loc> },
-    CurRlimitAs,
-    CurRlimitFsize,
-    CurRlimitNofile,
-    CurPid,
-    CurUmask,
-    /// The running task and its user thread, if any. The credential reads
-    /// (current_cred_*_fast(), perm::current()) are safe code over these.
+    /// The process whose credentials a kernel thread has taken on.
+    CurOverrideProcArc { out: &'a mut Option<Arc<crate::process::Process>> },
+    /// The running task's process, or the one it runs in the name of.
+    CurProcRef { out: &'a mut Option<&'static crate::process::Process> },
+    /// The running task and its user thread, if any. What the current_*_fast()
+    /// functions read is safe code over these and CurProcRef.
     CurTaskThreadRef { task: &'a mut Option<&'static Task>, thread: &'a mut Option<&'static crate::process::Thread> },
-    CurIsInitMntNs,
-    CurCanWalkSameFs,
-    CurCgV2Raw,
-    CurSyscallEnter { nr: u64, a0: u64, a1: u64, sp: u64, pc: u64 },
-    CurSyscallExit,
-    CurAccountIo { is_write: bool, bytes: u64 },
-    CurUserSwitch { out_fp: &'a mut u64, out_tpidr: &'a mut u64, out_pac: &'a mut [u64; 10], out_pac_id: &'a mut u64, out_has_pac: &'a mut bool, out_mm_ttbr0: &'a mut u64 },
     PrevUserSwitchOut { prev: &'a Task, voluntary: bool },
     CopyFramePage { dst: *mut u8, src: *const u8 },
     ZeroFramePage { dst: *mut u8 },
     #[cfg(verus_keep_ghost)]
     SlicePtrAddr { s: &'a [u8] },
-    CurSyscallFastFlags,
-    CurStimeTick { delta_ns: u64 },
     InitVfsSet { v: Arc<vfs::Vfs> },
     InitVfsGet { out: &'a mut Option<Arc<vfs::Vfs>> },
     InitVfsRef { out: &'a mut Option<&'static vfs::Vfs> },
@@ -774,7 +760,6 @@ pub(crate) enum ArchSchedOp<'a> {
     SmpPrepareBootParams,
     SmpCpuUpPrepare { cpu: usize, stack_top: u64 },
     BootFdtBlob { dtb_va: u64, out_blob: &'a mut Option<&'static [u8]>, out_total: &'a mut usize },
-    BootBytesToStr { b: &'static [u8], out: &'a mut Option<&'static str> },
     BootRustStartAddr,
     ChaCha20Neon4x { state: &'a [u32; 16], out: &'a mut [u8], off: usize },
     AesCeBlock { rk: &'a [u32], rounds: u32, enc: bool, blk: &'a mut [u8; 16] },
@@ -799,6 +784,37 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
     // SAFETY: Single consolidated TCB boundary for arm64 context switching,
     // FPSIMD state, task/per-CPU pointer slots, exception vectors, and SMP secondary boot.
     unsafe {
+        // The running context's held-lock stack: the task's own, or this
+        // CPU's in an interrupt and before there are tasks. It stays on this
+        // CPU and to itself meanwhile (preemption, or interrupts, off). The
+        // stack's logic is verified code in sync::lockdep.
+        macro_rules! on_held {
+            ($held:ident => $e:expr) => { on_held!($held, _pre, true => $e) };
+            ($held:ident, $pre:ident, $maybe_irq:expr => $e:expr) => {{
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() && (*p).held_addr != 0 {
+                    let $pre = (*p).preempt.load_relaxed();
+                    (*p).preempt.store_relaxed($pre.wrapping_add(1));
+                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                    let $held = if !($maybe_irq && CPUS.this().in_irq.load_relaxed() != 0) {
+                        &mut *((*p).held_addr as *mut HeldLocks)
+                    } else {
+                        &mut (*(&raw mut BOOT_HELD))[this_cpu()]
+                    };
+                    let r: u64 = $e;
+                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                    (*p).preempt.store_relaxed($pre);
+                    r
+                } else {
+                    let flags = irq_save();
+                    let $pre = CPUS.this().preempt.load_relaxed();
+                    let $held = &mut (*(&raw mut BOOT_HELD))[this_cpu()];
+                    let r: u64 = $e;
+                    irq_restore(flags);
+                    r
+                }
+            }};
+        }
         let res: u64 = match op {
             ArchSchedOp::StackCanaryWrite { stack } => {
                 (stack as *mut u64).write_volatile(STACK_END_MAGIC);
@@ -844,16 +860,6 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
             }
             ArchSchedOp::ZeroPagePa => crate::memory::v2p((&ZERO_PAGE_BUF.0) as *const [u8; 4096] as u64),
             ArchSchedOp::EmptyTablePa => crate::memory::v2p((&EMPTY_TABLE_BUF.0) as *const [u8; 4096] as u64),
-            ArchSchedOp::CurrentId => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if p.is_null() { 0 } else { (*p).id }
-            }
-            ArchSchedOp::CurrentRef { out } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                assert!(!p.is_null(), "current before the scheduler");
-                *out = Some(&*p);
-                0
-            }
             ArchSchedOp::TryCurrentRef { out } => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 *out = if p.is_null() { None } else { Some(&*p) };
@@ -920,34 +926,6 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 *out = last as usize as u64;
                 0
             }
-            ArchSchedOp::CurPreemptAdd => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if p.is_null() {
-                    let _ = CPUS.this().preempt.fetch_add(1);
-                } else {
-                    let cur = (*p).preempt.load_relaxed();
-                    (*p).preempt.store_relaxed(cur.wrapping_add(1));
-                }
-                0
-            }
-            ArchSchedOp::CurPreemptSub => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if p.is_null() {
-                    CPUS.this().preempt.fetch_sub(1) as u64
-                } else {
-                    let prev = (*p).preempt.load_relaxed();
-                    (*p).preempt.store_relaxed(prev.wrapping_sub(1));
-                    prev as u64
-                }
-            }
-            ArchSchedOp::CurPreemptGet => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if p.is_null() {
-                    CPUS.this().preempt.load_relaxed() as u64
-                } else {
-                    (*p).preempt.load_relaxed() as u64
-                }
-            }
             ArchSchedOp::CompilerFenceSeqCst => {
                 core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
                 0
@@ -961,282 +939,39 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 }
                 0
             }
-            ArchSchedOp::CurHeldLocksCount => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() && (*p).held_addr != 0 {
-                    let pre = (*p).preempt.load_relaxed();
-                    (*p).preempt.store_relaxed(pre.wrapping_add(1));
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    let in_irq = CPUS.this().in_irq.load_relaxed() != 0;
-                    let held = if !in_irq {
-                        &*((*p).held_addr as *const HeldLocks)
-                    } else {
-                        let boot_arr = &raw const BOOT_HELD;
-                        &(*boot_arr)[this_cpu()]
-                    };
-                    let r = held.n as u64;
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    (*p).preempt.store_relaxed(pre);
-                    r
-                } else {
-                    let flags = irq_save();
-                    let boot_arr = &raw const BOOT_HELD;
-                    let r = (*boot_arr)[this_cpu()].n as u64;
-                    irq_restore(flags);
-                    r
-                }
-            }
+            ArchSchedOp::CurHeldLocksCount => on_held!(held => held.n as u64),
             ArchSchedOp::CurHeldPush { class, kind, instance } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() && (*p).held_addr != 0 {
-                    let pre = (*p).preempt.load_relaxed();
-                    (*p).preempt.store_relaxed(pre.wrapping_add(1));
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    let in_irq = CPUS.this().in_irq.load_relaxed() != 0;
-                    let held = if !in_irq {
-                        &mut *((*p).held_addr as *mut HeldLocks)
-                    } else {
-                        let boot_arr = &raw mut BOOT_HELD;
-                        &mut (*boot_arr)[this_cpu()]
-                    };
-                    let r = usize::from(held.push(sync::lockdep::Held { class, kind, instance })) as u64;
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    (*p).preempt.store_relaxed(pre);
-                    r
-                } else {
-                    let flags = irq_save();
-                    let boot_arr = &raw mut BOOT_HELD;
-                    let r = usize::from((*boot_arr)[this_cpu()].push(sync::lockdep::Held { class, kind, instance })) as u64;
-                    irq_restore(flags);
-                    r
-                }
+                on_held!(held => u64::from(held.push(sync::lockdep::Held { class, kind, instance })))
             }
             ArchSchedOp::CurHeldPushIfEmpty { class, kind, instance } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() && (*p).held_addr != 0 {
-                    let pre = (*p).preempt.load_relaxed();
-                    (*p).preempt.store_relaxed(pre.wrapping_add(1));
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    let in_irq = CPUS.this().in_irq.load_relaxed() != 0;
-                    let held = if !in_irq {
-                        &mut *((*p).held_addr as *mut HeldLocks)
-                    } else {
-                        let boot_arr = &raw mut BOOT_HELD;
-                        &mut (*boot_arr)[this_cpu()]
-                    };
-                    let r = if held.n == 0 {
-                        held.held[0] = sync::lockdep::Held { class, kind, instance };
-                        held.n = 1;
-                        0
-                    } else {
-                        held.n as u64
-                    };
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    (*p).preempt.store_relaxed(pre);
-                    r
-                } else {
-                    let flags = irq_save();
-                    let boot_arr = &raw mut BOOT_HELD;
-                    let held = &mut (*boot_arr)[this_cpu()];
-                    let r = if held.n == 0 {
-                        held.held[0] = sync::lockdep::Held { class, kind, instance };
-                        held.n = 1;
-                        0
-                    } else {
-                        held.n as u64
-                    };
-                    irq_restore(flags);
-                    r
-                }
+                on_held!(held => if held.push_first(sync::lockdep::Held { class, kind, instance }) { 0 } else { held.n as u64 })
             }
-            ArchSchedOp::CurHeldPopMatching { class, instance } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() && (*p).held_addr != 0 {
-                    let pre = (*p).preempt.load_relaxed();
-                    (*p).preempt.store_relaxed(pre.wrapping_add(1));
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    let in_irq = CPUS.this().in_irq.load_relaxed() != 0;
-                    let held = if !in_irq {
-                        &mut *((*p).held_addr as *mut HeldLocks)
-                    } else {
-                        let boot_arr = &raw mut BOOT_HELD;
-                        &mut (*boot_arr)[this_cpu()]
-                    };
-                    let n = held.n;
-                    let r = if n > 0 && held.held[n - 1].class == class && held.held[n - 1].instance == instance {
-                        held.n = n - 1;
-                        1
-                    } else {
-                        usize::from(held.pop_matching(class, instance)) as u64
-                    };
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    (*p).preempt.store_relaxed(pre);
-                    r
-                } else {
-                    let flags = irq_save();
-                    let boot_arr = &raw mut BOOT_HELD;
-                    let held = &mut (*boot_arr)[this_cpu()];
-                    let n = held.n;
-                    let r = if n > 0 && held.held[n - 1].class == class && held.held[n - 1].instance == instance {
-                        held.n = n - 1;
-                        1
-                    } else {
-                        usize::from(held.pop_matching(class, instance)) as u64
-                    };
-                    irq_restore(flags);
-                    r
-                }
-            }
-            ArchSchedOp::CurHeldSpinlocks => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() && (*p).held_addr != 0 {
-                    let pre = (*p).preempt.load_relaxed();
-                    (*p).preempt.store_relaxed(pre.wrapping_add(1));
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    let in_irq = CPUS.this().in_irq.load_relaxed() != 0;
-                    let held = if !in_irq {
-                        &*((*p).held_addr as *const HeldLocks)
-                    } else {
-                        let boot_arr = &raw const BOOT_HELD;
-                        &(*boot_arr)[this_cpu()]
-                    };
-                    let r = held.spinlocks() as u64;
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    (*p).preempt.store_relaxed(pre);
-                    r
-                } else {
-                    let flags = irq_save();
-                    let boot_arr = &raw const BOOT_HELD;
-                    let r = (*boot_arr)[this_cpu()].spinlocks() as u64;
-                    irq_restore(flags);
-                    r
-                }
-            }
-            ArchSchedOp::CurHeldSnapshot { out } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() && (*p).held_addr != 0 {
-                    let pre = (*p).preempt.load_relaxed();
-                    (*p).preempt.store_relaxed(pre.wrapping_add(1));
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    let in_irq = CPUS.this().in_irq.load_relaxed() != 0;
-                    let held = if !in_irq {
-                        &*((*p).held_addr as *const HeldLocks)
-                    } else {
-                        let boot_arr = &raw const BOOT_HELD;
-                        &(*boot_arr)[this_cpu()]
-                    };
-                    let cnt = held.n.min(sync::lockdep::MAX_HELD);
-                    out.n = held.n;
-                    let mut i = 0;
-                    while i < cnt {
-                        out.held[i] = held.held[i];
-                        i += 1;
-                    }
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    (*p).preempt.store_relaxed(pre);
-                    0
-                } else {
-                    let flags = irq_save();
-                    let boot_arr = &raw const BOOT_HELD;
-                    let held = &(*boot_arr)[this_cpu()];
-                    let cnt = held.n.min(sync::lockdep::MAX_HELD);
-                    out.n = held.n;
-                    let mut i = 0;
-                    while i < cnt {
-                        out.held[i] = held.held[i];
-                        i += 1;
-                    }
-                    irq_restore(flags);
-                    0
-                }
-            }
-            ArchSchedOp::CurHeldClassesFast { out } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() && (*p).held_addr != 0 {
-                    let pre = (*p).preempt.load_relaxed();
-                    (*p).preempt.store_relaxed(pre.wrapping_add(1));
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    let in_irq = CPUS.this().in_irq.load_relaxed() != 0;
-                    let held = if !in_irq {
-                        &*((*p).held_addr as *const HeldLocks)
-                    } else {
-                        let boot_arr = &raw const BOOT_HELD;
-                        &(*boot_arr)[this_cpu()]
-                    };
-                    let r = if held.n <= 8 {
-                        let mut i = 0;
-                        while i < held.n {
-                            (*out)[i] = held.held[i].class;
-                            i += 1;
-                        }
-                        held.n as u64
-                    } else {
-                        usize::MAX as u64
-                    };
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    (*p).preempt.store_relaxed(pre);
-                    r
-                } else {
-                    let flags = irq_save();
-                    let boot_arr = &raw const BOOT_HELD;
-                    let held = &(*boot_arr)[this_cpu()];
-                    let r = if held.n <= 8 {
-                        let mut i = 0;
-                        while i < held.n {
-                            (*out)[i] = held.held[i].class;
-                            i += 1;
-                        }
-                        held.n as u64
-                    } else {
-                        usize::MAX as u64
-                    };
-                    irq_restore(flags);
-                    r
-                }
-            }
+            ArchSchedOp::CurHeldPopMatching { class, instance } => on_held!(held => u64::from(held.pop(class, instance))),
+            ArchSchedOp::CurHeldSpinlocks => on_held!(held => held.spinlocks() as u64),
+            ArchSchedOp::CurHeldSnapshot { out } => on_held!(held => { held.copy_to(out); 0 }),
+            ArchSchedOp::CurHeldClassesFast { out } => on_held!(held => held.classes_to(out) as u64),
             ArchSchedOp::CurSpinIrqEnter { class, instance } => {
                 let flags = irq_save() as usize;
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 let was_masked = (flags & (crate::sysreg::DAIF_I_BIT as usize)) != 0;
+                let mut ha: u64 = 0;
                 if !p.is_null() {
                     let cur = (*p).preempt.load_relaxed();
                     (*p).preempt.store_relaxed(cur.wrapping_add(1));
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    if class == 0 {
-                        (flags & 0xffffusize) as u64
-                    } else {
-                        let ha = (*p).held_addr;
-                        let held = if ha != 0 && (!was_masked || CPUS.this().in_irq.load_relaxed() == 0) {
-                            &mut *(ha as *mut HeldLocks)
-                        } else {
-                            let boot_arr = &raw mut BOOT_HELD;
-                            &mut (*boot_arr)[this_cpu()]
-                        };
-                        if held.n == 0 {
-                            held.held[0] = sync::lockdep::Held { class, kind: sync::lockdep::Kind::Spin, instance };
-                            held.n = 1;
-                            (flags & 0xffffusize) as u64
-                        } else {
-                            ((flags & 0xffffusize) | 0x1_0000usize) as u64
-                        }
-                    }
+                    ha = (*p).held_addr;
                 } else {
                     let _ = CPUS.this().preempt.fetch_add(1);
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    if class == 0 {
-                        (flags & 0xffffusize) as u64
-                    } else {
-                        let boot_arr = &raw mut BOOT_HELD;
-                        let held = &mut (*boot_arr)[this_cpu()];
-                        if held.n == 0 {
-                            held.held[0] = sync::lockdep::Held { class, kind: sync::lockdep::Kind::Spin, instance };
-                            held.n = 1;
-                            (flags & 0xffffusize) as u64
-                        } else {
-                            ((flags & 0xffffusize) | 0x1_0000usize) as u64
-                        }
-                    }
                 }
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                let first = class == 0 || {
+                    let held = if ha != 0 && (!was_masked || CPUS.this().in_irq.load_relaxed() == 0) {
+                        &mut *(ha as *mut HeldLocks)
+                    } else {
+                        &mut (*(&raw mut BOOT_HELD))[this_cpu()]
+                    };
+                    held.push_first(sync::lockdep::Held { class, kind: sync::lockdep::Kind::Spin, instance })
+                };
+                ((flags & 0xffffusize) | if first { 0 } else { 0x1_0000usize }) as u64
             }
             ArchSchedOp::CurSpinIrqExit { class, instance, flags } => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
@@ -1247,18 +982,9 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     let held = if !p.is_null() && (*p).held_addr != 0 && (!was_masked || CPUS.this().in_irq.load_relaxed() == 0) {
                         &mut *((*p).held_addr as *mut HeldLocks)
                     } else {
-                        let boot_arr = &raw mut BOOT_HELD;
-                        &mut (*boot_arr)[this_cpu()]
+                        &mut (*(&raw mut BOOT_HELD))[this_cpu()]
                     };
-                    let n = held.n;
-                    if n > 0 && held.held[n - 1].class == class && held.held[n - 1].instance == instance {
-                        held.n = n - 1;
-                        1
-                    } else if held.pop_matching(class, instance) {
-                        1
-                    } else {
-                        0
-                    }
+                    u64::from(held.pop(class, instance))
                 };
                 core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
                 let prev = if !p.is_null() {
@@ -1279,58 +1005,25 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
             }
             ArchSchedOp::CurSpinEnter { class, instance } => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                let mut ha: u64 = 0;
                 if !p.is_null() {
                     let cur = (*p).preempt.load_relaxed();
                     (*p).preempt.store_relaxed(cur.wrapping_add(1));
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    if class == 0 {
-                        0
-                    } else {
-                        let in_irq = CPUS.this().in_irq.load_relaxed() != 0;
-                        let ha = (*p).held_addr;
-                        if ha != 0 && !in_irq {
-                            let held = &mut *(ha as *mut HeldLocks);
-                            if held.n == 0 {
-                                held.held[0] = sync::lockdep::Held { class, kind: sync::lockdep::Kind::Spin, instance };
-                                held.n = 1;
-                                0
-                            } else {
-                                1
-                            }
-                        } else {
-                            let flags = irq_save();
-                            let boot_arr = &raw mut BOOT_HELD;
-                            let held = &mut (*boot_arr)[this_cpu()];
-                            let r = if held.n == 0 {
-                                held.held[0] = sync::lockdep::Held { class, kind: sync::lockdep::Kind::Spin, instance };
-                                held.n = 1;
-                                0
-                            } else {
-                                1
-                            };
-                            irq_restore(flags);
-                            r
-                        }
-                    }
+                    ha = (*p).held_addr;
                 } else {
                     let _ = CPUS.this().preempt.fetch_add(1);
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    if class == 0 {
-                        0
-                    } else {
-                        let flags = irq_save();
-                        let boot_arr = &raw mut BOOT_HELD;
-                        let held = &mut (*boot_arr)[this_cpu()];
-                        let r = if held.n == 0 {
-                            held.held[0] = sync::lockdep::Held { class, kind: sync::lockdep::Kind::Spin, instance };
-                            held.n = 1;
-                            0
-                        } else {
-                            1
-                        };
-                        irq_restore(flags);
-                        r
-                    }
+                }
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                let h = sync::lockdep::Held { class, kind: sync::lockdep::Kind::Spin, instance };
+                if class == 0 {
+                    0
+                } else if ha != 0 && CPUS.this().in_irq.load_relaxed() == 0 {
+                    u64::from(!(*(ha as *mut HeldLocks)).push_first(h))
+                } else {
+                    let flags = irq_save();
+                    let first = (*(&raw mut BOOT_HELD))[this_cpu()].push_first(h);
+                    irq_restore(flags);
+                    u64::from(!first)
                 }
             }
             ArchSchedOp::CurSpinExit { class, instance } => {
@@ -1340,29 +1033,10 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 let pop_ok: u64 = if class == 0 {
                     1
                 } else if !p.is_null() && (*p).held_addr != 0 && !in_irq {
-                    let held = &mut *((*p).held_addr as *mut HeldLocks);
-                    let n = held.n;
-                    if n > 0 && held.held[n - 1].class == class && held.held[n - 1].instance == instance {
-                        held.n = n - 1;
-                        1
-                    } else if held.pop_matching(class, instance) {
-                        1
-                    } else {
-                        0
-                    }
+                    u64::from((*((*p).held_addr as *mut HeldLocks)).pop(class, instance))
                 } else {
                     let flags = irq_save();
-                    let boot_arr = &raw mut BOOT_HELD;
-                    let held = &mut (*boot_arr)[this_cpu()];
-                    let n = held.n;
-                    let r = if n > 0 && held.held[n - 1].class == class && held.held[n - 1].instance == instance {
-                        held.n = n - 1;
-                        1
-                    } else if held.pop_matching(class, instance) {
-                        1
-                    } else {
-                        0
-                    };
+                    let r = u64::from((*(&raw mut BOOT_HELD))[this_cpu()].pop(class, instance));
                     irq_restore(flags);
                     r
                 };
@@ -1384,111 +1058,12 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 pop_ok | need_check
             }
             ArchSchedOp::CurMutexEnter { class, instance } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 let irqs_off = irqs_disabled();
-                if !p.is_null() && (*p).held_addr != 0 {
-                    let pre = (*p).preempt.load_relaxed();
-                    (*p).preempt.store_relaxed(pre.wrapping_add(1));
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    let in_irq = irqs_off && CPUS.this().in_irq.load_relaxed() != 0;
-                    let held = if !in_irq {
-                        &mut *((*p).held_addr as *mut HeldLocks)
-                    } else {
-                        let boot_arr = &raw mut BOOT_HELD;
-                        &mut (*boot_arr)[this_cpu()]
-                    };
-                    let ret: u64 = if pre == 0 && !irqs_off && held.n == 0 {
-                        held.held[0] = sync::lockdep::Held { class, kind: sync::lockdep::Kind::Mutex, instance };
-                        held.n = 1;
-                        0
-                    } else {
-                        let spins = held.spinlocks();
-                        let mut r: u64 = if spins > 0 || pre > 0 || irqs_off {
-                            2u64 | ((spins as u64) << 8)
-                        } else {
-                            0
-                        };
-                        if held.n == 0 {
-                            held.held[0] = sync::lockdep::Held { class, kind: sync::lockdep::Kind::Mutex, instance };
-                            held.n = 1;
-                        } else {
-                            r |= 1;
-                        }
-                        r
-                    };
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    (*p).preempt.store_relaxed(pre);
-                    ret
-                } else {
-                    let flags = irq_save();
-                    let pre = CPUS.this().preempt.load_relaxed();
-                    let boot_arr = &raw mut BOOT_HELD;
-                    let held = &mut (*boot_arr)[this_cpu()];
-                    let ret: u64 = if pre == 0 && !irqs_off && held.n == 0 {
-                        held.held[0] = sync::lockdep::Held { class, kind: sync::lockdep::Kind::Mutex, instance };
-                        held.n = 1;
-                        0
-                    } else {
-                        let spins = held.spinlocks();
-                        let mut r: u64 = if spins > 0 || pre > 0 || irqs_off {
-                            2u64 | ((spins as u64) << 8)
-                        } else {
-                            0
-                        };
-                        if held.n == 0 {
-                            held.held[0] = sync::lockdep::Held { class, kind: sync::lockdep::Kind::Mutex, instance };
-                            held.n = 1;
-                        } else {
-                            r |= 1;
-                        }
-                        r
-                    };
-                    irq_restore(flags);
-                    ret
-                }
+                on_held!(held, pre, irqs_off => {
+                    held.enter_mutex(sync::lockdep::Held { class, kind: sync::lockdep::Kind::Mutex, instance }, pre, irqs_off)
+                })
             }
-            ArchSchedOp::CurMutexExit { class, instance } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() && (*p).held_addr != 0 {
-                    let pre = (*p).preempt.load_relaxed();
-                    (*p).preempt.store_relaxed(pre.wrapping_add(1));
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    let in_irq = CPUS.this().in_irq.load_relaxed() != 0;
-                    let held = if !in_irq {
-                        &mut *((*p).held_addr as *mut HeldLocks)
-                    } else {
-                        let boot_arr = &raw mut BOOT_HELD;
-                        &mut (*boot_arr)[this_cpu()]
-                    };
-                    let n = held.n;
-                    let r = if n > 0 && held.held[n - 1].class == class && held.held[n - 1].instance == instance {
-                        held.n = n - 1;
-                        1
-                    } else if held.pop_matching(class, instance) {
-                        1
-                    } else {
-                        0
-                    };
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-                    (*p).preempt.store_relaxed(pre);
-                    r
-                } else {
-                    let flags = irq_save();
-                    let boot_arr = &raw mut BOOT_HELD;
-                    let held = &mut (*boot_arr)[this_cpu()];
-                    let n = held.n;
-                    let r = if n > 0 && held.held[n - 1].class == class && held.held[n - 1].instance == instance {
-                        held.n = n - 1;
-                        1
-                    } else if held.pop_matching(class, instance) {
-                        1
-                    } else {
-                        0
-                    };
-                    irq_restore(flags);
-                    r
-                }
-            }
+            ArchSchedOp::CurMutexExit { class, instance } => on_held!(held => u64::from(held.pop(class, instance))),
             ArchSchedOp::ThreadAsPtr { th } => Arc::as_ptr(th) as usize as u64,
             ArchSchedOp::ProcessAsPtr { p } => Arc::as_ptr(p) as usize as u64,
             ArchSchedOp::CurThreadArc { out } => {
@@ -1503,135 +1078,30 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                 }
                 0
             }
-            ArchSchedOp::CurProcessArc { out } => {
+            ArchSchedOp::CurOverrideProcArc { out } => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                if !p.is_null() && (*p).override_cred_active.load() {
+                    let op = (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process;
+                    if !op.is_null() {
+                        Arc::increment_strong_count(op);
+                        *out = Some(Arc::from_raw(op));
+                    }
+                }
+                0
+            }
+            ArchSchedOp::CurProcRef { out } => {
+                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
+                *out = None;
                 if !p.is_null() {
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() {
-                        *out = Some((*tp).process.clone());
-                        return 1;
-                    }
-                    if (*p).override_cred_active.load() {
+                        *out = Some(&*(*tp).process);
+                    } else if (*p).override_cred_active.load() {
                         let op = (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process;
-                        if !op.is_null() {
-                            Arc::increment_strong_count(op);
-                            *out = Some(Arc::from_raw(op));
-                            return 1;
-                        }
+                        if !op.is_null() { *out = Some(&*op); }
                     }
                 }
                 0
-            }
-            ArchSchedOp::CurMmId => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
-                        (&*(*tp).process) as *const crate::process::Process
-                    } else if (*p).override_cred_active.load() {
-                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
-                    } else {
-                        core::ptr::null()
-                    };
-                    if !pr_ptr.is_null() {
-                        return (*pr_ptr).mm_id.load_relaxed();
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurFileGet { fd, out } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        if !pr.files_unshared.load_relaxed() && !(*tp).has_files_override.load_relaxed() {
-                            *out = Some(pr.files_init.get_fd(fd));
-                            return 1;
-                        }
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurPipeWrite1 { fd, ch, out } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        if !pr.files_unshared.load_relaxed() && !(*tp).has_files_override.load_relaxed() {
-                            *out = pr.files_init.try_pipe_write_1byte(fd, ch);
-                            return 1;
-                        }
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurPipeRead1 { fd, ubuf, out } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        if !pr.files_unshared.load_relaxed() && !(*tp).has_files_override.load_relaxed() {
-                            *out = pr.files_init.try_pipe_read_1byte(fd, ubuf);
-                            return 1;
-                        }
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurCwd { out } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
-                        (&*(*tp).process) as *const crate::process::Process
-                    } else if (*p).override_cred_active.load() {
-                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
-                    } else {
-                        core::ptr::null()
-                    };
-                    if !pr_ptr.is_null() {
-                        *out = Some((*pr_ptr).fs.lock_irqsave().cwd);
-                        return 1;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurRlimitAs => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
-                        (&*(*tp).process) as *const crate::process::Process
-                    } else if (*p).override_cred_active.load() {
-                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
-                    } else {
-                        core::ptr::null()
-                    };
-                    if !pr_ptr.is_null() {
-                        return (*pr_ptr).rlimit_as.load_relaxed();
-                    }
-                }
-                u64::MAX
-            }
-            ArchSchedOp::CurRlimitFsize => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
-                        (&*(*tp).process) as *const crate::process::Process
-                    } else if (*p).override_cred_active.load() {
-                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
-                    } else {
-                        core::ptr::null()
-                    };
-                    if !pr_ptr.is_null() {
-                        return (*pr_ptr).rlimit_fsize.load_relaxed();
-                    }
-                }
-                u64::MAX
             }
             ArchSchedOp::CopyFramePage { dst, src } => {
                 __copy_page_fast(dst, src);
@@ -1643,125 +1113,6 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
             }
             #[cfg(verus_keep_ghost)]
             ArchSchedOp::SlicePtrAddr { s } => s.as_ptr() as usize as u64,
-            ArchSchedOp::CurSyscallFastFlags => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if p.is_null() {
-                    0
-                } else {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if tp.is_null() {
-                        0
-                    } else {
-                        let th = &*tp;
-                        let pr = &th.process;
-                        let mut bits: u64 = (pr.pid as u64) << 32;
-                        if th.ptracer_pid.load_relaxed() != 0 {
-                            bits |= SFLAG_PTRACED;
-                        }
-                        if th.seccomp_mode.load_relaxed() != 0 {
-                            bits |= SFLAG_SECCOMP;
-                        }
-                        let own_p = th.pending.load_relaxed();
-                        let sh_p = pr.pending.load_relaxed();
-                        if ((own_p | sh_p) != 0 && crate::signal::deliverable_nonzero(own_p, sh_p, th.sigmask.load_relaxed()))
-                            || pr.stopped.load_relaxed()
-                            || th.ptrace_stopped.load_relaxed()
-                            || th.ptrace_interrupt.load_relaxed()
-                        {
-                            bits |= SFLAG_EXIT_WORK;
-                        }
-                        if (((own_p | sh_p) & (1u64 << 8)) != 0) || pr.exiting.load_relaxed() {
-                            bits |= SFLAG_FATAL;
-                        }
-                        if pr.cg_frozen.load_relaxed() {
-                            bits |= SFLAG_FROZEN;
-                        }
-                        if !pr.ns_is_init_pid.load_relaxed() {
-                            bits |= SFLAG_NON_INIT_PID;
-                        }
-                        if pr.thread_count.load_relaxed() > 1 {
-                            bits |= SFLAG_MULTI_THREADED;
-                        }
-                        bits
-                    }
-                }
-            }
-            ArchSchedOp::CurStimeTick { delta_ns } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let th = &*tp;
-                        let _ = th.process.stime_ns.fetch_add(delta_ns);
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurFilesFast { out } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let pr = &(*tp).process;
-                        if !pr.files_unshared.load_relaxed() && !(*tp).has_files_override.load_relaxed() {
-                            *out = Some(pr.files_init.clone());
-                            return 1;
-                        }
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurRlimitNofile => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
-                        (&*(*tp).process) as *const crate::process::Process
-                    } else if (*p).override_cred_active.load() {
-                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
-                    } else {
-                        core::ptr::null()
-                    };
-                    if !pr_ptr.is_null() {
-                        return (*pr_ptr).rlimit_nofile.load_relaxed();
-                    }
-                }
-                crate::process::NOFILE as u64
-            }
-            ArchSchedOp::CurPid => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
-                        (&*(*tp).process) as *const crate::process::Process
-                    } else if (*p).override_cred_active.load() {
-                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
-                    } else {
-                        core::ptr::null()
-                    };
-                    if !pr_ptr.is_null() {
-                        return (*pr_ptr).pid as u64;
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurUmask => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
-                        (&*(*tp).process) as *const crate::process::Process
-                    } else if (*p).override_cred_active.load() {
-                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
-                    } else {
-                        core::ptr::null()
-                    };
-                    if !pr_ptr.is_null() {
-                        return (*pr_ptr).umask.load_relaxed() as u64;
-                    }
-                }
-                0o022
-            }
             ArchSchedOp::CurTaskThreadRef { task, thread } => {
                 let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
                 *task = None;
@@ -1770,133 +1121,6 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                     *task = Some(&*p);
                     let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
                     if !tp.is_null() { *thread = Some(&*tp); }
-                }
-                0
-            }
-            ArchSchedOp::CurIsInitMntNs => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
-                        (&*(*tp).process) as *const crate::process::Process
-                    } else if (*p).override_cred_active.load() {
-                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
-                    } else {
-                        core::ptr::null()
-                    };
-                    if !pr_ptr.is_null() {
-                        return if (*pr_ptr).ns_is_init_mnt.load_relaxed() { 1 } else { 0 };
-                    }
-                }
-                if crate::nsproxy::NON_INIT_MNT_NS.load_relaxed() == 0 { 1 } else { 0 }
-            }
-            ArchSchedOp::CurCanWalkSameFs => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
-                        (&*(*tp).process) as *const crate::process::Process
-                    } else if (*p).override_cred_active.load() {
-                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
-                    } else {
-                        core::ptr::null()
-                    };
-                    if !pr_ptr.is_null() {
-                        let pr = &*pr_ptr;
-                        return if !pr.has_chroot.load_relaxed() && pr.ns_is_init_mnt.load_relaxed() { 1 } else { 0 };
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurCgV2Raw => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    let pr_ptr: *const crate::process::Process = if !tp.is_null() {
-                        (&*(*tp).process) as *const crate::process::Process
-                    } else if (*p).override_cred_active.load() {
-                        (*p).override_proc_ptr.load_relaxed() as *const crate::process::Process
-                    } else {
-                        core::ptr::null()
-                    };
-                    if !pr_ptr.is_null() {
-                        return (*pr_ptr).cg_v2_raw.load_relaxed();
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurSyscallEnter { nr, a0, a1, sp, pc } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let th = &*tp;
-                        th.cur_syscall_a0.store_relaxed(a0);
-                        th.cur_syscall_a1.store_relaxed(a1);
-                        th.cur_syscall_sp.store_relaxed(sp);
-                        th.cur_syscall_pc.store_relaxed(pc);
-                        th.cur_syscall_nr.store_relaxed(nr);
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurSyscallExit => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        (*tp).cur_syscall_nr.store_relaxed(u64::MAX);
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurAccountIo { is_write, bytes } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let th = &*tp;
-                        if is_write {
-                            th.wchar.store_relaxed(th.wchar.load_relaxed().wrapping_add(bytes));
-                            th.syscw.store_relaxed(th.syscw.load_relaxed().wrapping_add(1));
-                        } else {
-                            th.rchar.store_relaxed(th.rchar.load_relaxed().wrapping_add(bytes));
-                            th.syscr.store_relaxed(th.syscr.load_relaxed().wrapping_add(1));
-                        }
-                    }
-                }
-                0
-            }
-            ArchSchedOp::CurUserSwitch { out_fp, out_tpidr, out_pac, out_pac_id, out_has_pac, out_mm_ttbr0 } => {
-                let p = crate::sysreg::cpu_op(crate::sysreg::CpuOp::ReadSpEl0, 0) as *const Task;
-                if !p.is_null() {
-                    let tp = (*p).thread_ptr.load_relaxed() as *const crate::process::Thread;
-                    if !tp.is_null() {
-                        let th = &*tp;
-                        *out_fp = th.fp_addr;
-                        *out_tpidr = th.tpidr.load_relaxed();
-                        *out_mm_ttbr0 = th.process.mm_ttbr0.load_relaxed();
-                        let pac_on = crate::boot::KERNEL_PAC_STATE.active != 0;
-                        if pac_on {
-                            let pac_id = th.pac_key_id.load_relaxed();
-                            *out_pac_id = pac_id;
-                            let cpu_cur = crate::percpu::this_cpu();
-                            let need_pac = pac_id == 0
-                                || cpu_cur >= MAX_CPUS
-                                || CPU_ACTIVE_PAC_ID[cpu_cur].load_relaxed() != pac_id;
-                            *out_has_pac = need_pac;
-                            if need_pac {
-                                let mut ki: usize = 0;
-                                while ki < 10 {
-                                    (*out_pac)[ki] = th.pac_keys[ki].load_relaxed();
-                                    ki += 1;
-                                }
-                            }
-                        } else {
-                            *out_has_pac = false;
-                        }
-                        return 1;
-                    }
                 }
                 0
             }
@@ -1987,10 +1211,6 @@ pub(crate) fn arch_sched_op<'a>(op: ArchSchedOp<'a>) -> u64 {
                         *out_blob = Some(core::slice::from_raw_parts(dtb_va as *const u8, total));
                     }
                 }
-                0
-            }
-            ArchSchedOp::BootBytesToStr { b, out } => {
-                *out = core::str::from_utf8(b).ok();
                 0
             }
             ArchSchedOp::BootRustStartAddr => rust_start as usize as u64,
@@ -2678,15 +1898,22 @@ pub fn take_cpu_stall_pending_ns() -> u64 {
 /// once ran another's body here and left its own unrun.
 #[inline(always)]
 pub fn current() -> &'static Task {
-    let mut out: Option<&'static Task> = None;
-    let _ = arch_sched_op(ArchSchedOp::CurrentRef { out: &mut out });
-    match out {
+    match try_current() {
         Some(t) => t,
         None => crate::memory::fatal_halt("sched::current without current task"),
     }
 }
 
-#[cfg_attr(not(verus_keep_ghost), inline)]
+/// The running task's id, 0 before there is one.
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn current_id() -> u64 {
+    match try_current() {
+        Some(t) => t.id,
+        None => 0,
+    }
+}
+
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn try_current() -> Option<&'static Task> {
     let mut out: Option<&'static Task> = None;
     let _ = arch_sched_op(ArchSchedOp::TryCurrentRef { out: &mut out });
@@ -2722,6 +1949,33 @@ impl Task {
     }
 }
 
+/// The running task's user thread, if it has one.
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_thread_ref() -> Option<&'static crate::process::Thread> {
+    let mut tk: Option<&'static Task> = None;
+    let mut th: Option<&'static crate::process::Thread> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurTaskThreadRef { task: &mut tk, thread: &mut th });
+    th
+}
+
+/// The running task's process, or the one a kernel thread acts for.
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+pub fn current_process_ref() -> Option<&'static crate::process::Process> {
+    let mut out: Option<&'static crate::process::Process> = None;
+    let _ = arch_sched_op(ArchSchedOp::CurProcRef { out: &mut out });
+    out
+}
+
+/// The running thread if it uses its process's own open-file table: no
+/// CLONE_FILES sharing across processes, no unshare(CLONE_FILES).
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn current_thread_own_files() -> Option<&'static crate::process::Thread> {
+    match current_thread_ref() {
+        Some(t) => if !t.process.files_unshared.load_relaxed() && !t.has_files_override.load_relaxed() { Some(t) } else { None },
+        None => None,
+    }
+}
+
 pub const SFLAG_PTRACED: u64 = 1;
 pub const SFLAG_SECCOMP: u64 = 2;
 pub const SFLAG_EXIT_WORK: u64 = 4;
@@ -2732,7 +1986,37 @@ pub const SFLAG_MULTI_THREADED: u64 = 64;
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_syscall_fast_flags() -> u64 {
-    arch_sched_op(ArchSchedOp::CurSyscallFastFlags)
+    let Some(th) = current_thread_ref() else { return 0 };
+    let pr = &th.process;
+    let mut bits: u64 = (pr.pid as u64) << 32;
+    if th.ptracer_pid.load_relaxed() != 0 {
+        bits |= SFLAG_PTRACED;
+    }
+    if th.seccomp_mode.load_relaxed() != 0 {
+        bits |= SFLAG_SECCOMP;
+    }
+    let own_p = th.pending.load_relaxed();
+    let sh_p = pr.pending.load_relaxed();
+    if ((own_p | sh_p) != 0 && crate::signal::deliverable_nonzero(own_p, sh_p, th.sigmask.load_relaxed()))
+        || pr.stopped.load_relaxed()
+        || th.ptrace_stopped.load_relaxed()
+        || th.ptrace_interrupt.load_relaxed()
+    {
+        bits |= SFLAG_EXIT_WORK;
+    }
+    if (((own_p | sh_p) & (1u64 << 8)) != 0) || pr.exiting.load_relaxed() {
+        bits |= SFLAG_FATAL;
+    }
+    if pr.cg_frozen.load_relaxed() {
+        bits |= SFLAG_FROZEN;
+    }
+    if !pr.ns_is_init_pid.load_relaxed() {
+        bits |= SFLAG_NON_INIT_PID;
+    }
+    if pr.thread_count.load_relaxed() > 1 {
+        bits |= SFLAG_MULTI_THREADED;
+    }
+    bits
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
@@ -2744,35 +2028,44 @@ pub fn current_thread_fast() -> Option<Arc<crate::process::Thread>> {
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_process_fast() -> Option<Arc<crate::process::Process>> {
+    if let Some(t) = current_thread_ref() {
+        return Some(t.process.clone());
+    }
     let mut out: Option<Arc<crate::process::Process>> = None;
-    let _ = arch_sched_op(ArchSchedOp::CurProcessArc { out: &mut out });
+    let _ = arch_sched_op(ArchSchedOp::CurOverrideProcArc { out: &mut out });
     out
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_mm_id_fast() -> u64 {
-    arch_sched_op(ArchSchedOp::CurMmId)
+    match current_process_ref() {
+        Some(p) => p.mm_id.load_relaxed(),
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_file_fast(fd: i32) -> Option<Result<sync::shared::Shared<crate::process::File>, i32>> {
-    let mut out: Option<Result<sync::shared::Shared<crate::process::File>, i32>> = None;
-    let _ = arch_sched_op(ArchSchedOp::CurFileGet { fd, out: &mut out });
-    out
+    match current_thread_own_files() {
+        Some(t) => Some(t.process.files_init.get_fd(fd)),
+        None => None,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_pipe_write_1byte(fd: i32, ch: u8) -> Option<Result<usize, i32>> {
-    let mut out: Option<Result<usize, i32>> = None;
-    let _ = arch_sched_op(ArchSchedOp::CurPipeWrite1 { fd, ch, out: &mut out });
-    out
+    match current_thread_own_files() {
+        Some(t) => t.process.files_init.try_pipe_write_1byte(fd, ch),
+        None => None,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_pipe_read_1byte(fd: i32, ubuf: u64) -> (Option<Result<usize, i32>>, Option<(Arc<crate::process::Pipe>, bool)>) {
-    let mut out: (Option<Result<usize, i32>>, Option<(Arc<crate::process::Pipe>, bool)>) = (None, None);
-    let _ = arch_sched_op(ArchSchedOp::CurPipeRead1 { fd, ubuf, out: &mut out });
-    out
+    match current_thread_own_files() {
+        Some(t) => t.process.files_init.try_pipe_read_1byte(fd, ubuf),
+        None => (None, None),
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
@@ -2823,41 +2116,58 @@ pub fn current_seccomp_fast_allow(nr: usize) -> bool {
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cwd_fast() -> Option<vfs::Loc> {
-    let mut out: Option<vfs::Loc> = None;
-    let _ = arch_sched_op(ArchSchedOp::CurCwd { out: &mut out });
-    out
+    match current_process_ref() {
+        Some(p) => Some(p.fs.lock_irqsave().cwd),
+        None => None,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_rlimit_as_fast() -> u64 {
-    arch_sched_op(ArchSchedOp::CurRlimitAs)
+    match current_process_ref() {
+        Some(p) => p.rlimit_as.load_relaxed(),
+        None => u64::MAX,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_rlimit_fsize_fast() -> u64 {
-    arch_sched_op(ArchSchedOp::CurRlimitFsize)
+    match current_process_ref() {
+        Some(p) => p.rlimit_fsize.load_relaxed(),
+        None => u64::MAX,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_rlimit_nofile_fast() -> u64 {
-    arch_sched_op(ArchSchedOp::CurRlimitNofile)
+    match current_process_ref() {
+        Some(p) => p.rlimit_nofile.load_relaxed(),
+        None => crate::process::NOFILE as u64,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_files_fast() -> Option<sync::shared::Shared<crate::process::FilesTable>> {
-    let mut out: Option<sync::shared::Shared<crate::process::FilesTable>> = None;
-    let _ = arch_sched_op(ArchSchedOp::CurFilesFast { out: &mut out });
-    out
+    match current_thread_own_files() {
+        Some(t) => Some(t.process.files_init.clone()),
+        None => None,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_pid_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurPid) as u32
+    match current_process_ref() {
+        Some(p) => p.pid,
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_umask_fast() -> u32 {
-    arch_sched_op(ArchSchedOp::CurUmask) as u32
+    match current_process_ref() {
+        Some(p) => p.umask.load_relaxed(),
+        None => 0o022,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
@@ -2974,32 +2284,57 @@ pub fn current_cred_cap_eff_fast() -> u64 {
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_is_init_mnt_ns() -> bool {
-    arch_sched_op(ArchSchedOp::CurIsInitMntNs) != 0
+    match current_process_ref() {
+        Some(p) => p.ns_is_init_mnt.load_relaxed(),
+        None => crate::nsproxy::NON_INIT_MNT_NS.load_relaxed() == 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_can_walk_same_fs() -> bool {
-    arch_sched_op(ArchSchedOp::CurCanWalkSameFs) != 0
+    match current_process_ref() {
+        Some(p) => !p.has_chroot.load_relaxed() && p.ns_is_init_mnt.load_relaxed(),
+        None => false,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_cg_v2_raw() -> u64 {
-    arch_sched_op(ArchSchedOp::CurCgV2Raw)
+    match current_process_ref() {
+        Some(p) => p.cg_v2_raw.load_relaxed(),
+        None => 0,
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_syscall_enter(nr: u64, a0: u64, a1: u64, sp: u64, pc: u64) {
-    let _ = arch_sched_op(ArchSchedOp::CurSyscallEnter { nr, a0, a1, sp, pc });
+    if let Some(th) = current_thread_ref() {
+        th.cur_syscall_a0.store_relaxed(a0);
+        th.cur_syscall_a1.store_relaxed(a1);
+        th.cur_syscall_sp.store_relaxed(sp);
+        th.cur_syscall_pc.store_relaxed(pc);
+        th.cur_syscall_nr.store_relaxed(nr);
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_syscall_exit() {
-    let _ = arch_sched_op(ArchSchedOp::CurSyscallExit);
+    if let Some(th) = current_thread_ref() {
+        th.cur_syscall_nr.store_relaxed(u64::MAX);
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_account_io_fast(is_write: bool, bytes: u64) {
-    let _ = arch_sched_op(ArchSchedOp::CurAccountIo { is_write, bytes });
+    if let Some(th) = current_thread_ref() {
+        if is_write {
+            th.wchar.store_relaxed(th.wchar.load_relaxed().wrapping_add(bytes));
+            th.syscw.store_relaxed(th.syscw.load_relaxed().wrapping_add(1));
+        } else {
+            th.rchar.store_relaxed(th.rchar.load_relaxed().wrapping_add(bytes));
+            th.syscr.store_relaxed(th.syscr.load_relaxed().wrapping_add(1));
+        }
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
@@ -3020,7 +2355,9 @@ pub fn slice_ptr_addr(s: &[u8]) -> u64 {
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn account_current_stime_tick(delta_ns: u64) {
     let _ = CPUS.this().sys_ns.fetch_add(delta_ns);
-    let _ = arch_sched_op(ArchSchedOp::CurStimeTick { delta_ns });
+    if let Some(th) = current_thread_ref() {
+        let _ = th.process.stime_ns.fetch_add(delta_ns);
+    }
 }
 
 pub fn set_init_vfs(v: Arc<vfs::Vfs>) {
@@ -3050,9 +2387,35 @@ pub fn current_arc() -> Arc<Task> {
     }
 }
 
+/// The preempt count moves by one and nothing else: the reschedule check is
+/// the caller's. The count is the task's own, so load and store need not be
+/// one operation; an interrupt between them restores what it changed.
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn preempt_count_add() {
+    match try_current() {
+        Some(t) => t.preempt.store_relaxed(t.preempt.load_relaxed().wrapping_add(1)),
+        None => {
+            let _ = CPUS.this().preempt.fetch_add(1);
+        }
+    }
+}
+
+/// See preempt_count_add(). The count before is returned.
+#[cfg_attr(not(verus_keep_ghost), inline(always))]
+fn preempt_count_sub() -> u32 {
+    match try_current() {
+        Some(t) => {
+            let prev = t.preempt.load_relaxed();
+            t.preempt.store_relaxed(prev.wrapping_sub(1));
+            prev
+        }
+        None => CPUS.this().preempt.fetch_sub(1),
+    }
+}
+
 #[cfg_attr(not(verus_keep_ghost), inline)]
 pub fn preempt_disable() {
-    let _ = arch_sched_op(ArchSchedOp::CurPreemptAdd);
+    preempt_count_add();
     let _ = arch_sched_op(ArchSchedOp::CompilerFenceSeqCst);
 }
 
@@ -3061,7 +2424,7 @@ pub fn preempt_disable() {
 #[cfg_attr(not(verus_keep_ghost), inline)]
 pub fn preempt_enable() {
     let _ = arch_sched_op(ArchSchedOp::CompilerFenceSeqCst);
-    let prev = arch_sched_op(ArchSchedOp::CurPreemptSub);
+    let prev = preempt_count_sub();
     if prev == 1 && STARTED.load() && !irqs_disabled() {
         let c = CPUS.this();
         if c.need_resched.load() && c.in_irq.load() == 0 {
@@ -3072,7 +2435,10 @@ pub fn preempt_enable() {
 
 #[cfg_attr(not(verus_keep_ghost), inline)]
 pub fn preempt_count() -> u32 {
-    arch_sched_op(ArchSchedOp::CurPreemptGet) as u32
+    match try_current() {
+        Some(t) => t.preempt.load_relaxed(),
+        None => CPUS.this().preempt.load_relaxed(),
+    }
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline)]
@@ -3150,7 +2516,7 @@ impl sync::hooks::SyncHooks for KernelHooks {
             IrqRestorePreemptEnable { flags } => {
                 irq_restore(flags as u64);
                 let _ = arch_sched_op(ArchSchedOp::CompilerFenceSeqCst);
-                let prev = arch_sched_op(ArchSchedOp::CurPreemptSub);
+                let prev = preempt_count_sub();
                 if prev == 1 && (flags & (crate::sysreg::DAIF_I_BIT as usize)) == 0 && STARTED.load_relaxed() {
                     let c = CPUS.this();
                     if c.need_resched.load_relaxed() && c.in_irq.load_relaxed() == 0 {
@@ -3960,7 +3326,7 @@ fn select_cpu_ex(t: &Task, prefer: Option<usize>, sync: bool) -> (cpu: usize)
 #[cfg_attr(not(verus_keep_ghost), no_mangle)]
 extern "C" fn schedule_tail(last: *const Task) {
     finish_task_switch(arch_sched_op(ArchSchedOp::TaskPtrAddr { p: last }));
-    let _ = arch_sched_op(ArchSchedOp::CurPreemptSub);
+    let _ = preempt_count_sub();
     crate::sysreg::enable_irqs();
 }
 
@@ -4531,7 +3897,7 @@ fn rq_steal(cpu: usize, now: u64) -> Option<Arc<Task>> {
 pub fn schedule() {
     let flags = irq_save();
     let c = CPUS.this();
-    let _ = arch_sched_op(ArchSchedOp::CurPreemptAdd);
+    preempt_count_add();
     let cpu = this_cpu();
     crate::rcu::note_qs(cpu);
     let prev = {
@@ -5044,7 +4410,7 @@ pub fn schedule() {
 
     c.acct_task.store(next.id);
     if next.id == prev.id {
-        let _ = arch_sched_op(ArchSchedOp::CurPreemptSub);
+        let _ = preempt_count_sub();
         irq_restore(flags);
         return;
     }
@@ -5110,7 +4476,7 @@ pub fn schedule() {
     let _ = arch_sched_op(ArchSchedOp::CpuSwitchRaw { prev: prev_ptr, next: next_ptr, out: &mut last_addr });
     // ... and we are back, as `prev`, maybe on another CPU, maybe much later.
     finish_task_switch(last_addr);
-    let _ = arch_sched_op(ArchSchedOp::CurPreemptSub);
+    let _ = preempt_count_sub();
     irq_restore(flags);
 }
 
@@ -5157,38 +4523,17 @@ pub fn install_user_pac_keys(t: &crate::process::Thread) {
 
 /// `finish_task_switch()`: the previous task is now fully off this CPU.
 fn finish_task_switch(last_addr: u64) {
-    let mut fp_addr: u64 = 0;
-    let mut tpidr: u64 = 0;
-    let mut pac_keys = [0u64; 10];
-    let mut pac_id: u64 = 0;
-    let mut has_pac = false;
-    let mut mm_ttbr0: u64 = 0;
-    if arch_sched_op(ArchSchedOp::CurUserSwitch {
-        out_fp: &mut fp_addr,
-        out_tpidr: &mut tpidr,
-        out_pac: &mut pac_keys,
-        out_pac_id: &mut pac_id,
-        out_has_pac: &mut has_pac,
-        out_mm_ttbr0: &mut mm_ttbr0,
-    }) != 0 {
-        let _ = arch_sched_op(ArchSchedOp::ThreadFpLoad { addr: fp_addr });
-        let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteTpidrEl0, tpidr);
-        if has_pac {
+    if let Some(th) = current_thread_ref() {
+        let _ = arch_sched_op(ArchSchedOp::ThreadFpLoad { addr: th.fp_addr });
+        let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteTpidrEl0, th.tpidr.load_relaxed());
+        if arch_sched_op(ArchSchedOp::KernelPacStatus) != 0 {
+            let pac_id = th.pac_key_id.load_relaxed();
             let cpu = this_cpu();
-            if cpu < MAX_CPUS {
-                crate::exceptions::ENTRY_CPU[cpu].user_apia_lo.store_relaxed(pac_keys[0]);
-                crate::exceptions::ENTRY_CPU[cpu].user_apia_hi.store_relaxed(pac_keys[1]);
-                CPU_ACTIVE_PAC_ID[cpu].store_relaxed(pac_id);
+            if pac_id == 0 || cpu >= MAX_CPUS || CPU_ACTIVE_PAC_ID[cpu].load_relaxed() != pac_id {
+                install_user_pac_keys(th);
             }
-            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApibKeyLo, pac_keys[2]);
-            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApibKeyHi, pac_keys[3]);
-            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApdaKeyLo, pac_keys[4]);
-            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApdaKeyHi, pac_keys[5]);
-            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApdbKeyLo, pac_keys[6]);
-            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApdbKeyHi, pac_keys[7]);
-            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApgaKeyLo, pac_keys[8]);
-            let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::WriteApgaKeyHi, pac_keys[9]);
         }
+        let mm_ttbr0 = th.process.mm_ttbr0.load_relaxed();
         crate::usermm::activate(if mm_ttbr0 != 0 { Some(mm_ttbr0) } else { None });
     } else {
         crate::usermm::activate(None);
@@ -5774,7 +5119,7 @@ impl WaitQueue {
             };
             vfs::vops::drop_val(me);
             let _ = arch_sched_op(ArchSchedOp::CompilerFenceSeqCst);
-            let _ = arch_sched_op(ArchSchedOp::CurPreemptSub);
+            let _ = preempt_count_sub();
             schedule();
             if let Some((tcpu, tseq)) = timer_handle {
                 let _ = crate::time::cancel_timer(tcpu, tseq);
@@ -6046,7 +5391,7 @@ pub fn set_task_scheduler(t: &Arc<Task>, policy: u32, rt_prio: i32, dl: [u64; 3]
         }
         resched_cpu(cpu);
     }
-    if arch_sched_op(ArchSchedOp::CurrentId) == t.id {
+    if current_id() == t.id {
         let c = CPUS.this();
         let pi = t.pi_prio.load();
         let cls = effective_sched_class(base, pi);
@@ -6254,7 +5599,7 @@ fn adpf_apply_boost_to_tasks(tids: &[u32], boost_min: u32) {
     let asym = crate::percpu::is_asymmetric_cpu();
     let online = crate::smp::online_mask();
     let mut cur_touched = false;
-    let cur_id = arch_sched_op(ArchSchedOp::CurrentId);
+    let cur_id = current_id();
     let mut i: usize = 0;
     while i < tasks.len()
         invariant i <= tasks@.len(),
@@ -6546,7 +5891,7 @@ pub fn set_task_affinity(t: &Arc<Task>, mask: u64) {
     t.allowed.store(mask);
     let cpu = t.cpu.load();
     if !mask_has_cpu(&[mask], cpu) {
-        if arch_sched_op(ArchSchedOp::CurrentId) == t.id {
+        if current_id() == t.id {
             schedule();
         } else if cpu < MAX_CPUS {
             resched_cpu(cpu);

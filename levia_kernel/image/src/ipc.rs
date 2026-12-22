@@ -78,7 +78,11 @@ fn tgid() -> i32 {
     }
 }
 
-fn ceil_div_u64(n: u64, d: u64) -> u64 {
+fn ceil_div_u64(n: u64, d: u64) -> (r: u64)
+    ensures
+        d == 0 || n == 0 ==> r == 0,
+        d != 0 && n != 0 ==> r == (n - 1) / (d as int) + 1,
+{
     if d == 0 || n == 0 {
         0
     } else {

@@ -20,7 +20,7 @@ use sync::spin::SpinLock;
 use vfs::errno::*;
 use vfs::vops::{
     bytes_eq, bytes_slice_to_utf8_string, bytes_starts_with, str_eq, u16_from_be, u16_from_le,
-    u16_to_le, u32_from_be, u32_from_le, u32_to_le, u64_from_be, u64_from_le, u64_to_le,
+    u16_to_le, u32_from_be, u32_from_le, u32_to_le, u64_from_le, u64_to_le,
     vec_extend_from_slice, vec_from_slice, vec_zeroed,
 };
 use vfs::{Attr, DirEntry, FileSystem, Ino, SetAttr, StatFs, S_IFDIR, S_IFREG};

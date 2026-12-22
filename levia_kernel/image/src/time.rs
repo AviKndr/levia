@@ -362,7 +362,12 @@ struct Timer {
     action: Action,
 }
 
-fn timer_less(a_exp: u64, a_seq: u64, b_exp: u64, b_seq: u64) -> bool {
+fn timer_less(a_exp: u64, a_seq: u64, b_exp: u64, b_seq: u64) -> (less: bool)
+    ensures
+        less ==> a_exp <= b_exp,
+        a_exp == b_exp ==> less == (a_seq < b_seq),
+        a_exp != b_exp ==> less == (a_exp < b_exp),
+{
     a_exp < b_exp || (a_exp == b_exp && a_seq < b_seq)
 }
 

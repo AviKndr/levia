@@ -130,9 +130,7 @@ fn str_to_string(s: &str) -> String {
 }
 
 fn boot_bytes_to_str(b: &'static [u8]) -> Option<&'static str> {
-    let mut out: Option<&'static str> = None;
-    let _ = sched::arch_sched_op(sched::ArchSchedOp::BootBytesToStr { b, out: &mut out });
-    out
+    vfs::vops::bytes_as_utf8_str(b).ok()
 }
 
 /// Locate the primary `/memory` DT node across QEMU `virt` (`/memory@40000000`) and real
