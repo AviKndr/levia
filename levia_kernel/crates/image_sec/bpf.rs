@@ -713,6 +713,121 @@ pub struct ScalarBounds {
     pub smax: i64,
 }
 
+// ---- Concrete ALU semantics -------------------------------------------------
+// What each ALU instruction computes (Documentation/bpf/standardization/
+// instruction-set.rst). The interpreters run the eval_* functions below, whose
+// ensures are these specs, and the checker's scalar bounds are proved against
+// the same specs (image_bpf::scalar_alu_bounds), so the two cannot disagree
+// about a value.
+
+pub open spec fn spec_bswap16(v: u16) -> u16 {
+    (v << 8u16) | (v >> 8u16)
+}
+
+pub open spec fn spec_bswap32(v: u32) -> u32 {
+    ((v & 0xffu32) << 24u32) | ((v & 0xff00u32) << 8u32) | ((v >> 8u32) & 0xff00u32) | (v >> 24u32)
+}
+
+pub open spec fn spec_bswap64(v: u64) -> u64 {
+    ((spec_bswap32(v as u32) as u64) << 32u64) | (spec_bswap32((v >> 32u64) as u32) as u64)
+}
+
+pub fn bswap16_word(v: u16) -> (res: u16)
+    ensures res == spec_bswap16(v),
+{
+    (v << 8u16) | (v >> 8u16)
+}
+
+pub fn bswap32_word(v: u32) -> (res: u32)
+    ensures res == spec_bswap32(v),
+{
+    ((v & 0xffu32) << 24u32) | ((v & 0xff00u32) << 8u32) | ((v >> 8u32) & 0xff00u32) | (v >> 24u32)
+}
+
+pub fn bswap64_word(v: u64) -> (res: u64)
+    ensures res == spec_bswap64(v),
+{
+    #[verifier::truncate]
+    let lo = v as u32;
+    #[verifier::truncate]
+    let hi = (v >> 32u64) as u32;
+    ((bswap32_word(lo) as u64) << 32u64) | (bswap32_word(hi) as u64)
+}
+
+/// BPF_END of width `bits` on a little-endian machine. `swap` is set for
+/// BPF_ALU|BPF_TO_BE and for BPF_ALU64 (bswap, which swaps whatever the
+/// source bit says); BPF_ALU|BPF_TO_LE only truncates.
+pub open spec fn spec_end_word(swap: bool, bits: i32, v: u64) -> Option<u64> {
+    if bits == 16 {
+        Some(if swap { spec_bswap16(v as u16) as u64 } else { (v as u16) as u64 })
+    } else if bits == 32 {
+        Some(if swap { spec_bswap32(v as u32) as u64 } else { (v as u32) as u64 })
+    } else if bits == 64 {
+        Some(if swap { spec_bswap64(v) } else { v })
+    } else {
+        None
+    }
+}
+
+pub fn eval_end_word(swap: bool, bits: i32, v: u64) -> (res: Option<u64>)
+    ensures res == spec_end_word(swap, bits, v),
+{
+    #[verifier::truncate]
+    let v16 = v as u16;
+    #[verifier::truncate]
+    let v32 = v as u32;
+    match bits {
+        16 => Some(if swap { bswap16_word(v16) as u64 } else { v16 as u64 }),
+        32 => Some(if swap { bswap32_word(v32) as u64 } else { v32 as u64 }),
+        64 => Some(if swap { bswap64_word(v) } else { v }),
+        _ => None,
+    }
+}
+
+/// BPF_MOV with a non-zero offset: sign-extend the low `off` bits, to 64 bits
+/// (BPF_ALU64) or to 32 with the upper half cleared (BPF_ALU).
+pub open spec fn spec_movsx_word(is64: bool, off: i16, v: u64) -> Option<u64> {
+    let s: Option<i64> = if off == 8 {
+        Some((v as i8) as i64)
+    } else if off == 16 {
+        Some((v as i16) as i64)
+    } else if off == 32 {
+        Some((v as i32) as i64)
+    } else {
+        None
+    };
+    match s {
+        Some(x) => Some(if is64 { x as u64 } else { (x as u32) as u64 }),
+        None => None,
+    }
+}
+
+pub fn eval_movsx_word(is64: bool, off: i16, v: u64) -> (res: Option<u64>)
+    ensures res == spec_movsx_word(is64, off, v),
+{
+    #[verifier::truncate]
+    let s8 = v as i8;
+    #[verifier::truncate]
+    let s16 = v as i16;
+    #[verifier::truncate]
+    let s32 = v as i32;
+    let x: i64 = match off {
+        8 => s8 as i64,
+        16 => s16 as i64,
+        32 => s32 as i64,
+        _ => return None,
+    };
+    if is64 {
+        #[verifier::truncate]
+        let r = x as u64;
+        Some(r)
+    } else {
+        #[verifier::truncate]
+        let r = x as u32;
+        Some(r as u64)
+    }
+}
+
 pub fn alu_scalar_op(is64: bool, op: u8, a: i64, b: i64) -> (res: Option<i64>)
     ensures
         (op == BPF_DIV || op == BPF_MOD) && (if is64 { b as u64 == 0u64 } else { (b as u32) == 0u32 })

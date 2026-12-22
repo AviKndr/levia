@@ -31,7 +31,7 @@ use vstd::prelude::*;
 use verus_erase::verus;
 
 pub use image_sec::bpf::{
-    branch_target, compute_prog_tag, eval_alu32_word, eval_alu64_word, eval_jmp_cond_word,
+    branch_target, compute_prog_tag, eval_alu32_word, eval_alu64_word, eval_end_word, eval_jmp_cond_word, eval_movsx_word,
     in_mem_region, insn_mem_bytes, jit_calc_order, lpm_prefix_matches, validate_btf_bytes,
     validate_map_create, BpfInsn, BpfMapMeta, BPF_ABS, BPF_ADD, BPF_ALU, BPF_ALU64, BPF_ANY,
     BPF_ATOMIC, BPF_ATOMIC_CMPXCHG, BPF_ATOMIC_FETCH, BPF_ATOMIC_XCHG, BPF_BTF_GET_FD_BY_ID,
@@ -749,18 +749,6 @@ fn mul_u32_to_u64(a: u32, b: u32) -> (res: u64)
 
 fn u32_is_power_of_two(x: u32) -> bool {
     x != 0 && (x & (x - 1)) == 0
-}
-
-fn swap_u16(x: u16) -> u16 {
-    u16_from_be(u16_to_le(x))
-}
-
-fn swap_u32(x: u32) -> u32 {
-    u32_from_be(u32_to_le(x))
-}
-
-fn swap_u64(x: u64) -> u64 {
-    u64_from_be(u64_to_le(x))
 }
 
 fn push_u16_le(out: &mut Vec<u8>, v: u16) {
@@ -4274,38 +4262,22 @@ fn eval_fast_array_interp(prog: &BpfProg, ctx: &[u8]) -> Option<Result<u64, i32>
                 let is64 = ins.class() == BPF_ALU64;
                 if ins.op() == BPF_END {
                     let v = regs[ins.dst()];
-                    regs[ins.dst()] = match (ins.is_src_reg(), ins.imm) {
-                        (false, 16) => {
-                            #[verifier::truncate]
-                            let v16 = v as u16;
-                            v16 as u64
-                        }
-                        (false, 32) => {
-                            #[verifier::truncate]
-                            let v32 = v as u32;
-                            v32 as u64
-                        }
-                        (false, 64) => v,
-                        (true, 16) => {
-                            #[verifier::truncate]
-                            let v16 = v as u16;
-                            swap_u16(v16) as u64
-                        }
-                        (true, 32) => {
-                            #[verifier::truncate]
-                            let v32 = v as u32;
-                            swap_u32(v32) as u64
-                        }
-                        (true, 64) => swap_u64(v),
-                        _ => {
+                    regs[ins.dst()] = match eval_end_word(is64 || ins.is_src_reg(), ins.imm, v) {
+                        Some(w) => w,
+                        None => {
                             res = Some(Err(EINVAL));
                             break;
                         }
                     };
                 } else if ins.op() == BPF_MOV && ins.off != 0 {
-                    if !touched_fa { return None; }
-                    res = Some(Err(EINVAL));
-                    break;
+                    let v = regs[ins.src()];
+                    regs[ins.dst()] = match eval_movsx_word(is64, ins.off, v) {
+                        Some(w) => w,
+                        None => {
+                            res = Some(Err(EINVAL));
+                            break;
+                        }
+                    };
                 } else if is64 {
                     let a = regs[ins.dst()];
                     let b = if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 };
@@ -4784,62 +4756,22 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
                 let is64 = ins.class() == BPF_ALU64;
                 if ins.op() == BPF_END {
                     let v = regs[ins.dst()];
-                    regs[ins.dst()] = match (ins.is_src_reg(), ins.imm) {
-                        (false, 16) => {
-                            #[verifier::truncate]
-                            let v16 = v as u16;
-                            v16 as u64
-                        }
-                        (false, 32) => {
-                            #[verifier::truncate]
-                            let v32 = v as u32;
-                            v32 as u64
-                        }
-                        (false, 64) => v,
-                        (true, 16) => {
-                            #[verifier::truncate]
-                            let v16 = v as u16;
-                            swap_u16(v16) as u64
-                        }
-                        (true, 32) => {
-                            #[verifier::truncate]
-                            let v32 = v as u32;
-                            swap_u32(v32) as u64
-                        }
-                        (true, 64) => swap_u64(v),
-                        _ => {
+                    regs[ins.dst()] = match eval_end_word(is64 || ins.is_src_reg(), ins.imm, v) {
+                        Some(w) => w,
+                        None => {
                             res = Some(Err(EINVAL));
                             break;
                         }
                     };
                 } else if ins.op() == BPF_MOV && ins.off != 0 {
                     let v = regs[ins.src()];
-                    regs[ins.dst()] = match ins.off {
-                        8 => {
-                            #[verifier::truncate]
-                            let s8 = v as i8;
-                            (s8 as i64) as u64
-                        }
-                        16 => {
-                            #[verifier::truncate]
-                            let s16 = v as i16;
-                            (s16 as i64) as u64
-                        }
-                        32 => {
-                            #[verifier::truncate]
-                            let s32 = v as i32;
-                            (s32 as i64) as u64
-                        }
-                        _ => {
+                    regs[ins.dst()] = match eval_movsx_word(is64, ins.off, v) {
+                        Some(w) => w,
+                        None => {
                             res = Some(Err(EINVAL));
                             break;
                         }
                     };
-                    if !is64 {
-                        #[verifier::truncate]
-                        let d32 = regs[ins.dst()] as u32;
-                        regs[ins.dst()] = d32 as u64;
-                    }
                 } else if is64 {
                     let a = regs[ins.dst()];
                     let b = if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 };
@@ -5663,62 +5595,22 @@ fn eval_bpf_interp_at(
                 let is64 = ins.class() == BPF_ALU64;
                 if ins.op() == BPF_END {
                     let v = regs[ins.dst()];
-                    regs[ins.dst()] = match (ins.is_src_reg(), ins.imm) {
-                        (false, 16) => {
-                            #[verifier::truncate]
-                            let v16 = v as u16;
-                            v16 as u64
-                        }
-                        (false, 32) => {
-                            #[verifier::truncate]
-                            let v32 = v as u32;
-                            v32 as u64
-                        }
-                        (false, 64) => v,
-                        (true, 16) => {
-                            #[verifier::truncate]
-                            let v16 = v as u16;
-                            swap_u16(v16) as u64
-                        }
-                        (true, 32) => {
-                            #[verifier::truncate]
-                            let v32 = v as u32;
-                            swap_u32(v32) as u64
-                        }
-                        (true, 64) => swap_u64(v),
-                        _ => {
+                    regs[ins.dst()] = match eval_end_word(is64 || ins.is_src_reg(), ins.imm, v) {
+                        Some(w) => w,
+                        None => {
                             ires = Err(EINVAL);
                             break 'vm;
                         }
                     };
                 } else if ins.op() == BPF_MOV && ins.off != 0 {
                     let v = regs[ins.src()];
-                    regs[ins.dst()] = match ins.off {
-                        8 => {
-                            #[verifier::truncate]
-                            let s8 = v as i8;
-                            (s8 as i64) as u64
-                        }
-                        16 => {
-                            #[verifier::truncate]
-                            let s16 = v as i16;
-                            (s16 as i64) as u64
-                        }
-                        32 => {
-                            #[verifier::truncate]
-                            let s32 = v as i32;
-                            (s32 as i64) as u64
-                        }
-                        _ => {
+                    regs[ins.dst()] = match eval_movsx_word(is64, ins.off, v) {
+                        Some(w) => w,
+                        None => {
                             ires = Err(EINVAL);
                             break 'vm;
                         }
                     };
-                    if !is64 {
-                        #[verifier::truncate]
-                        let d32 = regs[ins.dst()] as u32;
-                        regs[ins.dst()] = d32 as u64;
-                    }
                 } else if is64 {
                     let a = regs[ins.dst()];
                     let b = if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 };

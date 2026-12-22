@@ -2755,6 +2755,10 @@ pub struct Process {
     pub rlimit_cpu_soft: AtomicU64Cell,
     pub rlimit_cpu_hard: AtomicU64Cell,
     pub rlimit_cpu_sent: AtomicU64Cell,
+    /// CPU time of every thread, gone or live, that RLIMIT_CPU is checked
+    /// against. Kept only while the process has a finite limit; sched adds
+    /// to it where it adds to runtime_ns (account_group_exec_runtime()).
+    pub rlimit_cpu_run_ns: AtomicU64Cell,
     pub rlimits: SpinLock<[[u64; 2]; 16]>,
     pub personality: AtomicU32Cell,
     pub did_exec: AtomicBoolCell,
@@ -3413,7 +3417,7 @@ fn new_process(pid: u32, mm: MmRef, files: Shared<FilesTable>, fs: FsCtx, parent
         stime_ns: AtomicU64Cell::new(0), cstime_ns: AtomicU64Cell::new(0),
         rlimit_stack: AtomicU64Cell::new(crate::usermm::STACK_MAX), rlimit_as: AtomicU64Cell::new(u64::MAX), rlimit_nofile: AtomicU64Cell::new(NOFILE as u64),
         rlimit_fsize: AtomicU64Cell::new(u64::MAX),
-        rlimit_cpu_soft: AtomicU64Cell::new(u64::MAX), rlimit_cpu_hard: AtomicU64Cell::new(u64::MAX), rlimit_cpu_sent: AtomicU64Cell::new(0),
+        rlimit_cpu_soft: AtomicU64Cell::new(u64::MAX), rlimit_cpu_hard: AtomicU64Cell::new(u64::MAX), rlimit_cpu_sent: AtomicU64Cell::new(0), rlimit_cpu_run_ns: AtomicU64Cell::new(0),
         rlimits: SpinLock::new(&P_RLIMITS, default_rlimits()),
         personality: AtomicU32Cell::new(0), did_exec: AtomicBoolCell::new(false),
         sched_policy: AtomicU32Cell::new(0), sched_prio: AtomicI32Cell::new(0),

@@ -148,6 +148,35 @@ fn path_bytes_plain(b: &[u8]) -> (res: bool)
     true
 }
 
+/// `/proc/self/<file>` with `self` replaced by the pid it reads as: the path
+/// that name resolves to. None when the second component from the end is not
+/// `self`.
+fn proc_self_resolved(name: &str, pid: u32) -> Option<String> {
+    let b = name.as_bytes();
+    let n = b.len();
+    let mut i: usize = n;
+    while i > 0 && b[i - 1] != b'/'
+        invariant 0 <= i <= n, n == b@.len(),
+        decreases i,
+    {
+        i -= 1;
+    }
+    // b[i - 1] is the last `/`
+    if i < 5 || b[i - 5] != b's' || b[i - 4] != b'e' || b[i - 3] != b'l' || b[i - 2] != b'f' {
+        return None;
+    }
+    if i > 5 && b[i - 6] != b'/' {
+        return None;
+    }
+    let head = vfs::vops::str_subslice(name, 0, i - 5)?;
+    let tail = vfs::vops::str_subslice(name, i - 1, n)?;
+    let mut s = vfs::vops::string_with_capacity(n.saturating_add(10));
+    s.push_str(head);
+    vfs::vops::push_dec_u64(&mut s, pid as u64);
+    s.push_str(tail);
+    Some(s)
+}
+
 fn join_slash_path(dir: &str, name: &str) -> String {
     let mut s = String::from(dir);
     if !vfs::vops::str_eq(dir, "/") {
@@ -739,8 +768,15 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                             // is the resolved path: no symlink followed and
                             // no `.`, `..` or empty component. Otherwise the
                             // slow path resolves the name.
-                            let name_plain = !hit.symlinks_followed
-                                && (vfs::vops::str_eq(p_str, ".") || path_bytes_plain(p_str.as_bytes()));
+                            // /proc/self/<file> is resolved right here: its one
+                            // symlink reads as the caller's pid.
+                            let self_name = if hit.self_pid != 0 && !want_inotify && path_bytes_plain(p_str.as_bytes()) {
+                                proc_self_resolved(p_str, hit.self_pid)
+                            } else {
+                                None
+                            };
+                            let name_plain = self_name.is_some() || (!hit.symlinks_followed
+                                && (vfs::vops::str_eq(p_str, ".") || path_bytes_plain(p_str.as_bytes())));
                             if (want_inotify && hit.symlinks_followed) || !name_plain {
                                 fs.release(loc.ino);
                             } else {
@@ -805,13 +841,17 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                         return Err(e);
                                     }
                                 }
+                                let res_name: &str = match &self_name {
+                                    Some(s) => s.as_str(),
+                                    None => p_str,
+                                };
                                 let fast_path_str = if is_abs {
-                                    Some(String::from(p_str))
+                                    Some(String::from(res_name))
                                 } else if let Some(dp) = dir_path_opt {
                                     if vfs::vops::str_eq(p_str, ".") {
                                         Some(dp)
                                     } else {
-                                        Some(join_slash_path(&dp, p_str))
+                                        Some(join_slash_path(&dp, res_name))
                                     }
                                 } else {
                                     // Relative to the working directory (or
@@ -822,7 +862,7 @@ pub(crate) fn sys_openat_ex(dirfd: i32, path: u64, flags: u32, mode: u32, resolv
                                                 if vfs::vops::str_eq(p_str, ".") {
                                                     Some(dp)
                                                 } else {
-                                                    Some(join_slash_path(&dp, p_str))
+                                                    Some(join_slash_path(&dp, res_name))
                                                 }
                                             }
                                             Err(_) => None,

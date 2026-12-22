@@ -4300,6 +4300,13 @@ fn sys_prlimit64(pid: u32, res: u32, new: u64, old: u64) -> R {
         validate_rlimit_update(res, n[0], n[1], cur[1], nr_open, has_cap)?;
         p.rlimits.lock_irqsave()[res_idx] = n;
         if res == RLIMIT_CPU {
+            if p.rlimit_cpu_soft.load() == u64::MAX && p.rlimit_cpu_hard.load() == u64::MAX {
+                // Not counted until now: start from what the process has used.
+                p.rlimit_cpu_run_ns.store(p.cpu_ns());
+            }
+            if n[0] != u64::MAX || n[1] != u64::MAX {
+                sched::RLIMIT_CPU_USED.store(true);
+            }
             p.rlimit_cpu_soft.store(n[0]);
             p.rlimit_cpu_hard.store(n[1]);
             p.rlimit_cpu_sent.store(0);

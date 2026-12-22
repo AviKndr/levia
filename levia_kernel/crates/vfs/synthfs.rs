@@ -631,7 +631,7 @@ impl FileSystem for SynthFs {
             }
             if is_sub {
                 if pos < blen {
-                    return WalkFastRes::MountCross { ino: next_ino, rest_off: pos };
+                    return WalkFastRes::MountCross { ino: next_ino, rest_off: pos, symlinks_followed: false };
                 }
                 return WalkFastRes::Fallback;
             }
@@ -672,6 +672,7 @@ impl FileSystem for SynthFs {
             ino: cur,
             parent_ino,
             symlinks_followed: false,
+            self_pid: 0,
             attr,
             atime_ns: 0,
             mtime_ns: 0,

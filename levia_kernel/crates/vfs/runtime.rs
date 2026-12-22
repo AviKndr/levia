@@ -1566,11 +1566,13 @@ impl Vfs {
                 WalkFastRes::Hit(mut hit) => {
                     if had_abs_sym {
                         hit.symlinks_followed = true;
+                        hit.self_pid = 0;
                     }
                     return Some(Ok((Loc { mnt: start_loc.mnt, ino: hit.ino }, hit, fs, fs_id, is_ro, st_dev)));
                 }
                 WalkFastRes::Err(e) => return Some(Err(e)),
-                WalkFastRes::MountCross { ino, rest_off } => {
+                WalkFastRes::MountCross { ino, rest_off, symlinks_followed } => {
+                    if symlinks_followed { had_abs_sym = true; }
                     if hops == 0 && !use_owned && cur_start.is_none() && !top_hit {
                         if let Some((comp_s, after_slash)) = first_abs_comp(path) {
                             if rest_off == after_slash {

@@ -1479,7 +1479,7 @@ fn walk_same_fs_state(st: &State, clock: &Arc<dyn RamFsClock>, start: Ino, path:
             }
         };
         if submounts_contains(submounts, next_ino) {
-            return WalkFastRes::MountCross { ino: next_ino, rest_off: pos };
+            return WalkFastRes::MountCross { ino: next_ino, rest_off: pos, symlinks_followed };
         }
         let mut resolved = next_ino;
         let mut res_parent = cur;
@@ -1622,7 +1622,7 @@ fn walk_same_fs_state(st: &State, clock: &Arc<dyn RamFsClock>, start: Ino, path:
                 };
                 if submounts_contains(submounts, step_ino) {
                     if tpos >= tlen {
-                        return WalkFastRes::MountCross { ino: step_ino, rest_off: pos };
+                        return WalkFastRes::MountCross { ino: step_ino, rest_off: pos, symlinks_followed };
                     }
                     return WalkFastRes::Fallback;
                 }
@@ -1672,6 +1672,7 @@ fn walk_same_fs_state(st: &State, clock: &Arc<dyn RamFsClock>, start: Ino, path:
         ino: cur,
         parent_ino,
         symlinks_followed,
+        self_pid: 0,
         attr,
         atime_ns: n.atime_ns,
         mtime_ns: n.mtime_ns,

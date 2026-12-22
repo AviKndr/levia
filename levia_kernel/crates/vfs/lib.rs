@@ -188,6 +188,9 @@ pub struct WalkFastHit {
     pub ino: Ino,
     pub parent_ino: Ino,
     pub symlinks_followed: bool,
+    /// Non-zero when the only symlink followed was /proc/self: the pid it
+    /// reads as, so the caller can name the file without a second walk.
+    pub self_pid: u32,
     pub attr: Attr,
     pub atime_ns: u32,
     pub mtime_ns: u32,
@@ -202,7 +205,7 @@ pub struct WalkFastHit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WalkFastRes {
     Hit(WalkFastHit),
-    MountCross { ino: Ino, rest_off: usize },
+    MountCross { ino: Ino, rest_off: usize, symlinks_followed: bool },
     AbsSymlink { target: String, rest_off: usize },
     Err(i32),
     Fallback,

@@ -2500,7 +2500,23 @@ static void case_fd_path_resolved(void) {
         rm_fdp_check("cwd_via_symlink", open("f", O_RDONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
     if (chdir("/tmp/rm_fdp") == 0)
         rm_fdp_check("relative_symlink", open("link", O_RDONLY), self, &pass, detail, sizeof(detail), &dl);
-    report_case("fd_path_resolved", pass, dl ? detail : "10 opens, each resolved");
+    /* /proc/self is a symlink too, and a symlink followed before a mount is
+     * crossed counts like any other. */
+    char want[64];
+    snprintf(want, sizeof(want), "/proc/%d/stat", (int)getpid());
+    rm_fdp_check("proc_self", open("/proc/self/stat", O_RDONLY), want, &pass, detail, sizeof(detail), &dl);
+    if (chdir("/proc") == 0)
+        rm_fdp_check("proc_self_relative", open("self/stat", O_RDONLY), want, &pass, detail, sizeof(detail), &dl);
+    unlink("/rm_fdp_proc");
+    unlink("/rm_fdp_dot");
+    if (symlink("proc", "/rm_fdp_proc") == 0 && symlink(".", "/rm_fdp_dot") == 0) {
+        rm_fdp_check("symlink_to_mount", open("/rm_fdp_proc/version", O_RDONLY), "/proc/version", &pass, detail, sizeof(detail), &dl);
+        rm_fdp_check("symlink_before_mount", open("/rm_fdp_dot/proc/version", O_RDONLY), "/proc/version", &pass, detail, sizeof(detail), &dl);
+        rm_fdp_check("symlink_then_self", open("/rm_fdp_proc/self/stat", O_RDONLY), want, &pass, detail, sizeof(detail), &dl);
+    }
+    unlink("/rm_fdp_proc");
+    unlink("/rm_fdp_dot");
+    report_case("fd_path_resolved", pass, dl ? detail : "15 opens, each resolved");
 }
 
 /* Batch 28: the names execve gives a new image. comm, AT_EXECFN and a
@@ -5402,6 +5418,249 @@ static void case_cputime_thread_exit(void) {
     report_case("cputime_thread_exit", ok, det);
 }
 
+/* RLIMIT_CPU counts the whole process: Linux's group CPU timer sums every
+ * thread (posix-cpu-timers.c). b113's tick compared the limit with the threads
+ * gone plus the running one, so four busy threads ran about four times the
+ * soft limit before SIGXCPU. */
+static volatile int rlc_stop;
+static volatile long long rlc_at_ns;
+static void rlc_xcpu(int s) {
+    (void)s;
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    if (!rlc_at_ns) rlc_at_ns = t.tv_sec * 1000000000LL + t.tv_nsec;
+    rlc_stop = 1;
+}
+static void *rlc_spin(void *a) {
+    (void)a;
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    do { for (volatile int i = 0; i < 20000; i++) ; clock_gettime(CLOCK_MONOTONIC, &t); }
+    while (!rlc_stop && t.tv_sec - t0.tv_sec < 6);
+    return NULL;
+}
+static void case_rlimit_cpu_threads(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1, fds[2], st = 0;
+    if (pipe(fds)) { report_case("rlimit_cpu_threads", 0, "pipe"); return; }
+    pid_t c = fork();
+    if (c == 0) {
+        struct rlimit rl = {1, 20};
+        pthread_t th[3];
+        signal(SIGXCPU, rlc_xcpu);
+        if (setrlimit(RLIMIT_CPU, &rl)) _exit(2);
+        for (int i = 0; i < 3; i++) if (pthread_create(&th[i], NULL, rlc_spin, NULL)) _exit(3);
+        rlc_spin(NULL);
+        for (int i = 0; i < 3; i++) pthread_join(th[i], NULL);
+        long long v = rlc_at_ns;
+        _exit(write(fds[1], &v, sizeof v) == sizeof v ? 0 : 4);
+    }
+    close(fds[1]);
+    long long v = -1;
+    if (read(fds[0], &v, sizeof v) != sizeof v) v = -1;
+    close(fds[0]);
+    waitpid(c, &st, 0);
+    B40_CHK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "child status 0x%x; ", st);
+    B40_CHK(v >= 990000000LL && v <= 1300000000LL, "SIGXCPU at %lld ms of process CPU time, limit 1000; ", v / 1000000);
+    report_case("rlimit_cpu_threads", ok, det);
+}
+
+/* Batch 57: programs the checker must refuse. b113 loaded every one of them,
+ * and the JIT then ran their loads and stores unchecked. `want` is stock
+ * 7.3's errno; 0 marks a control that must load, -1 a refusal whose errno
+ * differs (pointer math with an unbounded scalar: EINVAL on Linux, EACCES
+ * here). */
+static long bc_bpf(int cmd, union bpf_attr *a) { return syscall(__NR_bpf, cmd, a, sizeof(*a)); }
+/* When set, the program's second function begins here and both get BTF
+ * func_info, which Linux wants of a program with a callback. */
+static int bc_cb_insn;
+static int bc_btf(void) {
+    static const struct {
+        struct { uint16_t magic; uint8_t version, flags; uint32_t hdr_len, type_off, type_len, str_off, str_len; } h;
+        uint32_t t[4 + 3 + 3 + 3];
+        char s[16];
+    } b = {
+        { 0xeb9f, 1, 0, 24, 0, 52, 52, 13 },
+        { 1, 1u << 24, 4, 1u << 24 | 32,   /* [1] int, signed, 32 bits */
+          0, 13u << 24, 1,                 /* [2] int (void) */
+          5, 12u << 24, 2,                 /* [3] main */
+          10, 12u << 24, 2 },              /* [4] cb */
+        "\0int\0main\0cb",
+    };
+    union bpf_attr a;
+    memset(&a, 0, sizeof(a));
+    a.btf = (uint64_t)(uintptr_t)&b;
+    a.btf_size = 24 + 52 + 13;
+    return (int)bc_bpf(BPF_BTF_LOAD, &a);
+}
+static int bc_load(int type, const struct bpf_insn *p, int n) {
+    static char lic[] = "GPL";
+    struct bpf_func_info fi[2] = { { 0, 3 }, { bc_cb_insn, 4 } };
+    int btf = -1;
+    union bpf_attr a;
+    memset(&a, 0, sizeof(a));
+    if (bc_cb_insn) {
+        if ((btf = bc_btf()) < 0) return -1000 - errno;
+        a.prog_btf_fd = btf;
+        a.func_info_rec_size = sizeof(fi[0]);
+        a.func_info = (uint64_t)(uintptr_t)fi;
+        a.func_info_cnt = 2;
+    }
+    a.prog_type = type;
+    a.insn_cnt = n;
+    a.insns = (uint64_t)(uintptr_t)p;
+    a.license = (uint64_t)(uintptr_t)lic;
+    int fd = (int)bc_bpf(BPF_PROG_LOAD, &a);
+    int e = errno;
+    if (btf >= 0) close(btf);
+    return fd >= 0 ? fd : -e;
+}
+static int bc_map(int type) {
+    union bpf_attr a;
+    memset(&a, 0, sizeof(a));
+    a.map_type = type;
+    a.key_size = 4;
+    a.value_size = 8;
+    a.max_entries = 4;
+    return (int)bc_bpf(BPF_MAP_CREATE, &a);
+}
+#define BC_EXIT INSN_RAW(BPF_JMP | BPF_EXIT, 0, 0, 0, 0)
+#define BC_MOVK(d, i) INSN_RAW(BPF_ALU64 | BPF_MOV | BPF_K, d, 0, 0, i)
+#define BC_MOVX(d, s) INSN_RAW(BPF_ALU64 | BPF_MOV | BPF_X, d, s, 0, 0)
+#define BC_LOOKUP(m) \
+    INSN_RAW(BPF_ST | BPF_MEM | BPF_W, 10, 0, -4, 0), \
+    INSN_RAW(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, m), INSN_RAW(0, 0, 0, 0, 0), \
+    BC_MOVX(2, 10), INSN_RAW(BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -4), \
+    INSN_RAW(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_map_lookup_elem)
+static void bc_want(const char *name, int type, const struct bpf_insn *p, int n, int want,
+                    int *ok, char *det, size_t dsz, int *dl) {
+    int r = bc_load(type, p, n);
+    int got = r >= 0 ? 0 : -r;
+    if (r >= 0) close(r);
+    if (want < 0 ? !got : got != want) {
+        *ok = 0;
+        *dl += snprintf(det + *dl, *dl < (int)dsz ? dsz - *dl : 0, "%s: errno %d, want %d; ", name, got, want);
+        if (*dl >= (int)dsz) *dl = dsz - 1;
+    }
+}
+#define BC_WANT(name, type, p, want) bc_want(name, type, p, sizeof(p) / sizeof((p)[0]), want, &ok, det, sizeof(det), &dl)
+static void case_ebpf_checker_refusals(void) {
+    char det[900] = "";
+    int dl = 0, ok = 1;
+    /* a hash: Linux needs no null check of an array lookup whose constant key
+     * is in range */
+    int m = bc_map(BPF_MAP_TYPE_HASH);
+    if (m < 0) { report_case("ebpf_checker_refusals", 0, "map"); return; }
+    struct bpf_insn r0_callee[] = {
+        INSN_RAW(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -8, 0), BC_MOVX(0, 10),
+        INSN_RAW(BPF_ALU64 | BPF_ADD | BPF_K, 0, 0, 0, -8),
+        INSN_RAW(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL, 0, 2), BC_MOVK(0, 0), BC_EXIT,
+        INSN_RAW(BPF_ST | BPF_MEM | BPF_DW, 0, 0, 0, 1), BC_MOVK(0, 0), BC_EXIT,
+    };
+    BC_WANT("r0_in_callee", BPF_PROG_TYPE_SOCKET_FILTER, r0_callee, EACCES);
+#define BC_TWO_LOOKUPS(rd) { \
+        INSN_RAW(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL, 0, 7), BC_MOVX(6, 0), \
+        INSN_RAW(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL, 0, 5), \
+        INSN_RAW(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2, 0), \
+        INSN_RAW(BPF_LDX | BPF_MEM | BPF_DW, 0, rd, 0, 0), BC_EXIT, BC_MOVK(0, 0), BC_EXIT, \
+        BC_LOOKUP(m), BC_EXIT }
+    struct bpf_insn two_ok[] = BC_TWO_LOOKUPS(0), two_bad[] = BC_TWO_LOOKUPS(6);
+    BC_WANT("second_lookup_checked", BPF_PROG_TYPE_SOCKET_FILTER, two_ok, 0);
+    BC_WANT("first_lookup_unchecked", BPF_PROG_TYPE_SOCKET_FILTER, two_bad, EACCES);
+#define BC_NULL_CHECK(cls) { \
+        BC_LOOKUP(m), INSN_RAW(cls | BPF_JNE | BPF_K, 0, 0, 2, 0), BC_MOVK(0, 0), BC_EXIT, \
+        INSN_RAW(BPF_LDX | BPF_MEM | BPF_DW, 0, 0, 0, 0), BC_EXIT }
+    struct bpf_insn nc64[] = BC_NULL_CHECK(BPF_JMP), nc32[] = BC_NULL_CHECK(BPF_JMP32);
+    BC_WANT("null_check", BPF_PROG_TYPE_SOCKET_FILTER, nc64, 0);
+    BC_WANT("null_check_jmp32", BPF_PROG_TYPE_SOCKET_FILTER, nc32, EACCES);
+#define BC_PKT(cls) { \
+        INSN_RAW(BPF_LDX | BPF_MEM | BPF_W, 2, 1, offsetof(struct __sk_buff, data), 0), \
+        INSN_RAW(BPF_LDX | BPF_MEM | BPF_W, 3, 1, offsetof(struct __sk_buff, data_end), 0), \
+        BC_MOVX(4, 2), INSN_RAW(BPF_ALU64 | BPF_ADD | BPF_K, 4, 0, 0, 4), BC_MOVK(0, 0), \
+        INSN_RAW(cls | BPF_JGT | BPF_X, 4, 3, 1, 0), INSN_RAW(BPF_LDX | BPF_MEM | BPF_W, 0, 2, 0, 0), BC_EXIT }
+    struct bpf_insn pk64[] = BC_PKT(BPF_JMP), pk32[] = BC_PKT(BPF_JMP32);
+    BC_WANT("packet_end", BPF_PROG_TYPE_SCHED_CLS, pk64, 0);
+    BC_WANT("packet_end_jmp32", BPF_PROG_TYPE_SCHED_CLS, pk32, EACCES);
+#define BC_FOR_EACH(op, src, ret) { \
+        BC_LOOKUP(m), INSN_RAW(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 10, 0), BC_MOVX(6, 0), \
+        INSN_RAW(BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, m), INSN_RAW(0, 0, 0, 0, 0), \
+        INSN_RAW(BPF_LD | BPF_DW | BPF_IMM, 2, BPF_PSEUDO_FUNC, 0, 8), INSN_RAW(0, 0, 0, 0, 0), \
+        BC_MOVK(3, 0), BC_MOVK(4, 0), INSN_RAW(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_for_each_map_elem), \
+        INSN_RAW(BPF_ALU64 | BPF_ADD | op, 6, src, 0, 0), INSN_RAW(BPF_ST | BPF_MEM | BPF_B, 6, 0, 0, 0), \
+        BC_MOVK(0, 0), BC_EXIT, BC_MOVK(0, ret), BC_EXIT }
+    struct bpf_insn fe_ok[] = BC_FOR_EACH(BPF_K, 0, 0), fe_r0[] = BC_FOR_EACH(BPF_X, 0, 0), fe_ret[] = BC_FOR_EACH(BPF_K, 0, 2);
+    bc_cb_insn = 19;
+    BC_WANT("for_each", BPF_PROG_TYPE_SOCKET_FILTER, fe_ok, 0);
+    BC_WANT("for_each_count_as_offset", BPF_PROG_TYPE_SOCKET_FILTER, fe_r0, -1);
+    BC_WANT("for_each_callback_returns_2", BPF_PROG_TYPE_SOCKET_FILTER, fe_ret, EINVAL);
+    bc_cb_insn = 0;
+    struct bpf_insn into_main[] = {
+        INSN_RAW(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL, 0, 2), BC_MOVK(0, 0), BC_EXIT,
+        BC_MOVK(0, 0), INSN_RAW(BPF_JMP | BPF_JA, 0, 0, -3, 0),
+    };
+    BC_WANT("jump_out_of_function", BPF_PROG_TYPE_SOCKET_FILTER, into_main, EINVAL);
+    struct bpf_insn falls_in[] = {
+        INSN_RAW(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL, 0, 1), BC_MOVK(0, 0), BC_MOVK(0, 0), BC_EXIT,
+    };
+    BC_WANT("fall_into_function", BPF_PROG_TYPE_SOCKET_FILTER, falls_in, EINVAL);
+    struct bpf_insn swap[] = {
+        BC_LOOKUP(m), INSN_RAW(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 5, 0), BC_MOVK(3, 0x100),
+        INSN_RAW(BPF_ALU64 | BPF_END, 3, 0, 0, 64), INSN_RAW(BPF_ALU64 | BPF_SUB | BPF_K, 3, 0, 0, 0x100),
+        INSN_RAW(BPF_ALU64 | BPF_ADD | BPF_X, 0, 3, 0, 0), INSN_RAW(BPF_ST | BPF_MEM | BPF_B, 0, 0, 0, 0),
+        BC_MOVK(0, 0), BC_EXIT,
+    };
+    BC_WANT("bswap_as_offset", BPF_PROG_TYPE_SOCKET_FILTER, swap, -1);
+    close(m);
+    report_case("ebpf_checker_refusals", ok, dl ? det : "9 refused, 4 controls load");
+}
+
+/* What accepted programs return: bswap, sign-extending moves (also after a
+ * map access) and a loop back to a function's first instruction, which must
+ * not run the function's prologue again. */
+static long bc_run(const struct bpf_insn *p, int n) {
+    int fd = bc_load(BPF_PROG_TYPE_SOCKET_FILTER, p, n);
+    if (fd < 0) return fd;
+    unsigned char pkt[64] = {0};
+    union bpf_attr a;
+    memset(&a, 0, sizeof(a));
+    a.test.prog_fd = fd;
+    a.test.data_in = (uint64_t)(uintptr_t)pkt;
+    a.test.data_size_in = sizeof(pkt);
+    a.test.repeat = 1;
+    long r = bc_bpf(BPF_PROG_TEST_RUN, &a) ? -(long)errno : (long)a.test.retval;
+    close(fd);
+    return r;
+}
+#define BC_RUN(name, p, want) do { long r_ = bc_run(p, sizeof(p) / sizeof((p)[0])); \
+    B40_CHK(r_ == (long)(want), "%s: %ld, want %ld; ", name, r_, (long)(want)); } while (0)
+static void case_ebpf_program_results(void) {
+    char det[600] = "";
+    int dl = 0, ok = 1;
+    int m = bc_map(BPF_MAP_TYPE_ARRAY);
+    if (m < 0) { report_case("ebpf_program_results", 0, "map"); return; }
+#define BC_SWAP(cls, bits, shr) { BC_MOVK(0, 0x11223344), INSN_RAW(cls | BPF_END, 0, 0, 0, bits), \
+        INSN_RAW(BPF_ALU64 | BPF_RSH | BPF_K, 0, 0, 0, shr), BC_EXIT }
+    struct bpf_insn s16[] = BC_SWAP(BPF_ALU64, 16, 0), s32[] = BC_SWAP(BPF_ALU64, 32, 0), s64[] = BC_SWAP(BPF_ALU64, 64, 32), le16[] = BC_SWAP(BPF_ALU, 16, 0);
+    BC_RUN("bswap16", s16, 0x4433);
+    BC_RUN("bswap32", s32, 0x44332211);
+    BC_RUN("bswap64", s64, 0x44332211);
+    BC_RUN("le16", le16, 0x3344);
+    struct bpf_insn sx[] = { BC_MOVK(1, 0x80), INSN_RAW(BPF_ALU64 | BPF_MOV | BPF_X, 0, 1, 8, 0),
+        INSN_RAW(BPF_ALU64 | BPF_RSH | BPF_K, 0, 0, 0, 56), BC_EXIT };
+    BC_RUN("movsx8", sx, 0xff);
+    struct bpf_insn sxm[] = { BC_LOOKUP(m), INSN_RAW(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 5, 0),
+        INSN_RAW(BPF_ST | BPF_MEM | BPF_DW, 0, 0, 0, 0x8000), INSN_RAW(BPF_LDX | BPF_MEM | BPF_DW, 1, 0, 0, 0),
+        INSN_RAW(BPF_ALU64 | BPF_MOV | BPF_X, 0, 1, 16, 0), INSN_RAW(BPF_ALU64 | BPF_RSH | BPF_K, 0, 0, 0, 48), BC_EXIT,
+        BC_MOVK(0, 1), BC_EXIT };
+    BC_RUN("movsx16_after_map", sxm, 0xffff);
+    struct bpf_insn loop[] = { BC_MOVK(1, 5), INSN_RAW(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL, 0, 1), BC_EXIT,
+        INSN_RAW(BPF_ALU64 | BPF_SUB | BPF_K, 1, 0, 0, 1), INSN_RAW(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, 1, 0),
+        INSN_RAW(BPF_JMP | BPF_JA, 0, 0, -3, 0), BC_MOVK(0, 42), BC_EXIT };
+    BC_RUN("loop_to_function_entry", loop, 42);
+    close(m);
+    report_case("ebpf_program_results", ok, det);
+}
+
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
  * timekeeping update), busy or just after an idle sleep, and time() keeps up
  * with CLOCK_REALTIME. b102 updated the vDSO page every 32 ticks and read up
@@ -5617,6 +5876,9 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "ptrace_exec_leader_wait")) run_case("ptrace_exec_leader_wait", case_ptrace_exec_leader_wait);
     if (!only || strstr(only, "cputime_monotonic")) run_case("cputime_monotonic", case_cputime_monotonic);
     if (!only || strstr(only, "cputime_thread_exit")) run_case("cputime_thread_exit", case_cputime_thread_exit);
+    if (!only || strstr(only, "rlimit_cpu_threads")) run_case("rlimit_cpu_threads", case_rlimit_cpu_threads);
+    if (!only || strstr(only, "ebpf_checker_refusals")) run_case("ebpf_checker_refusals", case_ebpf_checker_refusals);
+    if (!only || strstr(only, "ebpf_program_results")) run_case("ebpf_program_results", case_ebpf_program_results);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);

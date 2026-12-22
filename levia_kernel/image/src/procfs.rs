@@ -1884,7 +1884,9 @@ impl ProcFs {
 
     fn cpu_ns(p: &Process) -> u64 { p.cpu_ns() }
 
-    fn vm(p: &Process) -> (u64, u64, u64) {
+    /// (vsize, rss, start_stack) and (start_code, end_code, start_data,
+    /// end_data, start_brk), read under one hold of the mm lock.
+    fn vm(p: &Process) -> ((u64, u64, u64), (u64, u64, u64, u64, u64)) {
         let mm = p.mm.lock_irqsave().clone();
         let g = mm.lock();
         let mut vsz: u64 = 0;
@@ -1916,7 +1918,8 @@ impl ProcFs {
             }
         }
         let start_stack = if g.start_stack != 0 { g.start_stack } else { fallback_stack };
-        (vsz, g.resident_pages() as u64, start_stack)
+        ((vsz, g.resident_pages() as u64, start_stack),
+         (g.start_code, g.end_code, g.start_data, g.end_data, g.brk_start))
     }
 
     fn content(&self, pid: u32, e: E, idx: u32) -> Result<Vec<u8>, i32> {
@@ -1937,7 +1940,9 @@ impl ProcFs {
         let nthreads = proc_usize_max(p.threads.lock_irqsave().len(), 1);
         Ok(match e {
             E::Stat => {
-                let (vsz, rss, start_stack) = if p.zombie.load() { (0, 0, 0) } else { Self::vm(&p) };
+                let has_mm = !p.zombie.load();
+                let ((vsz, rss, start_stack), (sc, ec, sd, ed, sb)) =
+                    if has_mm { Self::vm(&p) } else { ((0, 0, 0), (0, 0, 0, 0, 0)) };
                 let start = p.start_ns / 10_000_000;
                 let tty_nr = p.ctty.load();
                 let nice = p.nice.load();
@@ -1950,7 +1955,8 @@ impl ProcFs {
                 let vsid = self.pid_ns.vpid_of(p.sid.load());
                 let cpu_hz = Self::cpu_ns(&p) / 10_000_000;
                 let cutime_hz = p.cutime_ns.load() / 10_000_000;
-                let mut s = vfs::vops::string_with_capacity(256);
+                // 52 fields; the addresses take most of it
+                let mut s = vfs::vops::string_with_capacity(512);
                 vfs::vops::push_dec_u64(&mut s, vpid as u64);
                 s.push_str(" (");
                 let cb = comm.as_str().as_bytes();
@@ -1993,15 +1999,7 @@ impl ProcFs {
                 s.push_str(" 18446744073709551615 ");
                 // do_task_stat(): the mm's addresses only to a reader that may
                 // ptrace the task (code bounds read 1 to others), 0 with no mm
-                let has_mm = !p.zombie.load();
                 let permitted = proc_ptrace_read_ok(&p).is_ok();
-                let (sc, ec, sd, ed, sb) = if has_mm && permitted {
-                    let mm = p.mm.lock_irqsave().clone();
-                    let g = mm.lock();
-                    (g.start_code, g.end_code, g.start_data, g.end_data, g.brk_start)
-                } else {
-                    (0, 0, 0, 0, 0)
-                };
                 vfs::vops::push_dec_u64(&mut s, if !has_mm { 0 } else if !permitted { 1 } else { sc });
                 s.push(' ');
                 vfs::vops::push_dec_u64(&mut s, if !has_mm { 0 } else if !permitted { 1 } else { ec });
@@ -3273,7 +3271,8 @@ impl FileSystem for ProcFs {
             let Some(p) = crate::process::current_process() else {
                 return vfs::WalkFastRes::Fallback;
             };
-            if self.pid_ns.vpid_of(p.pid) == 0 {
+            let vpid = self.pid_ns.vpid_of(p.pid);
+            if vpid == 0 {
                 return vfs::WalkFastRes::Fallback;
             }
             let Some(e) = proc_lookup_files(comp2, true) else {
@@ -3314,6 +3313,7 @@ impl FileSystem for ProcFs {
                 ino,
                 parent_ino,
                 symlinks_followed: true,
+                self_pid: vpid,
                 attr: proc_attr(ino, mode, 1, uid, gid, 1024, t),
                 atime_ns: 0,
                 mtime_ns: 0,

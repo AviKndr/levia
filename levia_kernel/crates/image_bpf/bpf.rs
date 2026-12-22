@@ -618,6 +618,9 @@ fn spills_subsumes(gen: &StackSpills, spec_s: &StackSpills) -> bool {
 #[derive(Clone, Copy)]
 struct CallFrame {
     ret_pc: usize,
+    /// The callee is a bpf_for_each_map_elem() callback: its r0 only says
+    /// whether to go on, and the caller's r0 is the helper's count.
+    is_cb: bool,
     r6: RegVal,
     r7: RegVal,
     r8: RegVal,
@@ -858,6 +861,7 @@ fn snap_subsumes_state(gen: &PathSnap, spec_s: &PathState) -> bool {
         let gf = &gen.frames[fi];
         let sf = &spec_s.frames[fi];
         if gf.ret_pc != sf.ret_pc
+            || gf.is_cb != sf.is_cb
             || (gf.stack_init & !sf.stack_init) != 0
             || !reg_subsumes(gf.r6, sf.r6)
             || !reg_subsumes(gf.r7, sf.r7)
@@ -2590,7 +2594,8 @@ fn step_alu_insn(
             return Err(EACCES);
         };
         let bw = scalar_const(ins.imm as i64);
-        let end_off: i16 = if ins.is_src_reg() { 1 } else { 0 };
+        // BPF_ALU64 swaps bytes whatever the source bit says (bswap)
+        let end_off: i16 = if is64 || ins.is_src_reg() { 1 } else { 0 };
         st.regs[dst] = RegVal::Scalar(scalar_alu_bounds(is64, BPF_END, end_off, sb, bw));
     } else if op == BPF_MOV {
         let src_v = if ins.is_src_reg() {
@@ -2982,9 +2987,12 @@ fn step_mem_insn(
                         return Err(EACCES);
                     }
                 } else if prog_type == BPF_PROG_TYPE_XDP || prog_type == BPF_PROG_TYPE_SK_MSG {
-                    if lo == 0 && (sz == 4 || sz == 8) {
+                    // sk_msg_md's are 64-bit; XDP's 32-bit loads are rewritten
+                    // to load the whole pointer (ctx_pkt_ldx)
+                    let whole = sz == 8 || (sz == 4 && prog_type == BPF_PROG_TYPE_XDP);
+                    if lo == 0 && whole {
                         st.regs[dst] = RegVal::Packet { off_min: 0, off_max: 0, range: 0 };
-                    } else if lo == 8 && (sz == 4 || sz == 8) {
+                    } else if lo == 8 && whole {
                         st.regs[dst] = RegVal::PacketEnd;
                     } else {
                         st.regs[dst] = RegVal::Scalar(scalar_unknown());
@@ -3022,6 +3030,7 @@ fn step_mem_insn(
                             }
                             si += 1;
                         }
+                        untag_frames(st, new_tag, _n, nmaps);
                         st.regs[dst] = RegVal::SockObjOrNull(new_tag);
                     } else {
                         st.regs[dst] = RegVal::Scalar(scalar_unknown());
@@ -3055,6 +3064,7 @@ fn step_mem_insn(
                             }
                             si += 1;
                         }
+                        untag_frames(st, new_tag, _n, nmaps);
                         st.regs[dst] = RegVal::SockObjOrNull(new_tag);
                     } else {
                         st.regs[dst] = RegVal::Scalar(scalar_unknown());
@@ -3208,6 +3218,112 @@ fn widen_state_against_prev(
             si += 1;
         }
     }
+}
+
+/// Where each instruction's function begins: 0, a BPF_PSEUDO_CALL target or a
+/// callback's first instruction (add_subprog_and_kfunc()). A function is the
+/// run of instructions up to the next such start.
+#[inline(never)]
+fn subprog_starts(insns: &[BpfInsn], is_ld_imm_hi: &[bool]) -> (res: Vec<usize>)
+    requires
+        1 <= insns@.len() && insns@.len() <= MAX_BPF_INSNS,
+        is_ld_imm_hi@.len() == insns@.len(),
+    ensures
+        res@.len() == insns@.len(),
+{
+    let n = insns.len();
+    let mut entry = make_vec_bool(n, false);
+    let mut k: usize = 0;
+    while k < n
+        invariant
+            0 <= k <= n,
+            n == insns@.len(),
+            n <= MAX_BPF_INSNS,
+            is_ld_imm_hi@.len() == n,
+            entry@.len() == n,
+        decreases n - k,
+    {
+        if !is_ld_imm_hi[k] {
+            let ins = insns[k];
+            let is_ref = (ins.code == 0x18 && ins.src() == BPF_PSEUDO_FUNC)
+                || (ins.class() == BPF_JMP && ins.op() == BPF_CALL && ins.src() == BPF_PSEUDO_CALL);
+            if is_ref {
+                if let Some(t) = branch_target_i32(k, ins.imm, n) {
+                    vfs::vops::vec_set(&mut entry, t, true);
+                }
+            }
+        }
+        k += 1;
+    }
+    let mut starts = make_vec_usize(n, 0);
+    let mut cur: usize = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n <= MAX_BPF_INSNS,
+            entry@.len() == n,
+            starts@.len() == n,
+        decreases n - i,
+    {
+        if entry[i] {
+            cur = i;
+        }
+        vfs::vops::vec_set(&mut starts, i, cur);
+        i += 1;
+    }
+    starts
+}
+
+/// check_subprogs(): a jump stays inside its function, and a function's last
+/// instruction is an exit or an unconditional jump. The JIT gives each
+/// function its own frame, so code shared between two would run with the
+/// wrong one.
+#[inline(never)]
+fn check_subprogs(insns: &[BpfInsn], is_ld_imm_hi: &[bool], log: &mut Vec<u8>) -> (res: Result<(), i32>)
+    requires
+        1 <= insns@.len() && insns@.len() <= MAX_BPF_INSNS,
+        is_ld_imm_hi@.len() == insns@.len(),
+{
+    let n = insns.len();
+    let starts = subprog_starts(insns, is_ld_imm_hi);
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == insns@.len(),
+            n <= MAX_BPF_INSNS,
+            is_ld_imm_hi@.len() == n,
+            starts@.len() == n,
+        decreases n - i,
+    {
+        let ins = insns[i];
+        let is_jmp = !is_ld_imm_hi[i] && (ins.class() == BPF_JMP || ins.class() == BPF_JMP32);
+        let op = ins.op();
+        if is_jmp && op != BPF_CALL && op != BPF_EXIT {
+            let tgt = if op == BPF_JA && ins.class() == BPF_JMP32 {
+                branch_target_i32(i, ins.imm, n)
+            } else {
+                branch_target(i, ins.off, n)
+            };
+            let inside = match tgt {
+                Some(t) => starts[t] == starts[i],
+                None => false,
+            };
+            if !inside {
+                log_str(log, b"jump out of range from insn ");
+                log_u64(log, i as u64);
+                log_str(log, b"\n");
+                return Err(EINVAL);
+            }
+        }
+        if (i + 1 == n || starts[i + 1] != starts[i]) && !(is_jmp && (op == BPF_EXIT || op == BPF_JA)) {
+            log_str(log, b"last insn is not an exit or jmp\n");
+            return Err(EINVAL);
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 #[inline(never)]
@@ -3368,7 +3484,7 @@ fn propagate_packet_range(
 }
 
 #[inline(never)]
-fn push_call_frame(st: &mut PathState, ret_pc: usize, new_pc: usize, _n: usize, _nmaps: usize)
+fn push_call_frame(st: &mut PathState, ret_pc: usize, new_pc: usize, is_cb: bool, _n: usize, _nmaps: usize)
     requires
         old(st).spec_wf(_n as nat, _nmaps as nat),
         old(st).frames@.len() < 8,
@@ -3380,6 +3496,7 @@ fn push_call_frame(st: &mut PathState, ret_pc: usize, new_pc: usize, _n: usize, 
 {
     let fr = CallFrame {
         ret_pc,
+        is_cb,
         r6: st.regs[6],
         r7: st.regs[7],
         r8: st.regs[8],
@@ -3402,6 +3519,9 @@ fn push_call_frame(st: &mut PathState, ret_pc: usize, new_pc: usize, _n: usize, 
         }
         arg += 1;
     }
+    // Only r1-r5 reach the callee (init_func_state()). A stack pointer left in
+    // r0 would be read as one into the callee's own frame.
+    st.regs[0] = RegVal::NotInit;
     st.regs[6] = RegVal::NotInit;
     st.regs[7] = RegVal::NotInit;
     st.regs[8] = RegVal::NotInit;
@@ -3446,11 +3566,79 @@ fn pop_call_frame(st: &mut PathState, _n: usize, _nmaps: usize) -> (popped: bool
             RegVal::CallerStack { frame, .. } => frame >= live_depth,
             _ => false,
         };
-        st.regs[0] = if scrub_ret { RegVal::NotInit } else { ret_v };
+        st.regs[0] = if fr.is_cb {
+            RegVal::Scalar(scalar_unknown())
+        } else if scrub_ret {
+            RegVal::NotInit
+        } else {
+            ret_v
+        };
         st.pc = fr.ret_pc;
         true
     } else {
         false
+    }
+}
+
+/// `v` with its null-check tag dropped if that is `tag`.
+fn untag_reg(v: RegVal, tag: u32, _nmaps: usize) -> (res: RegVal)
+    requires
+        spec_reg_wf(v, _nmaps as nat),
+    ensures
+        spec_reg_wf(res, _nmaps as nat),
+{
+    match v {
+        RegVal::MapValOrNull(m, t) => if t == tag { RegVal::MapValOrNull(m, 0) } else { v },
+        RegVal::SockOrNull(m, t) => if t == tag { RegVal::SockOrNull(m, 0) } else { v },
+        RegVal::SockObjOrNull(t) => if t == tag { RegVal::SockObjOrNull(0) } else { v },
+        _ => v,
+    }
+}
+
+/// The instruction that hands out `tag` runs again: pointers its earlier runs
+/// left in the callers' saved registers and stacks are other pointers, so a
+/// null check of the new one must not cover them.
+#[inline(never)]
+fn untag_frames(st: &mut PathState, tag: u32, _n: usize, _nmaps: usize)
+    requires
+        old(st).spec_wf(_n as nat, _nmaps as nat),
+    ensures
+        final(st).spec_wf(_n as nat, _nmaps as nat),
+        final(st).pc == old(st).pc,
+        final(st).regs == old(st).regs,
+{
+    let mut fi: usize = 0;
+    let flen = st.frames.len();
+    while fi < flen
+        invariant
+            0 <= fi <= flen,
+            flen == st.frames@.len(),
+            st.spec_wf(_n as nat, _nmaps as nat),
+            st.pc == old(st).pc,
+            st.regs == old(st).regs,
+        decreases flen - fi,
+    {
+        let mut fr = st.frames[fi];
+        fr.r6 = untag_reg(fr.r6, tag, _nmaps);
+        fr.r7 = untag_reg(fr.r7, tag, _nmaps);
+        fr.r8 = untag_reg(fr.r8, tag, _nmaps);
+        fr.r9 = untag_reg(fr.r9, tag, _nmaps);
+        let mut si: usize = 0;
+        let slen = fr.spills.n;
+        while si < slen && si < 32
+            invariant
+                0 <= si <= 32,
+                slen == fr.spills.n,
+                fr.spec_wf(_n as nat, _nmaps as nat),
+            decreases 32 - si,
+        {
+            let cur = fr.spills.val[si];
+            assert(fr.spills.slot[si as int] < 64u8);
+            fr.spills.val[si] = untag_reg(cur, tag, _nmaps);
+            si += 1;
+        }
+        vfs::vops::vec_set(&mut st.frames, fi, fr);
+        fi += 1;
     }
 }
 
@@ -3493,6 +3681,17 @@ fn step_jmp_insn(
         if ins.class() != BPF_JMP {
             return Err(EINVAL);
         }
+        if st.frames.len() > 0 && st.frames[st.frames.len() - 1].is_cb {
+            // retval_range(0, 1) for a callback
+            let ok = match st.regs[0] {
+                RegVal::Scalar(b) => b.umax <= 1,
+                _ => false,
+            };
+            if !ok {
+                log_str(log, b"At callback return the register R0 should have been in [0, 1]\n");
+                return Err(EINVAL);
+            }
+        }
         if pop_call_frame(st, n, nmaps) {
             Ok(true)
         } else {
@@ -3524,7 +3723,7 @@ fn step_jmp_insn(
             } else {
                 None
             };
-            push_call_frame(st, pc + 1, tgt, n, nmaps);
+            push_call_frame(st, pc + 1, tgt, false, n, nmaps);
             if tgt <= pc {
                 if let Some(csn) = call_snap {
                     st.ancestors.push((pc, csn));
@@ -3555,7 +3754,7 @@ fn step_jmp_insn(
                     } else {
                         None
                     };
-                    push_call_frame(st, pc + 1, cb_pc, n, nmaps);
+                    push_call_frame(st, pc + 1, cb_pc, true, n, nmaps);
                     st.regs[1] = RegVal::MapPtr(midx);
                     st.regs[2] = RegVal::Scalar(scalar_unknown());
                     st.regs[3] = RegVal::MapVal { map_idx: midx, off_min: 0, off_max: 0 };
@@ -3654,6 +3853,9 @@ fn step_jmp_insn(
                     }
                     si += 1;
                 }
+            }
+            if matches!(tagged_ret, RegVal::MapValOrNull(_, _) | RegVal::SockOrNull(_, _) | RegVal::SockObjOrNull(_)) {
+                untag_frames(st, new_tag, n, nmaps);
             }
             st.regs[0] = tagged_ret;
             if matches!(ins.imm, BPF_FUNC_RINGBUF_SUBMIT | BPF_FUNC_RINGBUF_DISCARD) {
@@ -3863,7 +4065,9 @@ fn step_jmp_insn(
         let mut ft_narrow_tag: u32 = 0;
         let mut br_narrow_tag: u32 = 0;
 
-        if dst != 10 && !ins.is_src_reg() && ins.imm == 0 {
+        // A pointer is 64 bits: BPF_JMP32 sees half of it and proves nothing
+        // (is_ptr null marking and try_match_pkt_pointers() skip it too).
+        if !is32 && dst != 10 && !ins.is_src_reg() && ins.imm == 0 {
             match cur_dst {
                 RegVal::MapValOrNull(midx, tag) => {
                     let nn = RegVal::MapVal { map_idx: midx, off_min: 0, off_max: 0 };
@@ -3921,7 +4125,7 @@ fn step_jmp_insn(
             }
         }
 
-        if ins.is_src_reg() {
+        if !is32 && ins.is_src_reg() {
             match (cur_dst, cur_src) {
                 (RegVal::Packet { off_min, off_max: _, range }, RegVal::PacketEnd) => {
                     let new_r = if off_min > range { off_min } else { range };
@@ -4141,6 +4345,7 @@ pub fn verify_program_core_ex(
         return Err(EINVAL);
     }
     validate_insn_table(insns, is_ld_imm_hi, pc_to_map, map_metas, prog_type, log)?;
+    check_subprogs(insns, is_ld_imm_hi, log)?;
 
     ctx_pkt_ldx.clear();
     let mut ci_init: usize = 0;
@@ -4480,8 +4685,14 @@ pub fn verify_program_core_ex(
         proof {
             assert(steps > start_steps);
         }
+        if keep_going {
+            // The budget ran out in the middle of this path. It is not on the
+            // worklist, so the check below would not see it.
+            log_str(log, b"BPF program exceeds verifier complexity limit (65536 steps)\n");
+            return Err(E2BIG);
+        }
     }
-    if steps >= 65536usize && work.len() > 0 {
+    if work.len() > 0 {
         log_str(log, b"BPF program exceeds verifier complexity limit (65536 steps)\n");
         return Err(E2BIG);
     }
@@ -4616,6 +4827,10 @@ pub open spec fn spec_aarch64_insn_valid(w: u32) -> bool {
         // MOV / MVN (ORR / ORN Rd, RZR, Rm)
         || (w & 0x7fe0_ffe0u32) == 0x2a00_03e0u32
         || (w & 0x7fe0_ffe0u32) == 0x2a20_03e0u32
+        // STP XZR, XZR, [SP, #imm] (clears the program's stack)
+        || (w & 0xffc0_7fffu32) == 0xa900_7fffu32
+        // TST Xn, #3 / #7 (is an atomic's address aligned)
+        || (w & 0xffff_f01fu32) == 0xf240_001fu32
         // ADD X10, base, X10
         || (w & 0xffff_fc1fu32) == 0x8b0a_000au32
         // Endian / byte-swap / zero-extend / sign-extend / NEG
@@ -4987,11 +5202,64 @@ fn emit_addr_off(code: &mut Vec<u32>, base_arm: u32, off: i16) -> (res: u32)
     10u32
 }
 
+/// Zero the 512 bytes at sp, as the interpreter's stack starts: a slot counts
+/// as written once any byte of it is, so what a program reads there must not
+/// be an older kernel frame's.
+fn emit_zero_stack(code: &mut Vec<u32>)
+    requires
+        forall|i: int| 0 <= i < old(code)@.len() ==> spec_aarch64_insn_valid(#[trigger] old(code)@[i]),
+    ensures
+        final(code)@.len() == old(code)@.len() + 32,
+        forall|i: int| 0 <= i < final(code)@.len() ==> spec_aarch64_insn_valid(#[trigger] final(code)@[i]),
+        old(code)@.len() > 0 ==> final(code)@[0] == old(code)@[0],
+{
+    let mut k: u32 = 0;
+    while k < 32
+        invariant
+            0 <= k <= 32,
+            code@.len() == old(code)@.len() + k,
+            forall|i: int| 0 <= i < code@.len() ==> spec_aarch64_insn_valid(#[trigger] code@[i]),
+            old(code)@.len() > 0 ==> code@[0] == old(code)@[0],
+        decreases 32 - k,
+    {
+        let w = 0xa900_7fffu32 | (k << 16u32); // stp xzr, xzr, [sp, #16 * k]
+        proof {
+            assert(w != 0u32 && (w & 0xffc0_7fffu32) == 0xa900_7fffu32) by (bit_vector)
+                requires k < 32u32, w == (0xa900_7fffu32 | (k << 16u32));
+        }
+        a64_push_raw(code, w);
+        k += 1;
+    }
+}
+
+/// A function's frame: return address, callee-saved registers, 512 bytes of
+/// stack.
+fn emit_subprog_prologue(code: &mut Vec<u32>, uses_fp: bool)
+    requires
+        forall|i: int| 0 <= i < old(code)@.len() ==> spec_aarch64_insn_valid(#[trigger] old(code)@[i]),
+    ensures
+        old(code)@.len() <= final(code)@.len() && final(code)@.len() <= old(code)@.len() + 40,
+        forall|i: int| 0 <= i < final(code)@.len() ==> spec_aarch64_insn_valid(#[trigger] final(code)@[i]),
+        old(code)@.len() > 0 ==> final(code)@[0] == old(code)@[0],
+{
+    a64_push_raw(code, 0xd503_245fu32); // bti c
+    a64_push_raw(code, 0xd503_233fu32); // paciasp
+    a64_push_raw(code, 0xd101_03ffu32); // sub sp, sp, #64
+    a64_push_raw(code, 0xa900_7bf9u32); // stp x25, x30, [sp, #0]
+    a64_push_raw(code, 0xa901_53f3u32); // stp x19, x20, [sp, #16]
+    a64_push_raw(code, 0xa902_5bf5u32); // stp x21, x22, [sp, #32]
+    a64_push_raw(code, 0xd108_03ffu32); // sub sp, sp, #512
+    a64_push_raw(code, 0x9108_03f9u32); // add x25, sp, #512
+    if uses_fp {
+        emit_zero_stack(code);
+    }
+}
+
 fn emit_bpf_atomic(code: &mut Vec<u32>, ins: BpfInsn) -> (ok: bool)
     requires
         forall|i: int| 0 <= i < old(code)@.len() ==> spec_aarch64_insn_valid(#[trigger] old(code)@[i]),
     ensures
-        old(code)@.len() <= final(code)@.len() && final(code)@.len() <= old(code)@.len() + 8,
+        old(code)@.len() <= final(code)@.len() && final(code)@.len() <= old(code)@.len() + 10,
         forall|i: int| 0 <= i < final(code)@.len() ==> spec_aarch64_insn_valid(#[trigger] final(code)@[i]),
         old(code)@.len() > 0 ==> final(code)@[0] == old(code)@[0],
 {
@@ -5007,6 +5275,19 @@ fn emit_bpf_atomic(code: &mut Vec<u32>, ins: BpfInsn) -> (ok: bool)
         return false;
     }
     let base = emit_addr_off(code, rn, ins.off);
+    // An LSE atomic on an address that is not a multiple of its size can
+    // fault. The checker bounds a map value's offset but does not track its
+    // alignment, so the instruction is stepped over then.
+    let imms = if sf == 1 { 0x800u32 } else { 0x400u32 }; // #7 : #3
+    let tst = 0xf240_001fu32 | imms | (base << 5u32);
+    proof {
+        assert(tst != 0u32 && (tst & 0xffff_f01fu32) == 0xf240_001fu32) by (bit_vector)
+            requires base < 32u32, imms == 0x800u32 || imms == 0x400u32,
+                tst == (0xf240_001fu32 | imms | (base << 5u32));
+    }
+    a64_push_raw(code, tst);
+    let skip = if ins.imm == 0x50 || ins.imm == 0x51 { 3u32 } else { 2u32 };
+    a64_push_raw(code, a64_bcond_word(skip, 1u8));
     let rt = if fetch { rs } else { 31u32 };
     let acq = if fetch { 1u32 } else { 0u32 };
     match ins.imm {
@@ -5060,47 +5341,38 @@ pub fn jit_encode_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Opti
         k += 1;
     }
 
+    if is_subprog_entry[0] {
+        // main called as a function: its frame is not a callee's
+        return None;
+    }
+    // The checker keeps each function to its own run of instructions
+    // (check_subprogs()), main's being the first.
     let mut is_main_pc = make_vec_bool(n, false);
-    let mut main_stk: Vec<usize> = Vec::new();
-    main_stk.push(0);
-    let mut scan_steps: usize = 0;
-    while main_stk.len() > 0 && scan_steps < MAX_BPF_INSNS * 2
+    let mut mi: usize = 0;
+    while mi < n && !is_subprog_entry[mi]
         invariant
-            n == insns@.len(),
-            n <= MAX_BPF_INSNS,
+            0 <= mi <= n,
+            is_subprog_entry@.len() == n,
             is_main_pc@.len() == n,
-            scan_steps <= MAX_BPF_INSNS * 2,
-        decreases MAX_BPF_INSNS * 2 - scan_steps,
+        decreases n - mi,
     {
-        scan_steps += 1;
-        let pc = main_stk.pop().unwrap();
-        if pc >= n || is_main_pc[pc] {
-            continue;
+        vfs::vops::vec_set(&mut is_main_pc, mi, true);
+        mi += 1;
+    }
+    // A program that never names r10 has no use for its stack.
+    let mut uses_fp = false;
+    let mut ui: usize = 0;
+    while ui < n
+        invariant
+            0 <= ui <= n,
+            n == insns@.len(),
+        decreases n - ui,
+    {
+        if insns[ui].src() == 10 || insns[ui].dst() == 10 {
+            uses_fp = true;
+            break;
         }
-        vfs::vops::vec_set(&mut is_main_pc, pc, true);
-        let ins = insns[pc];
-        if ins.code == 0x18 {
-            if pc + 2 < n {
-                main_stk.push(pc + 2);
-            }
-            continue;
-        }
-        let cls = ins.class();
-        if cls == BPF_JMP || cls == BPF_JMP32 {
-            let op = ins.op();
-            if op == BPF_EXIT {
-            } else if op == BPF_CALL {
-                if pc + 1 < n { main_stk.push(pc + 1); }
-            } else if op == BPF_JA {
-                let tgt_opt = if cls == BPF_JMP { branch_target(pc, ins.off, n) } else { branch_target_i32(pc, ins.imm, n) };
-                if let Some(tgt) = tgt_opt { main_stk.push(tgt); }
-            } else {
-                if pc + 1 < n { main_stk.push(pc + 1); }
-                if let Some(tgt) = branch_target(pc, ins.off, n) { main_stk.push(tgt); }
-            }
-        } else if pc + 1 < n {
-            main_stk.push(pc + 1);
-        }
+        ui += 1;
     }
 
     let mut code: Vec<u32> = Vec::with_capacity(n * 8 + 32);
@@ -5117,8 +5389,15 @@ pub fn jit_encode_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Opti
     emit_mov_rr(&mut code, 1, 27, 2);
     a64_push_raw(&mut code, 0xd108_03ffu32); // sub sp, sp, #512
     a64_push_raw(&mut code, 0x9108_03f9u32); // add x25, sp, #512
+    if uses_fp {
+        emit_zero_stack(&mut code);
+    }
 
+    // Where a jump to each instruction lands, and where a call does: a
+    // function's first instruction has the prologue in front, which a loop
+    // back to it must not run again.
     let mut insn_pos = make_vec_usize(n + 1, 0usize);
+    let mut call_pos = make_vec_usize(n + 1, 0usize);
     let mut fixups: Vec<(usize, usize, u8)> = Vec::new();
 
     let mut i: usize = 0;
@@ -5128,6 +5407,7 @@ pub fn jit_encode_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Opti
             n == insns@.len(),
             1 <= n <= MAX_BPF_INSNS,
             insn_pos@.len() == n + 1,
+            call_pos@.len() == n + 1,
             is_subprog_entry@.len() == n,
             is_main_pc@.len() == n,
             1 <= code@.len() && code@.len() <= 65536,
@@ -5140,20 +5420,14 @@ pub fn jit_encode_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Opti
             ),
         decreases n - i,
     {
-        if code.len() + 32 > 65536 {
+        if code.len() + 80 > 65536 {
             return None;
         }
-        vfs::vops::vec_set(&mut insn_pos, i, code.len());
-        if is_subprog_entry[i] && !is_main_pc[i] {
-            a64_push_raw(&mut code, 0xd503_245fu32); // bti c
-            a64_push_raw(&mut code, 0xd503_233fu32); // paciasp
-            a64_push_raw(&mut code, 0xd101_03ffu32); // sub sp, sp, #64
-            a64_push_raw(&mut code, 0xa900_7bf9u32); // stp x25, x30, [sp, #0]
-            a64_push_raw(&mut code, 0xa901_53f3u32); // stp x19, x20, [sp, #16]
-            a64_push_raw(&mut code, 0xa902_5bf5u32); // stp x21, x22, [sp, #32]
-            a64_push_raw(&mut code, 0xd108_03ffu32); // sub sp, sp, #512
-            a64_push_raw(&mut code, 0x9108_03f9u32); // add x25, sp, #512
+        vfs::vops::vec_set(&mut call_pos, i, code.len());
+        if is_subprog_entry[i] {
+            emit_subprog_prologue(&mut code, uses_fp);
         }
+        vfs::vops::vec_set(&mut insn_pos, i, code.len());
         let ins = insns[i];
         let cls = ins.class();
         if ins.code == 0x18 {
@@ -5195,7 +5469,7 @@ pub fn jit_encode_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Opti
                 if ins.dst() == 10 { return None; }
                 let op = ins.op();
                 if op == BPF_END {
-                    let is_be = ins.is_src_reg();
+                    let is_be = cls == BPF_ALU64 || ins.is_src_reg();
                     match (is_be, ins.imm) {
                         (false, 16) => {
                             let w = 0x5300_3c00u32 | (rd << 5) | rd;
@@ -5496,6 +5770,7 @@ pub fn jit_encode_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Opti
             1 <= code_len && code_len <= 65536,
             code@[0] == 0xd503_245fu32,
             insn_pos@.len() == n + 1,
+            call_pos@.len() == n + 1,
             forall|ci: int| 0 <= ci < code_len ==> spec_aarch64_insn_valid(#[trigger] code@[ci]),
             forall|fk: int| 0 <= fk < fixups@.len() ==> (
                 (#[trigger] fixups@[fk]).0 < code_len
@@ -5508,7 +5783,7 @@ pub fn jit_encode_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Opti
         if pos == 0 {
             return None;
         }
-        let tgt_idx = insn_pos[tgt_pc];
+        let tgt_idx = if tag == 17 { call_pos[tgt_pc] } else { insn_pos[tgt_pc] };
         if tgt_idx > code_len {
             return None;
         }

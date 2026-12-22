@@ -4570,6 +4570,7 @@ pub fn schedule() {
     c.acct_task.store(0);
     c.acct_seq.fetch_add(1);
     if !prev.idle {
+        rlimit_cpu_account(&prev, ran);
         c.busy_ns.fetch_add_relaxed(ran);
         if ran > 0 {
             let _ = crate::obs::account_opp_busy(cpu, ran);
@@ -5233,6 +5234,22 @@ fn finish_task_switch(last_addr: u64) {
     }
 }
 
+/// Set once any process has a finite RLIMIT_CPU, and never cleared: until
+/// then a context switch pays one load for it.
+pub exec static RLIMIT_CPU_USED: AtomicBoolCell = AtomicBoolCell::new(false);
+
+/// Charge `ran` ns of `t` to its process's RLIMIT_CPU total. Called with IRQs
+/// off for the task that ran on this CPU.
+fn rlimit_cpu_account(t: &Task, ran: u64) {
+    if !RLIMIT_CPU_USED.load_relaxed() { return; }
+    if let Some(th) = t.thread() {
+        let p = &th.process;
+        if p.rlimit_cpu_soft.load() != u64::MAX || p.rlimit_cpu_hard.load() != u64::MAX {
+            p.rlimit_cpu_run_ns.fetch_add(ran);
+        }
+    }
+}
+
 /// `scheduler_tick()`: called from the timer interrupt on every CPU.
 pub fn tick() {
     let c = CPUS.this();
@@ -5322,7 +5339,10 @@ pub fn tick() {
         let soft = p.rlimit_cpu_soft.load();
         let hard = p.rlimit_cpu_hard.load();
         if soft != u64::MAX || hard != u64::MAX {
-            let secs = p.utime_ns.load().saturating_add(cur.runtime()) / 1_000_000_000;
+            // The whole process, as Linux's group CPU timer: every thread's
+            // time up to its last tick or switch, plus this one's since.
+            let since = delta_ns(now, c.last_switch_ns.load());
+            let secs = p.rlimit_cpu_run_ns.load().saturating_add(since) / 1_000_000_000;
             match rlimit_cpu_action(secs, soft, hard) {
                 2 => crate::signal::send_process(p, 9),
                 1 => {
@@ -5428,6 +5448,7 @@ pub fn tick() {
                 c.last_switch_ns.store(tnow);
                 cur.runtime_ns.fetch_add(ran_t);
                 c.acct_seq.fetch_add(1);
+                rlimit_cpu_account(cur, ran_t);
                 c.busy_ns.fetch_add_relaxed(ran_t);
                 let ag_en = SCHED_AUTOGROUP_ENABLED.load() != 0;
                 let mut dv = autogroup_weighted_delta(

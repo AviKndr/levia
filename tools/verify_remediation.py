@@ -117,6 +117,9 @@ EXPECTED_CASES = [
     "ptrace_exec_leader_wait",
     "cputime_monotonic",
     "cputime_thread_exit",
+    "rlimit_cpu_threads",
+    "ebpf_checker_refusals",
+    "ebpf_program_results",
     "coarse_clock_fresh",
 ]
 

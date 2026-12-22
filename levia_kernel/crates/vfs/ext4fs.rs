@@ -684,6 +684,7 @@ impl<D: Disk + Send> Ext4Fs<D> {
                             ino: tgt64,
                             parent_ino: st.1.last_walk_parent as Ino,
                             symlinks_followed: false,
+                            self_pid: 0,
                             attr,
                             atime_ns: target_ext.atime_nsec,
                             mtime_ns: target_ext.mtime_nsec,
@@ -731,6 +732,7 @@ impl<D: Disk + Send> Ext4Fs<D> {
                 ino: cur64,
                 parent_ino: cur64,
                 symlinks_followed: false,
+                self_pid: 0,
                 attr,
                 atime_ns: cur_st.atime_nsec,
                 mtime_ns: cur_st.mtime_nsec,
@@ -808,6 +810,7 @@ impl<D: Disk + Send> Ext4Fs<D> {
                         ino: cur64,
                         parent_ino: cur64,
                         symlinks_followed: false,
+                        self_pid: 0,
                         attr,
                         atime_ns: cur_st.atime_nsec,
                         mtime_ns: cur_st.mtime_nsec,
@@ -850,7 +853,7 @@ impl<D: Disk + Send> Ext4Fs<D> {
                 sj += 1;
             }
             if is_sub {
-                return WalkFastRes::MountCross { ino: next_ino, rest_off: pos };
+                return WalkFastRes::MountCross { ino: next_ino, rest_off: pos, symlinks_followed: false };
             }
             let parent_ino = cur as Ino;
             let parent32 = cur;
@@ -910,6 +913,7 @@ impl<D: Disk + Send> Ext4Fs<D> {
                     ino: next_ino,
                     parent_ino,
                     symlinks_followed: false,
+                    self_pid: 0,
                     attr,
                     atime_ns: target_ext.atime_nsec,
                     mtime_ns: target_ext.mtime_nsec,
