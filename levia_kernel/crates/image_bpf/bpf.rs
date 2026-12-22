@@ -178,13 +178,17 @@ use image_sec::bpf::{
     insn_mem_bytes
 };
 #[cfg(verus_keep_ghost)]
-use image_sec::bpf::{MAX_BPF_REGS};
+use image_sec::bpf::{lemma_s64, lemma_s64_of, spec_alu32_word, spec_alu64_word, spec_end_word, spec_jmp_taken, spec_movsx_word, spec_s64, MAX_BPF_REGS};
 use vfs::errno::*;
 
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
-#[cfg(not(verus_keep_ghost))]
-use verus_erase::verus;
+/// The `verus!` macro, for this crate's modules.
+pub(crate) mod prelude {
+    #[cfg(verus_keep_ghost)]
+    pub use vstd::prelude::*;
+    #[cfg(not(verus_keep_ghost))]
+    pub use verus_erase::verus;
+}
+use prelude::*;
 
 verus! {
 
@@ -204,10 +208,49 @@ pub open spec fn spec_scalar_wf(b: ScalarBounds) -> bool {
     b.umin <= b.umax && b.smin <= b.smax
 }
 
+/// The value `x` is one the bounds `b` allow: inside both ranges, and equal
+/// to the tnum in every bit the tnum knows.
+pub open spec fn spec_scalar_has(b: ScalarBounds, x: u64) -> bool {
+    &&& b.umin <= x <= b.umax
+    &&& b.smin <= spec_s64(x) <= b.smax
+    &&& x & !b.tnum.mask == b.tnum.value & !b.tnum.mask
+}
+
+/// What an ALU instruction leaves in dst: `x` is dst before it and `y` the
+/// source operand (for BPF_END the width). None if there is no such
+/// instruction, which the interpreters refuse.
+pub open spec fn spec_alu_step_word(is64: bool, op: u8, off: i16, x: u64, y: u64) -> Option<u64> {
+    if op == BPF_END {
+        spec_end_word(off != 0, spec_s64(y) as i32, x)
+    } else if op == BPF_MOV && off != 0 {
+        spec_movsx_word(is64, off, y)
+    } else if is64 {
+        spec_alu64_word(op, x, y)
+    } else {
+        match spec_alu32_word(op, x as u32, y as u32) {
+            Some(w) => Some(w as u64),
+            None => None,
+        }
+    }
+}
+
+proof fn lemma_tnum_any(x: u64)
+    ensures
+        x & !u64::MAX == 0u64 & !u64::MAX,
+        x & !0u64 == x,
+{
+    assert(x & !0xffff_ffff_ffff_ffffu64 == 0u64 & !0xffff_ffff_ffff_ffffu64) by (bit_vector);
+    assert(x & !0u64 == x) by (bit_vector);
+}
+
 fn scalar_unknown() -> (res: ScalarBounds)
     ensures
         spec_scalar_wf(res),
+        forall|x: u64| #[trigger] spec_scalar_has(res, x),
 {
+    proof {
+        assert forall|x: u64| #[trigger] (x & !u64::MAX) == 0u64 & !u64::MAX by { lemma_tnum_any(x); };
+    }
     ScalarBounds {
         tnum: Tnum { value: 0, mask: u64::MAX },
         umin: 0,
@@ -221,7 +264,9 @@ fn scalar_const(v: i64) -> (res: ScalarBounds)
     ensures
         spec_scalar_wf(res),
         res.smin == v && res.smax == v,
+        spec_scalar_has(res, v as u64),
 {
+    proof { lemma_s64_of(v); }
     #[verifier::truncate]
     let uv = v as u64;
     ScalarBounds {
@@ -237,7 +282,9 @@ fn scalar_uconst(uv: u64) -> (res: ScalarBounds)
     ensures
         spec_scalar_wf(res),
         res.umin == uv && res.umax == uv,
+        spec_scalar_has(res, uv),
 {
+    proof { lemma_s64(uv); }
     #[verifier::truncate]
     let sv = uv as i64;
     ScalarBounds {
@@ -257,7 +304,11 @@ fn scalar_range_nonneg(lo: u64, hi: u64) -> (res: ScalarBounds)
         spec_scalar_wf(res),
         res.umin == lo && res.umax == hi,
         res.smin == lo as i64 && res.smax == hi as i64,
+        forall|x: u64| lo <= x <= hi ==> #[trigger] spec_scalar_has(res, x),
 {
+    proof {
+        assert forall|x: u64| #[trigger] (x & !u64::MAX) == 0u64 & !u64::MAX && x & !0u64 == x by { lemma_tnum_any(x); };
+    }
     ScalarBounds {
         tnum: if lo == hi { Tnum { value: lo, mask: 0 } } else { Tnum { value: 0, mask: u64::MAX } },
         umin: lo,
@@ -267,10 +318,18 @@ fn scalar_range_nonneg(lo: u64, hi: u64) -> (res: ScalarBounds)
     }
 }
 
-fn normalize_scalar(mut b: ScalarBounds) -> (res: Option<ScalarBounds>)
+fn normalize_scalar(b0: ScalarBounds) -> (res: Option<ScalarBounds>)
     ensures
         res.is_some() ==> spec_scalar_wf(res.unwrap()),
+        // None only when no value fits: the branch cannot be taken
+        forall|x: u64| #[trigger] spec_scalar_has(b0, x) ==> res.is_some() && spec_scalar_has(res.unwrap(), x),
 {
+    let mut b = b0;
+    proof {
+        lemma_s64_of(b0.smin);
+        lemma_s64_of(b0.smax);
+        assert forall|x: u64| #[trigger] (x & !0u64) == x by { lemma_tnum_any(x); };
+    }
     if b.umin > b.umax || b.smin > b.smax {
         return None;
     }
@@ -305,6 +364,7 @@ fn normalize_scalar(mut b: ScalarBounds) -> (res: Option<ScalarBounds>)
         b.tnum = Tnum { value: b.umin, mask: 0 };
         #[verifier::truncate]
         let sv = b.umin as i64;
+        proof { lemma_s64(b.umin); }
         if sv < b.smin || sv > b.smax {
             return None;
         }
@@ -320,7 +380,12 @@ fn scalar_join(a: ScalarBounds, b: ScalarBounds) -> (res: ScalarBounds)
         spec_scalar_wf(b),
     ensures
         spec_scalar_wf(res),
+        forall|x: u64| #[trigger] spec_scalar_has(a, x) ==> spec_scalar_has(res, x),
+        forall|x: u64| #[trigger] spec_scalar_has(b, x) ==> spec_scalar_has(res, x),
 {
+    proof {
+        assert forall|x: u64| #[trigger] (x & !u64::MAX) == 0u64 & !u64::MAX by { lemma_tnum_any(x); };
+    }
     ScalarBounds {
         tnum: Tnum { value: 0, mask: u64::MAX },
         umin: if a.umin < b.umin { a.umin } else { b.umin },
@@ -330,7 +395,19 @@ fn scalar_join(a: ScalarBounds, b: ScalarBounds) -> (res: ScalarBounds)
     }
 }
 
-fn scalar_subsumes(gen: ScalarBounds, spec_b: ScalarBounds) -> bool {
+fn scalar_subsumes(gen: ScalarBounds, spec_b: ScalarBounds) -> (res: bool)
+    ensures
+        // what the pruned state allowed, the kept one does too
+        res ==> forall|x: u64| #[trigger] spec_scalar_has(spec_b, x) ==> spec_scalar_has(gen, x),
+{
+    proof {
+        let (gm, gv, sm, sv) = (gen.tnum.mask, gen.tnum.value, spec_b.tnum.mask, spec_b.tnum.value);
+        assert forall|x: u64| (gm & sm) == sm && (gv & !gm) == (sv & !gm) && #[trigger] (x & !sm) == sv & !sm
+            implies x & !gm == gv & !gm by {
+            assert((gm & sm) == sm && (gv & !gm) == (sv & !gm) && (x & !sm) == (sv & !sm)
+                ==> x & !gm == gv & !gm) by (bit_vector);
+        };
+    }
     gen.umin <= spec_b.umin
         && gen.umax >= spec_b.umax
         && gen.smin <= spec_b.smin
@@ -1161,13 +1238,81 @@ fn ctx_field_writable(prog_type: u32, off: i64, sz: i64) -> (ok: bool)
     }
 }
 
+/// One pair of operand words `x` and `y` that `a` and `b` allow, for each
+/// operation scalar_alu_bounds tracks: the bit-level facts its result rests on.
+pub open spec fn spec_alu_pair_ok(a: ScalarBounds, b: ScalarBounds, x: u64, y: u64) -> bool {
+    &&& (a.umin == a.umax ==> (a.umin as i64) as u64 == x && (a.umin as i64) as u32 == x as u32)
+    &&& (b.umin == b.umax ==> (b.umin as i64) as u64 == y && (b.umin as i64) as u32 == y as u32)
+    &&& (x & y <= x && x & y <= y)
+    &&& ((x as u32) & (y as u32) <= x as u32 && (x as u32) & (y as u32) <= y as u32)
+    &&& (({
+            let m = (a.tnum.mask & b.tnum.mask) | (a.tnum.mask & b.tnum.value) | (b.tnum.mask & a.tnum.value);
+            (x & y) & !m == (a.tnum.value & b.tnum.value) & !m
+        }))
+    &&& (y < 64 ==> y & 63 == y && a.umin >> y <= x >> y && x >> y <= a.umax >> y
+            && (x >> y) & !(a.tnum.mask >> y) == (a.tnum.value >> y) & !(a.tnum.mask >> y))
+    &&& (y < 64 && a.umax <= u64::MAX >> y ==> a.umin << y <= x << y && x << y <= a.umax << y
+            && (x << y) & !(a.tnum.mask << y) == (a.tnum.value << y) & !(a.tnum.mask << y))
+    &&& (spec_s64((y as i8) as i64 as u64) == (y as i8) as int)
+    &&& (spec_s64((y as i16) as i64 as u64) == (y as i16) as int)
+    &&& (spec_s64((y as i32) as i64 as u64) == (y as i32) as int)
+}
+
+proof fn lemma_alu_pair(is64: bool, op: u8, off: i16, a: ScalarBounds, b: ScalarBounds, x: u64, y: u64)
+    requires
+        spec_scalar_wf(a),
+        spec_scalar_wf(b),
+        spec_scalar_has(a, x),
+        spec_scalar_has(b, y),
+    ensures
+        spec_alu_pair_ok(a, b, x, y),
+{
+    lemma_s64(x);
+    lemma_s64(y);
+    assert((x as i64) as u32 == x as u32) by (bit_vector);
+    assert((y as i64) as u32 == y as u32) by (bit_vector);
+    assert(x & y <= x && x & y <= y) by (bit_vector);
+    let (p, q) = (x as u32, y as u32);
+    assert(p & q <= p && p & q <= q) by (bit_vector);
+    let (am, av, bm, bv) = (a.tnum.mask, a.tnum.value, b.tnum.mask, b.tnum.value);
+    let m = (am & bm) | (am & bv) | (bm & av);
+    assert((x & y) & !m == (av & bv) & !m) by (bit_vector)
+        requires
+            x & !am == av & !am,
+            y & !bm == bv & !bm,
+            m == (am & bm) | (am & bv) | (bm & av);
+    let (lo, hi) = (a.umin, a.umax);
+    if y < 64 {
+        assert(y & 63 == y) by (bit_vector) requires y < 64;
+        assert(lo >> y <= x >> y && x >> y <= hi >> y) by (bit_vector) requires lo <= x, x <= hi;
+        assert((x >> y) & !(am >> y) == (av >> y) & !(am >> y)) by (bit_vector) requires x & !am == av & !am, y < 64;
+        if hi <= u64::MAX >> y {
+            assert(lo << y <= x << y && x << y <= hi << y) by (bit_vector)
+                requires lo <= x, x <= hi, y < 64, hi <= 0xffff_ffff_ffff_ffffu64 >> y;
+            assert((x << y) & !(am << y) == (av << y) & !(am << y)) by (bit_vector) requires x & !am == av & !am, y < 64;
+        }
+    }
+    lemma_s64_of((y as i8) as i64);
+    lemma_s64_of((y as i16) as i64);
+    lemma_s64_of((y as i32) as i64);
+}
+
 fn scalar_alu_bounds(is64: bool, op: u8, off: i16, a: ScalarBounds, b: ScalarBounds) -> (res: ScalarBounds)
     requires
         spec_scalar_wf(a),
         spec_scalar_wf(b),
+        op == BPF_END ==> b.smin == b.smax,
     ensures
         spec_scalar_wf(res),
+        // whatever values the operands hold, the bounds allow the result
+        forall|x: u64, y: u64| #[trigger] spec_scalar_has(a, x) && #[trigger] spec_scalar_has(b, y) ==>
+            (spec_alu_step_word(is64, op, off, x, y) matches Some(v) ==> spec_scalar_has(res, v)),
 {
+    proof {
+        assert forall|x: u64, y: u64| #[trigger] spec_scalar_has(a, x) && #[trigger] spec_scalar_has(b, y) implies
+            spec_alu_pair_ok(a, b, x, y) by { lemma_alu_pair(is64, op, off, a, b, x, y); };
+        assert forall|x: u64| #[trigger] (x & !u64::MAX) == 0u64 & !u64::MAX by { lemma_tnum_any(x); };
+    }
     if op == BPF_END {
         let bw = b.smin;
         if off != 0 {
@@ -1258,6 +1403,12 @@ fn scalar_alu_bounds(is64: bool, op: u8, off: i16, a: ScalarBounds, b: ScalarBou
                     smin: if um <= (i64::MAX as u64) { 0 } else { i64::MIN },
                     smax: if um <= (i64::MAX as u64) { um as i64 } else { i64::MAX },
                 };
+                proof {
+                    assert forall|x: u64, y: u64| #[trigger] spec_scalar_has(a, x) && #[trigger] spec_scalar_has(b, y)
+                        implies spec_scalar_has(res, x & y) by {
+                        assert(spec_alu_pair_ok(a, b, x, y));
+                    };
+                }
                 if let Some(n) = normalize_scalar(res) {
                     return n;
                 }
@@ -1265,8 +1416,7 @@ fn scalar_alu_bounds(is64: bool, op: u8, off: i16, a: ScalarBounds, b: ScalarBou
             }
             BPF_RSH => {
                 if b.umin == b.umax && b.umin < 64 {
-                    #[verifier::truncate]
-                    let sh = b.umin as u32;
+                    let sh = b.umin;
                     let lo = a.umin >> sh;
                     let hi = a.umax >> sh;
                     let res = ScalarBounds {
@@ -1284,8 +1434,7 @@ fn scalar_alu_bounds(is64: bool, op: u8, off: i16, a: ScalarBounds, b: ScalarBou
             }
             BPF_LSH => {
                 if b.umin == b.umax && b.umin < 64 {
-                    #[verifier::truncate]
-                    let sh = b.umin as u32;
+                    let sh = b.umin;
                     let max_pre = u64::MAX >> sh;
                     if a.umax <= max_pre {
                         let lo = a.umin << sh;
@@ -1347,7 +1496,14 @@ fn refine_scalar_const(op: u8, b: ScalarBounds, val: i64, taken: bool, is32: boo
         spec_scalar_wf(b),
     ensures
         res.is_some() ==> spec_scalar_wf(res.unwrap()),
+        is32 ==> res == Some(b),
+        // A value that goes this way is kept, so None (the way is dropped)
+        // means no value goes it.
+        !is32 ==> forall|x: u64| #[trigger] spec_scalar_has(b, x)
+            && spec_jmp_taken(false, op, x, val as u64) == Some(taken) ==>
+            res.is_some() && spec_scalar_has(res.unwrap(), x),
 {
+    proof { lemma_s64_of(val); }
     if is32 {
         return Some(b);
     }
@@ -1440,6 +1596,13 @@ fn refine_scalar_const(op: u8, b: ScalarBounds, val: i64, taken: bool, is32: boo
             }
         }
         _ => {}
+    }
+    proof {
+        assert(uval == val as u64);
+        assert forall|x: u64| #[trigger] spec_scalar_has(b, x) && spec_jmp_taken(false, op, x, uval) == Some(taken)
+            implies spec_scalar_has(r, x) by {
+            assert(spec_s64(uval) == val);
+        };
     }
     normalize_scalar(r)
 }
@@ -2553,6 +2716,45 @@ pub open spec fn spec_ptr_scalar_alu(op: u8, v: RegVal, lo: int, hi: int, nv: Re
     }
 }
 
+/// The word the interpreters use as source operand: the register, or the
+/// immediate, sign-extended for BPF_ALU64 (and as BPF_END's width).
+pub open spec fn spec_alu_src_word(ins: BpfInsn, src_val: u64) -> u64 {
+    if ins.spec_op() == BPF_END {
+        (ins.imm as i64) as u64
+    } else if ins.spec_is_src_reg() {
+        src_val
+    } else if ins.spec_class() == BPF_ALU64 {
+        (ins.imm as i64) as u64
+    } else {
+        (ins.imm as u32) as u64
+    }
+}
+
+/// An accepted ALU step of the checker follows the interpreters. If the old
+/// registers describe the words `x` (dst) and `y` (src), the new dst describes
+/// what spec_alu_step_word makes of them: for every step on a scalar and every
+/// MOV, a pointer's included. A scalar stays a scalar, so arithmetic never makes
+/// a pointer out of a number, and no other register changes. (A pointer plus or
+/// minus a scalar is spec_ptr_scalar_alu's, in step_alu_insn's contract.)
+pub open spec fn spec_alu_step_sound(ins: BpfInsn, regs: [RegVal; 11], new: [RegVal; 11]) -> bool {
+    let dst = ins.spec_dst() as int;
+    let src = ins.spec_src() as int;
+    let is64 = ins.spec_class() == BPF_ALU64;
+    let op = ins.spec_op();
+    let off = if op == BPF_END {
+        if is64 || ins.spec_is_src_reg() { 1i16 } else { 0i16 }
+    } else {
+        ins.off
+    };
+    &&& (op == BPF_MOV || regs[dst] is Scalar) ==> forall|x: u64, y: u64, env: BpfConcEnv|
+        #[trigger] spec_reg_concretizes(regs[dst], x as int, env) && #[trigger] spec_reg_concretizes(regs[src], y as int, env)
+        && (dst == src ==> x == y) ==>
+        (spec_alu_step_word(is64, op, off, x, spec_alu_src_word(ins, y)) matches Some(v) ==>
+            spec_reg_concretizes(new[dst], v as int, env))
+    &&& (op != BPF_MOV && regs[dst] is Scalar) ==> new[dst] is Scalar
+    &&& forall|r: int| 0 <= r < 11 && r != dst ==> #[trigger] new[r] == regs[r]
+}
+
 fn step_alu_insn(
     ins: BpfInsn,
     pc: usize,
@@ -2568,6 +2770,7 @@ fn step_alu_insn(
         dst < 10 && src < 11,
         pc + 1 < _n,
         0 <= ctx_sz && ctx_sz <= 4096,
+        dst == ins.spec_dst() && src == ins.spec_src(),
         old(st).spec_wf(_n as nat, map_metas@.len()),
         forall|k: int| 0 <= k < map_metas@.len() ==> (#[trigger] map_metas@[k]).spec_valid(),
     ensures
@@ -2585,6 +2788,7 @@ fn step_alu_insn(
             && (!ins.spec_is_src_reg() ==> spec_ptr_scalar_alu(ins.spec_op(), old(st).regs[dst as int],
                 ins.imm as int, ins.imm as int, final(st).regs[dst as int]))
         ),
+        res.is_ok() ==> spec_alu_step_sound(ins, old(st).regs, final(st).regs),
 {
     let is64 = ins.class() == BPF_ALU64;
     let op = ins.op();
@@ -5843,7 +6047,7 @@ pub ghost struct BpfConcEnv {
 }
 
 /// The concrete value `x` is one the abstract value `v` describes. Kinds the
-/// checker never lets a program dereference (scalars, map pointers, maybe-null
+/// checker never lets a program dereference (map pointers, maybe-null
 /// pointers, the packet end, function pointers) constrain nothing.
 pub open spec fn spec_reg_concretizes(v: RegVal, x: int, env: BpfConcEnv) -> bool {
     match v {
@@ -5855,6 +6059,7 @@ pub open spec fn spec_reg_concretizes(v: RegVal, x: int, env: BpfConcEnv) -> boo
         RegVal::Packet { off_min, off_max, .. } => off_min <= x - env.pkt_base && x - env.pkt_base <= off_max,
         RegVal::Ringbuf { size, off } => exists|rb: int| #[trigger] (env.rb_rec)(size, rb) && x == rb + off,
         RegVal::SockObj | RegVal::SockPtr(_) => (env.sock_obj)(x),
+        RegVal::Scalar(b) => 0 <= x <= u64::MAX && spec_scalar_has(b, x as u64),
         _ => true,
     }
 }

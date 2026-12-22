@@ -120,7 +120,10 @@ EXPECTED_CASES = [
     "rlimit_cpu_threads",
     "ebpf_checker_refusals",
     "ebpf_program_results",
+    "ebpf_atomics",
     "meminfo_busy_cache",
+    "xattr_error_order",
+    "binder_oneway_read",
     "big_io_fragmented",
     "coarse_clock_fresh",
 ]

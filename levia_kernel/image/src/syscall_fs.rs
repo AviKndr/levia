@@ -4175,6 +4175,11 @@ pub(crate) fn sys_fcntl(fd: i32, cmd: u32, arg: u64) -> R {
                 f.async_fd.store(fd);
             }
             f.flags.store(next);
+            if (cur ^ next) & O_NONBLOCK != 0 {
+                if let Kind::Chr { dev, .. } = &f.kind {
+                    let _ = dev.ioctl(DEV_FIONBIO, if next & O_NONBLOCK != 0 { 1 } else { 0 });
+                }
+            }
             if next & O_ASYNC != 0 {
                 if let Kind::PipeRead(p) | Kind::PipeRW(p) = &f.kind {
                     let fid = Shared::id(&f);
@@ -4352,6 +4357,10 @@ impl crate::uaccess::UserBytes for ProcmapQuery {
     }
 }
 
+/// FIONBIO as a device sees it: the file's O_NONBLOCK is now `arg != 0`, a value
+/// and not an address. sys_ioctl() handles a program's own FIONBIO itself.
+pub(crate) const DEV_FIONBIO: u32 = 0x5421;
+
 fn ioctl_ficlone_check_file(kf: &File) -> Result<(), i32> {
     match &kf.kind {
         Kind::Inode { ns, loc, .. } => {
@@ -4378,6 +4387,9 @@ pub(crate) fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> R {
     if cmd == 0x5421 {
         let on: i32 = match read_val(arg) { Ok(v) => v, Err(_) => return Err(EFAULT) };
         if on != 0 { let _ = f.flags.fetch_or(O_NONBLOCK); } else { let _ = f.flags.fetch_and(!O_NONBLOCK); }
+        if let Kind::Chr { dev, .. } = &f.kind {
+            let _ = dev.ioctl(DEV_FIONBIO, if on != 0 { 1 } else { 0 });
+        }
         return Ok(0);
     }
     if cmd == 0x5452 {
@@ -9385,14 +9397,17 @@ fn check_xattr_inode_perm(v: &Arc<Vfs>, l: Loc, name: &str, attr: &vfs::Attr, is
     Ok(())
 }
 
-pub(crate) fn do_setxattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String>), name_ptr: u64, val_ptr: u64, size: usize, flags: u32) -> R {
-    const XATTR_CREATE: u32 = 1;
-    const XATTR_REPLACE: u32 = 2;
-    if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0 { return Err(EINVAL); }
-    if size > 65536 { return Err(E2BIG); }
+/// setxattr_copy(): the flags, the name, the size and the value, in that
+/// order, all before the file is looked up.
+pub(crate) fn setxattr_copy(name_ptr: u64, val_ptr: u64, size: usize, flags: u32) -> (res: Result<(String, Vec<u8>), i32>)
+    ensures
+        flags > 3u32 ==> res == Err::<(String, Vec<u8>), i32>(EINVAL),
+        res matches Ok(nv) ==> flags <= 3u32 && size <= 65536 && nv.1@.len() == size,
+{
+    // XATTR_CREATE | XATTR_REPLACE
+    if flags > 3 { return Err(EINVAL); }
     let name = read_xattr_name(name_ptr)?;
-    let attr = v.stat(l)?;
-    check_xattr_inode_perm(&v, l, &name, &attr, false)?;
+    if size > 65536 { return Err(E2BIG); }
     let mut val = vfs::vops::vec_zeroed(size);
     if size > 0 {
         match copy_from_user(&mut val, val_ptr) {
@@ -9400,6 +9415,16 @@ pub(crate) fn do_setxattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String>
             Err(e) => return Err(efault(e)),
         }
     }
+    Ok((name, val))
+}
+
+/// `nv` is what setxattr_copy() returned.
+pub(crate) fn do_setxattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String>), nv: (String, Vec<u8>), flags: u32) -> R {
+    const XATTR_CREATE: u32 = 1;
+    const XATTR_REPLACE: u32 = 2;
+    let (name, mut val) = nv;
+    let attr = v.stat(l)?;
+    check_xattr_inode_perm(&v, l, &name, &attr, false)?;
     if vfs::vops::str_eq(&name, "security.selinux") {
         let mut trim = val.len();
         while trim > 0 && val[trim - 1] == 0
@@ -9443,8 +9468,7 @@ pub(crate) fn do_setxattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String>
     Ok(0)
 }
 
-pub(crate) fn do_getxattr((v, l, mode, abs_p): (Arc<Vfs>, Loc, u32, Option<String>), name_ptr: u64, val_ptr: u64, size: usize) -> R {
-    let name = read_xattr_name(name_ptr)?;
+pub(crate) fn do_getxattr((v, l, mode, abs_p): (Arc<Vfs>, Loc, u32, Option<String>), name: String, val_ptr: u64, size: usize) -> R {
     let xa_user = vfs::vops::str_starts_with(&name, "user.");
     if xa_user {
         check_xattr_ns(&name, mode, false)?;
@@ -9598,8 +9622,7 @@ pub(crate) fn do_listxattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String
     Ok(buf.len() as i64)
 }
 
-pub(crate) fn do_removexattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String>), name_ptr: u64) -> R {
-    let name = read_xattr_name(name_ptr)?;
+pub(crate) fn do_removexattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String>), name: String) -> R {
     let attr = v.stat(l)?;
     check_xattr_inode_perm(&v, l, &name, &attr, true)?;
     match v.fs(l).fs_ctl(l.ino, vfs::FsOp::RemoveXattr(&name)) {
@@ -9620,21 +9643,16 @@ pub(crate) fn do_removexattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<Stri
     Ok(0)
 }
 
-pub(crate) fn sys_setxattr(p: Option<(u64, bool)>, n: u64, v: u64, s: usize, f: u32) -> R { do_setxattr(xattr_key(p, -1)?, n, v, s, f) }
+pub(crate) fn sys_setxattr(p: Option<(u64, bool)>, n: u64, v: u64, s: usize, f: u32) -> R {
+    let nv = setxattr_copy(n, v, s, f)?;
+    do_setxattr(xattr_key(p, -1)?, nv, f)
+}
 pub(crate) fn sys_fsetxattr(fd: i32, n: u64, v: u64, s: usize, f: u32) -> R {
+    let nv = setxattr_copy(n, v, s, f)?;
     if let Some(id) = pidfd_xattr_id(fd) {
         // pidfs: simple_xattr_set() on the task's pidfs inode.
-        if f & 0xffff_fffcu32 != 0u32 { return Err(EINVAL); }
-        if s > 65536 { return Err(E2BIG); }
-        let name = read_xattr_name(n)?;
+        let (name, val) = nv;
         pidfs_xattr_check(&name)?;
-        let mut val = vfs::vops::vec_zeroed(s);
-        if s > 0 {
-            match copy_from_user(&mut val, v) {
-                Ok(_) => {}
-                Err(e) => return Err(efault(e)),
-            }
-        }
         let mut map = PIDFS_XATTRS.lock_irqsave();
         if !map.contains_key(&id) {
             map.insert(id, BTreeMap::new());
@@ -9649,12 +9667,15 @@ pub(crate) fn sys_fsetxattr(fd: i32, n: u64, v: u64, s: usize, f: u32) -> R {
         attrs.insert(name, val);
         return Ok(0);
     }
-    do_setxattr(xattr_key(None, fd)?, n, v, s, f)
+    do_setxattr(xattr_key(None, fd)?, nv, f)
 }
-pub(crate) fn sys_getxattr(p: Option<(u64, bool)>, n: u64, v: u64, s: usize) -> R { do_getxattr(xattr_key(p, -1)?, n, v, s) }
+pub(crate) fn sys_getxattr(p: Option<(u64, bool)>, n: u64, v: u64, s: usize) -> R {
+    let name = read_xattr_name(n)?;
+    do_getxattr(xattr_key(p, -1)?, name, v, s)
+}
 pub(crate) fn sys_fgetxattr(fd: i32, n: u64, v: u64, s: usize) -> R {
+    let name = read_xattr_name(n)?;
     if let Some(id) = pidfd_xattr_id(fd) {
-        let name = read_xattr_name(n)?;
         pidfs_xattr_check(&name)?;
         let val = {
             let map = PIDFS_XATTRS.lock_irqsave();
@@ -9673,7 +9694,7 @@ pub(crate) fn sys_fgetxattr(fd: i32, n: u64, v: u64, s: usize) -> R {
             Err(e) => Err(efault(e)),
         };
     }
-    do_getxattr(xattr_key(None, fd)?, n, v, s)
+    do_getxattr(xattr_key(None, fd)?, name, v, s)
 }
 pub(crate) fn sys_listxattr(p: Option<(u64, bool)>, l: u64, s: usize) -> R { do_listxattr(xattr_key(p, -1)?, l, s) }
 pub(crate) fn sys_flistxattr(fd: i32, l: u64, s: usize) -> R {
@@ -9710,10 +9731,13 @@ pub(crate) fn sys_flistxattr(fd: i32, l: u64, s: usize) -> R {
     }
     do_listxattr(xattr_key(None, fd)?, l, s)
 }
-pub(crate) fn sys_removexattr(p: Option<(u64, bool)>, n: u64) -> R { do_removexattr(xattr_key(p, -1)?, n) }
+pub(crate) fn sys_removexattr(p: Option<(u64, bool)>, n: u64) -> R {
+    let name = read_xattr_name(n)?;
+    do_removexattr(xattr_key(p, -1)?, name)
+}
 pub(crate) fn sys_fremovexattr(fd: i32, n: u64) -> R {
+    let name = read_xattr_name(n)?;
     if let Some(id) = pidfd_xattr_id(fd) {
-        let name = read_xattr_name(n)?;
         pidfs_xattr_check(&name)?;
         let mut map = PIDFS_XATTRS.lock_irqsave();
         let a = match map.get_mut(&id) {
@@ -9723,7 +9747,7 @@ pub(crate) fn sys_fremovexattr(fd: i32, n: u64) -> R {
         if a.remove(&name).is_none() { return Err(ENODATA); }
         return Ok(0);
     }
-    do_removexattr(xattr_key(None, fd)?, n)
+    do_removexattr(xattr_key(None, fd)?, name)
 }
 
 // ---- pidfs xattrs ------------------------------------------------------------

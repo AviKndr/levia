@@ -5976,7 +5976,8 @@ fn sys_pselect6(nfds: usize, rd: u64, wr: u64, ex: u64, tmo: u64, sig: u64) -> R
     // core_sys_select(): n is cut to the fd table's size, max_fds, and bits
     // past it are neither read nor written back. Linux's table holds 64 fds,
     // then 128 << k (alloc_fdtable()); the masks stay proportional to it.
-    let nfds = {
+    // Up to 64 the cut never applies, so the table is not locked for it.
+    let nfds = if nfds <= 64 { nfds } else {
         let tlen = match files() {
             Ok(ft) => ft.fds_len(),
             Err(_) => 0,

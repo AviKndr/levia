@@ -1573,7 +1573,8 @@ impl Vfs {
                 WalkFastRes::Err(e) => return Some(Err(e)),
                 WalkFastRes::MountCross { ino, rest_off, symlinks_followed } => {
                     if symlinks_followed { had_abs_sym = true; }
-                    if hops == 0 && !use_owned && cur_start.is_none() && !top_hit {
+                    // Only a mount point's own name: a symlink to it is not one.
+                    if hops == 0 && !use_owned && cur_start.is_none() && !top_hit && !symlinks_followed {
                         if let Some((comp_s, after_slash)) = first_abs_comp(path) {
                             if rest_off == after_slash {
                                 pending_cache_comp = Some(comp_s);

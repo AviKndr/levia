@@ -226,7 +226,8 @@ pub struct BinderContext {
 
 struct BinderFile {
     proc: Shared<BinderProc>,
-    nonblock: bool,
+    /// The open file's O_NONBLOCK: as it was opened, then as FIONBIO says.
+    nonblock: AtomicBoolCell,
 }
 
 exec static BINDER_FILES: SpinLock<BTreeMap<usize, WeakShared<BinderProc>>> =
@@ -2659,6 +2660,18 @@ impl BinderOutBuf {
     }
 }
 
+/// Whether a read may take work queued for the whole process, as Linux's
+/// binder_available_for_proc_work_ilocked() decides it: once, before the read
+/// takes anything. A thread with work of its own is in the middle of a call. A
+/// request added behind that call's BR_TRANSACTION_COMPLETE would run at the
+/// thread's next binder call, under whatever locks it holds by then.
+fn read_takes_proc_work(looper: bool, stack: usize, outbound_sync: usize, own_work: usize) -> (r: bool)
+    ensures
+        r <==> looper && stack == 0 && outbound_sync == 0 && own_work == 0,
+{
+    looper && stack == 0 && outbound_sync == 0 && own_work == 0
+}
+
 fn process_read_buffer(
     proc: &Shared<BinderProc>,
     ubuf: u64,
@@ -2691,6 +2704,7 @@ fn process_read_buffer(
         let mut todo_empty = false;
         let mut did_relay = false;
         let mut sleep_wq: Option<Shared<WaitQueue>> = None;
+        let mut takes_proc = false;
         let mut batch: usize = 0;
         while batch < 256usize
             invariant
@@ -2711,16 +2725,22 @@ fn process_read_buffer(
                 let mut q = proc.work.lock_irqsave();
                 let mut picked = None;
                 let mut from_th = false;
-                let mut can_proc = false;
                 let mut wq_empty: Option<Shared<WaitQueue>> = None;
                 if let Some(th) = q.threads.get_mut(&tid) {
+                    if batch == 1 {
+                        takes_proc = read_takes_proc_work(
+                            th.looper_entered || th.looper_registered,
+                            th.txn_stack.len(),
+                            th.outbound_sync as usize,
+                            th.todo.len(),
+                        );
+                    }
                     picked = th.todo.pop_front();
                     if picked.is_some() {
                         from_th = true;
                     }
-                    can_proc = (th.looper_entered || th.looper_registered) && th.txn_stack.is_empty() && th.outbound_sync == 0;
                 }
-                if picked.is_none() && can_proc && !q.is_frozen && !q.cg_frozen {
+                if picked.is_none() && takes_proc && !q.is_frozen && !q.cg_frozen {
                     picked = q.todo.pop_front();
                 }
                 let rwp = if let Some(ref pitem) = picked {
@@ -2764,11 +2784,11 @@ fn process_read_buffer(
                     }
                     false
                 };
+                todo_empty = picked.is_none() && (q.todo.len() == 0 || takes_proc);
                 (picked, from_th, rwp, wq_empty)
             };
             let Some(item) = next_opt else {
                 sleep_wq = empty_sleep_wq;
-                todo_empty = true;
                 break;
             };
             match item {
@@ -3228,6 +3248,10 @@ impl CharDevice for BinderFile {
     fn write(&self, _: u64, _: &[u8]) -> VfsResult<usize> { Err(EINVAL) }
     fn ioctl(&self, cmd: u32, arg: u64) -> VfsResult<i64> {
         let tid = current_tid();
+        if cmd == crate::syscall_fs::DEV_FIONBIO {
+            self.nonblock.store(arg != 0);
+            return Ok(0);
+        }
         if cmd == BINDER_VERSION {
             let ver = BINDER_CURRENT_PROTOCOL_VERSION;
             if write_val(arg, &ver).is_err() { return Err(EFAULT); }
@@ -3464,7 +3488,7 @@ impl CharDevice for BinderFile {
             let mut new_rc = read_consumed;
             let mut rc_err: i32 = 0;
             if read_size > read_consumed {
-                match process_read_buffer(&self.proc, read_buffer, read_size, read_consumed, self.nonblock) {
+                match process_read_buffer(&self.proc, read_buffer, read_size, read_consumed, self.nonblock.load()) {
                     Ok(v) => new_rc = v,
                     Err(e) => rc_err = e,
                 }
@@ -3552,7 +3576,7 @@ impl CharDeviceNode for BinderDev {
             BINDER_PROCS_ACTIVE.store(true);
         }
         let nonblock = (flags & crate::process::O_NONBLOCK) != 0;
-        Ok(Some(vfs::CharDeviceHandle::new(Arc::new(BinderFile { proc, nonblock }))))
+        Ok(Some(vfs::CharDeviceHandle::new(Arc::new(BinderFile { proc, nonblock: AtomicBoolCell::new(nonblock) }))))
     }
 }
 

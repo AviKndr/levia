@@ -222,11 +222,14 @@ fn enqueue(q: &SpinLock<Vec<(u32, Info)>>, pending: &AtomicU64Cell, sig: u32, in
 
 /// Take one `sig` from `q`, clearing its pending bit when none are left.
 fn dequeue(q: &SpinLock<Vec<(u32, Info)>>, pending: &AtomicU64Cell, sig: u32) -> Info {
-    let (i, still_has) = {
+    let i = {
         let mut g = q.lock_irqsave();
-        dequeue_sigq_entry(&mut *g, sig)
+        let (i, still_has) = dequeue_sigq_entry(&mut *g, sig);
+        // Under the queue's lock, as enqueue() sets it: cleared after it, a
+        // signal sent in between would be lost.
+        if !still_has { let _ = pending.fetch_and(!bit(sig)); }
+        i
     };
-    if !still_has { let _ = pending.fetch_and(!bit(sig)); }
     if info_code(&i) == SI_TIMER {
         let mut out = i;
         let id = decode_si_timer_id(&out);

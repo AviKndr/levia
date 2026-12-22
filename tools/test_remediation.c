@@ -12,6 +12,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/bpf.h>
+#include <linux/android/binder.h>
+#include <linux/android/binderfs.h>
 #include <linux/capability.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
@@ -2513,10 +2515,17 @@ static void case_fd_path_resolved(void) {
         rm_fdp_check("symlink_to_mount", open("/rm_fdp_proc/version", O_RDONLY), "/proc/version", &pass, detail, sizeof(detail), &dl);
         rm_fdp_check("symlink_before_mount", open("/rm_fdp_dot/proc/version", O_RDONLY), "/proc/version", &pass, detail, sizeof(detail), &dl);
         rm_fdp_check("symlink_then_self", open("/rm_fdp_proc/self/stat", O_RDONLY), want, &pass, detail, sizeof(detail), &dl);
+        /* the name is not taken for the mount: a new target counts */
+        unlink("/rm_fdp_proc");
+        if (symlink("tmp", "/rm_fdp_proc") == 0)
+            rm_fdp_check("symlink_retargeted", open("/rm_fdp_proc/rm_fdp/real/f", O_RDONLY), "/tmp/rm_fdp/real/f", &pass, detail, sizeof(detail), &dl);
+        unlink("/rm_fdp_proc");
+        int gone = open("/rm_fdp_proc/version", O_RDONLY);
+        rm_fdp_check("symlink_removed", gone >= 0 ? gone : open("/dev/null", O_RDONLY), "/dev/null", &pass, detail, sizeof(detail), &dl);
     }
     unlink("/rm_fdp_proc");
     unlink("/rm_fdp_dot");
-    report_case("fd_path_resolved", pass, dl ? detail : "15 opens, each resolved");
+    report_case("fd_path_resolved", pass, dl ? detail : "17 opens, each resolved");
 }
 
 /* Batch 28: the names execve gives a new image. comm, AT_EXECFN and a
@@ -5661,6 +5670,123 @@ static void case_ebpf_program_results(void) {
     report_case("ebpf_program_results", ok, det);
 }
 
+/* Programs see the map's own values, not copies: programs on several CPUs
+ * count every run, a program that only reads neither undoes an update nor
+ * brings a deleted key back, and a 32-bit compare-and-exchange compares the
+ * low half of R0. Each map type runs with and without a helper call other than
+ * the lookup, since Levia executes the two kinds of program differently. */
+struct bcat_arg { int prog, calls; unsigned repeat; pthread_barrier_t *start; long err; volatile int *stop; };
+static void *bcat_run(void *v) {
+    struct bcat_arg *w = v;
+    unsigned char pkt[64] = {0};
+    pthread_barrier_wait(w->start);
+    for (int i = 0; w->stop ? !*w->stop : i < w->calls; i++) {
+        union bpf_attr a;
+        memset(&a, 0, sizeof(a));
+        a.test.prog_fd = w->prog;
+        a.test.data_in = (uint64_t)(uintptr_t)pkt;
+        a.test.data_size_in = sizeof(pkt);
+        a.test.repeat = w->repeat;
+        if (bc_bpf(BPF_PROG_TEST_RUN, &a)) w->err = errno;
+    }
+    return NULL;
+}
+static long bcat_elem(int cmd, int m, unsigned key, uint64_t *val) {
+    union bpf_attr a;
+    memset(&a, 0, sizeof(a));
+    a.map_fd = m;
+    a.key = (uint64_t)(uintptr_t)&key;
+    if (cmd != BPF_MAP_DELETE_ELEM) a.value = (uint64_t)(uintptr_t)val;
+    return bc_bpf(cmd, &a) ? -errno : 0;
+}
+#define BCAT_NOP BC_MOVK(7, 0)
+#define BCAT_HELPER INSN_RAW(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_get_socket_cookie)
+/* r2 = the value's address, r0 = 1 << 32 | 5, cmpxchg32 with 9 */
+#define BCAT_CX(d) BC_MOVX(2, d), BC_MOVK(1, 9), BC_MOVK(0, 1), INSN_RAW(BPF_ALU64 | BPF_LSH | BPF_K, 0, 0, 0, 32), \
+        INSN_RAW(BPF_ALU64 | BPF_OR | BPF_K, 0, 0, 0, 5), INSN_RAW(BPF_STX | BPF_ATOMIC | BPF_W, 2, 1, 0, BPF_CMPXCHG)
+#define BCAT_LOAD(p) bc_load(BPF_PROG_TYPE_SOCKET_FILTER, p, sizeof(p) / sizeof((p)[0]))
+static void case_ebpf_atomics(void) {
+    char det[900] = "";
+    int dl = 0, ok = 1;
+    static const struct { int type; const char *name; } T[] = {
+        { BPF_MAP_TYPE_ARRAY, "array" }, { BPF_MAP_TYPE_HASH, "hash" }, { BPF_MAP_TYPE_LRU_HASH, "lru_hash" } };
+    pthread_barrier_t start;
+    for (int t = 0; t < 6; t++) {
+        char name[32];
+        snprintf(name, sizeof(name), "%s%s", T[t / 2].name, t % 2 ? "+helper" : "");
+        struct bpf_insn pre = t % 2 ? (struct bpf_insn)BCAT_HELPER : (struct bpf_insn)BCAT_NOP;
+        int m = bc_map(T[t / 2].type);
+        uint64_t v = 0;
+        if (m < 0 || bcat_elem(BPF_MAP_UPDATE_ELEM, m, 0, &v)) { B40_CHK(0, "%s: map; ", name); if (m >= 0) close(m); continue; }
+        for (int w32 = 0; w32 < 2; w32++) {
+            struct bpf_insn add[] = { pre, BC_LOOKUP(m), INSN_RAW(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2, 0), BC_MOVK(1, 1),
+                INSN_RAW(BPF_STX | BPF_ATOMIC | (w32 ? BPF_W : BPF_DW), 0, 1, 0, BPF_ADD), BC_MOVK(0, 0), BC_EXIT };
+            int fd = BCAT_LOAD(add);
+            B40_CHK(fd >= 0, "%s: load %d; ", name, fd);
+            v = 0;
+            bcat_elem(BPF_MAP_UPDATE_ELEM, m, 0, &v);
+            struct bcat_arg w[3];
+            pthread_t th[3];
+            pthread_barrier_init(&start, NULL, 3);
+            for (int i = 0; i < 3; i++) { w[i] = (struct bcat_arg){ fd, 20, 1000, &start, 0, NULL }; pthread_create(&th[i], NULL, bcat_run, &w[i]); }
+            for (int i = 0; i < 3; i++) { pthread_join(th[i], NULL); B40_CHK(w[i].err == 0, "%s: run errno %ld; ", name, w[i].err); }
+            pthread_barrier_destroy(&start);
+            bcat_elem(BPF_MAP_LOOKUP_ELEM, m, 0, &v);
+            B40_CHK(v == 60000, "%s: %llu of 60000 %s adds; ", name, (unsigned long long)v, w32 ? "32-bit" : "64-bit");
+            if (fd >= 0) close(fd);
+        }
+        v = 5;
+        bcat_elem(BPF_MAP_UPDATE_ELEM, m, 0, &v);
+        struct bpf_insn cx[] = { pre, BC_LOOKUP(m), INSN_RAW(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 6, 0), BCAT_CX(0), BC_EXIT };
+        long r = bc_run(cx, sizeof(cx) / sizeof(cx[0]));
+        bcat_elem(BPF_MAP_LOOKUP_ELEM, m, 0, &v);
+        B40_CHK(r == 5 && v == 9, "%s: cmpxchg32 returned %ld, left %llu; ", name, r, (unsigned long long)v);
+        struct bpf_insn rd[] = { pre, BC_LOOKUP(m), INSN_RAW(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1, 0),
+            INSN_RAW(BPF_LDX | BPF_MEM | BPF_DW, 1, 0, 0, 0), BC_MOVK(0, 0), BC_EXIT };
+        volatile int stop = 0;
+        struct bcat_arg w = { BCAT_LOAD(rd), 0, 100, &start, 0, &stop };
+        pthread_t th;
+        int undone = 0, back = 0;
+        pthread_barrier_init(&start, NULL, 2);
+        pthread_create(&th, NULL, bcat_run, &w);
+        pthread_barrier_wait(&start);
+        for (int i = 0; i < 3000; i++) {
+            uint64_t x = 1000 + i, y = 0;
+            bcat_elem(BPF_MAP_UPDATE_ELEM, m, 0, &x);
+            for (volatile int d = 0; d < 300; d++) {}
+            undone += bcat_elem(BPF_MAP_LOOKUP_ELEM, m, 0, &y) != 0 || y != x;
+            if (t < 2) continue;
+            if (bcat_elem(BPF_MAP_DELETE_ELEM, m, 0, NULL)) back++;
+            for (volatile int d = 0; d < 300; d++) {}
+            back += bcat_elem(BPF_MAP_LOOKUP_ELEM, m, 0, &y) == 0;
+        }
+        stop = 1;
+        pthread_join(th, NULL);
+        pthread_barrier_destroy(&start);
+        B40_CHK(w.err == 0 && undone == 0 && back == 0, "%s: reader errno %ld, %d updates undone, %d deleted keys back; ", name, w.err, undone, back);
+        if (w.prog >= 0) close(w.prog);
+        close(m);
+    }
+    struct bpf_insn st[] = { INSN_RAW(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -8, 5), BC_MOVX(6, 10), INSN_RAW(BPF_ALU64 | BPF_ADD | BPF_K, 6, 0, 0, -8),
+        BCAT_CX(6), INSN_RAW(BPF_LDX | BPF_MEM | BPF_DW, 1, 10, -8, 0), INSN_RAW(BPF_ALU64 | BPF_LSH | BPF_K, 1, 0, 0, 8),
+        INSN_RAW(BPF_ALU64 | BPF_OR | BPF_X, 0, 1, 0, 0), BC_EXIT };
+    BC_RUN("stack cmpxchg32", st, 0x905);
+    /* the repeat count is not cut short */
+    int m = bc_map(BPF_MAP_TYPE_ARRAY);
+    struct bpf_insn one[] = { BC_LOOKUP(m), INSN_RAW(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 2, 0), BC_MOVK(1, 1),
+        INSN_RAW(BPF_STX | BPF_ATOMIC | BPF_DW, 0, 1, 0, BPF_ADD), BC_MOVK(0, 0), BC_EXIT };
+    pthread_barrier_init(&start, NULL, 1);
+    struct bcat_arg w = { BCAT_LOAD(one), 1, 5000, &start, 0, NULL };
+    bcat_run(&w);
+    pthread_barrier_destroy(&start);
+    uint64_t v = 0;
+    bcat_elem(BPF_MAP_LOOKUP_ELEM, m, 0, &v);
+    B40_CHK(w.err == 0 && v == 5000, "repeat 5000 ran %llu times (errno %ld); ", (unsigned long long)v, w.err);
+    if (w.prog >= 0) close(w.prog);
+    if (m >= 0) close(m);
+    report_case("ebpf_atomics", ok, dl ? det : "3 map types, with and without a helper");
+}
+
 static double cc_ts(clockid_t c) { struct timespec x; clock_gettime(c, &x); return x.tv_sec + x.tv_nsec / 1e9; }
 
 /* /proc/meminfo while other CPUs keep the page cache busy: Cached, Mapped and
@@ -5730,6 +5856,185 @@ static void case_meminfo_busy_cache(void) {
     B40_CHK(reads > 100 && low == 0, "%d of %d reads under the quiet %ld kB cached, lowest %ld; ", low, reads, quiet, min);
     B40_CHK(s2 - s0 <= 2048, "Shmem +%ld after the unlink; ", s2 - s0);
     report_case("meminfo_busy_cache", ok, det);
+}
+
+/* The order of the xattr calls' errors (path_setxattrat(), setxattr_copy()):
+ * flags, name, size and the value come before the file is looked up. */
+/* What one BINDER_WRITE_READ returned: how many completions and requests, and
+ * the last request. */
+struct brx { int complete, txn, other; uint32_t last; struct binder_transaction_data t; };
+
+static int binder_wr(int fd, const void *wb, size_t wn, struct brx *out) {
+    uint8_t rb[512];
+    struct binder_write_read wr = {0};
+    memset(out, 0, sizeof *out);
+    wr.write_buffer = (uintptr_t)wb;
+    wr.write_size = wn;
+    wr.read_buffer = (uintptr_t)rb;
+    wr.read_size = sizeof rb;
+    if (ioctl(fd, BINDER_WRITE_READ, &wr) != 0) return -errno;
+    for (size_t o = 0; o + 4 <= wr.read_consumed;) {
+        uint32_t c;
+        memcpy(&c, rb + o, 4);
+        o += 4;
+        if (c == BR_TRANSACTION_COMPLETE) out->complete++;
+        else if (c == BR_TRANSACTION) {
+            out->txn++;
+            memcpy(&out->t, rb + o, sizeof out->t);
+        } else if (c != BR_NOOP) {
+            out->other++;
+            out->last = c;
+        }
+        o += _IOC_SIZE(c);
+    }
+    return 0;
+}
+
+/* Read until a request comes: a node's reference counts are asked for first. */
+static int binder_next_txn(int fd, const void *wb, size_t wn, struct brx *out) {
+    int e = binder_wr(fd, wb, wn, out);
+    for (int i = 0; i < 8 && e == 0 && out->txn == 0; i++) e = binder_wr(fd, NULL, 0, out);
+    return e;
+}
+
+static size_t binder_oneway(uint8_t *b, uint32_t handle, uint32_t code, struct flat_binder_object *obj, binder_size_t *off) {
+    struct binder_transaction_data t = {0};
+    uint32_t c = BC_TRANSACTION;
+    t.target.handle = handle;
+    t.code = code;
+    t.flags = TF_ONE_WAY;
+    if (obj) {
+        t.data_size = sizeof *obj;
+        t.offsets_size = sizeof *off;
+        t.data.ptr.buffer = (uintptr_t)obj;
+        t.data.ptr.offsets = (uintptr_t)off;
+    }
+    memcpy(b, &c, 4);
+    memcpy(b + 4, &t, sizeof t);
+    return 4 + sizeof t;
+}
+
+static int binder_test_dev(void) {
+    int fd = open("/dev/rm_binderfs/rm", O_RDWR | O_CLOEXEC);
+    if (fd >= 0 && mmap(NULL, 131072, PROT_READ, MAP_PRIVATE, fd, 0) == MAP_FAILED) return -1;
+    return fd;
+}
+
+/* Every mount is a binderfs of its own, so only the first process mounts. */
+static int binder_test_open(void) {
+    mkdir("/dev/rm_binderfs", 0755);
+    if (mount("binder", "/dev/rm_binderfs", "binder", 0, NULL) != 0 && errno != EBUSY) return -1;
+    int ctl = open("/dev/rm_binderfs/binder-control", O_RDWR | O_CLOEXEC);
+    struct binderfs_device d = {0};
+    strcpy(d.name, "rm");
+    if (ctl < 0 || (ioctl(ctl, BINDER_CTL_ADD, &d) != 0 && errno != EEXIST)) return -1;
+    close(ctl);
+    return binder_test_dev();
+}
+
+/* A looper thread that makes a one-way call while a request is queued for its
+ * process gets only the call's completion: Linux decides once per read, before
+ * taking anything, whether the thread may take the process's work. A request
+ * added behind the completion runs at the thread's next binder call, under
+ * whatever locks it holds by then. It comes with the next read. */
+static void case_binder_oneway_read(void) {
+    char det[256];
+    int up[2], down[2], st = 0;
+    char c;
+    uint8_t b[512];
+    struct brx r, r2, r3;
+    int fd = binder_test_open();
+    if (fd < 0 || ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) != 0 || pipe(up) || pipe(down)) {
+        snprintf(det, sizeof det, "setup errno=%d", errno);
+        report_case("binder_oneway_read", 0, det);
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(20);
+        close(fd);
+        close(up[0]);
+        close(down[1]);
+        fd = binder_test_dev();
+        struct flat_binder_object o = {0};
+        binder_size_t off = 0;
+        o.hdr.type = BINDER_TYPE_BINDER;
+        o.binder = o.cookie = 0x1000;
+        size_t n = binder_oneway(b, 0, 1, &o, &off);
+        if (fd < 0 || binder_wr(fd, b, n, &r) != 0 || write(up[1], "a", 1) != 1) _exit(1);
+        if (read(down[0], &c, 1) != 1) _exit(2);
+        n = binder_oneway(b, 0, 2, NULL, NULL);
+        if (binder_wr(fd, b, n, &r) != 0 || write(up[1], "b", 1) != 1) _exit(3);
+        if (read(down[0], &c, 1) != 1) _exit(4);
+        _exit(0);
+    }
+    close(up[1]);
+    close(down[0]);
+    uint32_t enter = BC_ENTER_LOOPER;
+    int e1 = -1, e2 = -1, e3 = -1;
+    memset(&r, 0, sizeof r);
+    memset(&r2, 0, sizeof r2);
+    memset(&r3, 0, sizeof r3);
+    if (read(up[0], &c, 1) == 1 && (e1 = binder_next_txn(fd, &enter, 4, &r)) == 0 && r.txn == 1 && r.t.data_size >= sizeof(struct flat_binder_object)) {
+        struct flat_binder_object o;
+        memcpy(&o, (void *)(uintptr_t)r.t.data.ptr.buffer, sizeof o);
+        size_t n = 0;
+        uint32_t cmd = BC_ACQUIRE;
+        memcpy(b, &cmd, 4);
+        memcpy(b + 4, &o.handle, 4);
+        cmd = BC_FREE_BUFFER;
+        memcpy(b + 8, &cmd, 4);
+        memcpy(b + 12, &r.t.data.ptr.buffer, 8);
+        struct binder_write_read wr = {0};
+        wr.write_buffer = (uintptr_t)b;
+        wr.write_size = 20;
+        if (ioctl(fd, BINDER_WRITE_READ, &wr) == 0 && write(down[1], "a", 1) == 1 && read(up[0], &c, 1) == 1) {
+            n = binder_oneway(b, o.handle, 7, NULL, NULL);
+            e2 = binder_wr(fd, b, n, &r2);
+            fcntl(fd, F_SETFL, O_RDWR | O_NONBLOCK);
+            e3 = binder_next_txn(fd, NULL, 0, &r3);
+        }
+    }
+    if (write(down[1], "b", 1) != 1) e3 = -1;
+    kill(pid, SIGKILL);
+    waitpid(pid, &st, 0);
+    close(fd);
+    int ok = e1 == 0 && e2 == 0 && r2.complete == 1 && r2.txn == 0 && e3 == 0 && r3.txn == 1 && r3.t.code == 2;
+    snprintf(det, sizeof det, "first=%d/%d call=%d complete=%d requests=%d code=%u other=%d/%#x next=%d requests=%d code=%u",
+             e1, r.txn, e2, r2.complete, r2.txn, r2.t.code, r2.other, r2.last, e3, r3.txn, r3.t.code);
+    report_case("binder_oneway_read", ok, det);
+}
+
+static void case_xattr_error_order(void) {
+    char det[640] = "", longn[300];
+    int dl = 0, ok = 1;
+    const char *none = "/tmp/rm_xeo_none", *f = "/tmp/rm_xeo_file";
+    memset(longn, 'a', sizeof(longn));
+    longn[299] = 0;
+    mkdir("/tmp", 0777);
+    close(open(f, O_CREAT | O_RDWR, 0600));
+    char v[4] = "abc";
+#define XEO(call, want, what) do { errno = 0; long r_ = (call); int e_ = r_ < 0 ? errno : 0; \
+        B40_CHK(e_ == (want), "%s: errno %d, not %d; ", what, e_, want); } while (0)
+    XEO(setxattr(none, "user.a", v, 3, 8), EINVAL, "bad flags, no file");
+    XEO(setxattr(none, "", v, 3, 0), ERANGE, "empty name, no file");
+    XEO(setxattr(none, longn, v, 3, 0), ERANGE, "long name, no file");
+    XEO(setxattr(none, "user.a", v, 65537, 0), E2BIG, "big value, no file");
+    XEO(setxattr(none, "user.a", (void *)8, 3, 0), EFAULT, "bad value, no file");
+    XEO(setxattr(none, "user.a", v, 3, 0), ENOENT, "no file");
+    XEO(setxattr(f, longn, v, 65537, 0), ERANGE, "long name, big value");
+    XEO(setxattr(f, "", v, 65537, 8), EINVAL, "bad flags, empty name, big value");
+    XEO(setxattr(f, "bogus.a", (void *)8, 3, 0), EFAULT, "bad value, unknown prefix");
+    XEO(fsetxattr(-1, "", v, 3, 0), ERANGE, "empty name, bad fd");
+    XEO(fsetxattr(-1, "user.a", (void *)8, 3, 0), EFAULT, "bad value, bad fd");
+    XEO(fsetxattr(-1, "user.a", v, 3, 0), EBADF, "bad fd");
+    XEO(getxattr(none, "", v, 3), ERANGE, "get: empty name, no file");
+    XEO(fgetxattr(-1, "", v, 3), ERANGE, "get: empty name, bad fd");
+    XEO(removexattr(none, ""), ERANGE, "remove: empty name, no file");
+    XEO(fremovexattr(-1, ""), ERANGE, "remove: empty name, bad fd");
+#undef XEO
+    unlink(f);
+    report_case("xattr_error_order", ok, det);
 }
 
 /* Reads and writes of 1 MiB while free memory has only scattered pages: every
@@ -6017,8 +6322,11 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "rlimit_cpu_threads")) run_case("rlimit_cpu_threads", case_rlimit_cpu_threads);
     if (!only || strstr(only, "ebpf_checker_refusals")) run_case("ebpf_checker_refusals", case_ebpf_checker_refusals);
     if (!only || strstr(only, "meminfo_busy_cache")) run_case("meminfo_busy_cache", case_meminfo_busy_cache);
+    if (!only || strstr(only, "xattr_error_order")) run_case("xattr_error_order", case_xattr_error_order);
+    if (!only || strstr(only, "binder_oneway_read")) run_case("binder_oneway_read", case_binder_oneway_read);
     if (!only || strstr(only, "big_io_fragmented")) run_case("big_io_fragmented", case_big_io_fragmented);
     if (!only || strstr(only, "ebpf_program_results")) run_case("ebpf_program_results", case_ebpf_program_results);
+    if (!only || strstr(only, "ebpf_atomics")) run_case("ebpf_atomics", case_ebpf_atomics);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);

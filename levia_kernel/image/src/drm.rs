@@ -1220,6 +1220,9 @@ impl GemHandleTable {
                 && final(self).entries@.len() == old(self).entries@.len()
                 && (old_h != new_h ==> !final(self).spec_has_handle(old_h))
             ),
+            res.is_ok() ==> forall|cid: u32| #[trigger] Self::seq_handle_map(final(self).entries@, cid)
+                == Self::seq_handle_map(old(self).entries@, cid).remove((cid, old_h))
+                    .insert((cid, new_h), Self::seq_handle_map(old(self).entries@, cid)[(cid, old_h)]),
             res.is_err() ==> final(self).entries@ == old(self).entries@,
     {
         if new_h == 0 {
@@ -1230,6 +1233,15 @@ impl GemHandleTable {
             None => return Err(ENOENT),
         };
         if old_h == new_h {
+            proof {
+                assert forall|cid: u32| #[trigger] Self::seq_handle_map(self.entries@, cid)
+                    == Self::seq_handle_map(self.entries@, cid).remove((cid, old_h))
+                        .insert((cid, new_h), Self::seq_handle_map(self.entries@, cid)[(cid, old_h)]) by {
+                    let v = Self::seq_handle_map(self.entries@, cid);
+                    Self::lemma_handle_map_val(self.entries@, cid, idx as int);
+                    assert(v =~= v.remove((cid, old_h)).insert((cid, new_h), v[(cid, old_h)]));
+                };
+            }
             return Ok(());
         }
         if self.has_handle(new_h) {
@@ -1277,6 +1289,15 @@ impl GemHandleTable {
             assert(self.entries@[len - 1].handle == new_h);
             assert(forall|i: int| 0 <= i < len - 1 ==> self.entries@[i] == mid_entries[i]);
             assert(forall|i: int, j: int| 0 <= i < j < len ==> self.entries@[i].handle != self.entries@[j].handle);
+            assert(mid_entries == old_entries.remove(idx as int));
+            assert(self.entries@.drop_last() =~= mid_entries);
+            assert(old_entries[idx as int].handle == old_h);
+            assert forall|cid: u32| #[trigger] Self::seq_handle_map(self.entries@, cid)
+                == Self::seq_handle_map(old_entries, cid).remove((cid, old_h))
+                    .insert((cid, new_h), Self::seq_handle_map(old_entries, cid)[(cid, old_h)]) by {
+                Self::lemma_handle_map_val(old_entries, cid, idx as int);
+                Self::lemma_handle_map_remove(old_entries, idx as int, cid);
+            };
         }
         Ok(())
     }
@@ -1288,6 +1309,10 @@ impl GemHandleTable {
             final(self).wf(),
             final(self).entries@.len() == 0,
             out@.len() == old(self).entries@.len(),
+            // each entry's object is handed out once, so its reference is dropped once
+            forall|i: int| 0 <= i < out@.len() ==>
+                #[trigger] out@[i] == old(self).entries@[out@.len() - 1 - i].gem,
+            forall|cid: u32| #[trigger] Self::seq_handle_map(final(self).entries@, cid) == Map::<(u32, u32), u64>::empty(),
     {
         let old_entries = vfs::vops::mem_replace(&mut self.entries, Vec::new());
         let mut out = Vec::with_capacity(old_entries.len());
@@ -1295,6 +1320,9 @@ impl GemHandleTable {
         while rest.len() > 0
             invariant
                 out@.len() + rest@.len() == old(self).entries@.len(),
+                rest@ == old(self).entries@.take(rest@.len() as int),
+                forall|i: int| 0 <= i < out@.len() ==>
+                    #[trigger] out@[i] == old(self).entries@[old(self).entries@.len() - 1 - i].gem,
             decreases rest@.len(),
         {
             if let Some(e) = rest.pop() {
@@ -1978,6 +2006,16 @@ pub open spec fn drm_gem_gc_obj(
     }
 }
 
+/// GEM_CHANGE_HANDLE: the object is known by `h2` instead of `h`.
+pub open spec fn drm_gem_change_handle_step(m: DrmGemModel, cid: u32, h: u32, h2: u32) -> DrmGemModel {
+    let id = m.handles[(cid, h)];
+    DrmGemModel {
+        handles: m.handles.remove((cid, h)).insert((cid, h2), id),
+        handle_owners: m.handle_owners.insert(id, m.handle_owners[id].remove((cid, h)).insert((cid, h2))),
+        ..m
+    }
+}
+
 pub open spec fn drm_gem_close_handle_step(m: DrmGemModel, cid: u32, h: u32) -> DrmGemModel {
     let id = m.handles[(cid, h)];
     let ho = m.handle_owners[id].remove((cid, h));
@@ -2027,7 +2065,9 @@ pub open spec fn drm_gem_client_handles(m: DrmGemModel, cid: u32) -> Map<(u32, u
 /// remove_handle, whose ensures say the view loses exactly (cid, h). So if a
 /// client's table view equals the model's handles for that client before an
 /// operation, it equals them after the matching step, and no other client's
-/// handles change.
+/// handles change. GEM_CHANGE_HANDLE (drm_gem_change_handle_step) goes through
+/// change_handle in the same way, keeps the model's invariant and changes no
+/// object's reference count.
 pub proof fn theorem_handle_table_refines_model(
     m: DrmGemModel,
     cid: u32,
@@ -2037,10 +2077,18 @@ pub proof fn theorem_handle_table_refines_model(
     na: GemMmapAlloc,
     view: Map<(u32, u32), u64>,
     c: u32,
+    h2: u32,
 )
     requires
         drm_gem_client_handles(m, cid) == view,
     ensures
+        view.contains_key((cid, h)) ==> drm_gem_client_handles(drm_gem_change_handle_step(m, cid, h, h2), cid)
+            == view.remove((cid, h)).insert((cid, h2), view[(cid, h)]),
+        c != cid ==> drm_gem_client_handles(drm_gem_change_handle_step(m, cid, h, h2), c) == drm_gem_client_handles(m, c),
+        (drm_gem_inv(m) && view.contains_key((cid, h)) && !view.contains_key((cid, h2)) && h2 >= 1u32) ==> (
+            drm_gem_inv(drm_gem_change_handle_step(m, cid, h, h2))
+            && drm_gem_change_handle_step(m, cid, h, h2).refs == m.refs
+        ),
         drm_gem_client_handles(drm_gem_add_handle_step(m, cid, h, id), cid) == view.insert((cid, h), id),
         drm_gem_client_handles(drm_gem_create_step(m, cid, h, meta, na), cid) == view.insert((cid, h), meta.obj_id),
         drm_gem_client_handles(drm_gem_close_handle_step(m, cid, h), cid) == view.remove((cid, h)),
@@ -2057,6 +2105,17 @@ pub proof fn theorem_handle_table_refines_model(
     assert(drm_gem_client_handles(ma, cid) =~= view.insert((cid, h), id));
     assert(drm_gem_client_handles(mc, cid) =~= view.insert((cid, h), meta.obj_id));
     assert(drm_gem_client_handles(mx, cid) =~= view.remove((cid, h)));
+    let mh = drm_gem_change_handle_step(m, cid, h, h2);
+    assert(view.contains_key((cid, h)) ==> m.handles.contains_key((cid, h)) && view[(cid, h)] == m.handles[(cid, h)]);
+    if view.contains_key((cid, h)) {
+        assert(drm_gem_client_handles(mh, cid) =~= view.remove((cid, h)).insert((cid, h2), view[(cid, h)]));
+    }
+    if c != cid {
+        assert(drm_gem_client_handles(mh, c) =~= drm_gem_client_handles(m, c));
+    }
+    if drm_gem_inv(m) && view.contains_key((cid, h)) && !view.contains_key((cid, h2)) && h2 >= 1u32 {
+        theorem_drm_gem_change_handle(m, cid, h, h2);
+    }
     if c != cid {
         assert(drm_gem_client_handles(ma, c) =~= drm_gem_client_handles(m, c));
         assert(drm_gem_client_handles(mc, c) =~= drm_gem_client_handles(m, c));
@@ -2162,6 +2221,53 @@ pub proof fn theorem_drm_gem_flink(m: DrmGemModel, id: u64, flink: u32)
                 && (m.obj_flink.contains_key(id) ==> m2.obj_flink[id] == m.obj_flink[id])
         }),
 {
+}
+
+pub proof fn theorem_drm_gem_change_handle(m: DrmGemModel, cid: u32, h: u32, h2: u32)
+    requires
+        drm_gem_inv(m),
+        h2 >= 1u32,
+        m.handles.contains_key((cid, h)),
+        !m.handles.contains_key((cid, h2)),
+    ensures
+        drm_gem_inv(drm_gem_change_handle_step(m, cid, h, h2)),
+{
+    let m2 = drm_gem_change_handle_step(m, cid, h, h2);
+    let id = m.handles[(cid, h)];
+    let ho = m.handle_owners[id];
+    assert(ho.contains((cid, h)));
+    assert(!ho.contains((cid, h2))) by {
+        if ho.contains((cid, h2)) {
+            assert(m.handles.contains_key((cid, h2)));
+        }
+    };
+    let ho2 = ho.remove((cid, h)).insert((cid, h2));
+    assert(m2.handle_owners[id] == ho2);
+    assert(ho2.len() == ho.len());
+    assert forall|k: (u32, u32)| #[trigger] m2.handles.contains_key(k) implies (
+        k.1 >= 1u32
+        && m2.objs.contains_key(m2.handles[k])
+        && m2.handle_owners.contains_key(m2.handles[k])
+        && m2.handle_owners[m2.handles[k]].contains(k)
+    ) by {
+        if k != (cid, h2) {
+            assert(m.handles.contains_key(k));
+        }
+    };
+    assert forall|oid: u64, k: (u32, u32)|
+        m2.handle_owners.contains_key(oid) && (#[trigger] m2.handle_owners[oid].contains(k)) implies
+        m2.objs.contains_key(oid) && m2.handles.contains_key(k) && m2.handles[k] == oid
+    by {
+        if !(oid == id && k == (cid, h2)) {
+            assert(m.handle_owners[oid].contains(k));
+        }
+    };
+    assert forall|oid: u64| #[trigger] m2.refs.contains_key(oid) implies (
+        m2.refs[oid] >= 1nat
+        && m2.refs[oid] == m2.handle_owners[oid].len() + m2.prime_owners[oid].len()
+    ) by {
+        assert(m.refs.contains_key(oid));
+    };
 }
 
 pub proof fn theorem_drm_gem_add_handle(m: DrmGemModel, cid: u32, h: u32, id: u64)
