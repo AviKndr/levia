@@ -1682,6 +1682,18 @@ pub struct PagedVec<T> {
 pub const PAGED_VEC_BLOCK: usize = 256;
 
 impl<T> PagedVec<T> {
+    /// Every block but the last is full, and `n` counts the entries.
+    /// `new` starts so and every operation keeps it.
+    pub closed spec fn wf(&self) -> bool {
+        &&& forall|b: int| 0 <= b < self.blocks@.len() ==> (#[trigger] self.blocks@[b])@.len() <= PAGED_VEC_BLOCK
+        &&& forall|b: int| 0 <= b < self.blocks@.len() - 1 ==> (#[trigger] self.blocks@[b])@.len() == PAGED_VEC_BLOCK
+        &&& self.n == if self.blocks@.len() == 0 {
+            0
+        } else {
+            (self.blocks@.len() - 1) * PAGED_VEC_BLOCK + self.blocks@.last()@.len()
+        }
+    }
+
     pub closed spec fn count(&self) -> nat {
         self.n as nat
     }
@@ -1691,7 +1703,7 @@ impl<T> PagedVec<T> {
     }
 
     pub fn new() -> (s: Self)
-        ensures s.count() == 0,
+        ensures s.count() == 0, s.wf(),
     {
         PagedVec { blocks: Vec::new(), n: 0 }
     }
@@ -1713,25 +1725,28 @@ impl<T> PagedVec<T> {
     pub fn push(&mut self, val: T)
         ensures
             old(self).count() < usize::MAX ==> final(self).count() == old(self).count() + 1,
+            old(self).wf() && old(self).count() < usize::MAX ==> final(self).wf(),
     {
         let mut last = match self.blocks.pop() {
-            Some(b) if b.len() < PAGED_VEC_BLOCK => b,
-            Some(b) => {
+            Some(b) => if b.len() < PAGED_VEC_BLOCK {
+                b
+            } else {
                 self.blocks.push(b);
                 Vec::with_capacity(PAGED_VEC_BLOCK)
-            }
-            None => Vec::with_capacity(PAGED_VEC_BLOCK),
+            },
+            // most lists are short: the first block grows as a `Vec` does
+            None => Vec::new(),
         };
         last.push(val);
         self.blocks.push(last);
         self.n = self.n.saturating_add(1);
     }
 
-    /// Every block but the last is full.
     #[cfg_attr(not(verus_keep_ghost), inline)]
     pub fn get(&self, i: usize) -> (r: Option<&T>)
         ensures
             i >= self.count() ==> r.is_none(),
+            self.wf() ==> r.is_some() == (i < self.count()),
     {
         let b = i / PAGED_VEC_BLOCK;
         let k = i % PAGED_VEC_BLOCK;
@@ -1747,6 +1762,7 @@ impl<T> PagedVec<T> {
         ensures
             r.is_none() == (old(self).block_count() == 0),
             r.is_some() ==> final(self).block_count() == old(self).block_count() - 1,
+            old(self).wf() ==> final(self).wf(),
     {
         match self.blocks.pop() {
             Some(b) => {
@@ -1767,6 +1783,7 @@ impl<T> PagedVec<T> {
     pub fn clear(&mut self)
         ensures
             final(self).count() == 0,
+            final(self).wf(),
     {
         self.n = 0;
         self.blocks.clear();

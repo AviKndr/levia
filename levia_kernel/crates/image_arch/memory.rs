@@ -922,7 +922,13 @@ fn reserve_alloc(size: usize) -> (addr: Option<usize>)
         let base = RESERVE_BASE[(s / 4) as usize].load();
         let bit = 1u32 << s;
         if base != 0 && (RESERVE_USED.load() & bit) == 0 && (RESERVE_USED.fetch_or(bit) & bit) == 0 {
-            let _ = RESERVE_HITS.fetch_add(1);
+            if RESERVE_HITS.fetch_add(1) == 0 {
+                let mut line = crate::console::KLine::new();
+                line.push_str("kmalloc: no contiguous memory, using the boot reserve (first: ");
+                line.push_dec_u64(size as u64);
+                line.push_str(" bytes)");
+                line.print_line();
+            }
             return base.checked_add((s % 4) as usize * RESERVE_BLOCK_BYTES);
         }
         s += 1;
