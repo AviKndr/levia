@@ -5587,6 +5587,37 @@ static void case_itimer_cpu_time(void) {
     report_case("itimer_cpu_time", ok, det);
 }
 
+/* /proc/<pid>/syscall shows all six arguments of the call a thread sleeps in,
+ * and those of a read of one's own file. b120 printed 0x0 for the third to
+ * the sixth. */
+static void case_proc_syscall_args(void) {
+    char det[420] = "", b[256] = "", want[128], p[64];
+    int dl = 0, ok = 1, st;
+    static int word = 7;
+    pid_t c = fork();
+    if (c == 0) {
+        syscall(SYS_futex, &word, 9 /* WAIT_BITSET */ | 128, 7, NULL, 0x1234, 0x5a5a);
+        _exit(0);
+    }
+    usleep(200000);
+    snprintf(p, sizeof p, "/proc/%d/syscall", (int)c);
+    int fd = open(p, O_RDONLY);
+    ssize_t n = read(fd, b, sizeof b - 1);
+    b[n > 0 ? n : 0] = 0;
+    close(fd);
+    snprintf(want, sizeof want, "98 0x%lx 0x89 0x7 0x0 0x1234 0x5a5a 0x", (unsigned long)&word);
+    B40_CHK(!strncmp(b, want, strlen(want)), "asleep: %.120s, want %s; ", b, want);
+    kill(c, SIGKILL);
+    waitpid(c, &st, 0);
+    fd = open("/proc/self/syscall", O_RDONLY);
+    memset(b, 0, sizeof b);
+    n = read(fd, b, 200);
+    snprintf(want, sizeof want, "63 0x%x 0x%lx 0xc8 0x", fd, (unsigned long)b);
+    B40_CHK(!strncmp(b, want, strlen(want)), "self: %.120s, want %s; ", b, want);
+    close(fd);
+    report_case("proc_syscall_args", ok, det);
+}
+
 /* Batch 57: programs the checker must refuse. b113 loaded every one of them,
  * and the JIT then ran their loads and stores unchecked. `want` is stock
  * 7.3's errno; 0 marks a control that must load, -1 a refusal whose errno
@@ -5975,7 +6006,7 @@ static void case_meminfo_busy_cache(void) {
  * flags, name, size and the value come before the file is looked up. */
 /* What one BINDER_WRITE_READ returned: how many completions and requests, and
  * the last request. */
-struct brx { int complete, txn, other; uint32_t last; struct binder_transaction_data t; };
+struct brx { int complete, txn, dead, other; uint32_t last; struct binder_transaction_data t; };
 
 static int binder_wr(int fd, const void *wb, size_t wn, struct brx *out) {
     uint8_t rb[512];
@@ -5997,6 +6028,7 @@ static int binder_wr(int fd, const void *wb, size_t wn, struct brx *out) {
         } else if (c != BR_NOOP) {
             out->other++;
             out->last = c;
+            if (c == BR_DEAD_BINDER) out->dead++;
         }
         o += _IOC_SIZE(c);
     }
@@ -6116,6 +6148,98 @@ static void case_binder_oneway_read(void) {
     snprintf(det, sizeof det, "first=%d/%d call=%d complete=%d requests=%d code=%u other=%d/%#x next=%d requests=%d code=%u",
              e1, r.txn, e2, r2.complete, r2.txn, r2.t.code, r2.other, r2.last, e3, r3.txn, r3.t.code);
     report_case("binder_oneway_read", ok, det);
+}
+
+/* One BR_DEAD_BINDER ends a read ("DEAD_BINDER notifications can cause
+ * transactions", binder_thread_read()), and a notice asked for on a dead node
+ * is work for the process, not the asking thread. b120 returned both notices
+ * in one read, and libbinder ran the second one's handler inside the first's
+ * call: mediaserver deadlocked on ResourceManagerService's lock. */
+static void case_binder_death_read(void) {
+    char det[256];
+    int up[2], st = 0, e = 0, ok = 0;
+    char c;
+    uint8_t b[512];
+    struct brx r, r1, r2, r3, r4;
+    uint32_t handle[2] = {0, 0}, cmd, enter = BC_ENTER_LOOPER;
+    memset(&r1, 0, sizeof r1);
+    r2 = r3 = r4 = r1;
+    int fd = binder_test_open();
+    if (fd < 0 || ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) != 0 || pipe(up)) {
+        snprintf(det, sizeof det, "setup errno=%d", errno);
+        report_case("binder_death_read", 0, det);
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(20);
+        close(fd);
+        fd = binder_test_dev();
+        for (int i = 0; i < 2; i++) {
+            struct flat_binder_object o = {0};
+            binder_size_t off = 0;
+            o.hdr.type = BINDER_TYPE_BINDER;
+            o.binder = o.cookie = 0x1000 * (i + 1);
+            size_t n = binder_oneway(b, 0, 1, &o, &off);
+            if (fd < 0 || binder_wr(fd, b, n, &r) != 0) _exit(1);
+        }
+        pause();
+        _exit(0);
+    }
+    for (int i = 0; i < 2 && e == 0; i++) {
+        e = binder_next_txn(fd, i ? NULL : &enter, i ? 0 : 4, &r);
+        if (e || r.txn != 1 || r.t.data_size < sizeof(struct flat_binder_object)) { e = e ? e : -1; break; }
+        struct flat_binder_object o;
+        memcpy(&o, (void *)(uintptr_t)r.t.data.ptr.buffer, sizeof o);
+        handle[i] = o.handle;
+        uint64_t cookie = 0x11 * (i + 1);
+        cmd = BC_ACQUIRE;
+        memcpy(b, &cmd, 4);
+        memcpy(b + 4, &o.handle, 4);
+        cmd = BC_REQUEST_DEATH_NOTIFICATION;
+        memcpy(b + 8, &cmd, 4);
+        memcpy(b + 12, &o.handle, 4);
+        memcpy(b + 16, &cookie, 8);
+        cmd = BC_FREE_BUFFER;
+        memcpy(b + 24, &cmd, 4);
+        memcpy(b + 28, &r.t.data.ptr.buffer, 8);
+        struct binder_write_read wr = {0};
+        wr.write_buffer = (uintptr_t)b;
+        wr.write_size = 36;
+        if (ioctl(fd, BINDER_WRITE_READ, &wr) != 0) e = -errno;
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, &st, 0);
+    usleep(200000); /* the release runs from a work queue */
+    fcntl(fd, F_SETFL, O_RDWR | O_NONBLOCK);
+    if (e == 0) {
+        int e1 = binder_wr(fd, NULL, 0, &r1), e2 = binder_wr(fd, NULL, 0, &r2);
+        /* a second notice for the first node, which is dead by now */
+        uint64_t cookie = 0x11;
+        cmd = BC_DEAD_BINDER_DONE;
+        memcpy(b, &cmd, 4);
+        memcpy(b + 4, &cookie, 8);
+        cmd = BC_CLEAR_DEATH_NOTIFICATION;
+        memcpy(b + 12, &cmd, 4);
+        memcpy(b + 16, &handle[0], 4);
+        memcpy(b + 20, &cookie, 8);
+        e = binder_wr(fd, b, 28, &r);
+        struct binder_write_read wr = {0};
+        cookie = 0x33;
+        cmd = BC_REQUEST_DEATH_NOTIFICATION;
+        memcpy(b, &cmd, 4);
+        memcpy(b + 4, &handle[0], 4);
+        memcpy(b + 8, &cookie, 8);
+        wr.write_buffer = (uintptr_t)b;
+        wr.write_size = 16;
+        if (ioctl(fd, BINDER_WRITE_READ, &wr) != 0) e = -errno;
+        int e3 = binder_wr(fd, b, binder_oneway(b, handle[1], 7, NULL, NULL), &r3);
+        int e4 = binder_wr(fd, NULL, 0, &r4);
+        ok = e == 0 && e1 == 0 && e2 == 0 && e3 == 0 && e4 == 0 && r1.dead == 1 && r2.dead == 1 && r3.dead == 0 && r3.last == BR_DEAD_REPLY && r4.dead == 1;
+        snprintf(det, sizeof det, "e=%d notices per read=%d,%d (%d,%d); call to a dead node: notices=%d last=%#x (%d), next read=%d (%d)", e, r1.dead, r2.dead, e1, e2, r3.dead, r3.last, e3, r4.dead, e4);
+    } else snprintf(det, sizeof det, "objects: %d", e);
+    close(fd);
+    report_case("binder_death_read", ok, det);
 }
 
 static void case_xattr_error_order(void) {
@@ -6629,12 +6753,14 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "rlimit_cpu_threads")) run_case("rlimit_cpu_threads", case_rlimit_cpu_threads);
     if (!only || strstr(only, "cpu_timer_target")) run_case("cpu_timer_target", case_cpu_timer_target);
     if (!only || strstr(only, "itimer_cpu_time")) run_case("itimer_cpu_time", case_itimer_cpu_time);
+    if (!only || strstr(only, "proc_syscall_args")) run_case("proc_syscall_args", case_proc_syscall_args);
     if (!only || strstr(only, "ebpf_checker_refusals")) run_case("ebpf_checker_refusals", case_ebpf_checker_refusals);
     if (!only || strstr(only, "meminfo_busy_cache")) run_case("meminfo_busy_cache", case_meminfo_busy_cache);
     if (!only || strstr(only, "proc_status_mem")) run_case("proc_status_mem", case_proc_status_mem);
     if (!only || strstr(only, "cache_refaults")) run_case("cache_refaults", case_cache_refaults);
     if (!only || strstr(only, "xattr_error_order")) run_case("xattr_error_order", case_xattr_error_order);
     if (!only || strstr(only, "binder_oneway_read")) run_case("binder_oneway_read", case_binder_oneway_read);
+    if (!only || strstr(only, "binder_death_read")) run_case("binder_death_read", case_binder_death_read);
     if (!only || strstr(only, "big_io_fragmented")) run_case("big_io_fragmented", case_big_io_fragmented);
     if (!only || strstr(only, "ebpf_program_results")) run_case("ebpf_program_results", case_ebpf_program_results);
     if (!only || strstr(only, "ebpf_atomics")) run_case("ebpf_atomics", case_ebpf_atomics);

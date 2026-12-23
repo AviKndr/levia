@@ -2485,8 +2485,8 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
                         if inner.dead {
                             let mut q = proc.work.lock_irqsave();
                             q.dead_notifs_inflight.insert(cookie, false);
-                            push_thread_todo(&mut q, tid, BinderWork::DeadBinder(cookie));
-                            wake_wq = take_thread_wq(&q, tid);
+                            q.todo.push_back(BinderWork::DeadBinder(cookie));
+                            wake_wq = pop_one_looper_wq(&mut q);
                         } else {
                             inner.death_listeners.push((Shared::downgrade(proc), cookie));
                         }
@@ -2527,8 +2527,8 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
                 }
                 if let Some(w) = wake_wq {
                     w.wake_all();
-                    proc.hub.notify();
                 }
+                proc.hub.notify();
             }
         } else if cmd == BC_DEAD_BINDER_DONE {
             if kbuf.len() - consumed < 8 { return Err(EINVAL); }
@@ -2962,6 +2962,10 @@ fn process_read_buffer(
                     out.push_u32_le(BR_DEAD_BINDER);
                     out.push_u64_le(cookie);
                     got_any = true;
+                    // One notice ends the read: its handler makes calls, and
+                    // libbinder would run a second notice from this buffer
+                    // inside them, under the handler's locks.
+                    break;
                 }
                 BinderWork::ClearDeathDone(cookie) => {
                     if max_bytes < out.len() || max_bytes - out.len() < 12 {

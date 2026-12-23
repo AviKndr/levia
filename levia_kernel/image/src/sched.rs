@@ -2336,24 +2336,6 @@ pub fn current_cg_v2_raw() -> u64 {
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
-pub fn current_syscall_enter(nr: u64, a0: u64, a1: u64, sp: u64, pc: u64) {
-    if let Some(th) = current_thread_ref() {
-        th.cur_syscall_a0.store_relaxed(a0);
-        th.cur_syscall_a1.store_relaxed(a1);
-        th.cur_syscall_sp.store_relaxed(sp);
-        th.cur_syscall_pc.store_relaxed(pc);
-        th.cur_syscall_nr.store_relaxed(nr);
-    }
-}
-
-#[cfg_attr(not(verus_keep_ghost), inline(always))]
-pub fn current_syscall_exit() {
-    if let Some(th) = current_thread_ref() {
-        th.cur_syscall_nr.store_relaxed(u64::MAX);
-    }
-}
-
-#[cfg_attr(not(verus_keep_ghost), inline(always))]
 pub fn current_account_io_fast(is_write: bool, bytes: u64) {
     if let Some(th) = current_thread_ref() {
         if is_write {

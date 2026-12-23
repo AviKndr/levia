@@ -2588,21 +2588,9 @@ impl ProcFs {
                 let target_tid = if idx != 0 { idx } else { p.pid };
                 let th_opt = process::TIDS.lock_irqsave().get(&target_tid).cloned();
                 let mut s = String::new();
-                if let Some(th) = th_opt {
-                    let nr = th.cur_syscall_nr.load_relaxed();
-                    if nr == u64::MAX {
-                        s.push_str("running\n");
-                    } else {
-                        vfs::vops::push_dec_u64(&mut s, nr);
-                        s.push_str(" 0x"); vfs::vops::push_hex_u64(&mut s, th.cur_syscall_a0.load_relaxed());
-                        s.push_str(" 0x"); vfs::vops::push_hex_u64(&mut s, th.cur_syscall_a1.load_relaxed());
-                        s.push_str(" 0x0 0x0 0x0 0x0 0x");
-                        vfs::vops::push_hex_u64(&mut s, th.cur_syscall_sp.load_relaxed());
-                        s.push_str(" 0x"); vfs::vops::push_hex_u64(&mut s, th.cur_syscall_pc.load_relaxed());
-                        s.push('\n');
-                    }
-                } else {
-                    s.push_str("running\n");
+                match th_opt {
+                    Some(th) => fmt_task_syscall(&mut s, &th),
+                    None => s.push_str("-1 0x0 0x0\n"),
                 }
                 vfs::vops::vec_from_slice(s.as_str().as_bytes())
             }
@@ -3118,6 +3106,49 @@ fn parse_map_files_name(b: &[u8]) -> (r: Option<(u64, u64)>)
         return None;
     }
     Some((vals[0], vals[1]))
+}
+
+/// proc_pid_syscall(): the call `th` sleeps in, with all six arguments, or -1
+/// when it sleeps outside a system call (a page fault); "running" on a CPU.
+/// The registers are the ones its kernel entry saved.
+fn fmt_task_syscall(s: &mut String, th: &Arc<process::Thread>) {
+    let me = match process::current_thread() {
+        Some(c) => c.tid == th.tid,
+        None => false,
+    };
+    let task = match th.task_get() {
+        Some(t) if t.stack_base() != 0 => t,
+        _ => {
+            s.push_str("-1 0x0 0x0\n");
+            return;
+        }
+    };
+    let mut r = uapi::PtRegs::default();
+    if me || !task.on_cpu.load() {
+        let frame = task.user_frame();
+        crate::sched::arch_sched_op(crate::sched::ArchSchedOp::ReadPtRegs { frame, out: &mut r });
+    }
+    let nr = r.syscallno;
+    if !me && task.on_cpu.load() {
+        s.push_str("running\n");
+        return;
+    }
+    if nr < 0 {
+        s.push_str("-1");
+    } else {
+        vfs::vops::push_dec_u64(s, nr as u64);
+        s.push_str(" 0x"); vfs::vops::push_hex_u64(s, r.orig_x0);
+        let mut i: usize = 1;
+        while i < 6
+            decreases 6 - i,
+        {
+            s.push_str(" 0x"); vfs::vops::push_hex_u64(s, r.user_regs.regs[i]);
+            i += 1;
+        }
+    }
+    s.push_str(" 0x"); vfs::vops::push_hex_u64(s, r.user_regs.sp);
+    s.push_str(" 0x"); vfs::vops::push_hex_u64(s, r.user_regs.pc);
+    s.push('\n');
 }
 
 fn proc_ptrace_read_ok(p: &Arc<Process>) -> Result<(), i32> {

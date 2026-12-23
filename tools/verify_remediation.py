@@ -120,6 +120,7 @@ EXPECTED_CASES = [
     "rlimit_cpu_threads",
     "cpu_timer_target",
     "itimer_cpu_time",
+    "proc_syscall_args",
     "ebpf_checker_refusals",
     "ebpf_program_results",
     "ebpf_atomics",
@@ -128,6 +129,7 @@ EXPECTED_CASES = [
     "proc_status_mem",
     "xattr_error_order",
     "binder_oneway_read",
+    "binder_death_read",
     "big_io_fragmented",
     "coarse_clock_fresh",
 ]

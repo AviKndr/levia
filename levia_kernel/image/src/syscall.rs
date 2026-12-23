@@ -5284,7 +5284,10 @@ fn itimer_arm(p: &alloc::sync::Arc<process::Process>, k: usize, at: u64, gen: u6
     }));
 }
 
-fn tv_ns(v: [i64; 2]) -> Result<u64, i32> {
+fn tv_ns(v: [i64; 2]) -> (r: Result<u64, i32>)
+    ensures
+        r.is_ok() <==> v@[0] >= 0 && 0 <= v@[1] < 1_000_000,
+{
     if v[0] < 0 || v[1] < 0 || v[1] >= 1_000_000 { return Err(EINVAL); }
     Ok((v[0] as u64).saturating_mul(1_000_000_000).saturating_add((v[1] as u64) * 1000))
 }
@@ -7436,21 +7439,12 @@ pub fn dispatch(regs: &mut PtRegs) {
     {
         let off_raw = regs.user_regs.regs[3] as i64;
         if off_raw >= 0 {
-            // It can wait for the disk: /proc/<pid>/syscall shows it meanwhile.
-            sched::current_syscall_enter(
-                nr as u64,
-                regs.user_regs.regs[0],
-                regs.user_regs.regs[1],
-                regs.user_regs.sp,
-                regs.user_regs.pc,
-            );
             let res = sys_read(
                 regs.user_regs.regs[0] as i32,
                 regs.user_regs.regs[1],
                 regs.user_regs.regs[2] as usize,
                 Some(off_raw as u64),
             );
-            sched::current_syscall_exit();
             match res {
                 Ok(n) => {
                     regs.user_regs.regs[0] = n as u64;
@@ -7470,21 +7464,12 @@ pub fn dispatch(regs: &mut PtRegs) {
     {
         let off_raw = regs.user_regs.regs[3] as i64;
         if off_raw >= 0 {
-            // It can wait for the disk: /proc/<pid>/syscall shows it meanwhile.
-            sched::current_syscall_enter(
-                nr as u64,
-                regs.user_regs.regs[0],
-                regs.user_regs.regs[1],
-                regs.user_regs.sp,
-                regs.user_regs.pc,
-            );
             let res = sys_write(
                 regs.user_regs.regs[0] as i32,
                 regs.user_regs.regs[1],
                 regs.user_regs.regs[2] as usize,
                 Some(off_raw as u64),
             );
-            sched::current_syscall_exit();
             match res {
                 Ok(n) => {
                     regs.user_regs.regs[0] = n as u64;
@@ -7586,20 +7571,12 @@ pub fn dispatch(regs: &mut PtRegs) {
         }
         return;
     }
-    sched::current_syscall_enter(
-        nr as u64,
-        regs.user_regs.regs[0],
-        regs.user_regs.regs[1],
-        regs.user_regs.sp,
-        regs.user_regs.pc,
-    );
     let sys_t0 = if crate::obs::syscall_hist_enabled() { crate::time::now_ns() } else { 0 };
     let x0 = dispatch_inner(regs, nr);
     if sys_t0 != 0 {
         let lat = crate::time::now_ns().saturating_sub(sys_t0);
         crate::obs::record_syscall_lat(nr, lat, (x0 as i64) < 0 && (x0 as i64) >= -4095);
     }
-    sched::current_syscall_exit();
     if (nr == 221 || nr == 281) && x0 == 0 {
         if let Some(th) = process::current_thread() {
             let tpid = th.ptracer_pid.load();
