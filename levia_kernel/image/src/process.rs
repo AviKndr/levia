@@ -3298,10 +3298,9 @@ impl Process {
             at <= cur ==> delay == 0,
             at > cur ==> delay >= 1_000_000,
     {
-        let threads = self.thread_count.load() as u64;
-        let cpus = crate::smp::num_online() as u64;
-        let running = if threads < cpus { threads } else { cpus };
-        crate::signal::process_cpu_timer_delay_ns(at, cur, running)
+        // Threads can start while the timer waits, so every CPU counts, not
+        // only as many as there are threads now.
+        crate::signal::process_cpu_timer_delay_ns(at, cur, crate::smp::num_online() as u64)
     }
 
     pub fn refresh_maxrss(&self) -> u64 {
