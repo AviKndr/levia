@@ -9348,6 +9348,47 @@ fn apply_fscreate_xattr(v: &Arc<Vfs>, l: Loc) {
     }
 }
 
+/// Whether the caller may set or remove a `system.` attribute (`system`), or a
+/// `user.` one, and which error comes first. `owner_ok`: owner or CAP_FOWNER.
+fn xattr_update_rule(system: bool, is_lnk: bool, dfl_acl_on_file: bool, sticky_dir: bool, owner_ok: bool) -> (res: Result<(), i32>)
+    ensures
+        res.is_ok() == (if system { !is_lnk && !dfl_acl_on_file && owner_ok } else { !sticky_dir || owner_ok }),
+        system && is_lnk ==> res == Err::<(), i32>(EOPNOTSUPP),
+        system && !is_lnk && dfl_acl_on_file ==> res == Err::<(), i32>(EACCES),
+        res matches Err(e) ==> e == EPERM || (system && (is_lnk || dfl_acl_on_file)),
+{
+    if system {
+        if is_lnk {
+            return Err(EOPNOTSUPP);
+        }
+        if dfl_acl_on_file {
+            return Err(EACCES);
+        }
+        if !owner_ok {
+            return Err(EPERM);
+        }
+    } else if sticky_dir && !owner_ok {
+        return Err(EPERM);
+    }
+    Ok(())
+}
+
+/// XATTR_CREATE needs the name to be new, XATTR_REPLACE needs it to exist.
+fn xattr_flags_rule(flags: u32, exists: bool) -> (res: Result<(), i32>)
+    ensures
+        res.is_ok() == !((flags & 1u32 != 0u32 && exists) || (flags & 2u32 != 0u32 && !exists)),
+        flags & 1u32 != 0u32 && exists ==> res == Err::<(), i32>(EEXIST),
+        flags & 2u32 != 0u32 && !exists ==> res == Err::<(), i32>(ENODATA),
+{
+    if flags & 1 != 0 && exists {
+        return Err(EEXIST);
+    }
+    if flags & 2 != 0 && !exists {
+        return Err(ENODATA);
+    }
+    Ok(())
+}
+
 fn check_xattr_inode_perm(v: &Arc<Vfs>, l: Loc, name: &str, attr: &vfs::Attr, is_remove: bool) -> Result<(), i32> {
     if v.is_ro(l) {
         return Err(EROFS);
@@ -9371,27 +9412,18 @@ fn check_xattr_inode_perm(v: &Arc<Vfs>, l: Loc, name: &str, attr: &vfs::Attr, is
     }
     check_xattr_ns(name, attr.mode, true)?;
     if vfs::vops::str_starts_with(name, "system.") {
-        if vfs::is_lnk(attr.mode) {
-            return Err(EOPNOTSUPP);
-        }
-        if !is_remove && vfs::vops::str_eq(name, "system.posix_acl_default") && !vfs::is_dir(attr.mode) {
-            return Err(EACCES);
-        }
-        let cred = crate::perm::current();
-        if cred.fsuid != attr.uid && !crate::perm::capable_wrt_inode(attr, crate::perm::CAP_FOWNER) {
-            return Err(EPERM);
-        }
-        return Ok(());
+        let lnk = vfs::is_lnk(attr.mode);
+        let dfl = !is_remove && vfs::vops::str_eq(name, "system.posix_acl_default") && !vfs::is_dir(attr.mode);
+        // the capability is asked for only if the answer depends on it
+        let owner_ok = crate::perm::current().fsuid == attr.uid
+            || (!lnk && !dfl && crate::perm::capable_wrt_inode(attr, crate::perm::CAP_FOWNER));
+        return xattr_update_rule(true, lnk, dfl, false, owner_ok);
     }
     if vfs::vops::str_starts_with(name, "user.") {
-        let cred = crate::perm::current();
-        if vfs::is_dir(attr.mode)
-            && (attr.mode & vfs::S_ISVTX != 0)
-            && cred.fsuid != attr.uid
-            && !crate::perm::capable_wrt_inode(attr, crate::perm::CAP_FOWNER)
-        {
-            return Err(EPERM);
-        }
+        let sticky = vfs::is_dir(attr.mode) && (attr.mode & vfs::S_ISVTX != 0);
+        let owner_ok = crate::perm::current().fsuid == attr.uid
+            || (sticky && crate::perm::capable_wrt_inode(attr, crate::perm::CAP_FOWNER));
+        xattr_update_rule(false, false, false, sticky, owner_ok)?;
         crate::perm::check_loc(&v.fs(l), l.ino, attr, vfs::MAY_WRITE)?;
     }
     Ok(())
@@ -9420,8 +9452,6 @@ pub(crate) fn setxattr_copy(name_ptr: u64, val_ptr: u64, size: usize, flags: u32
 
 /// `nv` is what setxattr_copy() returned.
 pub(crate) fn do_setxattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String>), nv: (String, Vec<u8>), flags: u32) -> R {
-    const XATTR_CREATE: u32 = 1;
-    const XATTR_REPLACE: u32 = 2;
     let (name, mut val) = nv;
     let attr = v.stat(l)?;
     check_xattr_inode_perm(&v, l, &name, &attr, false)?;
@@ -9461,9 +9491,7 @@ pub(crate) fn do_setxattr((v, l, _mode, _p): (Arc<Vfs>, Loc, u32, Option<String>
         Some(a) => a,
         None => return Err(EIO),
     };
-    let exists = attrs.contains_key(&name);
-    if flags & XATTR_CREATE != 0 && exists { return Err(EEXIST); }
-    if flags & XATTR_REPLACE != 0 && !exists { return Err(ENODATA); }
+    xattr_flags_rule(flags, attrs.contains_key(&name))?;
     attrs.insert(name, val);
     Ok(0)
 }

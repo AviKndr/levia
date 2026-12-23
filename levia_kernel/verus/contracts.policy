@@ -73,6 +73,9 @@ contract abi image src/syscall_mm.rs sys_mprotect
 contract security image src/syscall_mm.rs vma_mprotect_write_bytes_one
 contract security crates/vfs runtime.rs check_rename_not_descendant
 contract security image src/drm.rs drm_mmap_owner_check
+contract security image src/syscall_fs.rs xattr_update_rule
+contract security image src/syscall_fs.rs xattr_flags_rule
+contract security image src/sched.rs of_submitter
 contract security image src/nsproxy.rs ns_cap_step
 contract abi image src/syscall_mm.rs sys_mseal
 contract abi crates/image_io uffd.rs validate_uffd_register

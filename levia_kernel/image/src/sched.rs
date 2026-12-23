@@ -1433,6 +1433,19 @@ pub(crate) struct CredOverrideState {
     pub userns: Option<Arc<crate::nsproxy::UserNs>>,
 }
 
+impl CredOverrideState {
+    /// What a worker runs with: the submitter's process, credentials and user
+    /// namespace, all three.
+    fn of_submitter(proc_: Arc<crate::process::Process>, cred: crate::perm::Cred, userns: Arc<crate::nsproxy::UserNs>) -> (s: CredOverrideState)
+        ensures
+            s.proc_ == Some(proc_),
+            s.cred == Some(cred),
+            s.userns == Some(userns),
+    {
+        CredOverrideState { proc_: Some(proc_), cred: Some(cred), userns: Some(userns) }
+    }
+}
+
 pub struct CredOverrideGuard {
     prev_active: bool,
     prev_proc_ptr: u64,
@@ -1487,11 +1500,7 @@ pub fn override_creds(
 ) -> CredOverrideGuard {
     let cur = current();
     let p_ptr = arch_sched_op(ArchSchedOp::ProcessAsPtr { p: &proc_ });
-    let next = CredOverrideState {
-        proc_: Some(proc_),
-        cred: Some(cred),
-        userns: Some(userns),
-    };
+    let next = CredOverrideState::of_submitter(proc_, cred, userns);
     let (prev_active, prev_proc_ptr, prev_state) = {
         let mut g = cur.override_state.lock_irqsave();
         let pa = cur.override_cred_active.load();
