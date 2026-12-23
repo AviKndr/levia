@@ -1719,17 +1719,11 @@ pub fn build_tcp_seg_checksummed(
     h
 }
 
-pub fn sack_first_hole(snd_una: u32, sent: usize, mss: usize, sacks: &[SackBlk]) -> (res: Option<(usize, usize)>)
+/// The offset one past the highest byte the peer has SACKed, or 0.
+pub fn sack_high_off(snd_una: u32, sent: usize, sacks: &[SackBlk]) -> (hi: usize)
     ensures
-        res.is_some() ==> ({
-            let (off, len) = res.unwrap();
-            off < sent && len >= 1 && len <= mss && off + len <= sent
-        }),
+        hi <= sent,
 {
-    if sacks.len() == 0 || sent == 0 || mss == 0 {
-        return None;
-    }
-    // Find highest sacked offset within sent
     let mut hi_off: usize = 0;
     let mut i: usize = 0;
     while i < sacks.len()
@@ -1748,6 +1742,47 @@ pub fn sack_first_hole(snd_una: u32, sent: usize, mss: usize, sacks: &[SackBlk])
         }
         i += 1;
     }
+    hi_off
+}
+
+/// How much of the `len` bytes at `seq` comes before the next SACKed block.
+pub fn sack_hole_len(seq: u32, len: usize, sacks: &[SackBlk]) -> (res: usize)
+    ensures
+        res <= len,
+        len >= 1 ==> res >= 1,
+{
+    let mut res = len;
+    let mut i: usize = 0;
+    while i < sacks.len()
+        invariant
+            0 <= i <= sacks@.len(),
+            res <= len,
+            len >= 1 ==> res >= 1,
+        decreases sacks@.len() - i,
+    {
+        let blk = sacks[i];
+        if seq_gt(blk.start, seq) {
+            let d = blk.start.wrapping_sub(seq) as usize;
+            if d >= 1 && d < res {
+                res = d;
+            }
+        }
+        i += 1;
+    }
+    res
+}
+
+pub fn sack_first_hole(snd_una: u32, sent: usize, mss: usize, sacks: &[SackBlk]) -> (res: Option<(usize, usize)>)
+    ensures
+        res.is_some() ==> ({
+            let (off, len) = res.unwrap();
+            off < sent && len >= 1 && len <= mss && off + len <= sent
+        }),
+{
+    if sacks.len() == 0 || sent == 0 || mss == 0 {
+        return None;
+    }
+    let hi_off = sack_high_off(snd_una, sent, sacks);
     if hi_off == 0 {
         return None;
     }
@@ -1972,7 +2007,6 @@ pub enum SynSentStep {
 pub enum DupAckAction {
     None,
     FastRetrans(usize, usize),
-    RecoverySack(usize, usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2912,6 +2946,10 @@ impl TcpCore {
         if inf > self.sent { self.sent } else { inf }
     }
 
+    /// tcp_xmit_retransmit_queue(): the next lost range to send again. After a
+    /// timeout everything unacknowledged is lost. In fast recovery only what
+    /// lies below the highest SACKed byte is; without SACK, each partial ACK
+    /// names the next segment (find_partial_hole()).
     pub fn next_loss_rexmit(&mut self) -> (res: Option<(usize, usize)>)
         requires
             old(self).inv(),
@@ -2936,11 +2974,22 @@ impl TcpCore {
         }
         let wnd_peer = self.snd_wnd as usize;
         let cwnd_u = if self.cong.cwnd <= usize::MAX as u64 { self.cong.cwnd as usize } else { usize::MAX };
-        let wnd = if wnd_peer < cwnd_u { wnd_peer } else { cwnd_u };
+        let recovery = self.cong.ca_state == 3u8;
+        // what is sent again was inside the peer's window the first time
+        let wnd = if recovery || cwnd_u < wnd_peer { cwnd_u } else { wnd_peer };
         let eff_mss = self.eff_mss();
-        while self.rtx_cursor < self.sent
+        let hi = if !recovery {
+            self.sent
+        } else if self.use_sack {
+            let sc = if self.peer_sack_cnt < 4 { self.peer_sack_cnt } else { 4 };
+            sack_high_off(self.snd_una, self.sent, &self.peer_sacks[..sc])
+        } else {
+            0
+        };
+        while self.rtx_cursor < hi
             invariant
                 self.inv(),
+                hi <= self.sent,
                 eff_mss >= 64usize,
             decreases self.sent - self.rtx_cursor,
         {
@@ -2974,14 +3023,25 @@ impl TcpCore {
                 return None;
             }
             let avail = wnd - inflight;
-            let rem = self.sent - self.rtx_cursor;
+            let rem = hi - self.rtx_cursor;
             let c1 = if eff_mss < rem { eff_mss } else { rem };
-            let take = if c1 < avail { c1 } else { avail };
-            if take == 0 {
+            let take = if self.use_sack {
+                let sc = if self.peer_sack_cnt < 4 { self.peer_sack_cnt } else { 4 };
+                sack_hole_len(cur_seq, c1, &self.peer_sacks[..sc])
+            } else {
+                c1
+            };
+            // A segment goes whole or not at all: filling a small gap in the
+            // window with slivers would send thousands of them.
+            if avail < take && inflight > 0 {
                 return None;
             }
             let off = self.rtx_cursor;
             self.rtx_cursor += take;
+            if recovery {
+                let nl = self.lost_out.saturating_add(take);
+                self.lost_out = if nl > self.sent { self.sent } else { nl };
+            }
             let nr = self.retrans_out.saturating_add(take);
             self.retrans_out = if nr > self.sent { self.sent } else { nr };
             return Some((off, take));
@@ -3457,7 +3517,6 @@ impl TcpCore {
             match act {
                 DupAckAction::None => true,
                 DupAckAction::FastRetrans(off, len) => off < final(self).spec_sent() && len >= 1 && off + len <= final(self).spec_sent(),
-                DupAckAction::RecoverySack(off, len) => off < final(self).spec_sent() && len >= 1 && off + len <= final(self).spec_sent(),
             },
     {
         if self.cong.ca_state == 4 {
@@ -3487,13 +3546,9 @@ impl TcpCore {
             self.rtx_cursor = if cur <= self.sent { cur } else { self.sent };
             DupAckAction::FastRetrans(off, rlen)
         } else if self.cong.dup_acks > 3 && self.cong.ca_state == 3 {
+            // Each duplicate ACK is a segment that left the network. What it lets
+            // go is next_loss_rexmit()'s to choose: a hole is sent again once.
             self.cong.cwnd = self.cong.cwnd.saturating_add(eff_m as u64);
-            if self.use_sack && self.sent > 0 {
-                let sc = if self.peer_sack_cnt < 4 { self.peer_sack_cnt } else { 4 };
-                if let Some((off, rlen)) = sack_first_hole(self.snd_una, self.sent, eff_m, &self.peer_sacks[..sc]) {
-                    return DupAckAction::RecoverySack(off, rlen);
-                }
-            }
             DupAckAction::None
         } else {
             DupAckAction::None
@@ -3658,6 +3713,10 @@ impl TcpCore {
         self.deadline = None;
         if !fin_acked && partial && self.sent > 0 {
             let h = self.find_partial_hole(eff_m);
+            if self.use_sack && self.rtx_cursor > h.0 {
+                // already on its way again
+                return None;
+            }
             let cur = h.0 + h.1;
             if self.rtx_cursor < cur {
                 self.rtx_cursor = cur;

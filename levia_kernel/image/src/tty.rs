@@ -869,6 +869,22 @@ fn tty_is_set_termios_cmd(cmd: u32) -> bool {
     }
 }
 
+impl PtyPair {
+    /// Whether one more byte may be queued for the master (`to_master`) or the slave.
+    fn has_room(&self, to_master: bool) -> bool {
+        let qg = if to_master { self.s2m.lock_irqsave_inv() } else { self.m2s.lock_irqsave_inv() };
+        let l = qg.borrow().len();
+        qg.unlock();
+        l < PTY_FLOW_LIMIT
+    }
+
+    /// After a reader or a flush made room: wake writers and pollers.
+    fn wake_writers(&self, to_master: bool) {
+        if to_master { self.wq_s.wake_all(); } else { self.wq_m.wake_all(); }
+        crate::anon::global_poll_hub().notify();
+    }
+}
+
 fn pty_common_ioctl(p: &PtyPair, is_master: bool, cmd: u32, arg: u64) -> Result<i64> {
     if !is_master && p.hungup.load() {
         return Err(EIO);
@@ -959,6 +975,8 @@ fn pty_common_ioctl(p: &PtyPair, is_master: bool, cmd: u32, arg: u64) -> Result<
                     }
                 }
             }
+            p.wake_writers(true);
+            p.wake_writers(false);
             return Ok(0);
         }
         _ => {}
@@ -986,6 +1004,8 @@ fn pty_common_ioctl(p: &PtyPair, is_master: bool, cmd: u32, arg: u64) -> Result<
         arg,
     ) {
         if res.is_ok() && tty_is_set_termios_cmd(cmd) {
+            // TCSETSF and its like flushed the input
+            p.wake_writers(is_master);
             let new_t = *p.termios.lock_irqsave();
             if (new_t.iflag & TTY_IXON) == 0 && p.stopped.swap(false) {
                 p.wq_s.wake_all();
@@ -1065,6 +1085,43 @@ fn pty_common_ioctl(p: &PtyPair, is_master: bool, cmd: u32, arg: u64) -> Result<
     }
 }
 
+impl PtyMaster {
+    /// Room in the slave's input, waiting for it if need be. `done` bytes of
+    /// this write are queued already: their reader has to know before we sleep.
+    fn wait_room(&self, done: usize, nb: bool) -> (res: Result<usize>)
+        ensures
+            res matches Ok(r) ==> 1 <= r <= PTY_FLOW_LIMIT,
+    {
+        let mut told = done == 0;
+        let mut round: u64 = 0;
+        while round < u64::MAX
+            decreases u64::MAX - round,
+        {
+            round += 1;
+            let qg = self.0.m2s.lock_irqsave_inv();
+            let l = qg.borrow().len();
+            qg.unlock();
+            if l < PTY_FLOW_LIMIT { return Ok(PTY_FLOW_LIMIT - l); }
+            if self.0.other_closed.load() || self.0.hungup.load() { return Err(EIO); }
+            if nb { return Err(EAGAIN); }
+            if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
+            if !told {
+                told = true;
+                self.0.wq_s.wake_all();
+                self.0.wq_m.wake_all();
+                crate::anon::global_poll_hub().notify();
+            }
+            self.0.wq_m.wait_until_interruptible(|| {
+                self.0.has_room(false)
+                    || self.0.other_closed.load()
+                    || self.0.hungup.load()
+                    || crate::signal::pending_for_current()
+            });
+        }
+        Err(EAGAIN)
+    }
+}
+
 impl CharDevice for PtyMaster {
     fn dev_id(&self) -> Option<u64> {
         Some(PTY_DEV_ID_TAG | self.0.num as u64)
@@ -1085,7 +1142,7 @@ impl CharDevice for PtyMaster {
         }
     }
     fn poll(&self) -> u16 {
-        let mut r = 4u16;
+        let mut r = if self.0.has_room(false) { 4u16 } else { 0 };
         let qg = self.0.s2m.lock_irqsave_inv();
         let ne = !qg.borrow().is_empty();
         qg.unlock();
@@ -1110,8 +1167,11 @@ impl CharDevice for PtyMaster {
             {
                 let mut qg = self.0.s2m.lock_irqsave_inv();
                 let mut st = if pkt { self.0.pkt_status.swap(0) } else { 0 };
+                let was_full = qg.borrow().len() >= PTY_FLOW_LIMIT;
                 let n = pty_master_read_buf(qg.borrow_mut(), pkt, &mut st, buf);
+                let made_room = was_full && qg.borrow().len() < PTY_FLOW_LIMIT;
                 qg.unlock();
+                if made_room { self.0.wake_writers(true); }
                 if n > 0 {
                     if pkt && st != 0 {
                         self.0.pkt_status.fetch_or(st);
@@ -1136,14 +1196,32 @@ impl CharDevice for PtyMaster {
             });
         }
     }
-    fn write(&self, _off: u64, buf: &[u8]) -> Result<usize> {
+    fn write(&self, off: u64, buf: &[u8]) -> Result<usize> {
+        self.write_nb(off, buf, false)
+    }
+    fn write_nb(&self, _off: u64, buf: &[u8], nb: bool) -> (res: Result<usize>)
+        ensures
+            res matches Ok(n) ==> n <= buf@.len(),
+    {
         if self.0.hungup.load() { return Err(EIO); }
         let t = *self.0.termios.lock_irqsave();
         let mut bi: usize = 0;
+        // how many bytes surely fit before the slave's side must be looked at
+        let mut room: usize = 0;
         while bi < buf.len()
             invariant 0 <= bi <= buf@.len(),
             decreases buf@.len() - bi,
         {
+            if room == 0 {
+                match self.wait_room(bi, nb) {
+                    Ok(r) => { room = r; }
+                    Err(e) => {
+                        if bi == 0 { return Err(e); }
+                        break;
+                    }
+                }
+            }
+            if room > 0 { room -= 1; }
             let raw = buf[bi];
             match ldisc_classify_byte(t.iflag, t.lflag, &t.cc, raw) {
                 LdiscAction::Signal(sig) => {
@@ -1231,7 +1309,7 @@ impl CharDevice for PtyMaster {
         self.0.wq_s.wake_all();
         self.0.wq_m.wake_all();
         crate::anon::global_poll_hub().notify();
-        Ok(buf.len())
+        Ok(bi)
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64> {
         pty_common_ioctl(&self.0, true, cmd, arg)
@@ -1268,7 +1346,7 @@ impl CharDevice for PtySlave {
     }
     fn poll(&self) -> u16 {
         let hup = self.0.master_open.load() == 0 || self.0.hungup.load();
-        let mut r = if hup { 16 } else if self.0.stopped.load() { 0 } else { 4 };
+        let mut r = if hup { 16 } else if self.0.stopped.load() || !self.0.has_room(true) { 0 } else { 4 };
         let qg = self.0.m2s.lock_irqsave_inv();
         let ne = !qg.borrow().is_empty();
         qg.unlock();
@@ -1276,7 +1354,10 @@ impl CharDevice for PtySlave {
         r
     }
     #[verifier::exec_allows_no_decreases_clause]
-    fn read(&self, _off: u64, buf: &mut [u8], nb: bool) -> Result<usize> {
+    fn read(&self, _off: u64, buf: &mut [u8], nb: bool) -> (res: Result<usize>)
+        ensures
+            res matches Ok(n) ==> n <= old(buf)@.len(),
+    {
         if buf.is_empty() { return Ok(0); }
         loop
             invariant
@@ -1286,8 +1367,11 @@ impl CharDevice for PtySlave {
             {
                 let mut qg = self.0.m2s.lock_irqsave_inv();
                 if !qg.borrow().is_empty() {
+                    let was_full = qg.borrow().len() >= PTY_FLOW_LIMIT;
                     let n = qg.borrow_mut().read_into(buf);
+                    let made_room = was_full && qg.borrow().len() < PTY_FLOW_LIMIT;
                     qg.unlock();
+                    if made_room { self.0.wake_writers(false); }
                     return Ok(n);
                 }
                 qg.unlock();
@@ -1304,27 +1388,50 @@ impl CharDevice for PtySlave {
             });
         }
     }
+    fn write(&self, off: u64, buf: &[u8]) -> Result<usize> {
+        self.write_nb(off, buf, false)
+    }
+    /// n_tty_write(): sleep while the master's side is full or output is
+    /// stopped. A signal or O_NONBLOCK ends it with what was taken so far.
     #[verifier::exec_allows_no_decreases_clause]
-    fn write(&self, _off: u64, buf: &[u8]) -> Result<usize> {
-        loop {
+    fn write_nb(&self, _off: u64, buf: &[u8], nb: bool) -> (res: Result<usize>)
+        ensures
+            res matches Ok(n) ==> n <= buf@.len(),
+    {
+        let onlcr = self.0.termios.lock_irqsave().oflag & (TTY_OPOST | TTY_ONLCR) == (TTY_OPOST | TTY_ONLCR);
+        let mut done: usize = 0;
+        loop
+            invariant
+                done <= buf@.len(),
+        {
             if self.0.master_open.load() == 0 || self.0.hungup.load() {
-                return Err(EIO);
+                return if done > 0 { Ok(done) } else { Err(EIO) };
             }
             if !self.0.stopped.load() {
-                break;
+                let n = {
+                    let mut qg = self.0.s2m.lock_irqsave_inv();
+                    let n = ldisc_slave_write(qg.borrow_mut(), &buf[done..buf.len()], onlcr);
+                    qg.unlock();
+                    n
+                };
+                done += n;
+                if n > 0 {
+                    self.0.wq_m.wake_all();
+                    crate::anon::global_poll_hub().notify();
+                }
+                if done == buf.len() { return Ok(done); }
             }
-            if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
-            self.0.wq_s.wait_until_interruptible(|| !self.0.stopped.load() || self.0.hungup.load() || self.0.master_open.load() == 0 || crate::signal::pending_for_current());
+            if nb { return if done > 0 { Ok(done) } else { Err(EAGAIN) }; }
+            if crate::signal::pending_for_current() {
+                return if done > 0 { Ok(done) } else { Err(crate::signal::ERESTARTSYS) };
+            }
+            self.0.wq_s.wait_until_interruptible(|| {
+                (!self.0.stopped.load() && self.0.has_room(true))
+                    || self.0.hungup.load()
+                    || self.0.master_open.load() == 0
+                    || crate::signal::pending_for_current()
+            });
         }
-        let onlcr = self.0.termios.lock_irqsave().oflag & (TTY_OPOST | TTY_ONLCR) == (TTY_OPOST | TTY_ONLCR);
-        {
-            let mut qg = self.0.s2m.lock_irqsave_inv();
-            ldisc_slave_write(qg.borrow_mut(), buf, onlcr);
-            qg.unlock();
-        }
-        self.0.wq_m.wake_all();
-        crate::anon::global_poll_hub().notify();
-        Ok(buf.len())
     }
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64> {
         pty_common_ioctl(&self.0, false, cmd, arg)

@@ -1680,3 +1680,84 @@ fn unix_can_enqueue_holds_non_peers_to_max_dgram_qlen() {
     assert!(unix::unix_can_enqueue(212992, cost, 212992, 100000, 10, false, true));
     assert_eq!(unix::UNIX_DEFAULT_MAX_DGRAM_QLEN, 10);
 }
+
+/// A connection with `len` bytes sent and none acknowledged, the peer's
+/// window `wnd` and SACK on. Returns it and its segment size.
+fn tcp_with_unacked(len: usize, wnd: u32, sack: bool) -> (tcp::TcpCore, usize) {
+    let mut core = tcp::TcpCore::new(inet::any_for(sock::AF_INET), tcp::CongAlgo::Cubic);
+    let now = 20_000_000_000u64;
+    core.on_connect(inet::v4(0x0a00_0002), 51000, inet::v4(0x0a00_0001), 443, 1, 5000, 1460, 1500, false, sack, false, 777);
+    core.on_syn_sent_step(
+        8000, 5001, tcp::SYN | tcp::ACK, wnd, 1460, 1500, now, now,
+        tcp::TcpPeerOpts { wscale: None, sackok: sack, ts: None, allow_ws: false, allow_sack: true, allow_ts: false },
+    );
+    let m = core.eff_mss();
+    core.cong.cwnd = 1 << 20;
+    assert_eq!(core.push_send_data(&vec![0x42u8; len], 1 << 20, false), len);
+    while let Some((n, seq, _)) = core.next_output_chunk(false, false) {
+        core.record_output_sent(seq, n, now);
+    }
+    assert_eq!(core.sent(), len);
+    (core, m)
+}
+
+fn rexmits(core: &mut tcp::TcpCore) -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    while let Some(x) = core.next_loss_rexmit() {
+        v.push(x);
+        assert!(v.len() < 1000, "endless retransmission: {:?}", &v[..4]);
+    }
+    v
+}
+
+#[test]
+fn test_fast_recovery_resends_only_the_holes_once() {
+    // One byte short of the peer's window: the kernel used to fill that byte
+    // with one-byte retransmissions of everything outstanding, until the list
+    // of segments was too large to allocate.
+    let now = 21_000_000_000u64;
+    let (mut core, m) = tcp_with_unacked(65534, 65535, true);
+    let una = 5001u32;
+    let at = |k: usize| una + (k * m) as u32;
+    // segments 0 and 5 are missing; 1-4 and 6-7 arrived
+    let blk = |s, e| tcp::SackBlk { start: s, end: e };
+    let none = blk(0, 0);
+    core.set_peer_sacks([blk(at(6), at(8)), blk(at(1), at(5)), none, none], 2);
+    assert_eq!(core.on_dup_ack(m, now), tcp::DupAckAction::None);
+    assert_eq!(core.on_dup_ack(m, now), tcp::DupAckAction::None);
+    assert_eq!(core.on_dup_ack(m, now), tcp::DupAckAction::FastRetrans(0, m));
+    let mut got = rexmits(&mut core);
+    for _ in 0..60 {
+        assert_eq!(core.on_dup_ack(m, now), tcp::DupAckAction::None);
+        got.extend(rexmits(&mut core));
+    }
+    assert_eq!(got, vec![(5 * m, m)]);
+}
+
+#[test]
+fn test_fast_recovery_without_sack_waits_for_partial_acks() {
+    let now = 21_000_000_000u64;
+    let (mut core, m) = tcp_with_unacked(65534, 65535, false);
+    for _ in 0..2 { core.on_dup_ack(m, now); }
+    assert_eq!(core.on_dup_ack(m, now), tcp::DupAckAction::FastRetrans(0, m));
+    for _ in 0..40 {
+        core.on_dup_ack(m, now);
+        assert_eq!(rexmits(&mut core), vec![]);
+    }
+    let nxt = core.snd_nxt();
+    let r = core.on_ack_accepted(5001 + 3 * m as u32, nxt, m, now + 1000, now + 1000, None, -1, 60);
+    assert_eq!(r, Some((false, false, Some((0, m)))));
+}
+
+#[test]
+fn test_timeout_resends_whole_segments() {
+    let (mut core, m) = tcp_with_unacked(10 * 1460 + 7, 65535, true);
+    assert_eq!(core.on_data_timeout(), tcp::DataTimeout::RetransData(m));
+    core.cong.cwnd = (3 * m + 10) as u64;
+    // room for two more whole segments, and ten bytes that stay unused
+    assert_eq!(rexmits(&mut core), vec![(m, m), (2 * m, m)]);
+    core.cong.cwnd = 1 << 20;
+    let rest = rexmits(&mut core);
+    assert_eq!(rest.len(), 8);
+    assert_eq!(rest[7], (10 * m, 7));
+}

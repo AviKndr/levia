@@ -857,6 +857,15 @@ impl IoUringCore {
                 let mut total = 0usize;
                 let nb = f.nonblock() || rwf_nowait;
                 let n_iov = iovs.len();
+                let one_msg = match &f.kind {
+                    Kind::Socket(sk) => sk.0.sock_type() != crate::net::SOCK_STREAM,
+                    _ => false,
+                };
+                if one_msg && n_iov > 1 {
+                    return Self::io_readv_msg(ctx, &f, &iovs, nb);
+                }
+                // a stream returns once it has something: only the first buffer waits
+                let stream = !matches!(&f.kind, Kind::Inode { .. });
                 let mut ii: usize = 0;
                 while ii < n_iov
                     invariant
@@ -870,7 +879,10 @@ impl IoUringCore {
                     let at = match rw_at { Some(o) => Some(o.saturating_add(total as u64)), None => None };
                     Self::io_direct_align(&f, b, l, at, false)?;
                     let mut k = vfs::vops::vec_zeroed(l.min(MAX_IO_URING_BUF));
-                    let n = (crate::syscall::do_read_with_nb(&f, &mut k, at, nb, false)? as usize).min(k.len());
+                    let n = match crate::syscall::do_read_with_nb(&f, &mut k, at, nb || (stream && total > 0), false) {
+                        Ok(n) => (n as usize).min(k.len()),
+                        Err(e) => return if total > 0 { Ok(total as i64) } else { Err(e) },
+                    };
                     mm_xfer(&ctx.mm, b, None, Some(&k[..n]))?;
                     total = total.saturating_add(n);
                     if n < l { break; }
@@ -909,6 +921,39 @@ impl IoUringCore {
                 Ok(total as i64)
             }
         }
+    }
+
+    /// READV on a message socket: one message over all the buffers.
+    fn io_readv_msg(ctx: &ProcCtx, f: &File, iovs: &Vec<(u64, usize)>, nb: bool) -> (res: Result<i64, i32>)
+        ensures
+            res matches Ok(n) ==> 0 <= n <= MAX_IO_URING_BUF,
+    {
+        let mut sum: usize = 0;
+        let mut i: usize = 0;
+        while i < iovs.len()
+            decreases iovs@.len() - i,
+        {
+            sum = sum.saturating_add(iovs[i].1);
+            i += 1;
+        }
+        let mut k = vfs::vops::vec_zeroed(sum.min(MAX_IO_URING_BUF));
+        let n = (crate::syscall::do_read_with_nb(f, &mut k, None, nb, false)? as usize).min(k.len()).min(MAX_IO_URING_BUF);
+        let mut done: usize = 0;
+        let mut i: usize = 0;
+        while i < iovs.len() && done < n
+            invariant
+                i <= iovs@.len(),
+                done <= n <= k@.len(),
+                n <= MAX_IO_URING_BUF,
+            decreases iovs@.len() - i,
+        {
+            let (b, l) = iovs[i];
+            i += 1;
+            let step = l.min(n - done);
+            if step > 0 { mm_xfer(&ctx.mm, b, None, Some(&k[done..done + step]))?; }
+            done += step;
+        }
+        Ok(done as i64)
     }
 
     fn exec_op_fs(&self, ctx: &ProcCtx, sqe: &DecodedSqe, fd: i32) -> Result<i64, i32> {
@@ -1445,25 +1490,27 @@ impl IoUringCore {
         let off_out = if (sqe.off as i64) < 0 { None } else { Some(sqe.off) };
         match (pipe_in, pipe_out) {
             (Some(a), Some(b)) => {
+                b.wait_room(nb)?;
                 let mut k = vfs::vops::vec_zeroed(len.min(b.room().max(1)));
                 let n = a.read(&mut k, nb)?.min(k.len());
                 if n == 0 { return Ok(0); }
-                match b.write(&k[..n], nb) {
+                crate::syscall_fs::splice_took(&a, &k[..n], match b.write(&k[..n], nb) {
                     Ok(w) => Ok(w as i64),
                     Err(e) => Err(e),
-                }
+                })
             }
             (Some(a), None) => {
                 let mut k = vfs::vops::vec_zeroed(len);
                 let n = a.read(&mut k, nb)?.min(k.len());
                 if n == 0 { return Ok(0); }
-                crate::syscall::do_write_with_nb(&fo, &k[..n], off_out, false, nb, false)
+                crate::syscall_fs::splice_took(&a, &k[..n], crate::syscall::do_write_with_nb(&fo, &k[..n], off_out, false, nb, false))
             }
             (None, Some(b)) => {
+                b.wait_room(nb)?;
                 let mut k = vfs::vops::vec_zeroed(len.min(b.room().max(1)));
                 let n = (crate::syscall::do_read_with_nb(&fi, &mut k, off_in, nb, false)? as usize).min(k.len());
                 if n == 0 { return Ok(0); }
-                match b.write(&k[..n], nb) {
+                match crate::syscall_fs::splice_into_pipe(&fi, &b, &k[..n], off_in.is_none(), nb) {
                     Ok(w) => Ok(w as i64),
                     Err(e) => Err(e),
                 }

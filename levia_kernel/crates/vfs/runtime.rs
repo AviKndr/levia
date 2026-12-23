@@ -498,6 +498,8 @@ pub trait CharDevice: Send + Sync {
     fn close(&self) {}
     fn read(&self, off: u64, buf: &mut [u8], nonblock: bool) -> Result<usize>;
     fn write(&self, off: u64, buf: &[u8]) -> Result<usize>;
+    /// A write that may not sleep if `nonblock`. A device that never has to wait for room need not say.
+    fn write_nb(&self, off: u64, buf: &[u8], _nonblock: bool) -> Result<usize> { self.write(off, buf) }
     fn ioctl(&self, _cmd: u32, _arg: u64) -> Result<i64> { Err(ENOTTY) }
     fn seekable(&self) -> bool { false }
     /// `POLLIN` (1) / `POLLOUT` (4) as things stand; a device that does not say is always both.
@@ -549,6 +551,7 @@ impl CharDevice for CharDeviceHandle {
     fn close(&self) { self.inner.close(); }
     fn read(&self, off: u64, buf: &mut [u8], nonblock: bool) -> Result<usize> { self.inner.read(off, buf, nonblock) }
     fn write(&self, off: u64, buf: &[u8]) -> Result<usize> { self.inner.write(off, buf) }
+    fn write_nb(&self, off: u64, buf: &[u8], nonblock: bool) -> Result<usize> { self.inner.write_nb(off, buf, nonblock) }
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64> { self.inner.ioctl(cmd, arg) }
     fn seekable(&self) -> bool { self.inner.seekable() }
     fn poll(&self) -> u16 { self.inner.poll() }
@@ -602,6 +605,7 @@ impl CharDevice for CharDeviceNodeHandle {
     fn close(&self) { self.dev.close(); }
     fn read(&self, off: u64, buf: &mut [u8], nonblock: bool) -> Result<usize> { self.dev.read(off, buf, nonblock) }
     fn write(&self, off: u64, buf: &[u8]) -> Result<usize> { self.dev.write(off, buf) }
+    fn write_nb(&self, off: u64, buf: &[u8], nonblock: bool) -> Result<usize> { self.dev.write_nb(off, buf, nonblock) }
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64> { self.dev.ioctl(cmd, arg) }
     fn seekable(&self) -> bool { self.dev.seekable() }
     fn poll(&self) -> u16 { self.dev.poll() }

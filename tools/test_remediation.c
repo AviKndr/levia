@@ -37,6 +37,9 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/sendfile.h>
+#include <sys/uio.h>
+#include <termios.h>
 #include <sys/auxv.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
@@ -6775,6 +6778,357 @@ static void case_removed_paths_deleted(void) {
     report_case("removed_paths_deleted", ok, det);
 }
 
+/* Two wakers at once for one sleeper that keeps moving between CPUs. A waker
+ * delayed between finding the sleeper's CPU and reading its state must not
+ * queue it a second time (it would run on two CPUs) nor lose its wakeup. */
+#define WR_N 6
+static _Atomic uint32_t wr_word[WR_N], wr_seen[WR_N];
+static _Atomic int wr_tid[WR_N], wr_stop;
+static void wr_sig(int s) { (void)s; }
+static void *wr_sleeper(void *a) {
+    long i = (long)a;
+    atomic_store(&wr_tid[i], (int)syscall(SYS_gettid));
+    while (!atomic_load(&wr_stop)) {
+        uint32_t v = atomic_load(&wr_word[i]);
+        if (v == atomic_load(&wr_seen[i])) syscall(SYS_futex, &wr_word[i], FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
+        atomic_store(&wr_seen[i], v);
+    }
+    return NULL;
+}
+static void *wr_waker(void *a) {
+    long k = (long)a;
+    unsigned r = 7u + (unsigned)k * 977u;
+    while (!atomic_load(&wr_stop)) {
+        r = r * 1103515245u + 12345u;
+        unsigned i = (r >> 16) % WR_N;
+        if (k & 1) {
+            syscall(SYS_tgkill, getpid(), atomic_load(&wr_tid[i]), SIGUSR1);
+        } else {
+            atomic_fetch_add(&wr_word[i], 1);
+            syscall(SYS_futex, &wr_word[i], FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+        }
+    }
+    return NULL;
+}
+static void case_wake_two_wakers(void) {
+    struct sigaction sa = { .sa_handler = wr_sig };
+    sigaction(SIGUSR1, &sa, NULL);
+    const char *e = getenv("WR_SECS");
+    int secs = e ? atoi(e) : 3, lost = 0;
+    pthread_t s[WR_N], w[6];
+    atomic_store(&wr_stop, 0);
+    for (long i = 0; i < WR_N; i++) pthread_create(&s[i], NULL, wr_sleeper, (void *)i);
+    for (int i = 0; i < WR_N; i++) while (!atomic_load(&wr_tid[i])) usleep(100);
+    for (long i = 0; i < 6; i++) pthread_create(&w[i], NULL, wr_waker, (void *)i);
+    sleep((unsigned)secs);
+    atomic_store(&wr_stop, 1);
+    for (int i = 0; i < 6; i++) pthread_join(w[i], NULL);
+    /* Every sleeper's last word change was followed by a wake: each must see it. */
+    for (int i = 0; i < WR_N; i++) {
+        atomic_fetch_add(&wr_word[i], 1);
+        syscall(SYS_futex, &wr_word[i], FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+        struct timespec t;
+        clock_gettime(CLOCK_REALTIME, &t);
+        t.tv_sec += 5;
+        if (pthread_timedjoin_np(s[i], NULL, &t)) lost++;
+    }
+    char det[64];
+    snprintf(det, sizeof(det), "%d of %d sleepers never woke", lost, WR_N);
+    report_case("wake_two_wakers", !lost, det);
+}
+
+/* ---- streams must deliver every byte ------------------------------------ */
+
+#define STREAM_TOTAL (2u << 20)
+
+static int tcp_loop_pair(int s[2]) {
+    int l = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    strcpy(ifr.ifr_name, "lo");
+    if (!ioctl(l, SIOCGIFFLAGS, &ifr)) { ifr.ifr_flags |= IFF_UP; ioctl(l, SIOCSIFFLAGS, &ifr); }
+    struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t n = sizeof a;
+    if (l < 0 || bind(l, (struct sockaddr *)&a, n) || listen(l, 1) || getsockname(l, (struct sockaddr *)&a, &n)) return -1;
+    s[1] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (connect(s[1], (struct sockaddr *)&a, n)) return -1;
+    s[0] = accept(l, NULL, NULL);
+    close(l);
+    return s[0] < 0 ? -1 : 0;
+}
+
+/* A blocking write() to a full Unix stream socket goes on when the reader
+ * makes room. On Levia the reader's fast path woke only its own peer's queue,
+ * while the writer slept on the reader's: any command that wrote more than the
+ * buffer to `adb shell` hung. */
+static void case_unix_stream_writer_wakes(void) {
+    static uint32_t out[STREAM_TOTAL / 4], in[65536 / 4];
+    for (unsigned i = 0; i < STREAM_TOTAL / 4; i++) out[i] = i;
+    static const struct { int chunk, readsz, nb; } t[] = {
+        {4096, 65536, 0}, {65536, 65536, 1}, {1 << 20, 4096, 0}, {65536, 1000, 0}};
+    int ok = 1;
+    char det[160] = "";
+    for (unsigned k = 0; k < sizeof t / sizeof *t && ok; k++) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv)) { ok = 0; break; }
+        pid_t p = fork();
+        if (!p) {
+            close(sv[0]);
+            for (size_t o = 0; o < STREAM_TOTAL;) {
+                ssize_t r = write(sv[1], (char *)out + o, (size_t)t[k].chunk);
+                if (r <= 0) _exit(1);
+                o += (size_t)r;
+            }
+            _exit(0);
+        }
+        close(sv[1]);
+        if (t[k].nb) fcntl(sv[0], F_SETFL, O_NONBLOCK);
+        size_t got = 0;
+        int bad = 0;
+        for (;;) {
+            struct pollfd f = {sv[0], POLLIN, 0};
+            if (poll(&f, 1, 3000) != 1) break;
+            ssize_t r = read(sv[0], in, (size_t)t[k].readsz);
+            if (r == 0) break;
+            if (r < 0) { if (errno == EAGAIN) continue; break; }
+            if (memcmp(in, (char *)out + got, (size_t)r)) bad = 1;
+            got += (size_t)r;
+        }
+        kill(p, SIGKILL);
+        waitpid(p, NULL, 0);
+        close(sv[0]);
+        if (bad || got != STREAM_TOTAL) {
+            ok = 0;
+            snprintf(det, sizeof det, "chunk=%d read=%d got=%zu of %u bad=%d", t[k].chunk, t[k].readsz, got, STREAM_TOTAL, bad);
+        }
+    }
+    report_case("unix_stream_writer_wakes", ok, det);
+}
+
+/* readv() on a stream returns what the first buffers took when there is no
+ * more, and a message socket fills all the buffers from one message. Levia
+ * returned EAGAIN and lost the bytes: `adb exec-out cat` had holes. */
+static void case_readv_keeps_data(void) {
+    static const char *nm[] = {"unix", "pipe", "tcp"};
+    char w[4096], b[3][4096];
+    for (unsigned i = 0; i < sizeof w; i++) w[i] = (char)(i * 7 + i / 256);
+    int ok = 1;
+    char det[200] = "";
+    for (int k = 0; k < 3; k++) {
+        int s[2];
+        if (k == 0 ? socketpair(AF_UNIX, SOCK_STREAM, 0, s) : k == 1 ? pipe(s) : tcp_loop_pair(s)) {
+            ok = 0; snprintf(det, sizeof det, "%s setup errno=%d", nm[k], errno); break;
+        }
+        fcntl(s[0], F_SETFL, O_NONBLOCK);
+        memset(b, 0, sizeof b);
+        struct iovec v[3] = {{b[0], 4096}, {b[1], 4096}, {b[2], 4096}};
+        ssize_t none = readv(s[0], v, 3);
+        int e0 = errno;
+        if (write(s[1], w, 4096) != 4096) ok = 0;
+        struct pollfd f = {s[0], POLLIN, 0};
+        poll(&f, 1, 2000);
+        ssize_t r = readv(s[0], v, 3);
+        int e = errno;
+        if (none != -1 || e0 != EAGAIN || r != 4096 || memcmp(b[0], w, 4096)) {
+            ok = 0; snprintf(det, sizeof det, "%s readv=%zd errno=%d empty=%zd/%d", nm[k], r, r < 0 ? e : 0, none, e0);
+        }
+        close(s[0]); close(s[1]);
+        if (!ok) break;
+    }
+    int s[2];
+    if (ok && !socketpair(AF_UNIX, SOCK_SEQPACKET, 0, s)) {
+        char m[9] = "";
+        struct iovec v[2] = {{m, 4}, {m + 4, 4}};
+        if (write(s[1], "abcdefgh", 8) != 8 || write(s[1], "IJKLMNOP", 8) != 8) ok = 0;
+        ssize_t r1 = readv(s[0], v, 2);
+        if (r1 != 8 || memcmp(m, "abcdefgh", 8)) ok = 0;
+        ssize_t r2 = readv(s[0], v, 2);
+        if (r2 != 8 || memcmp(m, "IJKLMNOP", 8)) ok = 0;
+        if (!ok) snprintf(det, sizeof det, "seqpacket %zd/%zd %.8s", r1, r2, m);
+        close(s[0]); close(s[1]);
+    }
+    report_case("readv_keeps_data", ok, det);
+}
+
+/* sendfile() to a socket that fills up moves the file position only over what
+ * was sent, whether the position is the file's own or the caller's. */
+static void case_sendfile_short_write(void) {
+    static uint32_t out[STREAM_TOTAL / 4], in[STREAM_TOTAL / 4];
+    for (unsigned i = 0; i < STREAM_TOTAL / 4; i++) out[i] = i;
+    char path[64], det[200] = "";
+    int ok = 1;
+    snprintf(path, sizeof path, "/tmp/sendfile_short.%d", getpid());
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || write(fd, out, STREAM_TOTAL) != STREAM_TOTAL) { report_case("sendfile_short_write", 0, "file"); return; }
+    for (int k = 0; k < 4 && ok; k++) {
+        /* 0: own position, 1: caller's, to a Unix socket; 2, 3: to a pipe */
+        int s[2], own = !(k & 1);
+        if (k < 2 ? socketpair(AF_UNIX, SOCK_STREAM, 0, s) : pipe(s)) { ok = 0; break; }
+        fcntl(s[0], F_SETFL, O_NONBLOCK);
+        fcntl(s[1], F_SETFL, O_NONBLOCK);
+        lseek(fd, 0, SEEK_SET);
+        off_t pos = 0;
+        size_t sent = 0, got = 0;
+        int eagain = 0;
+        for (int spin = 0; sent < STREAM_TOTAL && spin < 100000; spin++) {
+            ssize_t r = sendfile(s[1], fd, own ? NULL : &pos, STREAM_TOTAL - sent);
+            if (r < 0 && errno != EAGAIN) { ok = 0; snprintf(det, sizeof det, "k=%d errno=%d", k, errno); break; }
+            if (r < 0) eagain++;
+            if (r > 0) sent += (size_t)r;
+            off_t at = own ? lseek(fd, 0, SEEK_CUR) : pos;
+            if ((size_t)at != sent) { ok = 0; snprintf(det, sizeof det, "k=%d sent=%zu position=%lld", k, sent, (long long)at); break; }
+            while ((r = read(s[0], (char *)in + got, 30000)) > 0) got += (size_t)r;
+        }
+        if (ok && (got != STREAM_TOTAL || memcmp(in, out, STREAM_TOTAL))) {
+            ok = 0; snprintf(det, sizeof det, "k=%d got=%zu eagain=%d", k, got, eagain);
+        }
+        close(s[0]); close(s[1]);
+    }
+    /* an input that cannot be read at a position is refused, unless the output
+     * is a pipe: its bytes could not be put back */
+    int p[2], s[2];
+    if (ok && !pipe(p) && !socketpair(AF_UNIX, SOCK_STREAM, 0, s)) {
+        if (write(p[1], "hello", 5) != 5) ok = 0;
+        ssize_t r = sendfile(s[1], p[0], NULL, 5);
+        int e = errno, left = 0;
+        ioctl(p[0], FIONREAD, &left);
+        if (r != -1 || e != EINVAL || left != 5) { ok = 0; snprintf(det, sizeof det, "pipe in: %zd errno=%d left=%d", r, r < 0 ? e : 0, left); }
+        close(p[0]); close(p[1]); close(s[0]); close(s[1]);
+    }
+    close(fd);
+    unlink(path);
+    report_case("sendfile_short_write", ok, det);
+}
+
+/* splice() out of a pipe leaves in it what the other end did not take, and
+ * splice() into a full pipe takes nothing from the other end. */
+static void case_splice_keeps_unsent(void) {
+    static uint32_t out[STREAM_TOTAL / 4], in[STREAM_TOTAL / 4];
+    for (unsigned i = 0; i < STREAM_TOTAL / 4; i++) out[i] = i;
+    char det[200] = "", path[64];
+    int ok = 1, p[2], s[2];
+    if (pipe2(p, O_NONBLOCK) || socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, s)) { report_case("splice_keeps_unsent", 0, "setup"); return; }
+    size_t put = 0, got = 0;
+    int eagain = 0;
+    for (int spin = 0; got < STREAM_TOTAL && spin < 200000; spin++) {
+        ssize_t r;
+        if (put < STREAM_TOTAL && (r = write(p[1], (char *)out + put, STREAM_TOTAL - put)) > 0) put += (size_t)r;
+        r = splice(p[0], NULL, s[1], NULL, 1 << 20, SPLICE_F_NONBLOCK);
+        if (r < 0 && errno == EAGAIN) eagain++;
+        else if (r < 0) { ok = 0; snprintf(det, sizeof det, "splice errno=%d", errno); break; }
+        if (r > 0 && spin % 8) continue;          /* let the socket fill */
+        while ((r = read(s[0], (char *)in + got, 50000)) > 0) got += (size_t)r;
+    }
+    if (ok && (got != STREAM_TOTAL || memcmp(in, out, STREAM_TOTAL) || !eagain)) {
+        size_t i = 0;
+        while (i < got / 4 && in[i] == out[i]) i++;
+        ok = 0; snprintf(det, sizeof det, "to socket: put=%zu got=%zu first bad=%zu eagain=%d", put, got, i * 4, eagain);
+    }
+    close(s[0]); close(s[1]);
+    snprintf(path, sizeof path, "/tmp/splice_unsent.%d", getpid());
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (ok && fd >= 0) {
+        if (write(fd, out, 1 << 20) != 1 << 20) ok = 0;
+        lseek(fd, 0, SEEK_SET);
+        while (write(p[1], out, 4096) > 0) ;
+        ssize_t r = splice(fd, NULL, p[1], NULL, 65536, SPLICE_F_NONBLOCK);
+        int e = errno;
+        long long at = lseek(fd, 0, SEEK_CUR);
+        if (r != -1 || e != EAGAIN || at != 0) { ok = 0; snprintf(det, sizeof det, "into full pipe: %zd errno=%d position=%lld", r, r < 0 ? e : 0, at); }
+    }
+    if (fd >= 0) close(fd);
+    unlink(path);
+    close(p[0]); close(p[1]);
+    report_case("splice_keeps_unsent", ok, det);
+}
+
+/* A write of up to PIPE_BUF bytes that does not fit sleeps until it does. */
+static void case_pipe_atomic_write_sleeps(void) {
+    int p[2];
+    char b[4096] = {0};
+    if (pipe2(p, O_NONBLOCK)) { report_case("pipe_atomic_write_sleeps", 0, "pipe"); return; }
+    while (write(p[1], b, 4096) == 4096) ;
+    /* part of a page is free: too little for the write below */
+    if (read(p[0], b, 100) != 100) { report_case("pipe_atomic_write_sleeps", 0, "read"); return; }
+    fcntl(p[1], F_SETFL, 0);
+    pid_t c = fork();
+    if (!c) _exit(write(p[1], b, 4096) == 4096 ? 0 : 1);
+    usleep(500000);
+    struct rusage ru;
+    ssize_t r;
+    while ((r = read(p[0], b, 4096)) > 0) ;
+    int st = -1;
+    wait4(c, &st, 0, &ru);
+    long us = (ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000000L + ru.ru_utime.tv_usec + ru.ru_stime.tv_usec;
+    char det[80];
+    snprintf(det, sizeof det, "status=%d cpu_us=%ld", st, us);
+    report_case("pipe_atomic_write_sleeps", st == 0 && us < 100000, det);
+    close(p[0]); close(p[1]);
+}
+
+/* A pty whose reader is slow makes the writer wait, or with O_NONBLOCK
+ * return short or EAGAIN. Levia took everything and dropped what
+ * passed 1 MiB: `adb exec-out cat` of a large file had holes. */
+static void case_pty_keeps_data(void) {
+    const size_t total = 5u << 20;
+    uint32_t *out = malloc(total), *in = malloc(total + 65536);
+    char det[200] = "";
+    int ok = out && in;
+    for (size_t i = 0; ok && i < total / 4; i++) out[i] = (uint32_t)i * 2654435761u;
+    for (int k = 0; k < 4 && ok; k++) {
+        int from_master = k & 1, nonblock = k & 2;
+        int m = posix_openpt(O_RDWR | O_NOCTTY), s = -1;
+        struct termios tio;
+        if (m < 0 || grantpt(m) || unlockpt(m) || (s = open(ptsname(m), O_RDWR | O_NOCTTY)) < 0 || tcgetattr(s, &tio)) {
+            ok = 0; snprintf(det, sizeof det, "setup errno=%d", errno); break;
+        }
+        cfmakeraw(&tio);
+        tcsetattr(s, TCSANOW, &tio);
+        int w = from_master ? m : s, r = from_master ? s : m;
+        if (nonblock) fcntl(w, F_SETFL, O_NONBLOCK);
+        pid_t p = fork();
+        if (!p) {
+            int full = 0;
+            for (size_t o = 0; o < total;) {
+                ssize_t n = write(w, (char *)out + o, total - o < 65536 ? total - o : 65536);
+                if (n < 0 && errno == EAGAIN) {
+                    struct pollfd f = {w, POLLOUT, 0};
+                    full = 1;
+                    poll(&f, 1, 2000);
+                    continue;
+                }
+                if (n <= 0) _exit(2);
+                o += (size_t)n;
+            }
+            /* keep the pty open until the reader has it all */
+            if (nonblock && !full) _exit(3);
+            pause();
+            _exit(0);
+        }
+        size_t got = 0;
+        usleep(300000);
+        while (got < total) {
+            struct pollfd f = {r, POLLIN, 0};
+            if (poll(&f, 1, 3000) != 1) break;
+            ssize_t n = read(r, (char *)in + got, 65536);
+            if (n <= 0) break;
+            got += (size_t)n;
+        }
+        int st = 0, early = waitpid(p, &st, WNOHANG) == p;
+        if (!early) { kill(p, SIGKILL); waitpid(p, NULL, 0); }
+        size_t same = 0;
+        while (same < got / 4 && in[same] == out[same]) same++;
+        if (got != total || same != total / 4 || early) {
+            ok = 0;
+            snprintf(det, sizeof det, "%s%s got=%zu of %zu first bad=%zu writer=%x", from_master ? "master->slave" : "slave->master",
+                     nonblock ? " nonblock" : "", got, total, same * 4, early ? st : 0);
+        }
+        close(m); close(s);
+    }
+    free(out); free(in);
+    report_case("pty_keeps_data", ok, det);
+}
+
 int main(int argc, char **argv) {
     if (getenv("RM_EXEC_FD")) return rm_exec_report(argc, argv);
     if (argc == 2 && strcmp(argv[1], "--pause-exec-child") == 0) {
@@ -6845,6 +7199,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "event_exit_before_join")) run_case("ptrace_event_exit_before_join", case_ptrace_event_exit_before_join);
     if (!only || strstr(only, "recv_thread_id")) run_case("seccomp_notif_recv_thread_id", case_seccomp_notif_recv_thread_id);
     if (!only || strstr(only, "moved_task")) run_case("sched_moved_task_runs", case_sched_moved_task_runs);
+    if (!only || strstr(only, "wake_two_wakers")) run_case("wake_two_wakers", case_wake_two_wakers);
     if (!only || strstr(only, "1byte_write")) run_case("pipe_poll_sees_1byte_write", case_pipe_poll_sees_1byte_write);
     if (!only || strstr(only, "readlink_bufsiz")) run_case("readlink_bufsiz_einval", case_readlink_bufsiz_einval);
     if (!only || strstr(only, "sigaltstack_mode")) run_case("sigaltstack_mode_and_size", case_sigaltstack_mode_and_size);
@@ -6897,6 +7252,12 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "big_io_fragmented")) run_case("big_io_fragmented", case_big_io_fragmented);
     if (!only || strstr(only, "ebpf_program_results")) run_case("ebpf_program_results", case_ebpf_program_results);
     if (!only || strstr(only, "ebpf_atomics")) run_case("ebpf_atomics", case_ebpf_atomics);
+    if (!only || strstr(only, "unix_stream_writer_wakes")) run_case("unix_stream_writer_wakes", case_unix_stream_writer_wakes);
+    if (!only || strstr(only, "readv_keeps_data")) run_case("readv_keeps_data", case_readv_keeps_data);
+    if (!only || strstr(only, "sendfile_short_write")) run_case("sendfile_short_write", case_sendfile_short_write);
+    if (!only || strstr(only, "splice_keeps_unsent")) run_case("splice_keeps_unsent", case_splice_keeps_unsent);
+    if (!only || strstr(only, "pipe_atomic_write_sleeps")) run_case("pipe_atomic_write_sleeps", case_pipe_atomic_write_sleeps);
+    if (!only || strstr(only, "pty_keeps_data")) run_case("pty_keeps_data", case_pty_keeps_data);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);

@@ -569,7 +569,11 @@ pub struct PipeRing {
 }
 
 impl PipeRing {
-    pub fn new() -> Self {
+    pub fn new() -> (r: Self)
+        ensures
+            r.len == 0,
+            r.pages_len == 0,
+    {
         PipeRing { data: Vec::new(), head: 0, len: 0, pages: VecDeque::new(), pages_len: 0 }
     }
 
@@ -583,9 +587,9 @@ impl PipeRing {
             return;
         }
         let need = self.len.saturating_add(self.pages_len);
-        if self.len == 0 {
-            self.head = 0;
-        }
+        // Pages always come before ring bytes (read_slice() takes them first),
+        // so bytes already in the ring are put back behind the pages.
+        let tail_bytes = self.take_ring_bytes();
         self.ensure_cap(need, max_cap);
         let dlen = self.data.len();
         while self.pages.len() != 0
@@ -624,6 +628,56 @@ impl PipeRing {
             self.len += take;
         }
         self.pages_len = 0;
+        let _ = self.append_ring(tail_bytes.as_slice(), if need > max_cap { need } else { max_cap });
+    }
+
+    /// Everything in the byte ring, which is left empty; `pages` is not touched.
+    fn take_ring_bytes(&mut self) -> (v: Vec<u8>)
+        ensures
+            final(self).len == 0,
+            final(self).head == 0,
+            final(self).pages_len == old(self).pages_len,
+            v@.len() <= old(self).len,
+    {
+        let dlen = self.data.len();
+        let n = if self.len < dlen { self.len } else { dlen };
+        let mut v = vfs::vops::vec_zeroed(n);
+        if n > 0 {
+            let h = self.head % dlen;
+            let first = if dlen - h < n { dlen - h } else { n };
+            vfs::vops::slice_copy(&mut v.as_mut_slice()[..first], &self.data.as_slice()[h..h + first]);
+            let second = n - first;
+            if second > 0 {
+                vfs::vops::slice_copy(&mut v.as_mut_slice()[first..first + second], &self.data.as_slice()[..second]);
+            }
+        }
+        self.len = 0;
+        self.head = 0;
+        v
+    }
+
+    /// Put bytes that were read, but could not be passed on, back at the front.
+    pub fn unread_slice(&mut self, src: &[u8])
+        ensures
+            final(self).len == old(self).len,
+            old(self).pages_len + src@.len() <= usize::MAX ==>
+                final(self).pages_len == old(self).pages_len + src@.len(),
+    {
+        let mut end = src.len();
+        while end > 0
+            invariant
+                end <= src@.len(),
+                self.len == old(self).len,
+                old(self).pages_len + src@.len() <= usize::MAX ==>
+                    self.pages_len == old(self).pages_len + (src@.len() - end),
+            decreases end,
+        {
+            let k: usize = if end > 4096 { 4096 } else { end };
+            let start = end - k;
+            let page = Arc::new(vfs::vops::vec_from_slice(&src[start..end]));
+            self.push_page_front(Some(page), 0u16, k as u16);
+            end = start;
+        }
     }
 
     fn ensure_cap(&mut self, min_need: usize, max_cap: usize) {
@@ -661,6 +715,13 @@ impl PipeRing {
         if self.pages_len > 0 || self.pages.len() != 0 {
             self.materialize_pages(max_cap);
         }
+        self.append_ring(src, max_cap)
+    }
+
+    fn append_ring(&mut self, src: &[u8], max_cap: usize) -> (res: usize)
+        ensures
+            res <= src@.len(),
+    {
         let room = max_cap.saturating_sub(self.len);
         let n_want = src.len().min(room);
         if n_want == 0 {
@@ -807,18 +868,28 @@ impl PipeRing {
         true
     }
 
-    pub fn push_page_front(&mut self, page: Option<Arc<Vec<u8>>>, off: u16, len: u16) {
+    pub fn push_page_front(&mut self, page: Option<Arc<Vec<u8>>>, off: u16, len: u16)
+        ensures
+            final(self).len == old(self).len,
+            old(self).pages_len + len <= usize::MAX ==> final(self).pages_len == old(self).pages_len + len,
+    {
         if len > 0 {
             self.pages.push_front(PipePage { page, off, len });
             self.pages_len = self.pages_len.saturating_add(len as usize);
         }
     }
 
-    pub fn has_pages(&self) -> bool {
+    pub fn has_pages(&self) -> (r: bool)
+        ensures
+            r == (self.pages_len > 0),
+    {
         self.pages_len > 0
     }
 
-    pub fn byte_ring_empty(&self) -> bool {
+    pub fn byte_ring_empty(&self) -> (r: bool)
+        ensures
+            r == (self.len == 0),
+    {
         self.len == 0
     }
 
@@ -1143,9 +1214,15 @@ impl Pipe {
     }
 
     #[verifier::exec_allows_no_decreases_clause]
-    pub fn read(&self, out: &mut [u8], nonblock: bool) -> Result<usize, i32> {
+    pub fn read(&self, out: &mut [u8], nonblock: bool) -> (res: Result<usize, i32>)
+        ensures
+            res matches Ok(n) ==> n <= old(out)@.len(),
+    {
         if out.is_empty() { return Ok(0); }
-        loop {
+        loop
+            invariant
+                out@.len() == old(out)@.len(),
+        {
             {
                 let mut b = self.buf.lock();
                 if b.len() != 0 {
@@ -1172,7 +1249,10 @@ impl Pipe {
     }
 
     #[verifier::exec_allows_no_decreases_clause]
-    pub fn read_to_user(&self, ubuf: u64, count: usize, nonblock: bool) -> Result<usize, i32> {
+    pub fn read_to_user(&self, ubuf: u64, count: usize, nonblock: bool) -> (res: Result<usize, i32>)
+        ensures
+            res matches Ok(n) ==> n <= count,
+    {
         if count == 0 { return Ok(0); }
         loop {
             {
@@ -1248,11 +1328,48 @@ impl Pipe {
         }
     }
 
+    /// Put back bytes that a splice() read but its other end did not take.
+    pub fn unread(&self, data: &[u8]) {
+        if data.is_empty() { return; }
+        {
+            let mut b = self.buf.lock();
+            b.unread_slice(data);
+            self.buf_len.store(b.len());
+        }
+        self.edge_gen.fetch_add(1);
+        self.wq.wake_all();
+        self.hub.notify();
+    }
+
+    /// wait_for_space(): until a write could take at least one byte.
+    pub fn wait_room(&self, nonblock: bool) -> Result<(), i32> {
+        let mut round: u64 = 0;
+        while round < u64::MAX
+            decreases u64::MAX - round,
+        {
+            round += 1;
+            if self.readers.load() == 0 {
+                crate::signal::send_current_thread(crate::signal::SIGPIPE);
+                return Err(EPIPE);
+            }
+            if self.room() > 0 { return Ok(()); }
+            if nonblock { return Err(EAGAIN); }
+            if crate::signal::pending_for_current() { return Err(crate::signal::ERESTARTSYS); }
+            self.wq.wait_until_interruptible(|| -> bool {
+                self.room() > 0 || self.readers.load() == 0 || crate::signal::pending_for_current()
+            });
+        }
+        Err(EAGAIN)
+    }
+
     /// Room left before a write would block.
     pub fn room(&self) -> usize { self.capacity().saturating_sub(self.buf_len.load_relaxed()) }
 
     #[verifier::exec_allows_no_decreases_clause]
-    pub fn write(&self, data: &[u8], nonblock: bool) -> Result<usize, i32> {
+    pub fn write(&self, data: &[u8], nonblock: bool) -> (res: Result<usize, i32>)
+        ensures
+            res matches Ok(n) ==> n <= data@.len(),
+    {
         if data.is_empty() { return Ok(0); }
         let mut done: usize = 0;
         while done < data.len()
@@ -1302,15 +1419,21 @@ impl Pipe {
             }
             if nonblock { return if done > 0 { Ok(done) } else { Err(EAGAIN) }; }
             if crate::signal::pending_for_current() { return if done > 0 { Ok(done) } else { Err(crate::signal::ERESTARTSYS) }; }
+            // an atomic write sleeps until all of it fits
+            let left = data.len() - done;
+            let need: usize = if left > 4096 { 1 } else { left };
             self.wq.wait_until_interruptible(|| -> bool {
-                self.buf_len.load_relaxed() < self.capacity() || self.readers.load() == 0 || crate::signal::pending_for_current()
+                self.room() >= need || self.readers.load() == 0 || crate::signal::pending_for_current()
             });
         }
         Ok(done)
     }
 
     #[verifier::exec_allows_no_decreases_clause]
-    pub fn write_from_user(&self, ubuf: u64, count: usize, nonblock: bool) -> Result<usize, i32> {
+    pub fn write_from_user(&self, ubuf: u64, count: usize, nonblock: bool) -> (res: Result<usize, i32>)
+        ensures
+            res matches Ok(n) ==> n <= count,
+    {
         if count == 0 { return Ok(0); }
         if count == 1 && self.readers.load_relaxed() != 0 {
             let ch: u8 = match crate::uaccess::read_val(ubuf) {
@@ -1398,8 +1521,11 @@ impl Pipe {
             }
             if nonblock { return if done > 0 { Ok(done) } else { Err(EAGAIN) }; }
             if crate::signal::pending_for_current() { return if done > 0 { Ok(done) } else { Err(crate::signal::ERESTARTSYS) }; }
+            // an atomic write sleeps until all of it fits
+            let left = count - done;
+            let need: usize = if left > 4096 { 1 } else { left };
             self.wq.wait_until_interruptible(|| -> bool {
-                self.buf_len.load_relaxed() < self.capacity() || self.readers.load() == 0 || crate::signal::pending_for_current()
+                self.room() >= need || self.readers.load() == 0 || crate::signal::pending_for_current()
             });
         }
         Ok(done)

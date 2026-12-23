@@ -648,9 +648,7 @@ impl Unix {
             }
             ri += 1;
         }
-        if let Some(p) = peer_opt {
-            p.common.wake();
-        }
+        self.wake_drained(peer_opt);
         self.note_ipc_recv(got);
         Some(Ok(got))
     }
@@ -800,9 +798,7 @@ impl Unix {
                 g.rx_bytes = g.rx_bytes.saturating_sub(n);
                 let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
                 vfs::vops::drop_val(g);
-                if let Some(p) = peer_opt {
-                    p.common.wake();
-                }
+                self.wake_drained(peer_opt);
                 self.note_ipc_recv(n);
                 return Ok((n, n, None, Vec::new()));
             }
@@ -816,9 +812,7 @@ impl Unix {
                     g.rx_bytes = g.rx_bytes.saturating_sub(n);
                     let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
                     vfs::vops::drop_val(g);
-                    if let Some(p) = peer_opt {
-                        p.common.wake();
-                    }
+                    self.wake_drained(peer_opt);
                     self.note_ipc_recv(n);
                     return Ok((n, n, None, Vec::new()));
                 }
@@ -1270,9 +1264,7 @@ impl Socket for Unix {
                 let pcred = g.peer_cred;
                 let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
                 vfs::vops::drop_val(g);
-                if let Some(p) = peer_opt {
-                    p.common.wake();
-                }
+                self.wake_drained(peer_opt);
                 self.note_ipc_recv(n);
                 return Ok((n, n, None, Vec::new(), pcred));
             }
@@ -1288,9 +1280,7 @@ impl Socket for Unix {
                     g.last_msg_secctx = g.peer_sec_ctx.clone();
                     let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
                     vfs::vops::drop_val(g);
-                    if let Some(p) = peer_opt {
-                        p.common.wake();
-                    }
+                    self.wake_drained(peer_opt);
                     return Ok((n, n, None, Vec::new(), pcred));
                 }
             }
@@ -1776,6 +1766,15 @@ impl Socket for Unix {
 }
 
 impl Unix {
+    /// A stream that was full has room again: wake the sender's pollers, and
+    /// the writers, which sleep on this (the receiving) socket's queue.
+    fn wake_drained(&self, peer_opt: Option<Shared<Unix>>) {
+        if let Some(p) = peer_opt {
+            p.common.wake();
+            self.common.wq.wake_all();
+        }
+    }
+
     fn wake_peer(&self) {
         let (p, waiters) = {
             let mut g = self.inner.lock_irqsave();

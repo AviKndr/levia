@@ -1920,7 +1920,7 @@ pub(crate) fn do_write_with_nb(f: &File, buf: &[u8], at: Option<u64>, noappend: 
         Kind::Chr { dev, .. } => {
             if at.is_some() && !dev.seekable() { return Err(ESPIPE); }
             let pos = match at { Some(p) => p, None => f.off.load() };
-            let n = dev.write(pos, buf)?;
+            let n = vfs::CharDevice::write_nb(dev, pos, buf, nb)?;
             if at.is_none() && dev.seekable() {
                 f.off.store(pos.saturating_add(n as u64));
             }
@@ -3091,6 +3091,36 @@ pub(crate) fn splice_can_write(f: &File) -> bool {
     }
 }
 
+/// The result of writing `data`, read from pipe `a`, somewhere else. What was
+/// not taken stays in the pipe, as splice_from_pipe() leaves it.
+pub(crate) fn splice_took(a: &process::Pipe, data: &[u8], r: R) -> (res: R)
+    ensures
+        res == r,
+{
+    #[verifier::truncate]
+    let w = match r { Ok(w) if w > 0 => (w as usize).min(data.len()), _ => 0usize };
+    a.unread(&data[w..]);
+    r
+}
+
+/// Write `data`, just read from `fi`, to pipe `b`. A file read at its own
+/// position moves back over what the pipe did not take.
+pub(crate) fn splice_into_pipe(fi: &File, b: &process::Pipe, data: &[u8], own_pos: bool, nonblock: bool) -> (res: Result<usize, i32>)
+    ensures
+        res matches Ok(w) ==> w <= data@.len(),
+{
+    let is_file = matches!(&fi.kind, Kind::Inode { .. });
+    // only another writer can have filled the pipe since wait_room(); data that
+    // cannot be put back waits for it
+    let r = b.write(data, nonblock && is_file);
+    let w = match r { Ok(w) => w.min(data.len()), Err(_) => 0usize };
+    if w < data.len() && own_pos && is_file {
+        let cur = fi.off.load();
+        fi.off.store(cur.saturating_sub((data.len() - w) as u64));
+    }
+    match r { Ok(_) => Ok(w), Err(e) => Err(e) }
+}
+
 pub(crate) fn sys_splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len: usize, flags: u32) -> R {
     if flags & !SPLICE_F_ALL != 0 { return Err(EINVAL); }
     let fi = file(fd_in)?;
@@ -3105,13 +3135,14 @@ pub(crate) fn sys_splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len
         (Some(a), Some(b)) => {
             if off_in != 0 || off_out != 0 { return Err(ESPIPE); }
             if a.ino == b.ino { return Err(EINVAL); }
+            b.wait_room(nb || fo.nonblock())?;
             let mut k = crate::usermm::io_buffer(len.min(b.room().max(1)));
             let n = a.read(&mut k, nb || fi.nonblock())?.min(k.len());
             if n == 0 { return Ok(0); }
-            match b.write(&k[..n], nb || fo.nonblock()) {
+            splice_took(&a, &k[..n], match b.write(&k[..n], nb || fo.nonblock()) {
                 Ok(x) => Ok(x as i64),
                 Err(e) => Err(e),
-            }
+            })
         }
         (Some(a), None) => {
             if off_in != 0 { return Err(ESPIPE); }
@@ -3123,11 +3154,11 @@ pub(crate) fn sys_splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len
             };
             let n = a.read(&mut k, nb || fi.nonblock())?.min(k.len());
             if n == 0 { return Ok(0); }
-            let w = if matches!(fo.kind, Kind::Socket(_)) {
-                crate::net::file_send(&fo, &k[..n], if flags & SPLICE_F_MORE != 0 { crate::net::MSG_MORE } else { 0 })?
+            let w = splice_took(&a, &k[..n], if matches!(fo.kind, Kind::Socket(_)) {
+                crate::net::file_send(&fo, &k[..n], if flags & SPLICE_F_MORE != 0 { crate::net::MSG_MORE } else { 0 })
             } else {
-                do_write(&fo, &k[..n], at)?
-            };
+                do_write(&fo, &k[..n], at)
+            })?;
             if let Some(o) = at {
                 #[verifier::truncate]
                 let w_u = if w >= 0 { w as u64 } else { 0 };
@@ -3144,9 +3175,7 @@ pub(crate) fn sys_splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len
                 Kind::Chr { dev, .. } => dev.fuse_conn_id().is_some(),
                 _ => false,
             };
-            if is_fuse_in && b.room() == 0 && (nb || fo.nonblock()) {
-                return Err(EAGAIN);
-            }
+            b.wait_room(nb || fo.nonblock())?;
             let buf_len = (if is_fuse_in { len } else { len.min(b.room().max(1)) }).min(1024 * 1024);
             let mut k = match vfs::vops::try_vec_zeroed(buf_len) {
                 Some(v) => v,
@@ -3157,7 +3186,7 @@ pub(crate) fn sys_splice(fd_in: i32, off_in: u64, fd_out: i32, off_out: u64, len
             #[verifier::truncate]
             let n = (n_raw as usize).min(k.len());
             if n == 0 { return Ok(0); }
-            let w = b.write(&k[..n], nb || fo.nonblock())?;
+            let w = splice_into_pipe(&fi, &b, &k[..n], at.is_none(), nb || fo.nonblock())?;
             if let Some(o) = at {
                 #[verifier::truncate]
                 let next_o = o.saturating_add(w as u64) as i64;
@@ -3471,6 +3500,10 @@ pub(crate) fn sys_readv(fd: i32, iov: u64, cnt: usize, at: Option<u64>) -> R {
         }
         return Ok(total as i64);
     }
+    if at.is_none() && matches!(&f.kind, Kind::Socket(_)) {
+        return socket_readv(&f, &iovs);
+    }
+    let pipe = if at.is_none() { pipe_of(&f) } else { None };
     let mut total = 0i64;
     let mut ii: usize = 0;
     while ii < iovs.len()
@@ -3482,7 +3515,28 @@ pub(crate) fn sys_readv(fd: i32, iov: u64, cnt: usize, at: Option<u64>) -> R {
         let (b, l) = iovs[ii];
         ii += 1;
         if l == 0 { continue; }
-        let n = sys_read(fd, b, l, checked_rw_at_offset(at, total as usize))?;
+        let r = match &pipe {
+            // pipe_read() returns once it has something: only the first buffer waits
+            Some(p) => {
+                if !crate::uaccess::access_ok(b, l) {
+                    Err(EFAULT)
+                } else {
+                    match p.read_to_user(b, l, total > 0 || f.nonblock()) {
+                        Ok(k) => {
+                            if k > 0 { crate::cgroup::account_io_char_current(false, k as u64); }
+                            Ok(k as i64)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+            None => sys_read(fd, b, l, checked_rw_at_offset(at, total as usize)),
+        };
+        // what the earlier buffers took is reported, not lost
+        let n = match r {
+            Ok(n) => n,
+            Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
+        };
         if n > 0 {
             if total <= i64::MAX - n { total += n; } else { total = i64::MAX; }
         }
@@ -3491,6 +3545,54 @@ pub(crate) fn sys_readv(fd: i32, iov: u64, cnt: usize, at: Option<u64>) -> R {
         if nu < l { break; }
     }
     Ok(total)
+}
+
+/// readv() on a socket: one receive over all the buffers, as sock_read_iter().
+fn socket_readv(f: &File, iovs: &Vec<(u64, usize)>) -> (res: R)
+    ensures
+        res matches Ok(n) ==> 0 <= n <= MAX_IO,
+{
+    let mut sum: usize = 0;
+    let mut i: usize = 0;
+    while i < iovs.len()
+        invariant
+            i <= iovs@.len(),
+        decreases iovs@.len() - i,
+    {
+        let (b, l) = iovs[i];
+        if l > 0 && !crate::uaccess::access_ok(b, l) { return Err(EFAULT); }
+        sum = sum.saturating_add(l);
+        i += 1;
+    }
+    let want = sum.min(MAX_IO);
+    if want == 0 { return Ok(0); }
+    let Some(mut k) = take_io_buf(want, false) else { return Err(ENOMEM); };
+    let r = do_read(f, &mut k.as_mut_slice()[..want], None);
+    #[verifier::truncate]
+    let n = match r { Ok(n) if n > 0 => (n as usize).min(want), _ => 0usize };
+    let mut done: usize = 0;
+    let mut i: usize = 0;
+    while i < iovs.len() && done < n
+        invariant
+            i <= iovs@.len(),
+            done <= n <= want <= k@.len(),
+        decreases iovs@.len() - i,
+    {
+        let (b, l) = iovs[i];
+        i += 1;
+        let step = l.min(n - done);
+        if step > 0 && copy_to_user(b, &k.as_slice()[done..done + step]).is_err() {
+            break;
+        }
+        done += step;
+    }
+    put_io_buf(k);
+    if done > 0 {
+        crate::cgroup::account_io_current(false, done as u64);
+    } else if n > 0 {
+        return Err(EFAULT);
+    }
+    match r { Ok(_) => Ok(done as i64), Err(e) => Err(e) }
 }
 
 pub(crate) fn sys_writev(fd: i32, iov: u64, cnt: usize, at: Option<u64>) -> R {
@@ -4848,7 +4950,7 @@ pub(crate) fn sys_sendfile(out: i32, inp: i32, offp: u64, count: usize) -> R {
                     let rem = count - total;
                     let chunk_want = if rem > 65536 { 65536usize } else { rem };
                     if cur_pos > (usize::MAX as u64).saturating_sub(chunk_want as u64) {
-                        fast_ok = false;
+                        fast_ok = total > 0;
                         break;
                     }
                     let start_pg = (cur_pos >> 12u64) as usize;
@@ -4873,7 +4975,11 @@ pub(crate) fn sys_sendfile(out: i32, inp: i32, offp: u64, count: usize) -> R {
                             if take == 0 {
                                 break;
                             }
-                            let wrote_raw = pipe.write_pages(&mut pages_buf[..filled_c], first_off, take, nb)?;
+                            let wrote_raw = match pipe.write_pages(&mut pages_buf[..filled_c], first_off, take, nb) {
+                                Ok(k) => k,
+                                // what already went is reported, and the position kept
+                                Err(e) => { if total == 0 { return Err(e); } 0 }
+                            };
                             let wrote = wrote_raw.min(take);
                             if wrote == 0 {
                                 break;
@@ -4885,7 +4991,7 @@ pub(crate) fn sys_sendfile(out: i32, inp: i32, offp: u64, count: usize) -> R {
                             }
                         }
                         None => {
-                            fast_ok = false;
+                            fast_ok = total > 0;
                             break;
                         }
                     }
@@ -4934,6 +5040,17 @@ pub(crate) fn sys_sendfile(out: i32, inp: i32, offp: u64, count: usize) -> R {
             }
         }
     }
+    // The input is read at an explicit position, which moves only over what the
+    // output took: a short write must not skip bytes (splice_direct_to_actor()).
+    let seekable = match &fi.kind {
+        Kind::Inode { .. } => true,
+        Kind::Chr { dev, .. } => dev.seekable(),
+        Kind::Anon(a) => a.seek_size().is_some(),
+        _ => false,
+    };
+    if !seekable && pipe_of(&fo).is_none() { return Err(EINVAL); }
+    let own_pos = off.is_none() && seekable;
+    if own_pos { off = Some(fi.off.load()); }
     let mut total = 0usize;
     let buf_cap = if count > 65536 { 65536usize } else if count == 0 { 1usize } else { count };
     let mut buf = match take_io_buf(buf_cap, true) {
@@ -4959,10 +5076,6 @@ pub(crate) fn sys_sendfile(out: i32, inp: i32, offp: u64, count: usize) -> R {
         #[verifier::truncate]
         let n = (n_raw as usize).min(want).min(buf.len());
         if n == 0 { break; }
-        off = match off {
-            Some(o) => Some(o.saturating_add(n as u64)),
-            None => None,
-        };
         let w_raw = match do_write(&fo, &buf[..n], None) {
             Ok(v) => v,
             Err(e) => { err_out = Some(e); break; }
@@ -4971,14 +5084,20 @@ pub(crate) fn sys_sendfile(out: i32, inp: i32, offp: u64, count: usize) -> R {
         #[verifier::truncate]
         let w = (w_raw as usize).min(n);
         if w == 0 { break; }
+        off = match off {
+            Some(o) => Some(o.saturating_add(w as u64)),
+            None => None,
+        };
         total += w;
         if w < n { break; }
     }
     put_io_buf(buf);
     if let Some(e) = err_out {
-        return Err(e);
+        if total == 0 { return Err(e); }
     }
-    if let Some(o) = off {
+    if let (true, Some(o)) = (own_pos, off) {
+        if total > 0 { fi.off.store(o); }
+    } else if let Some(o) = off {
         match write_val(offp, &o) {
             Ok(_) => {}
             Err(e) => return Err(efault(e)),

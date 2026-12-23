@@ -3574,15 +3574,26 @@ fn wake_up_ex(t: &Arc<Task>, sync: bool) -> bool {
         let cpu = t.cpu.load();
         let c = CPUS.on(cpu);
         let mut rq1 = c.rq.lock_irqsave_inv();
-        if t.cpu.load() != cpu {
-            rq1.unlock();
-            continue; // migrated under us; retry on its new CPU
-        }
         // Pairs with the `FenceSeqCst` in `WaitQueue::wait_until` / `futex` after
         // storing `SLEEPING` (equivalent to Linux `try_to_wake_up`'s
         // `smp_mb__after_spinlock()` on arm64, where `SpinLock` acquire is `CASA`).
         crate::sysreg::fence_seq_cst();
+        // The state first, then the CPU. Another waker moves the task under its
+        // new CPU's lock only, so in the other order a waker delayed in between
+        // could see a later sleep on another CPU while holding this one's lock:
+        // two wakers then queue the task twice, or a wakeup is lost. Seen
+        // asleep and then on this CPU, it cannot leave while this lock is held.
         if t.state.load() != SLEEPING {
+            rq1.unlock();
+            return false;
+        }
+        if t.cpu.load() != cpu {
+            rq1.unlock();
+            continue; // migrated under us; retry on its new CPU
+        }
+        // One waker wins, and a task that found its condition true by itself
+        // (and may be DEAD by now) keeps its own state.
+        if t.state.compare_exchange(SLEEPING, RUNNING).is_err() {
             rq1.unlock();
             return false;
         }
@@ -3603,7 +3614,6 @@ fn wake_up_ex(t: &Arc<Task>, sync: bool) -> bool {
         };
         t.last_waker_pid.store_relaxed(waker_pid);
         let short_burst = sync || sleep_dur >= 400_000u64;
-        t.state.store(RUNNING);
         let pol = t.policy.load_relaxed();
         let pi = t.pi_prio.load_relaxed();
         let cand_cls = effective_sched_class(pol, pi);
