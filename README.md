@@ -179,7 +179,7 @@ Measured from the tree by `tools/check-doc-claims.py`; CI fails when this table 
 | Measure | Value |
 |---|---|
 | Rust source files under `levia_kernel/` | 270 (250 non-test) |
-| Lines in them | 402,188 |
+| Lines in them | 402,186 |
 | Subsystem crate directories (`levia_kernel/crates/`) | 16 |
 | Bazel `rust_library` / `rust_test` targets | 20 / 20 |
 | Crates the Verus gate covers | 18 |

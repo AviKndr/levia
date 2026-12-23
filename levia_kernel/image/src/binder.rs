@@ -939,10 +939,9 @@ fn proc_lookup_handle_pinned(proc: &Shared<BinderProc>, handle: u32, is_strong: 
     if is_strong && bref.strong == 0 {
         return None;
     }
+    // A node whose owner died still resolves: a call to it is answered with
+    // BR_DEAD_REPLY, and its handle can be passed on.
     let mut inner = bref.node.inner.lock_irqsave();
-    if inner.dead {
-        return None;
-    }
     if bref.node.ptr != 0 {
         if is_strong {
             if !inner.has_strong_ref && inner.internal_strong_refs == 0 && inner.local_strong_refs == 0 {
@@ -1473,7 +1472,9 @@ fn process_transaction(
     } else {
         let handle = (target_val & 0xffff_ffffu64) as u32;
         let Some(node) = proc_lookup_handle_pinned(sender, handle, true) else {
-            deliver_reply_work(sender, tid, BinderWork::FailedReply(false));
+            // No context manager is a dead target; any other handle is a bad one.
+            let why = if handle == 0 { BinderWork::DeadReply(false) } else { BinderWork::FailedReply(false) };
+            deliver_reply_work(sender, tid, why);
             return Ok(());
         };
         let tpin = if node.ptr != 0 { Some(node.clone()) } else { None };
@@ -3159,9 +3160,6 @@ fn process_read_buffer(
             break;
         }
         if nonblock {
-            if !out.is_empty() {
-                break;
-            }
             return Err(EAGAIN);
         }
         if proc.dead.load() {

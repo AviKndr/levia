@@ -6150,6 +6150,33 @@ static void case_binder_oneway_read(void) {
     report_case("binder_oneway_read", ok, det);
 }
 
+/* Keep the object a request brought: take a reference on its handle, ask for a
+ * death notice if there is a cookie, and free the request's buffer. */
+static int binder_take(int fd, struct brx *r, uint64_t cookie, uint32_t *handle) {
+    uint8_t b[64];
+    struct flat_binder_object o;
+    struct binder_write_read wr = {0};
+    uint32_t cmd = BC_ACQUIRE;
+    size_t n = 8;
+    memcpy(&o, (void *)(uintptr_t)r->t.data.ptr.buffer, sizeof o);
+    *handle = o.handle;
+    memcpy(b, &cmd, 4);
+    memcpy(b + 4, &o.handle, 4);
+    if (cookie) {
+        cmd = BC_REQUEST_DEATH_NOTIFICATION;
+        memcpy(b + 8, &cmd, 4);
+        memcpy(b + 12, &o.handle, 4);
+        memcpy(b + 16, &cookie, 8);
+        n = 24;
+    }
+    cmd = BC_FREE_BUFFER;
+    memcpy(b + n, &cmd, 4);
+    memcpy(b + n + 4, &r->t.data.ptr.buffer, 8);
+    wr.write_buffer = (uintptr_t)b;
+    wr.write_size = n + 12;
+    return ioctl(fd, BINDER_WRITE_READ, &wr) == 0 ? 0 : -errno;
+}
+
 /* One BR_DEAD_BINDER ends a read ("DEAD_BINDER notifications can cause
  * transactions", binder_thread_read()), and a notice asked for on a dead node
  * is work for the process, not the asking thread. b120 returned both notices
@@ -6158,18 +6185,18 @@ static void case_binder_oneway_read(void) {
 static void case_binder_death_read(void) {
     char det[256];
     int up[2], st = 0, e = 0, ok = 0;
-    char c;
     uint8_t b[512];
     struct brx r, r1, r2, r3, r4;
     uint32_t handle[2] = {0, 0}, cmd, enter = BC_ENTER_LOOPER;
     memset(&r1, 0, sizeof r1);
     r2 = r3 = r4 = r1;
-    int fd = binder_test_open();
-    if (fd < 0 || ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) != 0 || pipe(up)) {
+    int fd = binder_test_open(), e0;
+    if (fd < 0 || pipe(up) || (e0 = binder_wr(fd, b, binder_oneway(b, 0, 1, NULL, NULL), &r)) != 0 || ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) != 0) {
         snprintf(det, sizeof det, "setup errno=%d", errno);
         report_case("binder_death_read", 0, det);
         return;
     }
+    uint32_t nomgr = r.last;
     pid_t pid = fork();
     if (pid == 0) {
         alarm(20);
@@ -6189,31 +6216,18 @@ static void case_binder_death_read(void) {
     for (int i = 0; i < 2 && e == 0; i++) {
         e = binder_next_txn(fd, i ? NULL : &enter, i ? 0 : 4, &r);
         if (e || r.txn != 1 || r.t.data_size < sizeof(struct flat_binder_object)) { e = e ? e : -1; break; }
-        struct flat_binder_object o;
-        memcpy(&o, (void *)(uintptr_t)r.t.data.ptr.buffer, sizeof o);
-        handle[i] = o.handle;
-        uint64_t cookie = 0x11 * (i + 1);
-        cmd = BC_ACQUIRE;
-        memcpy(b, &cmd, 4);
-        memcpy(b + 4, &o.handle, 4);
-        cmd = BC_REQUEST_DEATH_NOTIFICATION;
-        memcpy(b + 8, &cmd, 4);
-        memcpy(b + 12, &o.handle, 4);
-        memcpy(b + 16, &cookie, 8);
-        cmd = BC_FREE_BUFFER;
-        memcpy(b + 24, &cmd, 4);
-        memcpy(b + 28, &r.t.data.ptr.buffer, 8);
-        struct binder_write_read wr = {0};
-        wr.write_buffer = (uintptr_t)b;
-        wr.write_size = 36;
-        if (ioctl(fd, BINDER_WRITE_READ, &wr) != 0) e = -errno;
+        e = binder_take(fd, &r, 0x11 * (i + 1), &handle[i]);
     }
     kill(pid, SIGKILL);
     waitpid(pid, &st, 0);
-    usleep(200000); /* the release runs from a work queue */
+    struct pollfd pf = {.fd = fd, .events = POLLIN};
+    poll(&pf, 1, 5000); /* the release runs from a work queue */
+    usleep(100000);
     fcntl(fd, F_SETFL, O_RDWR | O_NONBLOCK);
     if (e == 0) {
         int e1 = binder_wr(fd, NULL, 0, &r1), e2 = binder_wr(fd, NULL, 0, &r2);
+        for (int i = 0; i < 500 && e2 == -EAGAIN; i++) usleep(10000), e2 = binder_wr(fd, NULL, 0, &r2);
+        int e5 = binder_wr(fd, NULL, 0, &r);
         /* a second notice for the first node, which is dead by now */
         uint64_t cookie = 0x11;
         cmd = BC_DEAD_BINDER_DONE;
@@ -6235,11 +6249,67 @@ static void case_binder_death_read(void) {
         if (ioctl(fd, BINDER_WRITE_READ, &wr) != 0) e = -errno;
         int e3 = binder_wr(fd, b, binder_oneway(b, handle[1], 7, NULL, NULL), &r3);
         int e4 = binder_wr(fd, NULL, 0, &r4);
-        ok = e == 0 && e1 == 0 && e2 == 0 && e3 == 0 && e4 == 0 && r1.dead == 1 && r2.dead == 1 && r3.dead == 0 && r3.last == BR_DEAD_REPLY && r4.dead == 1;
-        snprintf(det, sizeof det, "e=%d notices per read=%d,%d (%d,%d); call to a dead node: notices=%d last=%#x (%d), next read=%d (%d)", e, r1.dead, r2.dead, e1, e2, r3.dead, r3.last, e3, r4.dead, e4);
+        ok = e == 0 && nomgr == BR_DEAD_REPLY && e1 == 0 && e2 == 0 && e5 == -EAGAIN && e3 == 0 && e4 == 0 && r1.dead == 1 && r2.dead == 1 && r3.dead == 0 && r3.last == BR_DEAD_REPLY && r4.dead == 1;
+        snprintf(det, sizeof det, "e=%d no manager=%#x; notices per read=%d,%d (%d,%d), then %d; call to a dead node: notices=%d last=%#x (%d), next read=%d (%d)", e, nomgr, r1.dead, r2.dead, e1, e2, e5, r3.dead, r3.last, e3, r4.dead, e4);
     } else snprintf(det, sizeof det, "objects: %d", e);
     close(fd);
     report_case("binder_death_read", ok, det);
+}
+
+/* A handle to an object whose process died can still be passed on. */
+static void case_binder_dead_handle(void) {
+    char det[256];
+    int up[2], st = 0, e = 0;
+    uint8_t b[512];
+    struct brx r;
+    uint32_t handle[2] = {0, 0}, enter = BC_ENTER_LOOPER, type = 0;
+    pid_t pid[2];
+    int fd = binder_test_open();
+    if (fd < 0 || ioctl(fd, BINDER_SET_CONTEXT_MGR, 0) != 0 || pipe(up)) {
+        snprintf(det, sizeof det, "setup errno=%d", errno);
+        report_case("binder_dead_handle", 0, det);
+        return;
+    }
+    for (int i = 0; i < 2; i++) {
+        pid[i] = fork();
+        if (pid[i] == 0) {
+            alarm(20);
+            close(fd);
+            fd = binder_test_dev();
+            struct flat_binder_object o = {0};
+            binder_size_t off = 0;
+            o.hdr.type = BINDER_TYPE_BINDER;
+            o.binder = o.cookie = 0x1000;
+            if (fd < 0 || binder_wr(fd, b, binder_oneway(b, 0, 1, &o, &off), &r) != 0) _exit(1);
+            if (i == 1 && binder_next_txn(fd, &enter, 4, &r) == 0 && r.txn == 1 && r.t.data_size >= sizeof o) {
+                memcpy(&o, (void *)(uintptr_t)r.t.data.ptr.buffer, sizeof o);
+                type = o.hdr.type;
+            }
+            if (i == 1 && write(up[1], &type, 4) != 4) _exit(2);
+            pause();
+            _exit(0);
+        }
+        if (e == 0) e = binder_next_txn(fd, i ? NULL : &enter, i ? 0 : 4, &r);
+        if (e == 0) e = r.txn == 1 && r.t.data_size >= sizeof(struct flat_binder_object) ? binder_take(fd, &r, i ? 0 : 0x11, &handle[i]) : -1;
+    }
+    kill(pid[0], SIGKILL);
+    waitpid(pid[0], &st, 0);
+    memset(&r, 0, sizeof r);
+    for (int i = 0; i < 8 && e == 0 && r.dead == 0; i++) e = binder_wr(fd, NULL, 0, &r);
+    if (e == 0) {
+        struct flat_binder_object o = {0};
+        binder_size_t off = 0;
+        o.hdr.type = BINDER_TYPE_HANDLE;
+        o.handle = handle[0];
+        e = binder_wr(fd, b, binder_oneway(b, handle[1], 2, &o, &off), &r);
+        struct pollfd pf = {.fd = up[0], .events = POLLIN};
+        if (poll(&pf, 1, r.complete ? 5000 : 0) == 1 && read(up[0], &type, 4) != 4) type = 1;
+    }
+    kill(pid[1], SIGKILL);
+    waitpid(pid[1], &st, 0);
+    close(fd);
+    snprintf(det, sizeof det, "e=%d complete=%d other=%#x received type=%#x", e, r.complete, r.last, type);
+    report_case("binder_dead_handle", e == 0 && r.complete == 1 && type == BINDER_TYPE_HANDLE, det);
 }
 
 static void case_xattr_error_order(void) {
@@ -6761,6 +6831,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "xattr_error_order")) run_case("xattr_error_order", case_xattr_error_order);
     if (!only || strstr(only, "binder_oneway_read")) run_case("binder_oneway_read", case_binder_oneway_read);
     if (!only || strstr(only, "binder_death_read")) run_case("binder_death_read", case_binder_death_read);
+    if (!only || strstr(only, "binder_dead_handle")) run_case("binder_dead_handle", case_binder_dead_handle);
     if (!only || strstr(only, "big_io_fragmented")) run_case("big_io_fragmented", case_big_io_fragmented);
     if (!only || strstr(only, "ebpf_program_results")) run_case("ebpf_program_results", case_ebpf_program_results);
     if (!only || strstr(only, "ebpf_atomics")) run_case("ebpf_atomics", case_ebpf_atomics);

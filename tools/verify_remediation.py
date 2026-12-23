@@ -130,6 +130,7 @@ EXPECTED_CASES = [
     "xattr_error_order",
     "binder_oneway_read",
     "binder_death_read",
+    "binder_dead_handle",
     "big_io_fragmented",
     "coarse_clock_fresh",
 ]
