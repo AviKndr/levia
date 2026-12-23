@@ -50,7 +50,7 @@ contract security image src/signal.rs theorem_sigkill_sigstop_unblockable
 contract security image src/signal.rs set_action
 contract security image src/elf.rs kaslr_exec_bias
 contract security image src/elf.rs kaslr_mmap_slide
-contract security image src/bpf.rs theorem_jit_emit_soundness
+contract security image src/bpf.rs jit_emit_with_maps
 contract security crates/image_arch highmap.rs kernel_bti_text_attrs
 contract security image src/syscall_fs.rs validate_fchroot_failfs
 contract security image src/nsproxy.rs sys_setns

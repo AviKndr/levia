@@ -6546,6 +6546,67 @@ static void case_cache_refaults(void) {
     report_case("cache_refaults", ok, det);
 }
 
+/* While clean page cache is left to take, nothing is killed for lack of memory,
+ * however many threads fault at once. Linux kills after 16 reclaims in a row
+ * without progress; Levia did after one, also when another thread was the one
+ * reclaiming. 8 threads fault pages of a file that does not fit in what is
+ * left and churn anonymous memory. */
+enum { ORC_MB = 400 };
+static volatile unsigned char *orc_map;
+static int orc_stop, orc_bad;
+static void *orc_thread(void *arg) {
+    unsigned seed = (unsigned)(uintptr_t)arg * 7919 + 1;
+    while (!__atomic_load_n(&orc_stop, __ATOMIC_RELAXED)) {
+        size_t at = (size_t)(rand_r(&seed) % ORC_MB) << 20;
+        for (int o = 0; o < 1 << 20; o += 4096)
+            if (orc_map[at + o] != (unsigned char)((at >> 20) + 1)) __atomic_fetch_add(&orc_bad, 1, __ATOMIC_RELAXED);
+        char *a = mmap(NULL, 2 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        for (int o = 0; a != MAP_FAILED && o < 2 << 20; o += 4096) a[o] = 1;
+        if (a != MAP_FAILED) munmap(a, 2 << 20);
+    }
+    return NULL;
+}
+static void case_oom_reclaimable(void) {
+    static char block[1 << 20];
+    char det[160];
+    const char *mp = "/tmp/rm_orc";
+    mkdir("/tmp", 0777);
+    mkdir(mp, 0755);
+    int fd = mount("/dev/vda", mp, "ext4", 0, NULL) ? -1 : open("/tmp/rm_orc/f", O_CREAT | O_RDWR | O_TRUNC, 0600), bad = fd < 0;
+    for (int i = 0; !bad && i < ORC_MB; i++) {
+        memset(block, i + 1, sizeof block);
+        bad = write(fd, block, sizeof block) != sizeof block;
+    }
+    if (bad || fsync(fd)) {
+        snprintf(det, sizeof det, "file on /dev/vda: errno %d", errno);
+        report_case("oom_reclaimable", 0, det);
+        umount(mp);
+        return;
+    }
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    int st = 0;
+    double t0 = cc_ts(CLOCK_MONOTONIC);
+    pid_t pid = fork();
+    if (pid == 0) {
+        size_t hog = (size_t)(mbc_field("\nMemAvailable:") / 1024 - 200) << 20;
+        char *m = mmap(NULL, hog, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        for (size_t i = 0; m != MAP_FAILED && i < hog; i += 4096) m[i] = 1;
+        orc_map = mmap(NULL, (size_t)ORC_MB << 20, PROT_READ, MAP_SHARED, fd, 0);
+        pthread_t th[8];
+        for (int i = 0; i < 8; i++) pthread_create(&th[i], NULL, orc_thread, (void *)(uintptr_t)i);
+        sleep(8);
+        __atomic_store_n(&orc_stop, 1, __ATOMIC_RELAXED);
+        for (int i = 0; i < 8; i++) pthread_join(th[i], NULL);
+        _exit(m == MAP_FAILED || orc_map == MAP_FAILED ? 2 : orc_bad ? 3 : 0);
+    }
+    waitpid(pid, &st, 0);
+    close(fd);
+    unlink("/tmp/rm_orc/f");
+    umount(mp);
+    snprintf(det, sizeof det, "wait status %#x after %.1f s", st, cc_ts(CLOCK_MONOTONIC) - t0);
+    report_case("oom_reclaimable", st == 0, det);
+}
+
 /* proc_status_mem: the memory lines of /proc/<pid>/status. Android's lmkd drops
  * a process it cannot read RssAnon of, so without it nothing is ever killed. */
 static long psm_field(const char *path, const char *name, char *all, size_t cap) {
@@ -6828,6 +6889,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "meminfo_busy_cache")) run_case("meminfo_busy_cache", case_meminfo_busy_cache);
     if (!only || strstr(only, "proc_status_mem")) run_case("proc_status_mem", case_proc_status_mem);
     if (!only || strstr(only, "cache_refaults")) run_case("cache_refaults", case_cache_refaults);
+    if (!only || strstr(only, "oom_reclaimable")) run_case("oom_reclaimable", case_oom_reclaimable);
     if (!only || strstr(only, "xattr_error_order")) run_case("xattr_error_order", case_xattr_error_order);
     if (!only || strstr(only, "binder_oneway_read")) run_case("binder_oneway_read", case_binder_oneway_read);
     if (!only || strstr(only, "binder_death_read")) run_case("binder_death_read", case_binder_death_read);

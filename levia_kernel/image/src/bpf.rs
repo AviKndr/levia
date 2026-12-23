@@ -408,24 +408,6 @@ pub fn jit_emit_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Option
     jit_emit_buffer(&code)
 }
 
-pub proof fn theorem_jit_emit_soundness(code: Seq<u32>, img: JitImage)
-    requires
-        spec_aarch64_jit_code_valid(code),
-        spec_jit_image_sound(img),
-        img.len == code.len() * 4,
-    ensures
-        4 <= img.len && img.len <= 262_144,
-        (img.len % 4) == 0,
-        (img.len as u64) <= img.map_bytes,
-        img.map_bytes <= (4096usize << img.order) as u64,
-        img.base + img.map_bytes + 4096u64 <= BPF_JIT_VA_LIMIT,
-        forall|i: int| 0 <= i < code.len() ==> (
-            spec_aarch64_insn_valid(#[trigger] code[i])
-            && (i * 4 + 4) <= img.len
-        ),
-{
-}
-
 fn jit_compile_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Option<JitImage>)
     ensures
         res.is_some() ==> spec_jit_image_sound(res.unwrap()),

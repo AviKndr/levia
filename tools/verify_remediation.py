@@ -126,6 +126,7 @@ EXPECTED_CASES = [
     "ebpf_atomics",
     "meminfo_busy_cache",
     "cache_refaults",
+    "oom_reclaimable",
     "proc_status_mem",
     "xattr_error_order",
     "binder_oneway_read",

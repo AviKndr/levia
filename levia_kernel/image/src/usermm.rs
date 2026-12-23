@@ -16081,6 +16081,7 @@ fn handle_fault_inner(addr: u64, write: bool, exec: bool, is_perm: bool, from_us
     }
 
     let mut oom_stalls: usize = 0;
+    let mut no_progress: usize = 0;
     let mut total_iters: usize = 0;
     let mut wait_iters: usize = 0;
     while total_iters < 512 && oom_stalls < 16 {
@@ -16114,14 +16115,27 @@ fn handle_fault_inner(addr: u64, write: bool, exec: bool, is_perm: bool, from_us
                 let compacted = compact_zone();
                 if crate::memory::ZONE_FREE_PAGES.load() > min_rsv {
                     oom_stalls = 0;
+                    no_progress = 0;
                     total_iters = 0;
                     wait_iters = 0;
                     continue;
                 }
                 if reclaimed >= 32 || compacted > 0 {
                     oom_stalls = 0;
+                    no_progress = 0;
                     continue;
                 }
+                // One round that frees nothing proves little: another thread
+                // may have been the one reclaiming, or held the locks, and
+                // freed pages may sit in the per-CPU lists. Linux kills after
+                // MAX_RECLAIM_RETRIES (16) rounds in a row.
+                if no_progress < 16 {
+                    no_progress += 1;
+                    crate::memory::drain_all_pcp();
+                    crate::time::sleep_ns(1_000_000);
+                    continue;
+                }
+                no_progress = 0;
                 // Badness-scored OOM killer: pick highest-scoring killable process (never PID 1, adj == -1000).
                 let totalpages = (crate::memory::total_kb() as u64) / 4;
                 let cur_pid = match crate::process::current_process() { Some(p) => p.pid, None => 0 };

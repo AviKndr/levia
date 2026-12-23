@@ -22,8 +22,8 @@ DEFAULT_VERUS = os.path.expanduser("~/.local/verus/verus-arm64-macos/verus")
 DEFAULT_CACHE_DIR = os.path.expanduser("~/.cache/levia-verus/v2")
 CACHE_SCHEMA_VERSION = "v2"
 EXTERNAL_BODY_MAX = 14
-UNCALLED_TRANSITIVE_MAX = 255  # standalone levia_kernel baseline without Lane A tokens
-NO_DECREASES_MAX = 218
+UNCALLED_TRANSITIVE_MAX = 254  # standalone levia_kernel baseline without Lane A tokens
+NO_DECREASES_MAX = 217
 # Honest-reporting ratchets (PLAN A8.1): bodies Verus never sees, and exec fns
 # inside verus! that carry no ensures. Measured 2026-12-10; may only go down.
 CFG_NOT_GHOST_MAX = 588  # ratchet: never increase (measured 2026-12-10)
