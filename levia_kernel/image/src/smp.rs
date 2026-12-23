@@ -857,13 +857,13 @@ pub(crate) static mut SECONDARY_BOOT: BootParams = BootParams {
 // hotplug_cpu_off_park: if CPU_OFF returns (HVF), the CPU waits for
 // STATE[cpu] == UP_REQUESTED and then enters secondary_entry the way PSCI
 // CPU_ON would, with the MMU and caches off, at its physical address: it goes
-// through kexec_trampoline_start with an empty segment list, running there
-// from the boot identity map (x6 = &SECONDARY_BOOT.park, which holds the
-// physical addresses). It does not continue on the
-// translation state it had before CPU_OFF: after a kexec its table walker
-// faulted on descriptors its own loads read as valid, even after TLBI (m12b
-// boot 2: CPU1 could not translate its new stack, PAR_EL1 0x80f), and CPUs
-// 1-3 never came back.
+// through kexec_trampoline_start with an empty segment list.
+// After a kexec the kernel's page tables it ran on are gone, so it leaves them
+// before CPU_OFF: it runs from the boot identity map, which the next kernel
+// builds again at the same place, and uses only physical addresses. Until
+// batch 66 it read SECONDARY_BOOT.park through the old tables afterwards,
+// which worked only while the TLB held that page (m12b boot 2: CPUs 1-3 never
+// came back when the linker put it more than 16 KiB from STATE).
 core::arch::global_asm!(
     r#"
     .section .text, "ax", @progbits
@@ -873,23 +873,24 @@ hotplug_cpu_off_park:
     bti     c
     // x0 = cpu, x1 = hvc (1=hvc, 0=smc), x2 = &STATE[cpu], x3 = &OFF_RESULT[cpu],
     // x4 = &CPU_OFF_RETURNED, x5 = &CPU_OFF_RESUMED, x6 = &SECONDARY_BOOT.park.
-    // Never touches [sp] or SP_EL0 after entry: if PSCI CPU_OFF returns (e.g.
-    // across kexec under HVF) after the old boot stack / Task were overwritten,
-    // we wait on STATE[cpu] and enter secondary_entry with the MMU off.
+    // Never touches [sp] or SP_EL0 after entry: the old boot stack and Task
+    // may be overwritten by then. A linear-map address is LINEAR | physical.
     msr     daifset, #0xf
     msr     sp_el0, xzr
-    mov     x19, x0
-    mov     x20, x2
-    mov     x21, x3
-    mov     x22, x4
-    mov     x23, x5
-    mov     x24, x6                 // x19-x30 survive the PSCI call (SMCCC)
-    mov     x29, xzr
-    mov     x30, xzr
-    movz    x0, #0x0002
+    mov     x19, x0                 // x19-x27 survive the PSCI call (SMCCC)
+    and     x20, x2, #0xffffffffffff
+    and     x21, x3, #0xffffffffffff
+    and     x22, x4, #0xffffffffffff
+    and     x23, x5, #0xffffffffffff
+    ldp     x24, x26, [x6]          // boot_l0 (maps P at P), empty segment list
+    ldp     x25, x27, [x6, #16]     // secondary_entry, kexec_trampoline_start
+    msr     ttbr0_el1, x24
+    isb
+    adr     x9, 6f
+    and     x9, x9, #0xffffffffffff
+    br      x9
+6:  movz    x0, #0x0002
     movk    x0, #0x8400, lsl #16
-    mov     x2, xzr
-    mov     x3, xzr
     cbz     x1, 1f                  // CPU_OFF takes no arguments: x1 only picks the conduit
     hvc     #0
     b       2f
@@ -913,12 +914,10 @@ hotplug_cpu_off_park:
     add     x8, x8, #1
     stlxr   w7, x8, [x23]
     cbnz    w7, 5b
-    ldp     x11, x1, [x24]          // boot_l0 (maps P at P), empty segment list
-    ldp     x2, x9, [x24, #16]      // secondary_entry, kexec_trampoline_start
-    msr     ttbr0_el1, x11
-    isb
+    mov     x1, x26
+    mov     x2, x25
     mov     x0, x19                 // the trampoline passes x0 on to x2
-    br      x9                      // physical: MMU, caches, PAC off there
+    br      x27                     // physical: MMU, caches, PAC off there
 
     .balign 16
     .globl secondary_entry
