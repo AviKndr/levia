@@ -6153,6 +6153,18 @@ static long crf_psi(void) {
     char *p = strstr(b, "total=");
     return p ? atol(p + 6) : -1;
 }
+/* waits the way lmkd does: a write-only descriptor, a NUL-terminated trigger, epoll */
+static volatile int crf_stop, crf_ep_events, crf_ep_err;
+static void *crf_epoll(void *arg) {
+    int fd = open("/proc/pressure/memory", O_WRONLY | O_CLOEXEC), ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event e = { .events = EPOLLPRI };
+    (void)arg;
+    if (fd < 0 || write(fd, "some 70000 1000000", 19) != 19 || epoll_ctl(ep, EPOLL_CTL_ADD, fd, &e)) { crf_ep_err = errno; return NULL; }
+    while (!crf_stop) if (epoll_wait(ep, &e, 1, 200) == 1 && (e.events & EPOLLPRI)) crf_ep_events++;
+    close(ep);
+    close(fd);
+    return NULL;
+}
 static void case_cache_refaults(void) {
     enum { FILE_MB = 400 };
     static char block[1 << 20];
@@ -6190,6 +6202,8 @@ static void case_cache_refaults(void) {
     long s0 = crf_scans(), p0 = crf_psi(), min_free = 1L << 40;
     r0 = crf_vmstat("workingset_refault_file");
     volatile unsigned char *map = mmap(NULL, (size_t)FILE_MB << 20, PROT_READ, MAP_SHARED, fd, 0);
+    pthread_t th;
+    pthread_create(&th, NULL, crf_epoll, NULL);
     double t0 = cc_ts(CLOCK_MONOTONIC);
     for (int pass = 0; pass < 2 || cc_ts(CLOCK_MONOTONIC) - t0 < 4; pass++) {
         for (int i = 0; i < FILE_MB; i++) {
@@ -6204,6 +6218,8 @@ static void case_cache_refaults(void) {
     }
     double el = cc_ts(CLOCK_MONOTONIC) - t0;
     long p1 = crf_psi();
+    crf_stop = 1;
+    pthread_join(th, NULL);
     r1 = crf_vmstat("workingset_refault_file");
     long s1 = crf_scans();
     crf_zoneinfo(&zf, &high);
@@ -6218,8 +6234,69 @@ static void case_cache_refaults(void) {
     B40_CHK(s1 - s0 > 20000, "scans +%ld; ", s1 - s0);
     B40_CHK(min_free < high, "free never under the high watermark: %ld, %ld; ", min_free, high);
     B40_CHK(events > 0 && events <= el + 2, "%d PSI events in %.1f s, stalled %ld us; ", events, el, p1 - p0);
-    if (ok) snprintf(det, sizeof det, "refaults +%ld scans +%ld events %d in %.1f s, stalled %ld us, free %ld of high %ld", r1 - r0, s1 - s0, events, el, p1 - p0, min_free, high);
+    B40_CHK(crf_ep_events > 0 && crf_ep_events <= el + 2, "epoll saw %d events, errno %d; ", crf_ep_events, crf_ep_err);
+    if (ok) snprintf(det, sizeof det, "refaults +%ld scans +%ld events %d (epoll %d) in %.1f s, stalled %ld us, free %ld of high %ld", r1 - r0, s1 - s0, events, crf_ep_events, el, p1 - p0, min_free, high);
     report_case("cache_refaults", ok, det);
+}
+
+/* proc_status_mem: the memory lines of /proc/<pid>/status. Android's lmkd drops
+ * a process it cannot read RssAnon of, so without it nothing is ever killed. */
+static long psm_field(const char *path, const char *name, char *all, size_t cap) {
+    char b[8192];
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -2;
+    ssize_t n = 0, k;
+    while (n < (ssize_t)sizeof b - 1 && (k = read(fd, b + n, sizeof b - 1 - n)) > 0) n += k;
+    close(fd);
+    b[n] = 0;
+    if (all) snprintf(all, cap, "%s", b);
+    char want[64];
+    snprintf(want, sizeof want, "\n%s:", name);
+    char *p = strstr(b, want);
+    return p ? atol(p + strlen(want)) : -1;
+}
+static void case_proc_status_mem(void) {
+    static const char *names[] = { "VmPeak", "VmSize", "VmLck", "VmPin", "VmHWM", "VmRSS", "RssAnon", "RssFile", "RssShmem", "VmData",
+        "VmStk", "VmExe", "VmLib", "VmPTE", "VmSwap", "CoreDumping", "THP_enabled", "untag_mask", "Threads", "Seccomp",
+        "Seccomp_filters", "Cpus_allowed", "Mems_allowed", "Mems_allowed_list", "voluntary_ctxt_switches" };
+    static char all[8192];
+    char det[420] = "", want[64];
+    int dl = 0, ok = 1;
+    const char *st = "/proc/self/status";
+    psm_field(st, "VmRSS", all, sizeof all);
+    char *at = all;
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
+        snprintf(want, sizeof want, "\n%s:", names[i]);
+        char *p = strstr(at, want);
+        B40_CHK(p, "no %s after its predecessor; ", names[i]);
+        if (p) at = p + 1;
+    }
+    long a0 = psm_field(st, "RssAnon", NULL, 0), s0 = psm_field(st, "RssShmem", NULL, 0);
+    size_t len = 8 << 20;
+    char *an = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *sh = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    memset(an, 1, len);
+    long a1 = psm_field(st, "RssAnon", NULL, 0), s1 = psm_field(st, "RssShmem", NULL, 0);
+    B40_CHK(a1 - a0 >= 8000 && a1 - a0 < 9000 && s1 - s0 < 500, "8 MB private: RssAnon +%ld RssShmem +%ld; ", a1 - a0, s1 - s0);
+    memset(sh, 1, len);
+    long a2 = psm_field(st, "RssAnon", NULL, 0), s2 = psm_field(st, "RssShmem", NULL, 0);
+    B40_CHK(s2 - s1 >= 8000 && s2 - s1 < 9000 && a2 - a1 < 500, "8 MB shared: RssAnon +%ld RssShmem +%ld; ", a2 - a1, s2 - s1);
+    long f = psm_field(st, "RssFile", all, sizeof all), rss = psm_field(st, "VmRSS", NULL, 0);
+    B40_CHK(labs(rss - a2 - s2 - f) <= 64 && f > 0, "VmRSS %ld is not %ld+%ld+%ld; ", rss, a2, f, s2);
+    long stk = psm_field(st, "VmStk", NULL, 0), exe = psm_field(st, "VmExe", NULL, 0), pte = psm_field(st, "VmPTE", NULL, 0);
+    B40_CHK(stk >= 8 && exe > 0 && pte > 0, "VmStk %ld VmExe %ld VmPTE %ld; ", stk, exe, pte);
+    munmap(an, len);
+    munmap(sh, len);
+    pid_t p = fork();
+    if (p == 0) _exit(0);
+    siginfo_t si;
+    waitid(P_PID, p, &si, WEXITED | WNOWAIT);
+    char zp[64];
+    snprintf(zp, sizeof zp, "/proc/%d/status", p);
+    long zr = psm_field(zp, "VmRSS", NULL, 0), zt = psm_field(zp, "Threads", NULL, 0);
+    waitpid(p, NULL, 0);
+    B40_CHK(zr == -1 && zt >= 1, "zombie: VmRSS %ld Threads %ld; ", zr, zt);
+    report_case("proc_status_mem", ok, det);
 }
 
 /* The coarse clocks are at most a tick behind (update_vsyscall() at every
@@ -6439,6 +6516,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "rlimit_cpu_threads")) run_case("rlimit_cpu_threads", case_rlimit_cpu_threads);
     if (!only || strstr(only, "ebpf_checker_refusals")) run_case("ebpf_checker_refusals", case_ebpf_checker_refusals);
     if (!only || strstr(only, "meminfo_busy_cache")) run_case("meminfo_busy_cache", case_meminfo_busy_cache);
+    if (!only || strstr(only, "proc_status_mem")) run_case("proc_status_mem", case_proc_status_mem);
     if (!only || strstr(only, "cache_refaults")) run_case("cache_refaults", case_cache_refaults);
     if (!only || strstr(only, "xattr_error_order")) run_case("xattr_error_order", case_xattr_error_order);
     if (!only || strstr(only, "binder_oneway_read")) run_case("binder_oneway_read", case_binder_oneway_read);

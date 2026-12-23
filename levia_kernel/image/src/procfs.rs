@@ -1181,6 +1181,32 @@ fn proc_push_path2(rel: &str, name: &str) -> String {
     }
 }
 
+/// The memory lines of /proc/<pid>/status that are not in statm: kB, and pages for the last three.
+struct StatusVm {
+    stk: u64,
+    exe: u64,
+    lib: u64,
+    pte: u64,
+    anon: u64,
+    file: u64,
+    shmem: u64,
+}
+
+/// RssAnon, RssFile and RssShmem: every resident page is in exactly one.
+/// `file` pages are in page-cache frames, `sh_file` of them shmem; `sh_anon`
+/// shmem pages are in other frames.
+fn split_rss(rss: u64, file: u64, sh_file: u64, sh_anon: u64) -> (r: (u64, u64, u64))
+    ensures
+        r.0 + r.1 + r.2 == rss,
+        file <= rss && sh_file <= file && sh_anon <= rss - file ==> r.2 == sh_file + sh_anon && r.1 == file - sh_file,
+{
+    let f = if file < rss { file } else { rss };
+    let sf = if sh_file < f { sh_file } else { f };
+    let a = rss - f;
+    let sa = if sh_anon < a { sh_anon } else { a };
+    (a - sa, f - sf, sf + sa)
+}
+
 fn proc_str_contains_slash(s: &str) -> bool {
     let b = s.as_bytes();
     let mut i: usize = 0;
@@ -2027,13 +2053,19 @@ impl ProcFs {
                 vfs::vops::string_into_bytes(s)
             }
             E::Status => {
-                let (vsz, rss, lck, data_kb, swap_pages) = if p.zombie.load() {
+                let zombie = p.zombie.load();
+                let mut vm = StatusVm { stk: 0, exe: 0, lib: 0, pte: 0, anon: 0, file: 0, shmem: 0 };
+                let (vsz, rss, lck, data_kb, swap_pages) = if zombie {
                     (0, 0, 0, 0, 0)
                 } else {
                     let mm = p.mm.lock_irqsave().clone();
                     let g = mm.lock();
                     let mut vsz: u64 = 0;
                     let mut data: u64 = 0;
+                    let mut text: u64 = 0;
+                    // resident shmem pages, in frames counted as file pages and in others
+                    let mut sh_file: u64 = 0;
+                    let mut sh_anon: u64 = 0;
                     let vkeys = vfs::vops::btree_keys(&g.vmas);
                     let mut vki: usize = 0;
                     while vki < vkeys.len()
@@ -2046,9 +2078,53 @@ impl ProcFs {
                             if !v.grows_down && !v.shared && (v.prot & 2) != 0 {
                                 data = data.wrapping_add(span);
                             }
+                            if v.grows_down {
+                                vm.stk = vm.stk.saturating_add(span / 1024);
+                            }
+                            if v.prot & 4 != 0 && v.file.is_some() {
+                                text = text.saturating_add(span);
+                            }
+                            let shmem = match &v.file {
+                                Some((f, _)) => {
+                                    let n = f.fs.name();
+                                    // "shmem": shared anonymous and System V memory (`shm_file`)
+                                    vfs::vops::str_eq(n, "shmem") || vfs::vops::str_eq(n, "tmpfs") || vfs::vops::str_eq(n, "memfd")
+                                }
+                                None => v.shared && v.special.is_none(),
+                            };
+                            if shmem {
+                                let mut keys: vfs::vops::PagedVec<u64> = vfs::vops::PagedVec::new();
+                                g.pages.collect_keys_in_range(v.start, v.end, &mut keys);
+                                let mut ki: usize = 0;
+                                while ki < keys.len()
+                                    decreases keys.count() - ki,
+                                {
+                                    let Some(&va) = keys.get(ki) else { break };
+                                    ki += 1;
+                                    if let Some(fr) = g.pages.get(&va) {
+                                        if fr.is_file_backed() {
+                                            sh_file = sh_file.saturating_add(1);
+                                        } else if v.shared {
+                                            sh_anon = sh_anon.saturating_add(1);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         vki += 1;
                     }
+                    let (anon, file, shm) = split_rss(
+                        g.resident_pages() as u64,
+                        (g.file_mapped_pages as u64).saturating_add(g.ro_run_pages as u64),
+                        sh_file,
+                        sh_anon,
+                    );
+                    vm.anon = anon;
+                    vm.file = file;
+                    vm.shmem = shm;
+                    vm.exe = (g.end_code.saturating_add(4095) & !4095).saturating_sub(g.start_code & !4095) / 1024;
+                    vm.lib = (text / 1024).saturating_sub(vm.exe);
+                    vm.pte = (g.pt.tables as u64).saturating_mul(4);
                     (vsz, g.resident_pages() as u64, g.locked_pages() as u64, data / 1024, g.swap_pages.len() as u64)
                 };
                 let (blk, pnd) = {
@@ -2097,16 +2173,18 @@ impl ProcFs {
                 };
                 let files = p.files.lock_irqsave().clone();
                 let fds = files.fds_len();
-                let (cap_amb, no_new_privs) = {
+                let (cap_amb, no_new_privs, thp_off) = {
                     let g = p.prctl.lock_irqsave();
+                    // PR_SET_THP_DISABLE without "except advised"
+                    let off = match g.get(&41) { Some(&v) => v == 1, None => false };
                     let ca = match g.get(&47) { Some(&v) => v, None => 0 };
                     let nnp = match g.get(&38) { Some(&v) => v, None => 0 };
-                    (ca, nnp)
+                    (ca, nnp, off)
                 };
                 // the thread's own (the leader's for /proc/PID/status)
-                let seccomp_mode = match crate::process::find_thread(if idx != 0 { idx } else { pid }) {
-                    Some(st) => st.seccomp_mode.load(),
-                    None => 0,
+                let (seccomp_mode, seccomp_filters) = match crate::process::find_thread(if idx != 0 { idx } else { pid }) {
+                    Some(st) => (st.seccomp_mode.load(), st.seccomp_filters.lock_irqsave().len()),
+                    None => (0, 0),
                 };
                 let vtgid = self.pid_ns.vpid_of(pid);
                 let vpid = self.pid_ns.vpid_of(if idx != 0 { idx } else { pid });
@@ -2198,14 +2276,41 @@ impl ProcFs {
                     nk += 1;
                 }
                 s.push_str("\nKthread:\t0");
-                s.push_str("\nVmPeak:\t"); vfs::vops::push_dec_u64_padded(&mut s, vsz / 1024, 8, ' ');
-                s.push_str(" kB\nVmSize:\t"); vfs::vops::push_dec_u64_padded(&mut s, vsz / 1024, 8, ' ');
-                s.push_str(" kB\nVmLck:\t"); vfs::vops::push_dec_u64_padded(&mut s, lck.saturating_mul(4), 8, ' ');
-                s.push_str(" kB\nVmHWM:\t"); vfs::vops::push_dec_u64_padded(&mut s, hwm, 8, ' ');
-                s.push_str(" kB\nVmRSS:\t"); vfs::vops::push_dec_u64_padded(&mut s, rss.saturating_mul(4), 8, ' ');
-                s.push_str(" kB\nVmData:\t"); vfs::vops::push_dec_u64_padded(&mut s, data_kb, 8, ' ');
-                s.push_str(" kB\nVmSwap:\t"); vfs::vops::push_dec_u64_padded(&mut s, swap_pages.saturating_mul(4), 8, ' ');
-                s.push_str(" kB\nThreads:\t"); vfs::vops::push_dec_u64(&mut s, nthreads as u64);
+                // Linux prints none of these once the memory is gone.
+                if !zombie {
+                    let rows: [(&str, u64); 16] = [
+                        ("\nVmPeak:\t", vsz / 1024),
+                        ("\nVmSize:\t", vsz / 1024),
+                        ("\nVmLck:\t", lck.saturating_mul(4)),
+                        ("\nVmPin:\t", 0),
+                        ("\nVmHWM:\t", hwm),
+                        ("\nVmRSS:\t", rss.saturating_mul(4)),
+                        ("\nRssAnon:\t", vm.anon.saturating_mul(4)),
+                        ("\nRssFile:\t", vm.file.saturating_mul(4)),
+                        ("\nRssShmem:\t", vm.shmem.saturating_mul(4)),
+                        ("\nVmData:\t", data_kb),
+                        ("\nVmStk:\t", vm.stk),
+                        ("\nVmExe:\t", vm.exe),
+                        ("\nVmLib:\t", vm.lib),
+                        ("\nVmPTE:\t", vm.pte),
+                        ("\nVmSwap:\t", swap_pages.saturating_mul(4)),
+                        ("\nHugetlbPages:\t", 0),
+                    ];
+                    let mut ri: usize = 0;
+                    while ri < 16
+                        invariant 0 <= ri <= 16,
+                        decreases 16 - ri,
+                    {
+                        s.push_str(rows[ri].0);
+                        vfs::vops::push_dec_u64_padded(&mut s, rows[ri].1, 8, ' ');
+                        s.push_str(" kB");
+                        ri += 1;
+                    }
+                    s.push_str("\nCoreDumping:\t0\nTHP_enabled:\t");
+                    s.push_str(if thp_off { "0" } else { "1" });
+                    s.push_str("\nuntag_mask:\t0xffffffffffffff");
+                }
+                s.push_str("\nThreads:\t"); vfs::vops::push_dec_u64(&mut s, nthreads as u64);
                 s.push_str("\nSigQ:\t0/7788\nSigPnd:\t"); vfs::vops::push_hex_u64_padded(&mut s, pnd, 16, false);
                 s.push_str("\nShdPnd:\t"); vfs::vops::push_hex_u64_padded(&mut s, p.pending.load(), 16, false);
                 s.push_str("\nSigBlk:\t"); vfs::vops::push_hex_u64_padded(&mut s, blk, 16, false);
@@ -2218,8 +2323,10 @@ impl ProcFs {
                 s.push_str("\nCapAmb:\t"); vfs::vops::push_hex_u64_padded(&mut s, cap_amb, 16, false);
                 s.push_str("\nNoNewPrivs:\t"); vfs::vops::push_dec_u64(&mut s, no_new_privs);
                 s.push_str("\nSeccomp:\t"); vfs::vops::push_dec_u64(&mut s, seccomp_mode as u64);
+                s.push_str("\nSeccomp_filters:\t"); vfs::vops::push_dec_u64(&mut s, seccomp_filters as u64);
                 s.push_str("\nCpus_allowed:\t"); vfs::vops::push_hex_u64(&mut s, crate::smp::online_mask());
                 s.push_str("\nCpus_allowed_list:\t0-"); vfs::vops::push_dec_u64(&mut s, (crate::smp::possible().saturating_sub(1)) as u64);
+                s.push_str("\nMems_allowed:\t1\nMems_allowed_list:\t0");
                 let (vcsw, nvcsw) = if idx != 0 {
                     let th_opt = process::TIDS.lock_irqsave().get(&idx).cloned();
                     match th_opt.and_then(|t| crate::sched::task_sched_stats(t.task_id.load())) {
