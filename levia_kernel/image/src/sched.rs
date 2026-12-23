@@ -4722,7 +4722,8 @@ pub fn tick() {
                 1 => {
                     let prev = p.rlimit_cpu_sent.load();
                     if secs >= prev && p.rlimit_cpu_sent.compare_exchange(prev, secs.saturating_add(1)).is_ok() {
-                        crate::signal::send_process(p, 24);
+                        let to = crate::signal::SigTarget { tid: 0, current: true, running: false };
+                        crate::signal::send_process_info_to(p, 24, crate::signal::info(24, crate::signal::SI_KERNEL), to);
                     }
                 }
                 _ => {}

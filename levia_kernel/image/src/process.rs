@@ -3292,6 +3292,18 @@ impl Process {
         total
     }
 
+    /// How long until the process's CPU clock, now at `cur`, can reach `at`.
+    pub fn cpu_timer_delay(&self, at: u64, cur: u64) -> (delay: u64)
+        ensures
+            at <= cur ==> delay == 0,
+            at > cur ==> delay >= 1_000_000,
+    {
+        let threads = self.thread_count.load() as u64;
+        let cpus = crate::smp::num_online() as u64;
+        let running = if threads < cpus { threads } else { cpus };
+        crate::signal::process_cpu_timer_delay_ns(at, cur, running)
+    }
+
     pub fn refresh_maxrss(&self) -> u64 {
         let mm = self.mm.lock_irqsave().clone();
         let kb = (mm.lock().resident_pages() as u64).saturating_mul(4);

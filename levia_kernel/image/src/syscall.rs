@@ -5228,12 +5228,17 @@ fn itimer_cb(pid: u32, pidfd_id: u64, k: usize, gen: u64) {
         None => return,
     };
     if p.pidfd_id != pidfd_id { return; }
+    let now = itimer_now(&p, k);
+    let mut early: u64 = 0;
     let rearm = {
         let mut t_lock = p.itimers.lock_irqsave();
         let t = &mut *t_lock;
         if t[k].2 != gen || t[k].0 == 0 { return; }
-        if t[k].1 > 0 {
-            let now = crate::time::now_ns();
+        if k != 0 && now < t[k].0 {
+            // The process has not used the time yet.
+            early = t[k].0;
+            None
+        } else if t[k].1 > 0 {
             if now >= t[k].0 {
                 let missed = (now - t[k].0) / t[k].1;
                 t[k].0 = t[k].0.saturating_add(missed.saturating_add(1).saturating_mul(t[k].1));
@@ -5247,18 +5252,33 @@ fn itimer_cb(pid: u32, pidfd_id: u64, k: usize, gen: u64) {
             None
         }
     };
+    if early != 0 {
+        itimer_arm(&p, k, early, gen);
+        return;
+    }
     let sig = if k == 0 { signal::SIGALRM } else if k == 1 { 26u32 } else { 27u32 };
-    signal::send_process(&p, sig);
+    // it_real_fn() signals the leader; the CPU timers' tick signals the
+    // thread it interrupted.
+    let to = signal::SigTarget { tid: 0, current: k != 0, running: k != 0 };
+    signal::send_process_info_to(&p, sig, signal::info(sig, signal::SI_KERNEL), to);
     if let Some(at) = rearm { itimer_arm(&p, k, at, gen); }
 }
 
-/// Arm kind `k` of `p` to fire at `at` (now_ns() time). The virtual and
-/// profiling timers count wall time here, not CPU time (bug M6-11).
+/// The clock of kind `k`: wall time, the process's user time (it_virtual), or
+/// its user and system time (it_prof), as set_cpu_itimer() has them.
+fn itimer_now(p: &process::Process, k: usize) -> u64 {
+    if k == 0 { return crate::time::now_ns(); }
+    let total = p.cpu_ns();
+    if k == 1 { total.saturating_sub(p.stime_ns.load()) } else { total }
+}
+
+/// Arm kind `k` of `p` to fire at `at` on its clock.
 #[verifier::exec_allows_no_decreases_clause]
 fn itimer_arm(p: &alloc::sync::Arc<process::Process>, k: usize, at: u64, gen: u64) {
     let pid = p.pid;
     let pidfd_id = p.pidfd_id;
-    let delay = at.saturating_sub(crate::time::now_ns());
+    let now = itimer_now(p, k);
+    let delay = if k == 0 { at.saturating_sub(now) } else { p.cpu_timer_delay(at, now) };
     crate::time::start_timer(delay, crate::time::Action::call(move || {
         itimer_cb(pid, pidfd_id, k, gen);
     }));
@@ -5272,9 +5292,10 @@ fn tv_ns(v: [i64; 2]) -> Result<u64, i32> {
 fn itimer_get(p: &process::Process, k: usize) -> [i64; 4]
     requires k < 3,
 {
+    let now = itimer_now(p, k);
     let t_lock = p.itimers.lock_irqsave();
     let t = (&*t_lock)[k];
-    let sub = t.0.saturating_sub(crate::time::now_ns());
+    let sub = t.0.saturating_sub(now);
     let left = if t.0 == 0 { 0 } else if sub > 1000 { sub } else { 1000 };
     let i0 = (t.1 / 1_000_000_000) as i64;
     let i1 = ((t.1 % 1_000_000_000) / 1000) as i64;
@@ -5323,12 +5344,13 @@ fn sys_setitimer(which: u32, new: u64, old: u64) -> R {
             Err(e) => return Err(efault(e)),
         }
     }
+    let now = itimer_now(&p, k);
     let (at, gen) = {
         let mut t_lock = p.itimers.lock_irqsave();
         let t = &mut *t_lock;
         t[k].2 = t[k].2.wrapping_add(1);
         t[k].1 = interval;
-        t[k].0 = if value == 0 { 0 } else { crate::time::now_ns().saturating_add(value) };
+        t[k].0 = if value == 0 { 0 } else { now.saturating_add(value) };
         (t[k].0, t[k].2)
     };
     if at != 0 { itimer_arm(&p, k, at, gen); }

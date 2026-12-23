@@ -1927,7 +1927,12 @@ pub const fn restart_remaining_timespec(deadline_ns: u64, now_ns: u64) -> (ts: u
     }
 }
 
-pub const fn timer_arm_delay_ns(at: u64, cur: u64, is_cpu_clk: bool) -> (delay: u64) {
+pub const fn timer_arm_delay_ns(at: u64, cur: u64, is_cpu_clk: bool) -> (delay: u64)
+    ensures
+        at <= cur ==> delay == 0,
+        at > cur ==> delay >= at - cur,
+        at > cur && is_cpu_clk ==> delay >= 1_000_000,
+{
     let raw = at.saturating_sub(cur);
     if raw == 0 {
         0
@@ -1938,7 +1943,28 @@ pub const fn timer_arm_delay_ns(at: u64, cur: u64, is_cpu_clk: bool) -> (delay: 
     }
 }
 
-pub const fn timer_clamp_overrun_add(cur_overrun: i32, missed: u64, extra: u64) -> (next: i32) {
+/// The wait before a process CPU clock short of `at` can reach it, with
+/// `running` threads using time at once. At least 1 ms.
+pub const fn process_cpu_timer_delay_ns(at: u64, cur: u64, running: u64) -> (delay: u64)
+    ensures
+        at <= cur ==> delay == 0,
+        at > cur ==> delay >= 1_000_000,
+        at > cur ==> delay <= 1_000_000 || delay <= at - cur,
+{
+    if at <= cur {
+        0
+    } else {
+        let left = at - cur;
+        let part = if running > 1 { left / running } else { left };
+        if part < 1_000_000u64 { 1_000_000u64 } else { part }
+    }
+}
+
+pub const fn timer_clamp_overrun_add(cur_overrun: i32, missed: u64, extra: u64) -> (next: i32)
+    ensures
+        next >= cur_overrun,
+        missed == 0 && extra == 0 ==> next == cur_overrun,
+{
     let sum = missed.saturating_add(extra);
     let max_i32 = i32::MAX as u64;
     let delta = if sum > max_i32 { i32::MAX } else { sum as i32 };

@@ -118,6 +118,8 @@ EXPECTED_CASES = [
     "cputime_monotonic",
     "cputime_thread_exit",
     "rlimit_cpu_threads",
+    "cpu_timer_target",
+    "itimer_cpu_time",
     "ebpf_checker_refusals",
     "ebpf_program_results",
     "ebpf_atomics",

@@ -5474,6 +5474,119 @@ static void case_rlimit_cpu_threads(void) {
     report_case("rlimit_cpu_threads", ok, det);
 }
 
+/* A process CPU timer's signal goes to the thread that uses the time, never to
+ * an idle one (posixtimer_get_target(); kselftest posix_timers "check signal
+ * distribution"). b118's timer fired on the CPU it was armed on: once the busy
+ * thread had moved, the signal woke the sleeping main thread. `what`: a
+ * CLOCK_PROCESS_CPUTIME_ID timer, a CLOCK_THREAD_CPUTIME_ID one, ITIMER_PROF. */
+static volatile int cts_n, cts_idle, cts_what;
+static pthread_t cts_busy;
+static void cts_sig(int s) {
+    (void)s;
+    if (!pthread_equal(pthread_self(), cts_busy)) cts_idle++;
+    cts_n++;
+}
+static void cts_pin(int cpu) {
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(cpu, &cs);
+    sched_setaffinity(0, sizeof cs, &cs);
+}
+static void *cts_run(void *a) {
+    (void)a;
+    cts_busy = pthread_self();
+    usleep(20000); /* main is in pthread_join() */
+    for (int i = 0; i < 40; i++) {
+        timer_t id;
+        struct sigevent ev;
+        memset(&ev, 0, sizeof ev);
+        ev.sigev_notify = SIGEV_SIGNAL;
+        ev.sigev_signo = SIGPROF;
+        struct itimerspec it = {{0, 0}, {0, 5000000}};
+        struct itimerval iv = {{0, 0}, {0, 5000}};
+        int before = cts_n;
+        cts_pin(i & 1);
+        if (cts_what == 2) setitimer(ITIMER_PROF, &iv, NULL);
+        else {
+            if (timer_create(cts_what ? CLOCK_THREAD_CPUTIME_ID : CLOCK_PROCESS_CPUTIME_ID, &ev, &id)) return (void *)1;
+            timer_settime(id, 0, &it, NULL);
+        }
+        cts_pin(!(i & 1));
+        struct timespec t0, t;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        do clock_gettime(CLOCK_MONOTONIC, &t);
+        while (cts_n == before && t.tv_sec - t0.tv_sec < 3);
+        if (cts_what != 2) timer_delete(id);
+        if (cts_n == before) return (void *)2;
+    }
+    return NULL;
+}
+static void case_cpu_timer_target(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    static const char *const name[] = { "process clock", "thread clock", "ITIMER_PROF" };
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = cts_sig;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGPROF, &sa, &old);
+    for (int w = 0; w < 3; w++) {
+        pthread_t th;
+        void *r = NULL;
+        cts_what = w; cts_n = cts_idle = 0;
+        if (pthread_create(&th, NULL, cts_run, NULL)) { B40_CHK(0, "pthread_create; "); break; }
+        pthread_join(th, &r);
+        B40_CHK(r == NULL, "%s: thread returned %ld after %d signals; ", name[w], (long)r, cts_n);
+        B40_CHK(cts_idle == 0, "%s: %d of %d signals ran in the idle thread; ", name[w], cts_idle, cts_n);
+    }
+    sigaction(SIGPROF, &old, NULL);
+    report_case("cpu_timer_target", ok, det);
+}
+
+/* ITIMER_VIRTUAL and ITIMER_PROF count the process's CPU time, all threads
+ * (set_cpu_itimer()). b118 counted wall time: a sleeping process got SIGPROF. */
+static volatile int itc_hits;
+static volatile long long itc_cpu;
+static void itc_sig(int s) {
+    (void)s;
+    struct timespec t;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+    if (!itc_hits++) itc_cpu = t.tv_sec * 1000000000LL + t.tv_nsec;
+    rlc_stop = 1;
+}
+static void case_itimer_cpu_time(void) {
+    char det[256] = "";
+    int dl = 0, ok = 1;
+    static const int which[2] = { ITIMER_VIRTUAL, ITIMER_PROF }, sig[2] = { SIGVTALRM, SIGPROF };
+    for (int w = 0; w < 2; w++) {
+        struct sigaction sa, old;
+        memset(&sa, 0, sizeof sa);
+        sa.sa_handler = itc_sig;
+        sigaction(sig[w], &sa, &old);
+        itc_hits = 0; itc_cpu = 0; rlc_stop = 0;
+        struct timespec t;
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
+        long long c0 = t.tv_sec * 1000000000LL + t.tv_nsec;
+        struct itimerval iv = {{0, 0}, {0, 200000}}, off = {{0, 0}, {0, 0}}, cur;
+        setitimer(which[w], &iv, NULL);
+        struct timespec ts = {0, 500000000};
+        nanosleep(&ts, NULL);
+        getitimer(which[w], &cur);
+        B40_CHK(itc_hits == 0, "timer %d fired in a sleeping process; ", which[w]);
+        B40_CHK(cur.it_value.tv_sec == 0 && cur.it_value.tv_usec > 150000, "timer %d has %ld us left after a sleep; ", which[w], (long)cur.it_value.tv_usec);
+        pthread_t th[3];
+        for (int i = 0; i < 3; i++) pthread_create(&th[i], NULL, rlc_spin, NULL);
+        rlc_spin(NULL);
+        for (int i = 0; i < 3; i++) pthread_join(th[i], NULL);
+        setitimer(which[w], &off, NULL);
+        long long used = itc_cpu - c0;
+        /* user time leaves out system time, so it_virtual may be later */
+        B40_CHK(itc_hits == 1 && used >= 195000000LL && used <= 320000000LL, "timer %d: %d signals, at %lld ms of CPU time, want 200; ", which[w], itc_hits, used / 1000000);
+        sigaction(sig[w], &old, NULL);
+    }
+    report_case("itimer_cpu_time", ok, det);
+}
+
 /* Batch 57: programs the checker must refuse. b113 loaded every one of them,
  * and the JIT then ran their loads and stores unchecked. `want` is stock
  * 7.3's errno; 0 marks a control that must load, -1 a refusal whose errno
@@ -6514,6 +6627,8 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "cputime_monotonic")) run_case("cputime_monotonic", case_cputime_monotonic);
     if (!only || strstr(only, "cputime_thread_exit")) run_case("cputime_thread_exit", case_cputime_thread_exit);
     if (!only || strstr(only, "rlimit_cpu_threads")) run_case("rlimit_cpu_threads", case_rlimit_cpu_threads);
+    if (!only || strstr(only, "cpu_timer_target")) run_case("cpu_timer_target", case_cpu_timer_target);
+    if (!only || strstr(only, "itimer_cpu_time")) run_case("itimer_cpu_time", case_itimer_cpu_time);
     if (!only || strstr(only, "ebpf_checker_refusals")) run_case("ebpf_checker_refusals", case_ebpf_checker_refusals);
     if (!only || strstr(only, "meminfo_busy_cache")) run_case("meminfo_busy_cache", case_meminfo_busy_cache);
     if (!only || strstr(only, "proc_status_mem")) run_case("proc_status_mem", case_proc_status_mem);

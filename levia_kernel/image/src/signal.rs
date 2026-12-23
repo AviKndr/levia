@@ -73,7 +73,7 @@ fn notify_parent_state(p: &Process, status: i32) {
             let vpid = parent.ns.lock_irqsave().pid.vpid_of(p.pid);
             let info = chld_info(vpid, p.cred().uid, status, p.utime_ns.load());
             if valid_sig(SIGCHLD) && !parent.zombie.load() {
-                send_process_info_body(&parent, SIGCHLD, info);
+                send_process_info_body(&parent, SIGCHLD, info, SIG_ANY_THREAD);
             }
         }
         parent.child_wq.wake_all();
@@ -341,9 +341,71 @@ pub fn send_current_thread(sig: u32) {
 pub fn send_process(p: &Arc<Process>, sig: u32) { send_process_info(p, sig, info(sig, SI_KERNEL)) }
 
 pub fn send_process_info(p: &Arc<Process>, sig: u32, i: Info) {
+    send_process_info_to(p, sig, i, SIG_ANY_THREAD);
+}
+
+/// Which thread a process's signal wakes, before the first that takes it.
+/// Linux sends a timer's signal to the thread the timer interrupted
+/// (posixtimer_get_target(), check_process_timers()), so that it does not
+/// wake an idle one.
+#[derive(Clone, Copy)]
+pub struct SigTarget {
+    /// This thread, if it is running: the one a thread's CPU clock counts. 0: none.
+    pub tid: u32,
+    /// The current thread.
+    pub current: bool,
+    /// Any running thread. A CPU timer here can fire on another CPU than the
+    /// one that uses the time.
+    pub running: bool,
+}
+
+const SIG_ANY_THREAD: SigTarget = SigTarget { tid: 0, current: false, running: false };
+
+pub fn send_process_info_to(p: &Arc<Process>, sig: u32, i: Info, to: SigTarget) {
     if !valid_sig(sig) || p.zombie.load() { return; }
     handle_cont_or_kill(p, sig);
-    send_process_info_body(p, sig, i);
+    send_process_info_body(p, sig, i, to);
+}
+
+/// The index in `ths` of the thread to wake for a process's `sig`.
+fn signal_wake_index(ths: &Vec<Arc<Thread>>, sig: u32, to: SigTarget, cur_tid: u32) -> (r: Option<usize>)
+    ensures
+        r matches Some(i) ==> i < ths@.len(),
+{
+    let n = ths.len();
+    let mut best: Option<usize> = None;
+    let mut best_rank: u32 = 0;
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            i <= n,
+            n == ths@.len(),
+            best matches Some(b) ==> b < n,
+        decreases n - i,
+    {
+        let t = &ths[i];
+        if should_wake_thread_for_process_sig(sig, t.sigmask.load(), t.sigwait_mask.load()) {
+            let on_cpu = match t.task_get() {
+                Some(task) => task.on_cpu.load_relaxed(),
+                None => false,
+            };
+            let rank: u32 = if on_cpu && to.tid != 0 && t.tid == to.tid {
+                4
+            } else if to.current && cur_tid != 0 && t.tid == cur_tid {
+                3
+            } else if on_cpu && to.running {
+                2
+            } else {
+                1
+            };
+            if rank > best_rank {
+                best = Some(i);
+                best_rank = rank;
+            }
+        }
+        i += 1;
+    }
+    best
 }
 
 pub fn send_self_user_signal(sig: u32, cur_pid: u32) -> Result<(), i32> {
@@ -394,7 +456,7 @@ pub fn send_self_user_signal(sig: u32, cur_pid: u32) -> Result<(), i32> {
     Ok(())
 }
 
-fn send_process_info_body(p: &Arc<Process>, sig: u32, i: Info)
+fn send_process_info_body(p: &Arc<Process>, sig: u32, i: Info, to: SigTarget)
     requires spec_valid_sig(sig),
 {
     // an ignored signal is dropped -- unless blocked everywhere or being waited
@@ -471,7 +533,15 @@ fn send_process_info_body(p: &Arc<Process>, sig: u32, i: Info)
     let ths = p.threads.lock_irqsave();
     let thv = &*ths;
     let tn = thv.len();
-    let mut ti: usize = 0;
+    let cur_tid = match &cur_t {
+        Some(ct) => ct.tid,
+        None => 0,
+    };
+    let one = if wake_all { None } else { signal_wake_index(thv, sig, to, cur_tid) };
+    let mut ti: usize = match one {
+        Some(k) => k,
+        None => if wake_all { 0 } else { tn },
+    };
     while ti < tn
         invariant
             0 <= ti <= tn,
@@ -479,7 +549,7 @@ fn send_process_info_body(p: &Arc<Process>, sig: u32, i: Info)
         decreases tn - ti,
     {
         let t = &thv[ti];
-        if should_wake_thread_for_process_sig(sig, t.sigmask.load(), t.sigwait_mask.load()) {
+        if wake_all || one.is_some() {
             if let Some(task) = t.task_get() {
                 crate::sched::wake_up(&task);
                 if task.on_cpu.load_relaxed() {
@@ -1600,7 +1670,17 @@ fn posix_timer_cb(pid: u32, pidfd_id: u64, id: i32, gen: u64, clock: u32) {
         };
         match target {
             Some(t) => send_thread_info(&t, sig, i),
-            None => send_process_info(&p, sig, i),
+            None => {
+                let to = match decode_cpu_clock_id(clock as i32) {
+                    Some((per_thread, is_dyn, _)) => SigTarget {
+                        tid: if per_thread && !is_dyn { ctid } else { 0 },
+                        current: true,
+                        running: true,
+                    },
+                    None => SigTarget { tid: 0, current: true, running: false },
+                };
+                send_process_info_to(&p, sig, i, to);
+            }
         }
     }
     if let Some(at) = next { timer_arm(&p, id, at, gen, clock); }
@@ -1615,7 +1695,11 @@ pub fn timer_arm(p: &Arc<Process>, id: i32, at: u64, gen: u64, clock: u32) {
         None => 0,
     };
     let cur = clock_now_for(p, clock, ctid);
-    let delay = timer_arm_delay_ns(at, cur, decode_cpu_clock_id(clock as i32).is_some());
+    let delay = match decode_cpu_clock_id(clock as i32) {
+        Some((false, false, _)) => p.cpu_timer_delay(at, cur),
+        Some(_) => timer_arm_delay_ns(at, cur, true),
+        None => timer_arm_delay_ns(at, cur, false),
+    };
     crate::time::start_timer(delay, crate::time::Action::call(move || {
         posix_timer_cb(pid, pidfd_id, id, gen, clock);
     }));
