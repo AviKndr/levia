@@ -7606,21 +7606,18 @@ impl PageMap {
             if self.count == 0 { return None; }
             let ck = *va >> 18u64;
             let sl = ((*va >> 12u64) & 63u64) as usize;
-            if let Some((hck, hch)) = &self.hot {
-                if *hck == ck {
-                    return match hch.slots[sl].as_ref() {
-                        Some(mf) => Some((&mf.0, Arc::strong_count(hch).saturating_mul(Shared::strong_count(&mf.0)))),
-                        None => None,
-                    };
-                }
-            }
-            match self.chunks.get(&ck) {
-                Some(c) => match c.slots[sl].as_ref() {
-                    Some(mf) => Some((&mf.0, Arc::strong_count(c).saturating_mul(Shared::strong_count(&mf.0)))),
-                    None => None,
-                },
-                None => None,
-            }
+            let chunk = match &self.hot {
+                Some((hck, hch)) if *hck == ck => hch,
+                _ => self.chunks.get(&ck)?,
+            };
+            let mf = chunk.slots[sl].as_ref()?;
+            // An mm that stops sharing the chunk first adds its own reference to
+            // each frame, then gives up that to the chunk (`Arc::make_mut`). Read
+            // them the other way round, in that order: else both could be 1 for
+            // a page that is still shared.
+            let chunks = Arc::strong_count(chunk);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            Some((&mf.0, chunks.saturating_mul(Shared::strong_count(&mf.0))))
         }
         #[cfg(verus_keep_ghost)]
         {
@@ -15401,10 +15398,11 @@ impl Mm {
         let root_pa = self.pt.root_pa();
         {
             let mut st = ASID_STATE.lock_irqsave_inv();
-            if let Some(tok) = st.borrow_mut().pa_to_tok.remove(&root_pa) {
-                let a = crate::mmu::asid_of(tok);
-                let _ = st.borrow_mut().asid_to_pa.remove(&a);
-            }
+            // The ASID stays taken (in `asid_to_pa`) until the next rollover
+            // flushes the TLB: this mm's entries may still be there. One kept
+            // over a rollover lies ahead of the allocator, which would hand it
+            // to a new process, and that would see this one's memory.
+            let _ = st.borrow_mut().pa_to_tok.remove(&root_pa);
             let mut c: usize = 0;
             while c < crate::percpu::MAX_CPUS
                 invariant

@@ -6695,6 +6695,101 @@ static void case_oom_reclaimable(void) {
     report_case("oom_reclaimable", st == 0, det);
 }
 
+/* asid_reuse: a new process never sees the memory of a dead one. The TLB tells
+ * processes apart by an address space number, and many CPUs have only 256 (with
+ * 65536 this test can't fail). When they run out, a process that is running
+ * keeps its own. If it then exited or ran execve(), the number went to a new
+ * process at once, with the old memory's entries still in the TLB. */
+static void case_asid_reuse(void) {
+    enum { NPG = 64, ROUNDS = 40, KEEP = 32 };
+    static pid_t ps[256], keep[KEEP];
+    char det[200];
+    volatile int *go = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    char *m = mmap(NULL, NPG * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (go == MAP_FAILED || m == MAP_FAILED) { report_case("asid_reuse", 0, "mmap"); return; }
+    for (int i = 0; i < NPG; i++) *(volatile int *)(m + i * 4096) = 7;
+    cpu_set_t was, one;
+    sched_getaffinity(0, sizeof was, &was);
+    CPU_ZERO(&one); CPU_SET(0, &one);
+    sched_setaffinity(0, sizeof one, &one);
+    CPU_ZERO(&one); CPU_SET(1, &one);
+    int foreign[2] = { 0, 0 }, crashed = 0, failed = 0, st;
+    pid_t busy = fork(); /* an idle virtual CPU may move and lose its TLB */
+    if (busy == 0) {
+        sched_setaffinity(0, sizeof one, &one);
+        while (go[2] < 2) {
+            if (go[2] != go[3]) {
+                /* Levia flushes the TLB when it frees a kernel stack, but keeps
+                 * some per CPU: use those up, so that the exit frees none */
+                for (int i = 0; i < KEEP; i++) {
+                    if (go[2]) {
+                        keep[i] = fork();
+                        if (keep[i] == 0) for (;;) pause();
+                    } else if (keep[i] > 0) {
+                        kill(keep[i], SIGKILL);
+                        waitpid(keep[i], &st, 0);
+                    }
+                }
+                go[3] = go[2];
+            }
+            if (go[2]) sched_yield(); else usleep(50);
+        }
+        _exit(0);
+    }
+    for (int r = 0; r < 2 * ROUNDS && !failed; r++) {
+        int by_exit = r & 1;
+        go[0] = go[1] = 0;
+        pid_t a = fork();
+        if (a == 0) { /* the one that runs while the numbers run out */
+            sched_setaffinity(0, sizeof one, &one);
+            for (int i = 0; i < NPG; i++) *(volatile int *)(m + i * 4096) = 8;
+            go[0] = 1;
+            for (int i = 0; !go[1]; i = (i + 1) % NPG) (void)*(volatile int *)(m + i * 4096);
+            if (!by_exit) execl("/proc/self/exe", "tr", "--pause-exec-child", (char *)0);
+            _exit(0);
+        }
+        if (a < 0) { failed = 1; break; }
+        while (!go[0]) sched_yield();
+        for (int k = 0; k < 200; k++) {
+            pid_t p = fork();
+            if (p == 0) _exit(0);
+            if (p > 0) waitpid(p, &st, 0);
+        }
+        go[2] = 1;
+        while (go[3] != 1) sched_yield();
+        go[1] = 1;
+        usleep(20000);
+        memset((void *)(go + 4), 0, 256 * sizeof *go);
+        for (int k = 0; k < 256; k++) {
+            ps[k] = fork();
+            if (ps[k] == 0) {
+                sched_setaffinity(0, sizeof one, &one);
+                int bad = 0;
+                for (int i = 0; i < NPG; i++) bad |= *(volatile int *)(m + i * 4096) != 7;
+                go[4 + k] = 1 + bad;
+                for (;;) pause(); /* an exit may flush the TLB */
+            }
+            if (ps[k] < 0) { failed = 1; break; }
+            for (int w = 0; !go[4 + k] && w < 20000; w++) sched_yield();
+        }
+        for (int k = 0; k < 256 && ps[k] > 0; k++) {
+            kill(ps[k], SIGKILL);
+            waitpid(ps[k], &st, 0);
+            if (go[4 + k] == 2) foreign[by_exit]++;
+            if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) crashed++;
+        }
+        kill(a, SIGKILL);
+        waitpid(a, &st, 0);
+        go[2] = 0;
+        while (go[3] != 0) sched_yield();
+    }
+    go[2] = 2;
+    waitpid(busy, &st, 0);
+    sched_setaffinity(0, sizeof was, &was);
+    snprintf(det, sizeof det, "%d processes saw the memory of one that ran execve, %d of one that exited, %d crashed%s", foreign[0], foreign[1], crashed, failed ? ", fork failed" : "");
+    report_case("asid_reuse", !foreign[0] && !foreign[1] && !crashed && !failed, det);
+}
+
 /* mem_available: MemAvailable leaves out the reserve that reclaim keeps free.
  * (Linux counts Buffers in the file lists too; Levia counts them apart.) */
 static void case_mem_available(void) {
@@ -7542,6 +7637,7 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "tagged_mm_calls")) run_case("tagged_mm_calls", case_tagged_mm_calls);
     if (!only || strstr(only, "reclaim_keeps_hot")) run_case("reclaim_keeps_hot", case_reclaim_keeps_hot);
     if (!only || strstr(only, "mem_available")) run_case("mem_available", case_mem_available);
+    if (!only || strstr(only, "asid_reuse")) run_case("asid_reuse", case_asid_reuse);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
