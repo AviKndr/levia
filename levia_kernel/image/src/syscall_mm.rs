@@ -1311,7 +1311,7 @@ pub(crate) fn sys_process_madvise(
             advised <= MAX_ADVISED,
         decreases iovs@.len() - i,
     {
-        let base = iovs[i][0];
+        let base = crate::uaccess::untagged_user_va(iovs[i][0]);
         let len = iovs[i][1];
         i += 1;
         let step_res: core::result::Result<(), i32> = if len == 0 {

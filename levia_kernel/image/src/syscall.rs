@@ -7930,21 +7930,7 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             Ok(0)
         }
         56 => sys_openat(a0 as i32, a1, a2 as u32, a3 as u32),
-        57 => {
-            let proc_ = match current_process() {
-                Some(x) => x,
-                None => return Err(EBADF),
-            };
-            let t = files()?;
-            let fd_file = t.close(a0 as i32)?;
-            if proc_.posix_lock_bloom.load_relaxed() != 0 && crate::locks::has_any_locks() {
-                if let Some(key) = crate::locks::inode_key(&fd_file) {
-                    crate::locks::release_posix_locks_for_proc(&proc_, key);
-                }
-            }
-            vfs::vops::drop_val(fd_file);
-            Ok(0)
-        }
+        57 => close_fd(a0 as i32),
         58 => {
             crate::tty::vhangup_current()?;
             Ok(0)
@@ -8482,8 +8468,8 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         184 => crate::mqueue::sys_mq_notify(a0 as i32, a1),
         185 => crate::mqueue::sys_mq_getsetattr(a0 as i32, a1, a2),
         234 => sys_remap_file_pages(a0, a1, a2, a3),
-        235 => crate::numa_mm::sys_mbind(a0, a1, a2, a3, a4, a5 as u32),
-        236 => crate::numa_mm::sys_get_mempolicy(a0, a1, a2, a3, a4),
+        235 => crate::numa_mm::sys_mbind(untag(a0), a1, a2, a3, a4, a5 as u32),
+        236 => crate::numa_mm::sys_get_mempolicy(a0, a1, a2, untag(a3), a4),
         237 => crate::numa_mm::sys_set_mempolicy(a0 as i32, a1, a2),
         238 => crate::numa_mm::sys_migrate_pages(a0 as i32, a1, a2, a3),
         239 => crate::numa_mm::sys_move_pages(a0 as i32, a1, a2, a3, a4, a5 as i32),
@@ -8537,8 +8523,10 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         87 => crate::anon::sys_timerfd_gettime(a0 as i32, a1),
         269 => crate::net::sys_sendmmsg(a0 as i32, a1, a2 as u32, a3 as u32),
         214 => sys_brk(a0),
-        215 => sys_munmap(a0, a1),
-        216 => sys_mremap(a0, a1, a2, a3 as u32, a4),
+        // The memory calls ignore the tag of an address (untagged_addr());
+        // mremap()'s new address and mmap()'s must have none.
+        215 => sys_munmap(untag(a0), a1),
+        216 => sys_mremap(untag(a0), a1, a2, a3 as u32, a4),
         217 => crate::keys::sys_add_key(a0, a1, a2, a3 as usize, a4 as i32),
         218 => crate::keys::sys_request_key(a0, a1, a2, a3 as i32),
         219 => crate::keys::sys_keyctl(a0 as u32, a1, a2, a3, a4),
@@ -8577,8 +8565,9 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         223 => sys_fadvise64(a0 as i32, a1 as i64, a2 as i64, a3 as u32),
         224 => crate::zram::sys_swapon(a0, a1 as u32),
         225 => crate::zram::sys_swapoff(a0),
-        226 => sys_mprotect(a0, a1, a2 as u32),
+        226 => sys_mprotect(untag(a0), a1, a2 as u32),
         227 => {
+            let a0 = untag(a0);
             let flags = a2 as u32;
             let end = match validate_msync_args(a0, a1, flags)? {
                 Some(x) => x,
@@ -8614,8 +8603,8 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             usermm::sync_range(&mut g, a0, end, false);
             Ok(0)
         }
-        228 => sys_mlock(a0, a1, 0),
-        229 => sys_munlock(a0, a1),
+        228 => sys_mlock(untag(a0), a1, 0),
+        229 => sys_munlock(untag(a0), a1),
         230 => sys_mlockall(a0 as u32),
         231 => {
             let mm = match process::current_mm() {
@@ -8625,9 +8614,9 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             mm.lock().munlockall();
             Ok(0)
         }
-        232 => sys_mincore(a0, a1, a2),
-        284 => sys_mlock(a0, a1, a2 as u32),
-        233 => sys_madvise(a0, a1, a2 as u32),
+        232 => sys_mincore(untag(a0), a1, a2),
+        284 => sys_mlock(untag(a0), a1, a2 as u32),
+        233 => sys_madvise(untag(a0), a1, a2 as u32),
         260 => sys_wait4(a0 as i32 as i64, a1, a2 as u32, a3),
         261 => sys_prlimit64(a0 as u32, a1 as u32, a2, a3),
         276 => sys_renameat2(a0 as i32, a1, a2 as i32, a3, a4 as u32),
@@ -8701,7 +8690,7 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         445 => crate::landlock::sys_landlock_add_rule(a0 as i32, a1 as u32, a2, a3 as u32),
         446 => crate::landlock::sys_landlock_restrict_self(a0 as i32, a1 as u32),
         449 => crate::futex::waitv(a0, a1 as u32, a2 as u32, a3, a4 as u32),
-        450 => crate::numa_mm::sys_set_mempolicy_home_node(a0, a1, a2, a3),
+        450 => crate::numa_mm::sys_set_mempolicy_home_node(untag(a0), a1, a2, a3),
         451 => sys_cachestat(a0 as i32, a1, a2, a3 as u32),
         457 => sys_statmount(a0, a1, a2 as usize, a3 as u32),
         458 => sys_listmount(a0, a1, a2 as usize, a3 as u32),
@@ -8713,7 +8702,7 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         459 => crate::landlock::sys_lsm_get_self_attr(a0 as u32, a1, a2, a3 as u32),
         460 => crate::landlock::sys_lsm_set_self_attr(a0 as u32, a1, a2 as u32, a3 as u32),
         461 => crate::landlock::sys_lsm_list_modules(a0, a1, a2 as u32),
-        462 => sys_mseal(a0, a1, a2),
+        462 => sys_mseal(untag(a0), a1, a2),
         468 => sys_file_getattr(a0 as i32, a1, a2, a3 as usize, a4 as u32),
         469 => sys_file_setattr(a0 as i32, a1, a2, a3 as usize, a4 as u32),
         472 => sys_fchroot(a0 as i32, a1 as u32),
@@ -9356,6 +9345,34 @@ fn sys_futex(uaddr: u64, op: u32, val: u32, tmo: u64, uaddr2: u64, val3: u32) ->
             Err(ENOSYS)
         }
     }
+}
+
+/// `untagged_addr()`: an address without the tag in its top byte.
+fn untag(a: u64) -> (r: u64)
+    ensures
+        r == crate::uaccess::spec_untagged_user_va(a),
+{
+    crate::uaccess::untagged_user_va(a)
+}
+
+/// close(2) in the running process; also how binder ends an fd array.
+pub(crate) fn close_fd(fd: i32) -> (r: R)
+    ensures
+        r.is_ok() ==> r == Ok::<i64, i32>(0i64),
+{
+    let proc_ = match current_process() {
+        Some(x) => x,
+        None => return Err(EBADF),
+    };
+    let t = files()?;
+    let fd_file = t.close(fd)?;
+    if proc_.posix_lock_bloom.load_relaxed() != 0 && crate::locks::has_any_locks() {
+        if let Some(key) = crate::locks::inode_key(&fd_file) {
+            crate::locks::release_posix_locks_for_proc(&proc_, key);
+        }
+    }
+    vfs::vops::drop_val(fd_file);
+    Ok(0)
 }
 
 fn ioprio_thread(who: i32) -> Result<Arc<process::Thread>, i32> {

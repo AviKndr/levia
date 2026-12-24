@@ -37,6 +37,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/shm.h>
 #include <sys/sendfile.h>
 #include <sys/uio.h>
 #include <termios.h>
@@ -6315,6 +6316,90 @@ static void case_binder_dead_handle(void) {
     report_case("binder_dead_handle", e == 0 && r.complete == 1 && type == BINDER_TYPE_HANDLE, det);
 }
 
+/* Descriptors sent in an fd array belong to the buffer: freeing it closes them
+ * in the receiver (binder_transaction_buffer_release()). Levia left them open,
+ * so every one sent over hwbinder leaked and `dumpsys media.audio_flinger`
+ * waited 10 s for the end of its pipe. A single BINDER_TYPE_FD stays open. */
+static void case_binder_fd_array(void) {
+    char det[256];
+    int e = 0, st = 0, held[3] = {-1, -1, -1}, after[3] = {0, 0, 0}, eof = 0, p[2];
+    uint8_t b[512];
+    struct brx r;
+    memset(&r, 0, sizeof r);
+    int fd = binder_test_open();
+    struct flat_binder_object m = {0};
+    m.hdr.type = BINDER_TYPE_BINDER;
+    m.flags = FLAT_BINDER_FLAG_ACCEPTS_FDS;
+    if (fd < 0 || ioctl(fd, BINDER_SET_CONTEXT_MGR_EXT, &m) != 0 || pipe2(p, O_CLOEXEC)) {
+        snprintf(det, sizeof det, "setup errno=%d", errno);
+        report_case("binder_fd_array", 0, det);
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(20);
+        close(fd);
+        fd = binder_test_dev();
+        int arr[2] = {p[1], p[1]};
+        /* Linux takes a parent at offset 0 for none */
+        struct { uint64_t head; struct binder_buffer_object bo; struct binder_fd_array_object fa; struct binder_fd_object fo; } d;
+        memset(&d, 0, sizeof d);
+        d.bo.hdr.type = BINDER_TYPE_PTR;
+        d.bo.buffer = (uintptr_t)arr;
+        d.bo.length = sizeof arr;
+        d.fa.hdr.type = BINDER_TYPE_FDA;
+        d.fa.num_fds = 2;
+        d.fo.hdr.type = BINDER_TYPE_FD;
+        d.fo.fd = p[1];
+        binder_size_t off[3] = {offsetof(__typeof__(d), bo), offsetof(__typeof__(d), fa), offsetof(__typeof__(d), fo)};
+        struct binder_transaction_data_sg t;
+        memset(&t, 0, sizeof t);
+        t.transaction_data.flags = TF_ONE_WAY;
+        t.transaction_data.code = 1;
+        t.transaction_data.data_size = sizeof d;
+        t.transaction_data.offsets_size = sizeof off;
+        t.transaction_data.data.ptr.buffer = (uintptr_t)&d;
+        t.transaction_data.data.ptr.offsets = (uintptr_t)off;
+        t.buffers_size = sizeof arr;
+        uint32_t c = BC_TRANSACTION_SG;
+        memcpy(b, &c, 4);
+        memcpy(b + 4, &t, sizeof t);
+        _exit(fd >= 0 && binder_wr(fd, b, 4 + sizeof t, &r) == 0 && r.complete == 1 ? 0 : 1);
+    }
+    close(p[1]);
+    uint32_t enter = BC_ENTER_LOOPER;
+    struct pollfd pf = {.fd = fd, .events = POLLIN};
+    poll(&pf, 1, 5000);
+    fcntl(fd, F_SETFL, O_RDWR | O_NONBLOCK);
+    e = binder_next_txn(fd, &enter, 4, &r);
+    waitpid(pid, &st, 0);
+    if (e == 0 && r.txn == 1) {
+        struct binder_buffer_object bo;
+        struct binder_fd_object fo;
+        const uint8_t *d = (const uint8_t *)(uintptr_t)r.t.data.ptr.buffer + 8;
+        memcpy(&bo, d, sizeof bo);
+        memcpy(&fo, d + sizeof bo + sizeof(struct binder_fd_array_object), sizeof fo);
+        memcpy(held, (void *)(uintptr_t)bo.buffer, 8);
+        held[2] = fo.fd;
+        for (int i = 0; i < 3; i++) if (fcntl(held[i], F_GETFD) < 0) e = -100 - i;
+        uint32_t c = BC_FREE_BUFFER;
+        struct binder_write_read wr = {0};
+        memcpy(b, &c, 4);
+        memcpy(b + 4, &r.t.data.ptr.buffer, 8);
+        wr.write_buffer = (uintptr_t)b;
+        wr.write_size = 12;
+        if (ioctl(fd, BINDER_WRITE_READ, &wr) != 0) e = -errno;
+        for (int i = 0; i < 3; i++) after[i] = fcntl(held[i], F_GETFD) >= 0;
+        close(held[2]);
+        struct pollfd pp = {.fd = p[0], .events = POLLIN};
+        eof = poll(&pp, 1, 2000) == 1 && (pp.revents & POLLHUP);
+    }
+    close(fd);
+    close(p[0]);
+    snprintf(det, sizeof det, "e=%d requests=%d other=%#x sender=%#x open after free: array=%d,%d single=%d end of pipe=%d", e, r.txn, r.last, st, after[0], after[1], after[2], eof);
+    report_case("binder_fd_array", e == 0 && r.txn == 1 && st == 0 && !after[0] && !after[1] && after[2] && eof, det);
+}
+
 static void case_xattr_error_order(void) {
     char det[640] = "", longn[300];
     int dl = 0, ok = 1;
@@ -6950,6 +7035,103 @@ static void case_readv_keeps_data(void) {
     report_case("readv_keeps_data", ok, det);
 }
 
+/* A shared futex belongs to the memory, not to the address: a wake reaches a
+ * waiter in another process that maps the same memory elsewhere. On ashmem it
+ * did not, and Android's audio never played (stock has no /dev/ashmem). */
+static void case_futex_shared_mappings(void) {
+    static const char *nm[] = {"anon", "memfd", "sysv", "ashmem"};
+    char det[200] = "";
+    int ok = 1, ran = 0;
+    for (int k = 0; k < 4 && ok; k++) {
+        int fd = -1, id = -1;
+        const size_t len = 8192, at = 4096 + 64;
+        if (k == 1 && ((fd = (int)syscall(SYS_memfd_create, "fx", 0)) < 0 || ftruncate(fd, len))) { ok = 0; break; }
+        if (k == 2 && (id = shmget(IPC_PRIVATE, len, 0600)) < 0) { ok = 0; break; }
+        if (k == 3) {
+            if ((fd = open("/dev/ashmem", O_RDWR | O_CLOEXEC)) < 0) continue;
+            if (ioctl(fd, _IOW(0x77, 3, size_t), len)) { ok = 0; snprintf(det, sizeof det, "ashmem size errno=%d", errno); break; }
+        }
+        char *m = k == 2 ? shmat(id, NULL, 0) : mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED | (k ? 0 : MAP_ANONYMOUS), fd, 0);
+        if (m == MAP_FAILED) { ok = 0; snprintf(det, sizeof det, "%s map errno=%d", nm[k], errno); break; }
+        _Atomic uint32_t *w = (_Atomic uint32_t *)(m + at);
+        atomic_store(w, 1);
+        pid_t c = fork();
+        if (c == 0) {
+            char *n = m;
+            /* map the futex's page alone, so address and offset both differ */
+            if (k == 1 || k == 3) n = (char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 4096) - 4096;
+            if (k == 2) n = shmat(id, NULL, 0);
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            now.tv_sec += 3;
+            long r = syscall(SYS_futex, n + at, FUTEX_WAIT_BITSET, 1, &now, NULL, 2);
+            _exit(r == 0 ? 0 : errno);
+        }
+        usleep(200000);
+        atomic_store(w, 2);
+        long other = syscall(SYS_futex, m + at + 4, FUTEX_WAKE_BITSET, 9, NULL, NULL, 2);
+        long bits = syscall(SYS_futex, m + at, FUTEX_WAKE_BITSET, 9, NULL, NULL, 1);
+        long woke = syscall(SYS_futex, m + at, FUTEX_WAKE_BITSET, 9, NULL, NULL, 2);
+        int st = -1;
+        waitpid(c, &st, 0);
+        if (other != 0 || bits != 0 || woke != 1 || st != 0) {
+            ok = 0; snprintf(det, sizeof det, "%s other=%ld bits=%ld woke=%ld waiter=%d", nm[k], other, bits, woke, WEXITSTATUS(st));
+        }
+        ran |= 1 << k;
+        if (k == 2) { shmdt(m); shmctl(id, IPC_RMID, NULL); } else munmap(m, len);
+        if (fd >= 0) close(fd);
+    }
+    if (ok) snprintf(det, sizeof det, "kinds=%x", ran);
+    report_case("futex_shared_mappings", ok, det);
+}
+
+/* The memory calls ignore the tag in an address's top byte (untagged_addr()),
+ * whatever PR_SET_TAGGED_ADDR_CTRL says; only a new place to map at must have
+ * none. Android's allocator tags every heap pointer: keystore2's munlock() of
+ * a key failed with ENOMEM. */
+static void case_tagged_mm_calls(void) {
+    static const struct { const char *nm; int want; } c[] = {
+        {"mprotect", 0}, {"mlock", 0}, {"munlock", 0}, {"mlock2", 0}, {"madvise", 0}, {"mincore", 0}, {"msync", 0},
+        {"mbind", 0}, {"get_mempolicy", 0}, {"mremap", 0}, {"mmap fixed", ENOMEM}, {"mremap to", EINVAL},
+        {"munmap", 0}, {"move_pages", 0}, {"mseal", 0}, {"process_madvise", 0},
+    };
+    char det[400] = "";
+    int ok = 1;
+    for (unsigned i = 0; i < sizeof c / sizeof *c; i++) {
+        char *m = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        memset(m, 1, 16384);
+        uintptr_t g = (uintptr_t)m | (0xb4UL << 56);
+        unsigned char vec[4];
+        int mode = -1;
+        struct iovec v = {(void *)g, 4096};
+        long r = -1;
+        errno = 0;
+        switch (i) {
+        case 0: r = syscall(SYS_mprotect, g, 4096, PROT_READ); break;
+        case 1: r = syscall(SYS_mlock, g + 8, 100); break;
+        case 2: r = syscall(SYS_munlock, g + 8, 100); break;
+        case 3: r = syscall(SYS_mlock2, g + 8, 100, 1); break;
+        case 4: r = syscall(SYS_madvise, g, 4096, MADV_DONTNEED); break;
+        case 5: r = syscall(SYS_mincore, g, 8192, vec); break;
+        case 6: r = syscall(SYS_msync, g, 4096, MS_SYNC); break;
+        case 7: r = syscall(SYS_mbind, g, 4096, 0, NULL, 0, 0); break;
+        case 8: r = syscall(SYS_get_mempolicy, &mode, NULL, 0, g, 2 /* MPOL_F_ADDR */); break;
+        case 9: r = syscall(SYS_mremap, g + 8192, 8192, 4096, 0) == (long)(uintptr_t)m + 8192 ? 0 : -1; break;
+        case 10: r = syscall(SYS_mmap, g, 4096, PROT_READ, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) < 0 ? -1 : 0; break;
+        case 11: r = syscall(SYS_mremap, m, 4096, 4096, MREMAP_MAYMOVE | MREMAP_FIXED, g + 8192) < 0 ? -1 : 0; break;
+        case 12: r = syscall(SYS_munmap, g + 4096, 4096); break;
+        case 13: { void *pg = (void *)g; int nst = -1; r = syscall(SYS_move_pages, 0, 1, &pg, NULL, &nst, 0) || nst; if (r) errno = nst < 0 ? -nst : 1; break; }
+        case 14: r = syscall(462, g, 4096, 0); break;
+        /* its addresses come in memory, and those do need the prctl() */
+        case 15: { prctl(55 /* PR_SET_TAGGED_ADDR_CTRL */, 1, 0, 0, 0); int pf = (int)syscall(SYS_pidfd_open, getpid(), 0); r = syscall(440, pf, &v, 1, MADV_COLD, 0) == 4096 ? 0 : -1; int e = errno; close(pf); errno = e; break; }
+        }
+        int e = r == 0 ? 0 : errno;
+        if (e != c[i].want) { ok = 0; snprintf(det + strlen(det), sizeof det - strlen(det), "%s=%d ", c[i].nm, e); }
+        munmap(m, 16384);
+    }
+    report_case("tagged_mm_calls", ok, det);
+}
+
 /* sendfile() to a socket that fills up moves the file position only over what
  * was sent, whether the position is the file's own or the caller's. */
 static void case_sendfile_short_write(void) {
@@ -7258,6 +7440,9 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "splice_keeps_unsent")) run_case("splice_keeps_unsent", case_splice_keeps_unsent);
     if (!only || strstr(only, "pipe_atomic_write_sleeps")) run_case("pipe_atomic_write_sleeps", case_pipe_atomic_write_sleeps);
     if (!only || strstr(only, "pty_keeps_data")) run_case("pty_keeps_data", case_pty_keeps_data);
+    if (!only || strstr(only, "futex_shared_mappings")) run_case("futex_shared_mappings", case_futex_shared_mappings);
+    if (!only || strstr(only, "binder_fd_array")) run_case("binder_fd_array", case_binder_fd_array);
+    if (!only || strstr(only, "tagged_mm_calls")) run_case("tagged_mm_calls", case_tagged_mm_calls);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);

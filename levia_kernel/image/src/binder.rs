@@ -93,6 +93,9 @@ struct BinderRefTable {
 enum BufRef {
     LocalNode { node: Shared<BinderNode>, is_strong: bool },
     RemoteHandle { desc: u32, is_strong: bool },
+    /// A descriptor installed from an fd array: the receiver borrows it, and
+    /// freeing the buffer closes it.
+    ArrayFd(i32),
 }
 
 struct BufRefs {
@@ -149,7 +152,8 @@ enum BinderWork {
         from_tid: u32,
         min_priority: u32,
         sender_sched: Option<BinderSchedState>,
-        deferred_fds: Vec<(usize, Shared<File>)>,
+        /// Offset in the buffer, file, and whether it came in an fd array.
+        deferred_fds: Vec<(usize, Shared<File>, bool)>,
         debug_id: u32,
         pre_boosted_tid: u32,
         saved_pre_boost: Option<BinderSchedState>,
@@ -897,6 +901,19 @@ fn release_buf_refs(proc: &Shared<BinderProc>, br: BufRefs) {
             BufRef::RemoteHandle { desc, is_strong } => {
                 proc_dec_ref_by_desc(proc, *desc, *is_strong);
             }
+            BufRef::ArrayFd(fd) => {
+                // binder_transaction_buffer_release(): only in the receiver,
+                // whose descriptor it is. Without this every descriptor sent
+                // over hwbinder leaked, and `dumpsys` waited for the end of
+                // a pipe the audio service still held.
+                let mine = match current_process() {
+                    Some(p) => p.pid == proc.pid,
+                    None => false,
+                };
+                if mine {
+                    let _ = crate::syscall::close_fd(*fd);
+                }
+            }
         }
         i += 1;
     }
@@ -1533,7 +1550,7 @@ fn process_transaction(
     let (user_va, layout, deferred_fds, pending_ref_nodes, buf_obj_refs, secctx_rel_extra): (
         u64,
         BinderBufLayout,
-        Vec<(usize, Shared<File>)>,
+        Vec<(usize, Shared<File>, bool)>,
         Vec<Shared<BinderNode>>,
         Vec<BufRef>,
         Option<usize>,
@@ -1634,7 +1651,7 @@ fn process_transaction(
         }
     }
 
-    let mut deferred_fds: Vec<(usize, Shared<File>)> = Vec::new();
+    let mut deferred_fds: Vec<(usize, Shared<File>, bool)> = Vec::new();
     let mut extra_buf: Vec<u8> = Vec::new();
     let mut ptr_fixups: Vec<(usize, usize, usize)> = Vec::new(); // (obj_idx, extra_off, len)
     let mut deferred_ptr_patches: Vec<(usize, u64)> = Vec::new(); // (off_in_extra, value_u64)
@@ -1719,7 +1736,7 @@ fn process_transaction(
                 fail_txn(sender, tid, &target_proc, &active_reply_meta, 6);
                 return Ok(());
             };
-            deferred_fds.push((obj_off + 8, f));
+            deferred_fds.push((obj_off + 8, f, false));
         } else if ty == BINDER_TYPE_PTR {
             if payload.len() < 40 || obj_off > payload.len() - 40 {
                 release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
@@ -1864,7 +1881,7 @@ fn process_transaction(
                     return Ok(());
                 };
                 // Negative sentinel offset encodes extra-area offset: handle below cleanly!
-                deferred_fds.push((usize::MAX / 2 + e_off, f));
+                deferred_fds.push((usize::MAX / 2 + e_off, f, true));
                 fdi += 1;
             }
         }
@@ -3039,20 +3056,41 @@ fn process_read_buffer(
                                 f
                             };
                             if let Some(ref frames) = al_frames {
+                                let mut array_fds: Vec<BufRef> = Vec::new();
                                 let mut fi: usize = 0;
                                 while fi < deferred_fds.len()
                                     invariant 0usize <= fi <= deferred_fds@.len(),
                                     decreases deferred_fds@.len() - fi,
                                 {
-                                    let (rel_off, ref fref) = deferred_fds[fi];
+                                    let (rel_off, ref fref, in_array) = deferred_fds[fi];
                                     let fd_val: u32 = match ft.alloc(0, crate::process::Fd { file: fref.clone(), cloexec: true }) {
-                                        Ok(new_fd) => new_fd as u32,
+                                        Ok(new_fd) => {
+                                            if in_array {
+                                                array_fds.push(BufRef::ArrayFd(new_fd as i32));
+                                            }
+                                            new_fd as u32
+                                        }
                                         Err(_) => 0xffff_ffffu32,
                                     };
                                     let mut fdb = [0u8; 4];
                                     w32(&mut fdb, 0, fd_val);
                                     write_frames(frames, buf_off.saturating_add(rel_off), &fdb);
                                     fi += 1;
+                                }
+                                if !array_fds.is_empty() {
+                                    // The buffer cannot be freed yet: its address is not out.
+                                    let mut q = proc.work.lock_irqsave();
+                                    let mut br = match q.buf_refs.remove(&buf_off) {
+                                        Some(b) => b,
+                                        None => BufRefs { target: None, objs: Vec::new() },
+                                    };
+                                    while let Some(a) = array_fds.pop()
+                                        decreases array_fds@.len(),
+                                    {
+                                        br.objs.push(a);
+                                    }
+                                    let _ = q.buf_refs.insert(buf_off, br);
+                                    sync_buf_meta_counts(proc, &q);
                                 }
                             }
                         }

@@ -1047,7 +1047,7 @@ pub fn sys_move_pages(
             Ok(v) => v,
             Err(()) => return Err(EFAULT),
         };
-        addrs.push(va);
+        addrs.push(crate::uaccess::untagged_user_va(va));
         if nodes_ptr != 0u64 {
             let off_n = (i as u64).checked_mul(4u64).ok_or(EFAULT)?;
             let n_addr = match nodes_ptr.checked_add(off_n) {
