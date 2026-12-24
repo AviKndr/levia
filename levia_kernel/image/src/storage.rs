@@ -276,7 +276,7 @@ exec static PIPE_USER_HARD: AtomicU32Cell = AtomicU32Cell::new(0);
 exec static SYSRQ_ENABLE: AtomicU32Cell = AtomicU32Cell::new(1);
 exec static MMAP_RND_BITS: AtomicU32Cell = AtomicU32Cell::new(28);
 exec static MMAP_RND_COMPAT_BITS: AtomicU32Cell = AtomicU32Cell::new(11);
-exec static MMAP_MIN_ADDR: AtomicU32Cell = AtomicU32Cell::new(65536);
+pub exec static MMAP_MIN_ADDR: AtomicU32Cell = AtomicU32Cell::new(65536);
 
 pub fn set_boot_info(dtb: usize, initrd: Option<(u64, u64)>, bootargs: Option<&'static str>) {
     DTB.store(dtb);
@@ -1020,7 +1020,7 @@ pub fn open_ext4_for_blockdev(rdev: u32, flags: u32, opts_str: &str) -> Result<v
             fs.set_cache_max_blocks(ext4_cache_max_blocks(ro, true));
             fs.set_env(env);
             Ok(vfs::FsHandle::new(Arc::new(WrapperFs {
-                inner: vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new_nested(fs))),
+                inner: vfs::FsHandle::new(Arc::new(vfs::ext4fs::Ext4Fs::new_dm(fs))),
                 _guard: Some(guard),
                 is_hugetlb: false,
             })))
@@ -2587,8 +2587,9 @@ fn fmt_proc_uptime() -> String {
 fn fmt_proc_meminfo() -> String {
     let st = crate::usermm::meminfo_stats();
     let hp = read_hugetlb_pool(false);
-    let active_kb = (st.anon_pages_kb / 2).saturating_add(st.cached_kb / 2);
-    let inactive_kb = (st.anon_pages_kb.saturating_sub(st.anon_pages_kb / 2)).saturating_add(st.cached_kb.saturating_sub(st.cached_kb / 2));
+    // Anonymous and shmem pages are not aged: all of them are active.
+    let active_anon_kb = st.anon_pages_kb.saturating_add(st.shmem_kb);
+    let active_kb = active_anon_kb.saturating_add(st.active_file_kb);
     let mut s = vfs::vops::string_with_capacity(1536);
     push_meminfo_kb(&mut s, "MemTotal:       ", st.total_kb);
     push_meminfo_kb(&mut s, "MemFree:        ", st.free_kb);
@@ -2597,7 +2598,11 @@ fn fmt_proc_meminfo() -> String {
     push_meminfo_kb(&mut s, "Cached:         ", st.cached_kb);
     s.push_str("SwapCached:            0 kB\n");
     push_meminfo_kb(&mut s, "Active:         ", active_kb);
-    push_meminfo_kb(&mut s, "Inactive:       ", inactive_kb);
+    push_meminfo_kb(&mut s, "Inactive:       ", st.inactive_file_kb);
+    push_meminfo_kb(&mut s, "Active(anon):   ", active_anon_kb);
+    s.push_str("Inactive(anon):        0 kB\n");
+    push_meminfo_kb(&mut s, "Active(file):   ", st.active_file_kb);
+    push_meminfo_kb(&mut s, "Inactive(file): ", st.inactive_file_kb);
     push_meminfo_kb(&mut s, "Dirty:          ", st.dirty_kb);
     s.push_str("Writeback:             0 kB\n");
     push_meminfo_kb(&mut s, "AnonPages:      ", st.anon_pages_kb);
@@ -3006,15 +3011,39 @@ fn fmt_proc_vmallocinfo() -> String {
     s
 }
 
+/// The LRU sizes and refaults that /proc/vmstat and /proc/zoneinfo both show.
+fn push_lru_stats(s: &mut String, st: &crate::usermm::MeminfoStats, sep: &str) {
+    let ev = &crate::usermm::VM_EVENTS;
+    let rows: [(&str, u64); 8] = [
+        ("nr_inactive_anon ", 0),
+        ("nr_active_anon ", st.anon_pages_kb.saturating_add(st.shmem_kb) / 4),
+        ("nr_inactive_file ", st.inactive_file_kb / 4),
+        ("nr_active_file ", st.active_file_kb / 4),
+        ("workingset_refault_anon ", ev.refault_anon.load_relaxed()),
+        ("workingset_refault_file ", ev.refault_file.load_relaxed()),
+        ("nr_file_pages ", st.cached_kb / 4),
+        ("nr_shmem ", st.shmem_kb / 4),
+    ];
+    let mut i: usize = 0;
+    while i < 8
+        invariant 0 <= i <= 8,
+        decreases 8 - i,
+    {
+        s.push_str(sep);
+        s.push_str(rows[i].0);
+        vfs::vops::push_dec_u64(s, rows[i].1);
+        i += 1;
+    }
+}
+
 fn fmt_proc_vmstat() -> String {
     let st = crate::usermm::meminfo_stats();
     let mut s = String::new();
     s.push_str("nr_free_pages ");
     vfs::vops::push_dec_u64(&mut s, st.free_kb / 4);
+    push_lru_stats(&mut s, &st, "\n");
     s.push_str("\nnr_anon_pages ");
     vfs::vops::push_dec_u64(&mut s, st.anon_pages_kb / 4);
-    s.push_str("\nnr_file_pages ");
-    vfs::vops::push_dec_u64(&mut s, st.cached_kb / 4);
     s.push_str("\nnr_dirty ");
     vfs::vops::push_dec_u64(&mut s, st.dirty_kb / 4);
     s.push_str("\nnr_mapped ");
@@ -3033,7 +3062,8 @@ fn fmt_proc_vmstat() -> String {
     vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgfault.load_relaxed());
     s.push_str("\npgmajfault ");
     vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgmajfault.load_relaxed());
-    s.push_str("\npgscan_direct ");
+    // there is no kswapd: whoever needs the memory reclaims it
+    s.push_str("\npgsteal_kswapd 0\npgscan_kswapd 0\npgscan_direct ");
     vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgscan.load_relaxed());
     s.push_str("\npgsteal_direct ");
     vfs::vops::push_dec_u64(&mut s, crate::usermm::VM_EVENTS.pgsteal.load_relaxed());
@@ -3042,22 +3072,34 @@ fn fmt_proc_vmstat() -> String {
 }
 
 fn fmt_proc_zoneinfo() -> String {
-    let (free_kb, _) = crate::memory::meminfo();
+    let st = crate::usermm::meminfo_stats();
     let (base_pfn, total_pages) = crate::memory::with_zone!(|z| (z.base_pfn(), z.nr_pages()));
-    let min_p = calc_min_free_kbytes(crate::memory::total_kb()) / 4;
-    let mut s = String::from("Node 0, zone   Normal\n  pages free     ");
-    vfs::vops::push_dec_u64(&mut s, (free_kb / 4) as u64);
-    s.push_str("\n        min      ");
-    vfs::vops::push_dec_u64(&mut s, min_p);
-    s.push_str("\n        low      ");
-    vfs::vops::push_dec_u64(&mut s, min_p * 5 / 4);
-    s.push_str("\n        high     ");
-    vfs::vops::push_dec_u64(&mut s, min_p * 3 / 2);
-    s.push_str("\n        spanned  ");
-    vfs::vops::push_dec_u64(&mut s, total_pages as u64);
-    s.push_str("\n        present  ");
-    vfs::vops::push_dec_u64(&mut s, total_pages as u64);
-    s.push_str("\n  start_pfn:           ");
+    // the levels the allocator itself goes by
+    let (min_p, low_p, high_p) = crate::usermm::zone_watermarks();
+    let mut s = String::from("Node 0, zone   Normal\n  per-node stats");
+    push_lru_stats(&mut s, &st, "\n      ");
+    s.push_str("\n  pages free     ");
+    vfs::vops::push_dec_u64(&mut s, st.free_kb / 4);
+    let rows: [(&str, u64); 6] = [
+        ("\n        min      ", min_p as u64),
+        ("\n        low      ", low_p as u64),
+        ("\n        high     ", high_p as u64),
+        ("\n        spanned  ", total_pages as u64),
+        ("\n        present  ", total_pages as u64),
+        ("\n        managed  ", total_pages as u64),
+    ];
+    let mut i: usize = 0;
+    while i < 6
+        invariant 0 <= i <= 6,
+        decreases 6 - i,
+    {
+        s.push_str(rows[i].0);
+        vfs::vops::push_dec_u64(&mut s, rows[i].1);
+        i += 1;
+    }
+    s.push_str("\n        protection: (0)\n      nr_free_pages ");
+    vfs::vops::push_dec_u64(&mut s, st.free_kb / 4);
+    s.push_str("\n      nr_free_cma  0\n  pagesets\n  start_pfn:           ");
     vfs::vops::push_dec_u64(&mut s, base_pfn as u64);
     s.push('\n');
     s
@@ -3358,6 +3400,17 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
         },
     );
     proc_.rw(
+        "sys/kernel/threads-max",
+        || fmt_u64_nl(crate::process::threads_max() as u64),
+        |b: &[u8]| -> vfs::Result<usize> {
+            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) { return Err(vfs::errno::EPERM); }
+            let x = parse_trimmed_u32(b)?;
+            if !crate::process::threads_max_in_range(x) { return Err(vfs::errno::EINVAL); }
+            crate::process::THREADS_MAX.store(x);
+            Ok(b.len())
+        },
+    );
+    proc_.rw(
         "sys/kernel/ns_last_pid",
         || fmt_u64_nl(crate::process::get_last_pid() as u64),
         |b: &[u8]| -> vfs::Result<usize> {
@@ -3648,6 +3701,7 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
             if !validate_drop_caches(x) { return Err(vfs::errno::EINVAL); }
             if (x & 1) != 0 {
                 let _ = crate::usermm::page_cache_reclaim(usize::MAX);
+                let _ = crate::dm::shrink_caches(usize::MAX);
             }
             if (x & 2) != 0 {
                 let _ = shrink_mounted_fs_caches(usize::MAX);
@@ -3687,7 +3741,13 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
              move |b: &[u8]| write_u32_sysctl(&crate::usermm::MAX_MAP_COUNT, i32::MAX as u32, b));
     proc_.text("sys/fs/file-max", || String::from("9223372036854775807\n"));
     proc_.rw("sys/fs/nr_open", || fmt_u64_nl(NR_OPEN.load() as u64),
-             move |b: &[u8]| write_u32_sysctl(&NR_OPEN, 0x4000_0000, b));
+             |b: &[u8]| -> vfs::Result<usize> {
+                 if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) { return Err(vfs::errno::EPERM); }
+                 let x = parse_trimmed_u32(b)?;
+                 if !validate_nr_open(x) { return Err(vfs::errno::EINVAL); }
+                 NR_OPEN.store(x);
+                 Ok(b.len())
+             });
     proc_.rw("sys/fs/aio-max-nr", || fmt_u64_nl(crate::aio::AIO_MAX_NR.load() as u64),
              move |b: &[u8]| write_u32_sysctl(&crate::aio::AIO_MAX_NR, i32::MAX as u32, b));
     proc_.text("sys/fs/aio-nr", || fmt_u64_nl(crate::aio::AIO_NR.load() as u64));
@@ -3709,6 +3769,8 @@ pub fn new_proc(v: Arc<Vfs>) -> Arc<crate::procfs::ProcFs> {
              });
     proc_.rw("sys/fs/leases-enable", || fmt_u64_nl(crate::locks::LEASES_ENABLE.load() as u64),
              move |b: &[u8]| write_u32_sysctl(&crate::locks::LEASES_ENABLE, 1, b));
+    proc_.rw("sys/fs/protected_hardlinks", || fmt_u64_nl(crate::syscall_fs::PROTECTED_HARDLINKS.load() as u64),
+             move |b: &[u8]| write_u32_sysctl(&crate::syscall_fs::PROTECTED_HARDLINKS, 1, b));
     proc_.rw("sys/fs/inotify/max_user_instances", || fmt_u64_nl(INOTIFY_INST.load() as u64),
              move |b: &[u8]| write_u32_sysctl(&INOTIFY_INST, i32::MAX as u32, b));
     proc_.rw("sys/fs/inotify/max_user_watches", || fmt_u64_nl(INOTIFY_WATCH.load() as u64),
@@ -7229,11 +7291,13 @@ pub fn new_sys() -> vfs::FsHandle {
         sys.rw(fmt_concat3("bus/", bus, "/uevent").as_str(), || String::new(), |b: &[u8]| Ok(b.len()));
         bsi += 1;
     }
-    let hp_dirs: [(&str, bool); 2] = [("hugepages-2048kB", false), ("hugepages-1048576kB", true)];
+    // Only the 2 MiB hstate: mmap, memfd_create and shmget take no other
+    // huge page size, so a 1 GiB pool here could be sized but never used.
+    let hp_dirs: [(&str, bool); 1] = [("hugepages-2048kB", false)];
     let mut hpi: usize = 0;
-    while hpi < 2
-        invariant 0 <= hpi <= 2usize,
-        decreases 2usize - hpi,
+    while hpi < 1
+        invariant 0 <= hpi <= 1usize,
+        decreases 1usize - hpi,
     {
         let (dir, is_1g) = hp_dirs[hpi];
         let pfx = fmt_concat3("kernel/mm/hugepages/", dir, "/");

@@ -6,6 +6,7 @@ package(default_visibility = ["//levia_kernel:__subpackages__"])
 
 SRCS = [
     "bpf.rs",
+    "cells.rs",
     "lib.rs",
     "tests.rs",
 ]
@@ -21,6 +22,7 @@ avos_rust_rlib(
     ],
     deps = [
         "//levia_kernel/crates/image_sec",
+        "//levia_kernel/crates/sync",
         "//levia_kernel/crates/vfs",
     ],
 )
@@ -35,6 +37,7 @@ rust_library(
     target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
     deps = [
         "//levia_kernel/crates/image_sec:image_sec_host",
+        "//levia_kernel/crates/sync:sync_host",
         "//levia_kernel/crates/vfs:vfs_host",
     ],
 )

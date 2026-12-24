@@ -2107,6 +2107,45 @@ fn clone_ns_with_lock_blocks_clearing_locked_mount_flags() {
     assert_eq!(v_locked.modify_mount_flags(sub2, 0x80u64, 0, false), Ok(()));
 }
 
+
+/// A ".." step of a RESOLVE_BENEATH / RESOLVE_IN_ROOT lookup fails with EAGAIN
+/// while a rename runs or after one ran during the lookup (Linux handle_dots,
+/// rename_lock): a directory renamed out of the scope mid-walk would otherwise
+/// let ".." climb above the scope (kselftest openat2/rename_attack_test).
+#[test]
+fn a7_scoped_dotdot_eagain_while_rename_in_flight() {
+    use crate::runtime::{RENAME_GEN, RENAME_IN_FLIGHT};
+    let (v, r) = ns();
+    v.mkdir(r, "/scope", 0o755).unwrap();
+    v.mkdir(r, "/scope/a", 0o755).unwrap();
+    v.mkdir(r, "/scope/b", 0o755).unwrap();
+    let scope = v.resolve(r, "/scope", true).unwrap();
+    let b = v.resolve(r, "/scope/b", true).unwrap();
+    // Other tests rename concurrently: a clean lookup may see EAGAIN, as userspace may.
+    let mut ok = None;
+    for _ in 0..64 {
+        match v.resolve_with_path_ex(scope, scope, "a/../b", true, 0x08) {
+            Err(e) if e == EAGAIN => continue,
+            other => { ok = Some(other); break; }
+        }
+    }
+    assert_eq!(ok.unwrap().unwrap().0, b);
+    let _ = RENAME_IN_FLIGHT.fetch_add(1);
+    let beneath = v.resolve_with_path_ex(scope, scope, "a/../b", true, 0x08);
+    let in_root = v.resolve_with_path_ex(scope, scope, "a/../b", true, 0x10);
+    let unscoped = v.resolve_with_path_ex(scope, scope, "a/../b", true, 0);
+    let no_dotdot = v.resolve_with_path_ex(scope, scope, "b", true, 0x08);
+    let _ = RENAME_IN_FLIGHT.fetch_sub(1);
+    assert_eq!(beneath.map(|x| x.0), Err(EAGAIN));
+    assert_eq!(in_root.map(|x| x.0), Err(EAGAIN));
+    assert_eq!(unscoped.unwrap().0, b);
+    assert_eq!(no_dotdot.unwrap().0, b);
+    // A rename completes the generation bump before it leaves the in-flight count.
+    let g0 = RENAME_GEN.load();
+    v.rename(r, "/scope/a", "/scope/c").unwrap();
+    assert!(RENAME_GEN.load() > g0);
+}
+
 #[test]
 fn m3_vfs_rename_cycle_mountpoint_ebusy_and_openat2_magic_escape() {
     let (v, r) = ns();
@@ -2169,4 +2208,102 @@ fn m3_vfs_rename_cycle_mountpoint_ebusy_and_openat2_magic_escape() {
     assert_eq!(v.resolve_with_path_ex(sub, sub, "magic/escape", true, 0).unwrap().0, r);
     assert_eq!(v.resolve_with_path_ex(sub, sub, "magic/escape", true, 0x08), Err(EXDEV));
     assert_eq!(v.resolve_with_path_ex(sub, sub, "magic/escape", true, 0x10), Err(EXDEV));
+}
+
+/// follow_dotdot(): `..` from a removed directory still open reaches its old
+/// parent, removed too, which the child holds until it goes (ramfs
+/// retire_dir()); other names in a dead directory are ENOENT.
+#[test]
+fn ramfs_removed_dir_holds_its_parent() {
+    let fs = RamFs::new("tmpfs");
+    let root = fs.root();
+    let a = fs.mkdir(root, "a", 0o755).unwrap();
+    let b = fs.mkdir(a, "b", 0o755).unwrap();
+    fs.open_ref(b);
+    fs.rmdir(a, "b").unwrap();
+    fs.rmdir(root, "a").unwrap();
+    assert_eq!(fs.lookup(b, ".."), Ok(a));
+    assert_eq!(fs.lookup(b, "."), Ok(b));
+    assert_eq!(fs.lookup(b, "x"), Err(ENOENT));
+    assert_eq!(fs.getattr(a).unwrap().nlink, 0);
+    fs.release(b);
+    assert_eq!(fs.getattr(b).err(), Some(ENOENT));
+    assert_eq!(fs.getattr(a).err(), Some(ENOENT));
+    // a directory removed with nothing open goes at once, and frees no parent
+    let c = fs.mkdir(root, "c", 0o755).unwrap();
+    fs.rmdir(root, "c").unwrap();
+    assert_eq!(fs.getattr(c).err(), Some(ENOENT));
+    assert_eq!(fs.getattr(root).unwrap().nlink, 2);
+}
+
+/// pick_link()'s touch_atime(): FsOp::LinkFollowed moves a link's atime by
+/// the relatime rule, without a ctime change; MNT_NOATIME leaves it.
+#[test]
+fn ramfs_link_followed_updates_atime_only() {
+    let fs = RamFs::with_clock("tmpfs", || 5000u64);
+    let root = fs.root();
+    let l = fs.symlink(root, "l", "/t").unwrap();
+    fs.setattr(l, &SetAttr { mode: None, uid: None, gid: None, size: None, atime: Some(1000), mtime: Some(1000) }).unwrap();
+    let before = fs.getattr(l).unwrap();
+    fs.fs_ctl(l, FsOp::LinkFollowed { mnt_flags: MNT_NOATIME }).unwrap();
+    assert_eq!(fs.getattr(l).unwrap().atime, 1000);
+    fs.fs_ctl(l, FsOp::LinkFollowed { mnt_flags: MNT_RELATIME }).unwrap();
+    let after = fs.getattr(l).unwrap();
+    assert_eq!(after.atime, 5000);
+    assert_eq!(after.ctime, before.ctime);
+    assert!(ramfs::atime_update_due(1000, 1000, 1000, 5000, MNT_RELATIME));
+    assert!(!ramfs::atime_update_due(4000, 1000, 1000, 5000, MNT_RELATIME));
+    assert!(ramfs::atime_update_due(4000, 1000, 1000, 5000, 0));
+    assert!(!ramfs::atime_update_due(5000, 1000, 1000, 5000, 0));
+}
+
+#[test]
+fn pidfs_mount_reports_the_pidfd_dev() {
+    // pidfd_bind_mount: fstat of a mount of a pidfd and of the pidfd agree on
+    // st_dev (stat_of_file() puts pidfds on PIDFS_MNT).
+    struct TestPidFs;
+    impl FileSystem for TestPidFs {
+        fn name(&self) -> &'static str { "pidfs" }
+        fn root(&self) -> Ino { 77 }
+        fn getattr(&self, ino: Ino) -> Result<Attr> {
+            if ino == 77 { Ok(Attr { ino, mode: 0o700, nlink: 1, blksize: 4096, ..Default::default() }) } else { Err(ENOENT) }
+        }
+        fn read(&self, _: Ino, _: u64, _: &mut [u8]) -> Result<usize> { Err(EINVAL) }
+        fn write(&self, _: Ino, _: u64, _: &[u8]) -> Result<usize> { Err(EINVAL) }
+    }
+    let v = Vfs::new(FsHandle::new(Arc::new(RamFs::new("rootfs"))));
+    assert_eq!(v.mount_dev(Loc { mnt: PIDFS_MNT, ino: 77 }), PIDFS_DEV);
+    let m = v.mount_detached(FsHandle::new(Arc::new(TestPidFs)), 77, "pidfs", false);
+    assert_eq!(v.mount_dev(m), PIDFS_DEV);
+    let c = v.clone_detached(m);
+    assert_eq!(v.mount_dev(c), PIDFS_DEV);
+    let other = v.mount_detached(FsHandle::new(Arc::new(RamFs::new("ramfs"))), 1, "none", false);
+    assert_ne!(v.mount_dev(other), PIDFS_DEV);
+}
+
+#[test]
+fn paged_vec_keeps_order_across_blocks() {
+    use crate::vops::{btree_keys_in_range_u64, PagedVec, PAGED_VEC_BLOCK};
+    let n = PAGED_VEC_BLOCK * 3 + 7;
+    let mut v: PagedVec<u64> = PagedVec::new();
+    assert!(v.is_empty() && v.get(0).is_none());
+    for i in 0..n { v.push(i as u64 * 3); }
+    assert_eq!(v.len(), n);
+    for i in 0..n { assert_eq!(v.get(i), Some(&(i as u64 * 3))); }
+    assert!(v.get(n).is_none());
+    // the blocks hold every entry once
+    let mut seen: Vec<u64> = Vec::new();
+    let mut b = 0;
+    while let Some(blk) = v.block(b) { seen.extend(blk.iter()); b += 1; }
+    assert_eq!(seen, (0..n as u64).map(|i| i * 3).collect::<Vec<_>>());
+    let mut left = n;
+    while let Some(blk) = v.pop_block() { left -= blk.len(); assert_eq!(v.len(), left); }
+    assert_eq!(left, 0);
+    v.push(1);
+    v.clear();
+    assert!(v.is_empty() && v.block(0).is_none());
+
+    let m: alloc::collections::BTreeMap<u64, ()> = (0..1000u64).map(|k| (k * 4096, ())).collect();
+    btree_keys_in_range_u64(&m, 4096, 4096 * 900, &mut v);
+    assert_eq!((v.len(), v.get(0), v.get(898)), (899, Some(&4096), Some(&(4096 * 899))));
 }

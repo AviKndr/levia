@@ -500,9 +500,16 @@ fn test_track7a_pi_futex_and_robust_list() {
 fn test_track7a_ntp_slewing_and_watchdogs() {
     let st = sched::NtpState::new();
     assert_eq!(sched::ntp_adjtime_state(&st), sched::TIME_ERROR);
-    assert!(sched::ntp_validate_timex(sched::ADJ_OFFSET, 10_000, 0, 0, false).is_err());
-    assert!(sched::ntp_validate_timex(sched::ADJ_TICK, 5_000, 0, 0, true).is_err());
-    assert!(sched::ntp_validate_timex(sched::ADJ_TICK | sched::ADJ_SETOFFSET, 10_000, 1, 500, true).is_ok());
+    assert!(sched::ntp_validate_timex(sched::ADJ_OFFSET, 10_000, 0, 0, 0, false).is_err());
+    assert!(sched::ntp_validate_timex(sched::ADJ_TICK, 5_000, 0, 0, 0, true).is_err());
+    assert!(sched::ntp_validate_timex(sched::ADJ_TICK | sched::ADJ_SETOFFSET, 10_000, 1, 500, 0, true).is_ok());
+    // ADJ_FREQUENCY: |freq| <= LLONG_MAX / 65,536,000 (valid-adjtimex).
+    assert!(sched::ntp_validate_timex(sched::ADJ_FREQUENCY, 10_000, 0, 0, i64::MAX, true).is_err());
+    assert!(sched::ntp_validate_timex(sched::ADJ_FREQUENCY, 10_000, 0, 0, i64::MIN, true).is_err());
+    assert!(sched::ntp_validate_timex(sched::ADJ_FREQUENCY, 10_000, 0, 0, 140_737_488_356, true).is_err());
+    assert!(sched::ntp_validate_timex(sched::ADJ_FREQUENCY, 10_000, 0, 0, 140_737_488_355, true).is_ok());
+    assert!(sched::ntp_validate_timex(sched::ADJ_FREQUENCY, 10_000, 0, 0, -140_737_488_355, true).is_ok());
+    assert!(sched::ntp_validate_timex(0, 10_000, 0, 0, i64::MAX, false).is_ok());
 
     let st2 = sched::ntp_apply_modes(
         st,
@@ -842,6 +849,12 @@ fn test_track9a_numa_topology_and_mempolicy() {
     assert_eq!(numa::validate_mempolicy(numa::MPOL_BIND, 0, 0, 0b11), Err(EINVAL));
     assert_eq!(numa::validate_mempolicy(numa::MPOL_BIND, 0, 0b10, 0b01), Err(EINVAL));
     assert_eq!(numa::validate_mempolicy(numa::MPOL_PREFERRED, 0, 0b10, 0b01), Err(EINVAL));
+    // mpol_new(): node flags are EINVAL on MPOL_LOCAL and on MPOL_PREFERRED with no node.
+    assert_eq!(numa::validate_mempolicy(numa::MPOL_LOCAL, numa::MPOL_F_STATIC_NODES, 0, 1), Err(EINVAL));
+    assert_eq!(numa::validate_mempolicy(numa::MPOL_LOCAL, numa::MPOL_F_RELATIVE_NODES, 0, 1), Err(EINVAL));
+    assert_eq!(numa::validate_mempolicy(numa::MPOL_PREFERRED, numa::MPOL_F_STATIC_NODES, 0, 1), Err(EINVAL));
+    assert_eq!(numa::validate_mempolicy(numa::MPOL_PREFERRED, numa::MPOL_F_RELATIVE_NODES, 0, 1), Err(EINVAL));
+    assert!(numa::validate_mempolicy(numa::MPOL_PREFERRED, numa::MPOL_F_STATIC_NODES, 1, 1).is_ok());
 
     // Valid mempolicy cases & select_node across all modes
     let p_def = numa::validate_mempolicy(numa::MPOL_DEFAULT, 0, 0, 0b1111).unwrap();
@@ -851,7 +864,10 @@ fn test_track9a_numa_topology_and_mempolicy() {
     let p_local = numa::validate_mempolicy(numa::MPOL_LOCAL, 0, 0, 0b1111).unwrap();
     assert_eq!(numa::select_node(&p_local, 0b1111, 3, 0), 3);
 
+    // Since 5.14 MPOL_PREFERRED with no node is MPOL_LOCAL (get_mempolicy() says so).
     let p_pref_empty = numa::validate_mempolicy(numa::MPOL_PREFERRED, 0, 0, 0b1111).unwrap();
+    assert_eq!(p_pref_empty.mode, numa::MPOL_LOCAL);
+    assert_eq!(p_pref_empty.nodemask, 0);
     assert_eq!(numa::select_node(&p_pref_empty, 0b1111, 2, 0), 2);
 
     let p_pref = numa::validate_mempolicy(numa::MPOL_PREFERRED, 0, 0b0100, 0b1111).unwrap();
@@ -1050,6 +1066,20 @@ fn test_arm84_asymmetric_capacity_scheduling() {
     assert_eq!(vr_normal, 100_000_000);
     assert_eq!(vr_short, 100_000_000 - sched::FAIR_SHORT_SLICE_LAG_NS);
     assert!(vr_short >= 100_000_000 - sched::FAIR_WAKE_LAG_NS);
+
+    // Moving between CPUs keeps the position relative to the source queue's floor.
+    // CPU1's clock 3 s ahead of CPU0's: a task 1 ms past CPU1's floor lands 1 ms
+    // past CPU0's floor, not 3 s past it.
+    let s = 1_000_000_000u64;
+    assert_eq!(sched::fair_migrate_vruntime(4 * s + 1_000_000, 4 * s, s), s + 1_000_000);
+    // ... and 2 ms before it lands 2 ms before.
+    assert_eq!(sched::fair_migrate_vruntime(4 * s - 2_000_000, 4 * s, s), s - 2_000_000);
+    // Far ahead or far behind is bounded by FAIR_WAKE_LAG_NS both ways.
+    assert_eq!(sched::fair_migrate_vruntime(9 * s, 4 * s, s), s + sched::FAIR_WAKE_LAG_NS);
+    assert_eq!(sched::fair_migrate_vruntime(0, 4 * s, s), s - sched::FAIR_WAKE_LAG_NS);
+    // A floor near zero saturates instead of wrapping.
+    assert_eq!(sched::fair_migrate_vruntime(0, 4 * s, 5_000_000), 0);
+    assert_eq!(sched::fair_migrate_vruntime(u64::MAX, 0, u64::MAX - 1), u64::MAX);
 }
 
 #[test]

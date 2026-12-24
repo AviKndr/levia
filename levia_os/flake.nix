@@ -81,6 +81,17 @@
           ];
         };
 
+        avos-niri-dev = mkAvosSystem {
+          extraModules = [
+            niri.nixosModules.niri
+            ./nixos/niri.nix
+            ./nixos/dev-vm.nix
+          ];
+          homeModules = [
+            ./home/niri.nix
+          ];
+        };
+
         avos-desktop = mkAvosSystem {
           extraModules = [
             niri.nixosModules.niri
@@ -132,6 +143,26 @@
 
         image-desktop = mkExt4Image {
           nixosConfig = self.nixosConfigurations.avos-desktop;
+          label = "avos-nixos-desktop";
+          imageSizeMB = 6144;
+        };
+
+        # Test-VM images (nixos/dev-vm.nix: serial root autologin, known
+        # passwords). The QEMU harnesses boot these; never ship them.
+        image-base-dev = mkExt4Image {
+          nixosConfig = self.nixosConfigurations.avos-base-dev;
+          label = "avos-nixos-base";
+          imageSizeMB = 2048;
+        };
+
+        image-niri-dev = mkExt4Image {
+          nixosConfig = self.nixosConfigurations.avos-niri-dev;
+          label = "avos-nixos-niri";
+          imageSizeMB = 4096;
+        };
+
+        image-desktop-dev = mkExt4Image {
+          nixosConfig = self.nixosConfigurations.avos-desktop-dev;
           label = "avos-nixos-desktop";
           imageSizeMB = 6144;
         };

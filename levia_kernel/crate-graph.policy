@@ -9,6 +9,7 @@ crates/image_arch -> crates/sync       spinlocks, mutex, lockdep
 crates/image_arch -> crates/uapi       ABI-checked userspace structs
 crates/image_arch -> crates/vfs        sysfs synthfs population (fw_cfg, acpi, efi)
 crates/image_bpf -> crates/image_sec   eBPF insn/bounds/map meta definitions and helpers
+crates/image_bpf -> crates/sync        eBPF map-value words use sync's proved atomics (cells.rs)
 crates/image_bpf -> crates/vfs         VFS errnos and sequence helpers
 crates/image_fs -> crates/sync         overlayfs inode/dentry mutex and lockdep
 crates/image_fs -> crates/vfs          overlayfs FileSystem trait and VFS errnos

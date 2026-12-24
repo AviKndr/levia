@@ -780,3 +780,410 @@ fn bpf_a3_hostile_verifier_and_jit_rejections() {
     let jit_m = bpf::jit_encode_with_maps(&map_load_prog, &toks).expect("jit with map token");
     assert!(!jit_m.contains(&0xd63f_0340u32), "JIT BPF_PSEUDO_MAP_FD must not emit blr x26!");
 }
+
+/// A value with signed range [x, 5] where x < 0 can still be any huge
+/// unsigned number (-1 == u64::MAX). The checker must not lower umax to 5
+/// unless smin >= 0; otherwise the unsigned `> 5` branch below is wrongly
+/// treated as dead and its invalid read is never checked.
+#[test]
+fn bpf_verifier_signed_range_does_not_clamp_umax_when_smin_negative() {
+    use image_sec::bpf::{BPF_JA, BPF_JSGT, BPF_PROG_TYPE_CGROUP_DEVICE, BPF_SUB};
+    let build = |dead_branch: BpfInsn| {
+        vec![
+            // r6 = *(u32 *)(r1 + 0)            [0, 2^32-1]
+            BpfInsn { code: BPF_LDX | BPF_MEM | BPF_W, regs: (1 << 4) | 6, off: 0, imm: 0 },
+            // r6 -= 1                           may be -1
+            BpfInsn { code: BPF_ALU64 | BPF_SUB, regs: 6, off: 0, imm: 1 },
+            // if r6 s> 5 goto out
+            BpfInsn { code: BPF_JMP | BPF_JSGT, regs: 6, off: 3, imm: 5 },
+            // if r6 > 5 (unsigned) goto bad     taken at run time when r6 == -1
+            BpfInsn { code: BPF_JMP | BPF_JGT, regs: 6, off: 1, imm: 5 },
+            BpfInsn { code: BPF_JMP | BPF_JA, regs: 0, off: 1, imm: 0 },
+            dead_branch,
+            // out: r0 = 0; exit
+            BpfInsn { code: BPF_ALU64 | BPF_MOV, regs: 0, off: 0, imm: 0 },
+            BpfInsn { code: BPF_JMP | BPF_EXIT, regs: 0, off: 0, imm: 0 },
+        ]
+    };
+    // Control: with a harmless instruction in the branch the program verifies.
+    let ok = build(BpfInsn { code: BPF_ALU64 | BPF_MOV, regs: 0, off: 0, imm: 1 });
+    let mut log = Vec::new();
+    let r = verify_program_core_compat(
+        &ok,
+        &vec![false; ok.len()],
+        &vec![usize::MAX; ok.len()],
+        &[],
+        BPF_PROG_TYPE_CGROUP_DEVICE,
+        &mut log,
+    );
+    assert!(r.is_ok(), "control program must verify: {:?}", r);
+    // The branch is reachable (r6 == -1), so a load through uninitialised r9
+    // there must be rejected.
+    let bad = build(BpfInsn { code: BPF_LDX | BPF_MEM | BPF_DW, regs: (9 << 4), off: 0, imm: 0 });
+    let mut log2 = Vec::new();
+    let r2 = verify_program_core_compat(
+        &bad,
+        &vec![false; bad.len()],
+        &vec![usize::MAX; bad.len()],
+        &[],
+        BPF_PROG_TYPE_CGROUP_DEVICE,
+        &mut log2,
+    );
+    assert!(r2.is_err(), "reachable uninitialised load was accepted");
+}
+
+mod batch57 {
+    use super::*;
+    use image_sec::bpf::*;
+
+    fn ins(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> BpfInsn {
+        BpfInsn { code, regs: (src << 4) | dst, off, imm }
+    }
+
+    /// Runs the checker on `prog`; ld_imm64's second slots are found by code 0
+    /// after 0x18, and every map reference is map 0.
+    fn check(prog: &[BpfInsn], metas: &[BpfMapMeta], ptype: u32) -> Result<u32, i32> {
+        let mut hi = vec![false; prog.len()];
+        for i in 0..prog.len() {
+            if prog[i].code == 0x18 && !hi[i] {
+                hi[i + 1] = true;
+            }
+        }
+        verify_program_core_compat(prog, &hi, &vec![0; prog.len()], metas, ptype, &mut Vec::new())
+    }
+
+    fn array_meta() -> [BpfMapMeta; 1] {
+        [BpfMapMeta { map_type: BPF_MAP_TYPE_ARRAY, key_size: 4, value_size: 8, max_entries: 4 }]
+    }
+
+    const X: u8 = 0x08;
+
+    fn lookup_key0() -> Vec<BpfInsn> {
+        vec![
+            ins(BPF_ST | BPF_MEM | BPF_W, 10, 0, -4, 0),
+            ins(0x18, 1, BPF_PSEUDO_MAP_FD as u8, 0, 0),
+            ins(0, 0, 0, 0, 0),
+            ins(BPF_ALU64 | BPF_MOV | X, 2, 10, 0, 0),
+            ins(BPF_ALU64 | BPF_ADD, 2, 0, 0, -4),
+            ins(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_MAP_LOOKUP_ELEM),
+        ]
+    }
+
+    /// The step budget runs out inside the last path, which is no longer on
+    /// the worklist. Its load through r9 (never written) must still be found.
+    #[test]
+    fn a_path_the_budget_cuts_short_is_not_accepted() {
+        let build = |iters: i32, bad: bool| {
+            let mut p = vec![
+                ins(BPF_LDX | BPF_MEM | BPF_W, 6, 1, 0, 0),
+                ins(BPF_JMP | BPF_JNE, 6, 0, 102, 7),
+            ];
+            for _ in 0..100 {
+                p.push(ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0));
+            }
+            p.push(if bad { ins(BPF_LDX | BPF_MEM | BPF_DW, 0, 9, 0, 0) } else { ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0) });
+            p.push(ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+            p.push(ins(BPF_ALU64 | BPF_MOV, 7, 0, 0, 0));
+            p.push(ins(BPF_ALU64 | BPF_ADD, 7, 0, 0, 1));
+            p.push(ins(BPF_JMP | BPF_JLT, 7, 0, -2, iters));
+            p.push(ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0));
+            p.push(ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+            p
+        };
+        assert!(check(&build(100, false), &[], BPF_PROG_TYPE_SOCKET_FILTER).is_ok());
+        assert!(check(&build(100, true), &[], BPF_PROG_TYPE_SOCKET_FILTER).is_err());
+        // each iteration is two or three steps and the path is 100 long, so
+        // one of these ends inside it (21810 did, and was accepted)
+        for iters in [21795, 21810, 21825, 21840] {
+            assert!(
+                check(&build(iters, true), &[], BPF_PROG_TYPE_SOCKET_FILTER).is_err(),
+                "accepted with {iters} iterations"
+            );
+        }
+    }
+
+    /// r0 holding a pointer into the caller's stack is not readable in the
+    /// callee, where the same abstract value would mean the callee's stack.
+    #[test]
+    fn callee_does_not_inherit_r0() {
+        let p = [
+            ins(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -8, 0),
+            ins(BPF_ALU64 | BPF_MOV | X, 0, 10, 0, 0),
+            ins(BPF_ALU64 | BPF_ADD, 0, 0, 0, -8),
+            ins(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL as u8, 0, 2),
+            ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+            ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ins(BPF_ST | BPF_MEM | BPF_DW, 0, 0, 0, 1),
+            ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+            ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert_eq!(check(&p, &[], BPF_PROG_TYPE_SOCKET_FILTER), Err(13));
+    }
+
+    /// bpf_for_each_map_elem() returns how many elements it visited, not what
+    /// the callback returned.
+    #[test]
+    fn for_each_result_is_not_the_callbacks() {
+        let build = |cb_ret: i32, use_r0: bool| {
+            let mut p = lookup_key0();
+            p.extend([
+                ins(BPF_JMP | BPF_JEQ, 0, 0, 9, 0),
+                ins(BPF_ALU64 | BPF_MOV | X, 6, 0, 0, 0),
+                ins(0x18, 1, BPF_PSEUDO_MAP_FD as u8, 0, 0),
+                ins(0, 0, 0, 0, 0),
+                ins(0x18, 2, BPF_PSEUDO_FUNC as u8, 0, 8),
+                ins(0, 0, 0, 0, 0),
+                ins(BPF_ALU64 | BPF_MOV, 3, 0, 0, 0),
+                ins(BPF_ALU64 | BPF_MOV, 4, 0, 0, 0),
+                ins(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_FOR_EACH_MAP_ELEM),
+                if use_r0 { ins(BPF_ALU64 | BPF_ADD | X, 6, 0, 0, 0) } else { ins(BPF_ALU64 | BPF_ADD, 6, 0, 0, 0) },
+                // the lookup's miss lands here with r6 unset: leave
+                ins(BPF_JMP | BPF_JEQ, 0, 0, 0, 0),
+                ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+                ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+                ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, cb_ret),
+                ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ]);
+            p
+        };
+        let m = array_meta();
+        assert!(check(&build(0, false), &m, BPF_PROG_TYPE_SOCKET_FILTER).is_ok());
+        assert!(check(&build(1, false), &m, BPF_PROG_TYPE_SOCKET_FILTER).is_ok());
+        assert_eq!(check(&build(0, true), &m, BPF_PROG_TYPE_SOCKET_FILTER), Err(13));
+        assert_eq!(check(&build(2, false), &m, BPF_PROG_TYPE_SOCKET_FILTER), Err(22));
+    }
+
+    /// Two calls of one lookup function give two pointers; a null check of the
+    /// second says nothing about the first.
+    #[test]
+    fn null_check_does_not_cover_an_earlier_call() {
+        let build = |read_reg: u8| {
+            let mut p = vec![
+                ins(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL as u8, 0, 7),
+                ins(BPF_ALU64 | BPF_MOV | X, 6, 0, 0, 0),
+                ins(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL as u8, 0, 5),
+                ins(BPF_JMP | BPF_JEQ, 0, 0, 2, 0),
+                ins(BPF_LDX | BPF_MEM | BPF_DW, 0, read_reg, 0, 0),
+                ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+                ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+                ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ];
+            p.extend(lookup_key0());
+            p.push(ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0));
+            p
+        };
+        let m = array_meta();
+        assert!(check(&build(0), &m, BPF_PROG_TYPE_SOCKET_FILTER).is_ok());
+        assert_eq!(check(&build(6), &m, BPF_PROG_TYPE_SOCKET_FILTER), Err(13));
+    }
+
+    /// A 32-bit comparison sees half a pointer.
+    #[test]
+    fn jmp32_does_not_check_pointers() {
+        let null_check = |cls: u8| {
+            let mut p = lookup_key0();
+            p.extend([
+                ins(cls | BPF_JNE, 0, 0, 2, 0),
+                ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+                ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+                ins(BPF_LDX | BPF_MEM | BPF_DW, 0, 0, 0, 0),
+                ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ]);
+            p
+        };
+        let m = array_meta();
+        assert!(check(&null_check(BPF_JMP), &m, BPF_PROG_TYPE_SOCKET_FILTER).is_ok());
+        assert_eq!(check(&null_check(BPF_JMP32), &m, BPF_PROG_TYPE_SOCKET_FILTER), Err(13));
+        let pkt = |cls: u8| {
+            [
+                ins(BPF_LDX | BPF_MEM | BPF_W, 2, 1, 76, 0),
+                ins(BPF_LDX | BPF_MEM | BPF_W, 3, 1, 80, 0),
+                ins(BPF_ALU64 | BPF_MOV | X, 4, 2, 0, 0),
+                ins(BPF_ALU64 | BPF_ADD, 4, 0, 0, 4),
+                ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+                ins(cls | BPF_JGT | X, 4, 3, 1, 0),
+                ins(BPF_LDX | BPF_MEM | BPF_W, 0, 2, 0, 0),
+                ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ]
+        };
+        assert!(check(&pkt(BPF_JMP), &[], BPF_PROG_TYPE_SCHED_CLS).is_ok());
+        assert_eq!(check(&pkt(BPF_JMP32), &[], BPF_PROG_TYPE_SCHED_CLS), Err(13));
+    }
+
+    /// Functions do not share instructions or fall into one another.
+    #[test]
+    fn jumps_stay_in_their_function() {
+        let into_main = [
+            ins(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL as u8, 0, 2),
+            ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+            ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+            ins(BPF_JMP | BPF_JA, 0, 0, -3, 0),
+        ];
+        assert_eq!(check(&into_main, &[], BPF_PROG_TYPE_SOCKET_FILTER), Err(22));
+        let falls_in = [
+            ins(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL as u8, 0, 1),
+            ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+            ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+            ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert_eq!(check(&falls_in, &[], BPF_PROG_TYPE_SOCKET_FILTER), Err(22));
+    }
+
+    /// Word offset, relative to `at`, that the branch at `at` jumps to.
+    fn b_off(w: u32) -> i64 {
+        (((w & 0x03ff_ffff) << 6) as i32 >> 6) as i64
+    }
+
+    /// A loop back to a function's first instruction must not run its prologue
+    /// again; a call must.
+    #[test]
+    fn jit_loop_to_function_entry_skips_the_prologue() {
+        let p = [
+            ins(BPF_ALU64 | BPF_MOV, 1, 0, 0, 5),
+            ins(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL as u8, 0, 1),
+            ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+            ins(BPF_ALU64 | BPF_SUB, 1, 0, 0, 1),
+            ins(BPF_JMP | BPF_JEQ, 1, 0, 1, 0),
+            ins(BPF_JMP | BPF_JA, 0, 0, -3, 0),
+            ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 42),
+            ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        assert!(check(&p, &[], BPF_PROG_TYPE_SOCKET_FILTER).is_ok());
+        let code = jit_encode_compat(&p).expect("jit");
+        let bl = code.iter().position(|w| w & 0xfc00_0000 == 0x9400_0000).unwrap();
+        let entry = (bl as i64 + b_off(code[bl])) as usize;
+        assert_eq!(code[entry], 0xd503_245f, "the call lands on the prologue");
+        let b = code.iter().rposition(|w| w & 0xfc00_0000 == 0x1400_0000).unwrap();
+        let land = (b as i64 + b_off(code[b])) as usize;
+        assert_eq!(land, entry + 8, "the loop lands after it");
+        assert!(jit_encode_compat(&[
+            ins(BPF_JMP | BPF_CALL, 0, BPF_PSEUDO_CALL as u8, 0, -1),
+            ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ]).is_none());
+    }
+
+    #[test]
+    fn jit_zeroes_the_stack_and_guards_atomics() {
+        let p = [
+            ins(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -8, 0),
+            ins(BPF_ALU64 | BPF_MOV, 1, 0, 0, 1),
+            ins(BPF_STX | BPF_ATOMIC | BPF_DW, 10, 1, -8, 0),
+            ins(BPF_STX | BPF_ATOMIC | BPF_W, 10, 1, -8, BPF_AND as i32),
+            ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+            ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        let code = jit_encode_compat(&p).expect("jit");
+        for k in 0..32u32 {
+            // stp xzr, xzr, [sp, #16 * k]
+            assert!(code.contains(&(0xa900_7fff | ((2 * k) << 15))), "stp {k}");
+        }
+        // tst x10, #7; b.ne past the one atomic
+        let t = code.iter().position(|&w| w == 0xf240_0800 | (10 << 5) | 31).expect("tst #7");
+        assert_eq!(code[t + 1], 0x5400_0001 | (2 << 5));
+        // tst x10, #3; b.ne past mvn and the atomic
+        let t = code.iter().position(|&w| w == 0xf240_0400 | (10 << 5) | 31).expect("tst #3");
+        assert_eq!(code[t + 1], 0x5400_0001 | (3 << 5));
+        let none = jit_encode_compat(&[
+            ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+            ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ]).unwrap();
+        assert!(!none.contains(&0xa900_7fff), "no stack use, nothing to clear");
+    }
+
+    /// BPF_ALU64 | BPF_END swaps bytes whatever the source bit says.
+    #[test]
+    fn alu64_end_is_bswap() {
+        let v = 0x1122_3344_5566_7788u64;
+        for (bits, sw, le) in [(16, 0x8877, 0x7788), (32, 0x8877_6655, 0x5566_7788), (64, 0x8877_6655_4433_2211, v)] {
+            assert_eq!(eval_end_word(true, bits, v), Some(sw));
+            assert_eq!(eval_end_word(false, bits, v), Some(le));
+        }
+        assert_eq!(eval_end_word(true, 8, v), None);
+        for x in [0u64, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff_8000, 0x1_7fff_ffff, u64::MAX] {
+            assert_eq!(eval_movsx_word(true, 8, x), Some(x as i8 as i64 as u64));
+            assert_eq!(eval_movsx_word(false, 16, x), Some(x as i16 as i32 as u32 as u64));
+            assert_eq!(eval_movsx_word(true, 32, x), Some(x as i32 as i64 as u64));
+        }
+        assert_eq!(eval_movsx_word(true, 7, 1), None);
+        // r3 = 1; bswap64 r3 (2^56); the checker must not still think it is 1
+        let mut p = lookup_key0();
+        p.extend([
+            ins(BPF_JMP | BPF_JEQ, 0, 0, 4, 0),
+            ins(BPF_ALU64 | BPF_MOV, 3, 0, 0, 0x100),
+            ins(BPF_ALU64 | BPF_END, 3, 0, 0, 64),
+            ins(BPF_ALU64 | BPF_SUB, 3, 0, 0, 0x100),
+            ins(BPF_ALU64 | BPF_ADD | X, 0, 3, 0, 0),
+            ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 0),
+            ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ]);
+        assert_eq!(check(&p, &array_meta(), BPF_PROG_TYPE_SOCKET_FILTER), Err(13));
+        let code = jit_encode_compat(&[
+            ins(BPF_ALU64 | BPF_MOV, 0, 0, 0, 1),
+            ins(BPF_ALU64 | BPF_END, 0, 0, 0, 64),
+            ins(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ]).unwrap();
+        assert!(code.contains(&(0xdac0_0c00 | (7 << 5) | 7)), "rev x7, x7");
+    }
+}
+
+#[test]
+fn map_values_shared_between_threads_keep_every_change() {
+    use crate::cells::*;
+    let v = ValBuf::new(&[0u8; 20]);
+    assert_eq!((v.len, v.cells.len()), (20, 3));
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..20_000 {
+                    cells_update(&v.cells, 0, 8, BPF_ADD as i32, 1, 0).unwrap();
+                    cells_update(&v.cells, 8, 4, BPF_ADD as i32, 1, 0).unwrap();
+                    cells_update(&v.cells, 12, 4, BPF_ADD as i32 | BPF_ATOMIC_FETCH, 2, 0).unwrap();
+                }
+            });
+        }
+    });
+    let b = v.to_vec();
+    assert_eq!(u64::from_le_bytes(b[..8].try_into().unwrap()), 80_000);
+    assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 80_000);
+    assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()), 160_000);
+}
+
+#[test]
+fn map_value_accesses_of_every_width_and_offset() {
+    use crate::cells::*;
+    let init: Vec<u8> = (0..24).map(|i| i * 7 + 3).collect();
+    for sz in [1usize, 2, 4, 8] {
+        for off in 0..=24usize {
+            let v = ValBuf::new(&init);
+            let ok = off + sz <= 24;
+            let val = 0x8182_8384_8586_8788u64;
+            let mut want = init.clone();
+            if ok {
+                let mut w = [0u8; 8];
+                w[..sz].copy_from_slice(&init[off..off + sz]);
+                assert_eq!(cells_load(&v.cells, off, sz), Some(u64::from_le_bytes(w)));
+                want[off..off + sz].copy_from_slice(&val.to_le_bytes()[..sz]);
+            } else {
+                assert_eq!(cells_load(&v.cells, off, sz), None);
+            }
+            assert_eq!(cells_store(&v.cells, off, sz, val), ok);
+            assert_eq!(v.to_vec(), want);
+        }
+    }
+    let v = ValBuf::new(&init);
+    assert!(!cells_store(&v.cells, usize::MAX, 8, 1) && cells_load(&v.cells, usize::MAX, 8).is_none());
+    assert!(cells_update(&v.cells, 6, 4, BPF_ADD as i32, 1, 0).is_err());
+    assert!(cells_update(&v.cells, 0, 4, 0x77, 1, 0).is_err());
+}
+
+#[test]
+fn compare_and_exchange_32_ignores_the_high_half_of_r0() {
+    use crate::cells::*;
+    let v = ValBuf::new(&[5, 0, 0, 0, 9, 0, 0, 0]);
+    assert_eq!(cells_update(&v.cells, 0, 4, BPF_ATOMIC_CMPXCHG, 0x7_0000_0008, 0x1_0000_0005), Ok(5));
+    assert_eq!(v.to_vec(), [8, 0, 0, 0, 9, 0, 0, 0]);
+    assert_eq!(cells_update(&v.cells, 0, 8, BPF_ATOMIC_CMPXCHG, 1, 8), Ok(0x9_0000_0008));
+    assert_eq!(cells_update(&v.cells, 4, 4, BPF_ATOMIC_XCHG, 3, 0), Ok(9));
+    assert_eq!(v.to_vec(), [8, 0, 0, 0, 3, 0, 0, 0]);
+}

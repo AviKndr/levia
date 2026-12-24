@@ -14,6 +14,9 @@ pub const VT_COUNT: u32 = 12;
 pub const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
 pub const TTY_RING_INIT_CAP: usize = 256;
 pub const TTY_RING_MAX_CAP: usize = 1_048_576;
+/// How much one side of a pty holds before its writer waits for the reader
+/// (tty_buffer.c's TTYB_DEFAULT_MEM_LIMIT). Echo may go past it.
+pub const PTY_FLOW_LIMIT: usize = 65536;
 pub const ANSI_MAX_PARAMS: usize = 16;
 pub const ANSI_MAX_SEQ_LEN: usize = 256;
 
@@ -216,7 +219,8 @@ impl TtyRing {
                 && forall|k: int| 0 <= k < final(self).len ==> #[trigger] final(self).spec_at(k) == old(self).spec_at(k)
             ),
             !ok ==> (
-                final(self).buf@.len() == old(self).buf@.len()
+                old(self).buf@.len() >= TTY_RING_MAX_CAP
+                && final(self).buf@.len() == old(self).buf@.len()
                 && final(self).head == old(self).head
             ),
     {
@@ -265,7 +269,7 @@ impl TtyRing {
                 final(self).len == old(self).len + 1
                 && final(self).spec_at(old(self).len as int) == b
             ),
-            !ok ==> final(self).len == old(self).len,
+            !ok ==> final(self).len == old(self).len && old(self).len >= TTY_RING_MAX_CAP,
     {
         if self.len == self.buf.len() {
             if !self.grow() {
@@ -666,18 +670,24 @@ pub fn pty_master_read_buf(
     i
 }
 
-pub fn ldisc_slave_write(s2m: &mut TtyRing, buf: &[u8], onlcr: bool)
+/// Queue output for the master until its side is full. Returns how many bytes
+/// of `buf` were taken: each of them is in the ring.
+pub fn ldisc_slave_write(s2m: &mut TtyRing, buf: &[u8], onlcr: bool) -> (n: usize)
     requires
         old(s2m).wf(),
     ensures
         final(s2m).wf(),
         final(s2m).len <= TTY_RING_MAX_CAP,
+        n <= buf@.len(),
+        final(s2m).len >= old(s2m).len + n,
+        n < buf@.len() ==> final(s2m).len >= PTY_FLOW_LIMIT,
 {
     let mut i: usize = 0;
-    while i < buf.len()
+    while i < buf.len() && s2m.len() < PTY_FLOW_LIMIT
         invariant
             0 <= i <= buf@.len(),
             s2m.wf(),
+            s2m.len >= old(s2m).len + i,
         decreases buf@.len() - i,
     {
         let b = buf[i];
@@ -687,6 +697,7 @@ pub fn ldisc_slave_write(s2m: &mut TtyRing, buf: &[u8], onlcr: bool)
         let _ = s2m.push_byte(b);
         i += 1;
     }
+    i
 }
 
 pub const fn resolve_vt_idx(minor: u32, active: u32) -> (idx: usize)

@@ -88,6 +88,10 @@ run_one() {
         cat "$log" >&2
         exit 1
     fi
+    if ! python3 "$(cd "$(dirname "$0")" && pwd)/console_health.py" "$log"; then
+        echo "KERNEL CONSOLE DANGER in ${kind}#${idx}" >&2
+        exit 1
+    fi
 }
 
 for r in $(seq 1 "$RUNS"); do

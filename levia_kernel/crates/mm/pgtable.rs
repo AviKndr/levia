@@ -220,6 +220,39 @@ pub open spec fn spec_desc_af(desc: u64) -> bool {
     (desc & AF) != 0u64
 }
 
+/// The entry with its access flag cleared, if reclaim may age it: a valid,
+/// read-only leaf that is not part of a contiguous run, used since the last
+/// look. (The CPU may set a dirty bit in a writable one at any time.)
+pub fn desc_make_old(desc: u64) -> (r: Option<u64>)
+    ensures
+        r is Some <==> (desc & VALID != 0 && spec_desc_af(desc) && desc & AP_RO != 0 && desc & CONT == 0),
+        r matches Some(d) ==> !spec_desc_af(d) && d | AF == desc,
+{
+    if desc & VALID != 0 && desc & AF != 0 && desc & AP_RO != 0 && desc & CONT == 0 {
+        let d = desc & !AF;
+        assert(d & AF == 0 && d | AF == desc) by (bit_vector)
+            requires d == desc & !AF, desc & AF != 0, AF == 1u64 << 10;
+        Some(d)
+    } else {
+        None
+    }
+}
+
+/// The entry with its access flag set again, if it is valid and has none.
+pub fn desc_make_young(desc: u64) -> (r: Option<u64>)
+    ensures
+        r is Some <==> (desc & VALID != 0 && !spec_desc_af(desc)),
+        r matches Some(d) ==> spec_desc_af(d) && d == desc | AF,
+{
+    if desc & VALID != 0 && desc & AF == 0 {
+        let d = desc | AF;
+        assert(d & AF != 0) by (bit_vector) requires d == desc | AF, AF == 1u64 << 10;
+        Some(d)
+    } else {
+        None
+    }
+}
+
 /// Not-global bit (`nG`, bit 11) for ASID-tagged EL0 translations.
 pub open spec fn spec_desc_ng(desc: u64) -> bool {
     (desc & NG) != 0u64
@@ -726,12 +759,12 @@ fn pt_new_table(zone: &mut Zone) -> (res: Option<Pfn>)
 }
 
 #[cfg_attr(not(verus_keep_ghost), inline(always))]
-fn pt_read_entry_geom(base: usize, np: usize, va_base: usize, pfn: Pfn, idx: usize) -> u64
+fn pt_read_entry_geom(base: usize, np: usize, va_base: usize, pfn: Pfn, idx: usize) -> (e: u64)
     requires
         idx < ENTRIES,
     ensures
-        // purely reads entry slot; no state mutation
-        true,
+        // purely reads entry slot; no state mutation. Outside the zone there is none.
+        (pfn < base || pfn - base >= np) ==> e == 0,
 {
     proof { lemma_pgtable_constants(); }
     if pfn < base || pfn - base >= np {
@@ -1364,6 +1397,14 @@ impl PageTables {
             level += 1;
         }
         Some(table)
+    }
+
+    /// The raw L3 entry of `va` in a cached L3 table PFN.
+    pub fn read_l3_entry_geom(&self, base: usize, np: usize, va_base: usize, l3_pfn: usize, va: u64) -> (e: u64)
+        ensures
+            (l3_pfn < base || l3_pfn - base >= np) ==> e == 0,
+    {
+        pt_read_entry_geom(base, np, va_base, l3_pfn, index(va, LEVELS - 1))
     }
 
     /// Write a raw L3 entry directly into a cached L3 table PFN (`0` unmaps) without locking `Zone`.

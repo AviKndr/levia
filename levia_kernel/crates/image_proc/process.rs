@@ -38,7 +38,14 @@ pub const O_CLOEXEC: u32 = 0o2000000;
 pub const O_PATH: u32 = 0o10000000;
 
 pub const NOFILE: usize = 1024;
-pub const NR_OPEN_MAX: usize = 1_048_576;
+/// sysctl_nr_open_max: the most fs.nr_open can be raised to, INT_MAX rounded
+/// down to a multiple of BITS_PER_LONG. fs.nr_open itself defaults to
+/// 1,048,576 (storage::NR_OPEN).
+pub const NR_OPEN_MAX: usize = 2_147_483_584;
+/// fs.nr_open's default (sysctl_nr_open = 1024 * 1024), and the RLIMIT_NOFILE
+/// hard limit a process starts with: within fs.nr_open, so a process can set
+/// the limits it has.
+pub const NR_OPEN_DEFAULT: usize = 1_048_576;
 #[allow(dead_code)]
 pub const CLOSE_RANGE_UNSHARE: u32 = 2;
 #[allow(dead_code)]
@@ -295,7 +302,7 @@ impl<F: Clone> FdTableBase<F> {
                     && (old(self).spec_bounded(nr_open, rlim_nofile) ==> final(self).spec_bounded(nr_open, rlim_nofile))
             }),
             res.is_err() ==> (
-                (match res { Err(e) => e == EMFILE, Ok(_) => false })
+                (match res { Err(e) => e == EMFILE || e == ENOMEM, Ok(_) => false })
                     && final(self).fds@ =~= old(self).fds@
             ),
     {
@@ -331,6 +338,10 @@ impl<F: Clone> FdTableBase<F> {
             return Err(EMFILE);
         }
         let target = if from > old_len { from } else { old_len };
+        // expand_fdtable(): growth that cannot be had is ENOMEM.
+        if self.fds.try_reserve_exact(target - old_len + 1).is_err() {
+            return Err(ENOMEM);
+        }
         while self.fds.len() < target
             invariant
                 old_len == old(self).fds@.len(),
@@ -881,10 +892,10 @@ pub open spec fn spec_valid_rlimits(r: [[u64; 2]; 16], nr_open: u64) -> bool {
 
 pub fn default_rlimits() -> (r: [[u64; 2]; 16])
     ensures
-        spec_valid_rlimits(r, NR_OPEN_MAX as u64),
+        spec_valid_rlimits(r, NR_OPEN_DEFAULT as u64),
         r[3][0] == STACK_MAX && r[3][1] == u64::MAX,
         r[4][0] == 0u64 && r[4][1] == u64::MAX,
-        r[7][0] == (NOFILE as u64) && r[7][1] == (NR_OPEN_MAX as u64),
+        r[7][0] == (NOFILE as u64) && r[7][1] == (NR_OPEN_DEFAULT as u64),
         r[8][0] == STACK_MAX && r[8][1] == STACK_MAX,
 {
     [
@@ -895,7 +906,7 @@ pub fn default_rlimits() -> (r: [[u64; 2]; 16])
         [0, u64::MAX],         // 4 CORE
         [u64::MAX, u64::MAX], // 5 RSS
         [7788, 7788],         // 6 NPROC
-        [NOFILE as u64, NR_OPEN_MAX as u64], // 7 NOFILE
+        [NOFILE as u64, NR_OPEN_DEFAULT as u64], // 7 NOFILE
         [STACK_MAX, STACK_MAX], // 8 MEMLOCK
         [u64::MAX, u64::MAX], // 9 AS
         [u64::MAX, u64::MAX], // 10 LOCKS

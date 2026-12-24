@@ -231,6 +231,10 @@ pub exec static EXT4_NESTED_CLASS: LockClass ensures true {
     LockClass::new("ext4_sb_nested")
 }
 
+pub exec static EXT4_DM_CLASS: LockClass ensures true {
+    LockClass::new("ext4_sb_dm")
+}
+
 pub exec static EXT4_OPEN_REFS_CLASS: LockClass ensures true {
     LockClass::new("ext4_open_refs")
 }
@@ -529,6 +533,18 @@ impl<D: Disk + Send> Ext4Fs<D> {
         }
     }
 
+    pub fn new_dm(fs: Ext4<D>) -> Self
+        requires
+            fs.wf(),
+    {
+        Ext4Fs {
+            sb_id: alloc_sb_id(),
+            fs: Mutex::new_inv(&EXT4_DM_CLASS, (fs, Ext4MetaCache::new())),
+            open_refs: SpinLock::new(&EXT4_OPEN_REFS_CLASS, Ext4OpenRefs::new()),
+            mount_refs: AtomicUsizeCell::new(0),
+        }
+    }
+
     fn cached_stat_ext(
         st: &mut (Ext4<D>, Ext4MetaCache),
         ino32: u32,
@@ -668,6 +684,7 @@ impl<D: Disk + Send> Ext4Fs<D> {
                             ino: tgt64,
                             parent_ino: st.1.last_walk_parent as Ino,
                             symlinks_followed: false,
+                            self_pid: 0,
                             attr,
                             atime_ns: target_ext.atime_nsec,
                             mtime_ns: target_ext.mtime_nsec,
@@ -715,6 +732,7 @@ impl<D: Disk + Send> Ext4Fs<D> {
                 ino: cur64,
                 parent_ino: cur64,
                 symlinks_followed: false,
+                self_pid: 0,
                 attr,
                 atime_ns: cur_st.atime_nsec,
                 mtime_ns: cur_st.mtime_nsec,
@@ -792,6 +810,7 @@ impl<D: Disk + Send> Ext4Fs<D> {
                         ino: cur64,
                         parent_ino: cur64,
                         symlinks_followed: false,
+                        self_pid: 0,
                         attr,
                         atime_ns: cur_st.atime_nsec,
                         mtime_ns: cur_st.mtime_nsec,
@@ -834,7 +853,7 @@ impl<D: Disk + Send> Ext4Fs<D> {
                 sj += 1;
             }
             if is_sub {
-                return WalkFastRes::MountCross { ino: next_ino, rest_off: pos };
+                return WalkFastRes::MountCross { ino: next_ino, rest_off: pos, symlinks_followed: false };
             }
             let parent_ino = cur as Ino;
             let parent32 = cur;
@@ -894,6 +913,7 @@ impl<D: Disk + Send> Ext4Fs<D> {
                     ino: next_ino,
                     parent_ino,
                     symlinks_followed: false,
+                    self_pid: 0,
                     attr,
                     atime_ns: target_ext.atime_nsec,
                     mtime_ns: target_ext.mtime_nsec,
@@ -1213,7 +1233,7 @@ impl<D: Disk + Send> Ext4Fs<D> {
                     Err(err) => Err(e(err)),
                 }
             }
-            FsOp::FlushFile(_) | FsOp::Forget(_) => Ok(FsOpReply::Ok),
+            FsOp::FlushFile(_) | FsOp::Forget(_) | FsOp::LinkFollowed { .. } => Ok(FsOpReply::Ok),
         }
     }
 
@@ -1964,7 +1984,7 @@ impl<D: Disk + Send> FileSystem for Ext4Fs<D> {
     }
 
     fn fs_ctl(&self, ino: Ino, op: FsOp<'_>) -> Result<FsOpReply> {
-        if matches!(op, FsOp::FlushFile(_) | FsOp::Forget(_)) {
+        if matches!(op, FsOp::FlushFile(_) | FsOp::Forget(_) | FsOp::LinkFollowed { .. }) {
             return Ok(FsOpReply::Ok);
         }
         let _mg = if matches!(

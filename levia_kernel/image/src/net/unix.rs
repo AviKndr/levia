@@ -26,6 +26,23 @@ pub use image_net::unix::*;
 
 verus! {
 
+/// sk_peek_offset_bwd(): a datagram read without MSG_PEEK takes its length
+/// off SO_PEEK_OFF; an unset offset (negative) stays unset.
+const fn peek_off_after_read(poff: i32, len: usize) -> (v: i32)
+    ensures
+        poff < 0 ==> v == poff,
+        poff >= 0 && (poff as int) > (len as int) ==> v as int == poff as int - len as int,
+        poff >= 0 && (poff as int) <= (len as int) ==> v == 0i32,
+{
+    if poff < 0 {
+        poff
+    } else if (poff as usize) > len {
+        ((poff as usize) - len) as i32
+    } else {
+        0
+    }
+}
+
 struct Msg {
     inline: [u8; 128],
     inline_len: u8,
@@ -184,11 +201,18 @@ struct Inner {
     sec_ctx: String,
     peer_sec_ctx: Option<String>,
     last_msg_secctx: Option<String>,
+    wr_lim: usize,                         // the stream sender's SO_SNDBUF at its last send
+    // Datagram senders whose poll() found this queue full, to wake when it
+    // drains (peer_wait in unix_dgram_peer_wake_me()). Each at most once.
+    poll_waiters: Vec<WeakShared<Unix>>,
 }
 
 pub struct Unix {
     common: Common,
     ty: u32,
+    /// net.unix.max_dgram_qlen when this socket was made (sk_max_ack_backlog):
+    /// more queued than this from senders other than its peer is full.
+    max_qlen: usize,
     inner: SpinLock<Inner>,
     me: WeakShared<Unix>,
     last_corr_id: AtomicU64Cell,
@@ -228,6 +252,7 @@ fn new_sock(ty: u32) -> Shared<Unix> {
     let s = Shared::new_cyclic(|me| Unix {
         common: Common::new(),
         ty,
+        max_qlen: max_i32(crate::nsproxy::current().net.sysctl.max_dgram_qlen.load(), 0) as usize,
         me,
         last_corr_id: AtomicU64Cell::new(0),
         last_sender_pid: AtomicU32Cell::new(0),
@@ -252,8 +277,14 @@ fn new_sock(ty: u32) -> Shared<Unix> {
             sec_ctx: crate::selinux::current_sock_ctx(),
             peer_sec_ctx: None,
             last_msg_secctx: None,
+            wr_lim: usize::MAX,
+            poll_waiters: Vec::new(),
         }),
     });
+    // sock_init_data(): sk_sndbuf starts at net.core.wmem_default itself (only
+    // setsockopt doubles), so doubling it with SO_SNDBUF frees room.
+    let wm_def = s.common.ns.sysctl.wmem_default.load();
+    s.common.sndbuf.store(if wm_def < 4608 { 4608u32 } else { wm_def as u32 });
     let mut all = ALL_UNIX.lock_irqsave();
     let mut old = vfs::vops::mem_replace(&mut *all, Vec::new());
     let mut rev = Vec::new();
@@ -429,7 +460,7 @@ impl Unix {
     /// full: every message is charged its payload plus a truesize-like
     /// overhead, and a datagram socket takes at most max_dgram_qlen (10)
     /// unread -- or a sender of 1-byte datagrams would queue forever.
-    fn enqueue(&self, mut m: Msg, force: bool) -> Result<(), Msg> {
+    fn enqueue(&self, mut m: Msg, force: bool, qlen_max: usize) -> Result<(), Msg> {
         let Some(keep) = self.common.run_filter(m.payload(), 0, 0) else {
             return Ok(());
         };
@@ -442,7 +473,7 @@ impl Unix {
         }
         let mlen = m.len();
         let Some(cost) = unix_msg_cost(mlen) else { return Err(m) };
-        if !unix_can_enqueue(g.rx_bytes, cost, self.limit(), g.rx.len(), self.ty == SOCK_STREAM, force) {
+        if !unix_can_enqueue(g.rx_bytes, cost, self.limit(), g.rx.len(), qlen_max, self.ty == SOCK_STREAM, force) {
             return Err(m);
         }
         // a stream's small writes join the last chunk rather than each
@@ -528,7 +559,9 @@ impl Unix {
                 crate::syscall_fs::put_tmpfs_pages_from(&mut pages[..n_pages]);
                 return Some(Err(EPIPE));
             }
-            let room = peer.limit().saturating_sub(pg.rx_bytes);
+            let wlim = self.common.sndbuf.load_relaxed() as usize;
+            pg.wr_lim = wlim;
+            let room = wlim.saturating_sub(pg.rx_bytes);
             if pg.rx.len() != 0 || !pg.stream.byte_ring_empty() || room < len {
                 vfs::vops::drop_val(pg);
                 crate::syscall_fs::put_tmpfs_pages_from(&mut pages[..n_pages]);
@@ -581,7 +614,7 @@ impl Unix {
             if g.rx.len() != 0 || !g.stream.has_pages() {
                 return None;
             }
-            let was_full = g.rx_bytes >= self.limit();
+            let was_full = g.rx_bytes >= self.limit().min(g.wr_lim);
             let (nb, got) = g.stream.pop_pages_into(&mut batch, len);
             if nb == 0 || got == 0 {
                 return None;
@@ -615,9 +648,7 @@ impl Unix {
             }
             ri += 1;
         }
-        if let Some(p) = peer_opt {
-            p.common.wake();
-        }
+        self.wake_drained(peer_opt);
         self.note_ipc_recv(got);
         Some(Ok(got))
     }
@@ -656,12 +687,16 @@ impl Unix {
             let mut m = Msg::from_parts(&data[..fl], from, right0.take(), Vec::new(), mcred, msec);
             if let Some(cost) = unix_msg_cost(m.len()) {
                 let mut tg = target.inner.lock_irqsave();
+                let mut cap = target.max_qlen;
                 if let Some(tp) = upgrade_peer(&tg.peer) {
                     let Some(me_s) = self.me.upgrade() else { return Err(EPERM); };
                     if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
+                    cap = usize::MAX;
                 }
                 let lim = target.limit();
-                if tg.stream.len() == 0 && unix_can_enqueue(tg.rx_bytes, cost, lim, tg.rx.len(), false, false) {
+                if tg.state != State::Closed && tg.stream.len() == 0
+                    && unix_can_enqueue(tg.rx_bytes, cost, lim, tg.rx.len(), cap, false, false)
+                {
                     tg.rx_bytes = tg.rx_bytes.saturating_add(cost);
                     tg.rx.push_back(m);
                     vfs::vops::drop_val(tg);
@@ -690,8 +725,10 @@ impl Unix {
                 let gref = g.borrow_mut();
                 let rx_len = gref.rx.len();
                 if rx_len > 0 {
-                    let lim = self.limit();
-                    let was_full = gref.rx_bytes >= lim || rx_len >= MAX_DGRAM_QLEN;
+                    // A blocked sender waits for room for a whole message,
+                    // which can come well before the queue is near its byte
+                    // limit: wake it on every dequeue, as unix_dgram_recvmsg()
+                    // wakes peer_wait.
                     if let Some(mut m) = gref.rx.pop_front() {
                         let full = m.len();
                         let n = min_usize(buf.len(), full);
@@ -705,9 +742,8 @@ impl Unix {
                         }
                         gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, full);
                         vfs::vops::drop_val(g);
-                        if was_full {
-                            self.wake_peer();
-                        }
+                        self.common.peek_off.store(peek_off_after_read(self.common.peek_off.load_relaxed(), full));
+                        self.wake_peer();
                         self.note_ipc_recv(n);
                         return Ok((n, full, r0, rex));
                     }
@@ -725,8 +761,10 @@ impl Unix {
                 let gref = g.borrow_mut();
                 let rx_len = gref.rx.len();
                 if rx_len > 0 {
-                    let lim = self.limit();
-                    let was_full = gref.rx_bytes >= lim || rx_len >= MAX_DGRAM_QLEN;
+                    // A blocked sender waits for room for a whole message,
+                    // which can come well before the queue is near its byte
+                    // limit: wake it on every dequeue, as unix_dgram_recvmsg()
+                    // wakes peer_wait.
                     if let Some(mut m) = gref.rx.pop_front() {
                         let full = m.len();
                         let n = min_usize(buf.len(), full);
@@ -740,9 +778,8 @@ impl Unix {
                         }
                         gref.rx_bytes = unix_rx_bytes_sub(gref.rx_bytes, full);
                         vfs::vops::drop_val(g);
-                        if was_full {
-                            self.wake_peer();
-                        }
+                        self.common.peek_off.store(peek_off_after_read(self.common.peek_off.load_relaxed(), full));
+                        self.wake_peer();
                         self.note_ipc_recv(n);
                         return Ok((n, full, r0, rex));
                     }
@@ -756,14 +793,12 @@ impl Unix {
                 return Err(EINVAL);
             }
             if g.stream.len() != 0 && g.rx.len() == 0 {
-                let was_full = g.rx_bytes >= self.limit();
+                let was_full = g.rx_bytes >= self.limit().min(g.wr_lim);
                 let n = g.stream.read_slice(buf);
                 g.rx_bytes = g.rx_bytes.saturating_sub(n);
                 let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
                 vfs::vops::drop_val(g);
-                if let Some(p) = peer_opt {
-                    p.common.wake();
-                }
+                self.wake_drained(peer_opt);
                 self.note_ipc_recv(n);
                 return Ok((n, n, None, Vec::new()));
             }
@@ -772,14 +807,12 @@ impl Unix {
                 self.common.wait(nonblock, false, || self.is_ready())?;
                 g = self.inner.lock_irqsave();
                 if g.stream.len() != 0 && g.rx.len() == 0 {
-                    let was_full = g.rx_bytes >= self.limit();
+                    let was_full = g.rx_bytes >= self.limit().min(g.wr_lim);
                     let n = g.stream.read_slice(buf);
                     g.rx_bytes = g.rx_bytes.saturating_sub(n);
                     let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
                     vfs::vops::drop_val(g);
-                    if let Some(p) = peer_opt {
-                        p.common.wake();
-                    }
+                    self.wake_drained(peer_opt);
                     self.note_ipc_recv(n);
                     return Ok((n, n, None, Vec::new()));
                 }
@@ -978,6 +1011,10 @@ impl Socket for Unix {
     #[verifier::exec_allows_no_decreases_clause]
     fn send(&self, data: &[u8], to: Option<&[u8]>, flags: u32, nonblock: bool, rights: Vec<Shared<File>>) -> Result<usize, i32> {
         if flags & MSG_OOB != 0 { return Err(EOPNOTSUPP); }
+        if self.ty == SOCK_STREAM && to.is_some() {
+            let st = self.inner.lock_irqsave().state;
+            return Err(if st == State::Connected { EISCONN } else { EOPNOTSUPP });
+        }
         if self.ty == SOCK_DGRAM {
             let (from, peer_opt, has_peer) = {
                 let g = self.inner.lock_irqsave();
@@ -992,7 +1029,7 @@ impl Socket for Unix {
                     (fr, None, false)
                 }
             };
-            let target = match to {
+            let mut target = match to {
                 // sendto on a connected datagram socket still goes where it says
                 Some(a) => {
                     let t = lookup(self.common.ns.id, a)?;
@@ -1018,12 +1055,16 @@ impl Socket for Unix {
                     let msg = Msg::from_parts(&data[..fl], from, None, Vec::new(), mcred, msec);
                     if let Some(cost) = unix_msg_cost(msg.len()) {
                         let mut tg = target.inner.lock_irqsave();
+                        let mut cap = target.max_qlen;
                         if let Some(tp) = upgrade_peer(&tg.peer) {
                             let Some(me_s) = self.me.upgrade() else { return Err(EPERM); };
                             if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
+                            cap = usize::MAX;
                         }
                         let lim = target.limit();
-                        if tg.stream.len() == 0 && unix_can_enqueue(tg.rx_bytes, cost, lim, tg.rx.len(), false, false) {
+                        if tg.state != State::Closed && tg.stream.len() == 0
+                            && unix_can_enqueue(tg.rx_bytes, cost, lim, tg.rx.len(), cap, false, false)
+                        {
                             tg.rx_bytes = tg.rx_bytes.saturating_add(cost);
                             tg.rx.push_back(msg);
                             vfs::vops::drop_val(tg);
@@ -1045,17 +1086,41 @@ impl Socket for Unix {
                 if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
             }
             loop {
-                match target.enqueue(m, false) {
+                // unix_dgram_sendmsg(): a receiver that has closed (SOCK_DEAD)
+                // takes nothing. A sendto() looks its address up again, to
+                // whatever is bound there now; a connected sender is refused.
+                if target.inner.lock_irqsave().state == State::Closed {
+                    let Some(a) = to else { return Err(ECONNREFUSED) };
+                    let t = lookup(self.common.ns.id, a)?;
+                    if Shared::ptr_eq(&t, &target) { return Err(ECONNREFUSED); }
+                    if t.ty != SOCK_DGRAM { return Err(EPROTOTYPE); }
+                    if let Some(tp) = upgrade_peer(&t.inner.lock_irqsave().peer) {
+                        let Some(me_s) = self.me.upgrade() else { return Err(EPERM); };
+                        if !Shared::ptr_eq(&tp, &me_s) { return Err(EPERM); }
+                    }
+                    target = t;
+                    continue;
+                }
+                // unix_dgram_sendmsg(): only a sender that is not the
+                // receiver's peer is held to its max_dgram_qlen.
+                let cap = match upgrade_peer(&target.inner.lock_irqsave().peer) {
+                    Some(_) => usize::MAX,
+                    None => target.max_qlen,
+                };
+                match target.enqueue(m, false, cap) {
                     Ok(()) => return Ok(data.len()),
                     Err(back) => {
                         m = back;
+                        // unix_wait_for_peer(): until there is room, or the
+                        // receiver goes (its release wakes this queue).
                         target.common.wait(nonblock, true, || {
                             let t = target.inner.lock_irqsave();
                             let tref = t.borrow();
                             let lim = target.limit();
-                            data.len() <= usize::MAX - MSG_OVERHEAD
-                                && (tref.rx_bytes == 0 || (data.len() + MSG_OVERHEAD <= lim && tref.rx_bytes <= lim - (data.len() + MSG_OVERHEAD)))
-                                && tref.rx.len() < MAX_DGRAM_QLEN
+                            tref.state == State::Closed
+                                || (data.len() <= usize::MAX - MSG_OVERHEAD
+                                    && (tref.rx_bytes == 0 || (data.len() + MSG_OVERHEAD <= lim && tref.rx_bytes <= lim - (data.len() + MSG_OVERHEAD)))
+                                    && tref.rx.len() <= cap)
                         })?;
                     }
                 }
@@ -1080,7 +1145,7 @@ impl Socket for Unix {
             let mut m = Msg::from_parts(data, from, r0, rex, mcred, msec);
             loop {
                 { let pg = peer.inner.lock_irqsave(); if pg.shut_rd || pg.state == State::Closed { return Err(EPIPE); } }
-                match peer.enqueue(m, false) {
+                match peer.enqueue(m, false, usize::MAX) {
                     Ok(()) => return Ok(data.len()),
                     Err(back) => {
                         m = back;
@@ -1089,8 +1154,7 @@ impl Socket for Unix {
                             let pgref = pg.borrow();
                             let lim = peer.limit();
                             (data.len() <= usize::MAX - MSG_OVERHEAD
-                                && (pgref.rx_bytes == 0 || (data.len() + MSG_OVERHEAD <= lim && pgref.rx_bytes <= lim - (data.len() + MSG_OVERHEAD)))
-                                && pgref.rx.len() < MAX_DGRAM_QLEN)
+                                && (pgref.rx_bytes == 0 || (data.len() + MSG_OVERHEAD <= lim && pgref.rx_bytes <= lim - (data.len() + MSG_OVERHEAD))))
                                 || pgref.state == State::Closed
                         })?;
                     }
@@ -1113,13 +1177,14 @@ impl Socket for Unix {
                     vfs::vops::drop_val(pg);
                     return if done > 0 { Ok(done) } else { Err(EPIPE) };
                 }
-                let lim = peer.limit();
+                let lim = self.common.sndbuf.load_relaxed() as usize;
+                pg.wr_lim = lim;
                 let room = lim.saturating_sub(pg.rx_bytes);
                 if room == 0 {
                     vfs::vops::drop_val(pg);
                     let r = peer.common.wait(nonblock, true, || {
                         let p = peer.inner.lock_irqsave();
-                        p.rx_bytes < peer.limit() || p.shut_rd || p.state == State::Closed
+                        p.rx_bytes < (self.common.sndbuf.load_relaxed() as usize) || p.shut_rd || p.state == State::Closed
                     });
                     if let Err(e) = r { return if done > 0 { Ok(done) } else { Err(e) }; }
                     continue;
@@ -1138,7 +1203,7 @@ impl Socket for Unix {
                 let n = unix_stream_chunk(lim, pg.rx_bytes, data.len() - done);
                 vfs::vops::drop_val(pg);
                 let m = Msg::from_parts(&data[done..done + n], Vec::new(), None, Vec::new(), None, None);
-                let _ = peer.enqueue(m, true);
+                let _ = peer.enqueue(m, true, usize::MAX);
                 done += n;
             }
             return Ok(done);
@@ -1153,22 +1218,28 @@ impl Socket for Unix {
                 let p = peer.inner.lock_irqsave();
                 if p.shut_rd || p.state == State::Closed { vfs::vops::drop_val(p); return if done > 0 { Ok(done) } else { Err(EPIPE) }; }
             }
-            let room = peer.limit().saturating_sub(peer.inner.lock_irqsave().rx_bytes);
+            let wlim = self.common.sndbuf.load_relaxed() as usize;
+            let cur_rx = {
+                let mut p = peer.inner.lock_irqsave();
+                p.wr_lim = wlim;
+                p.rx_bytes
+            };
+            let room = wlim.saturating_sub(cur_rx);
             if room == 0 {
                 let r = peer.common.wait(nonblock, true, || {
                     let p = peer.inner.lock_irqsave();
-                    p.rx_bytes < peer.limit() || p.shut_rd || p.state == State::Closed
+                    p.rx_bytes < (self.common.sndbuf.load_relaxed() as usize) || p.shut_rd || p.state == State::Closed
                 });
                 if let Err(e) = r { return if done > 0 { Ok(done) } else { Err(e) }; }
                 continue;
             }
-            let n = unix_stream_chunk(peer.limit(), peer.inner.lock_irqsave().rx_bytes, data.len() - done);
+            let n = unix_stream_chunk(wlim, cur_rx, data.len() - done);
             let r_chunk = match rights.take() { Some(r) => r, None => Vec::new() };
             let (r0, rex) = split_rights_vec(r_chunk);
             let mcred = if peer.common.passcred.load_relaxed() { Some(super::cred()) } else { None };
             let msec = if peer.common.passsec.load_relaxed() { Some(crate::selinux::current_proc_ctx()) } else { None };
             let m = Msg::from_parts(&data[done..done + n], Vec::new(), r0, rex, mcred, msec);
-            let _ = peer.enqueue(m, true);
+            let _ = peer.enqueue(m, true, usize::MAX);
             done += n;
             if data.is_empty() { break; }
         }
@@ -1187,15 +1258,13 @@ impl Socket for Unix {
                 return Err(EINVAL);
             }
             if g.stream.len() != 0 && g.rx.len() == 0 {
-                let was_full = g.rx_bytes >= self.limit();
+                let was_full = g.rx_bytes >= self.limit().min(g.wr_lim);
                 let n = g.stream.read_slice(buf);
                 g.rx_bytes = g.rx_bytes.saturating_sub(n);
                 let pcred = g.peer_cred;
                 let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
                 vfs::vops::drop_val(g);
-                if let Some(p) = peer_opt {
-                    p.common.wake();
-                }
+                self.wake_drained(peer_opt);
                 self.note_ipc_recv(n);
                 return Ok((n, n, None, Vec::new(), pcred));
             }
@@ -1204,16 +1273,14 @@ impl Socket for Unix {
                 self.common.wait(nonblock, false, || self.is_ready())?;
                 g = self.inner.lock_irqsave();
                 if g.stream.len() != 0 && g.rx.len() == 0 {
-                    let was_full = g.rx_bytes >= self.limit();
+                    let was_full = g.rx_bytes >= self.limit().min(g.wr_lim);
                     let n = g.stream.read_slice(buf);
                     g.rx_bytes = g.rx_bytes.saturating_sub(n);
                     let pcred = g.peer_cred;
                     g.last_msg_secctx = g.peer_sec_ctx.clone();
                     let peer_opt = if was_full { upgrade_peer(&g.peer) } else { None };
                     vfs::vops::drop_val(g);
-                    if let Some(p) = peer_opt {
-                        p.common.wake();
-                    }
+                    self.wake_drained(peer_opt);
                     return Ok((n, n, None, Vec::new(), pcred));
                 }
             }
@@ -1223,6 +1290,10 @@ impl Socket for Unix {
             if g.rx.len() == 0 {
                 let pcred = g.peer_cred;
                 vfs::vops::drop_val(g);
+                let se = self.common.err.swap(0);
+                if se != 0 {
+                    return Err(se);
+                }
                 return Ok((0, 0, None, Vec::new(), pcred));
             }
             vfs::vops::drop_val(g);
@@ -1243,36 +1314,79 @@ impl Socket for Unix {
         }
         if self.ty != SOCK_STREAM {
             if peek {
-                let (n, full, from_addr, mcred, msec) = {
+                // unix_dgram_recvmsg() with MSG_PEEK. With SO_PEEK_OFF set, skip
+                // whole messages while the offset covers them and start that far
+                // into the next (EAGAIN past the queue, as udp.rs does). Return
+                // clones of the message's fds (unix_peek_fds()): CRIU's fdstore
+                // keeps fds queued on a socket and reads fd n back this way. Then
+                // move the offset on by the bytes read (sk_peek_offset_fwd()).
+                let poff = self.common.peek_off.load_relaxed();
+                let (n, full, from_addr, rights, mcred, msec) = {
                     let gref = g.borrow();
-                    let Some(front) = vfs::vops::vecdeque_front(&gref.rx) else {
+                    if gref.rx.len() == 0 {
                         let pcred = gref.peer_cred;
                         vfs::vops::drop_val(g);
                         return Ok((0, 0, None, Vec::new(), pcred));
-                    };
+                    }
+                    let mut idx: usize = 0;
+                    let mut skip: usize = 0;
+                    if poff >= 0 {
+                        let mut rem = poff as usize;
+                        while idx < gref.rx.len()
+                            invariant
+                                0 <= idx <= gref.rx@.len(),
+                            decreases gref.rx@.len() - idx,
+                        {
+                            let ml = gref.rx[idx].len();
+                            if rem < ml || (rem == 0 && ml == 0) { break; }
+                            rem -= ml;
+                            idx += 1;
+                        }
+                        skip = rem;
+                    }
+                    if idx >= gref.rx.len() {
+                        vfs::vops::drop_val(g);
+                        return Err(EAGAIN);
+                    }
+                    let front = &gref.rx[idx];
                     let fl = front.len();
-                    let n = min_usize(buf.len(), fl);
+                    let avail = if skip <= fl { fl - skip } else { 0 };
+                    let n = min_usize(buf.len(), avail);
                     if n > 0 {
                         let src = front.payload();
-                        vfs::vops::slice_copy(&mut buf[..n], &src[..n]);
+                        vfs::vops::slice_copy(&mut buf[..n], &src[skip..skip + n]);
                     }
                     let from_addr = if self.ty == SOCK_DGRAM {
                         Some(if front.from.is_empty() { af_unix_unnamed() } else { vfs::vops::vec_from_slice(&front.from) })
                     } else {
                         None
                     };
+                    let mut rights: Vec<Shared<File>> = Vec::new();
+                    let mut ri: usize = 0;
+                    while ri < front.rights_extra.len()
+                        invariant
+                            0 <= ri <= front.rights_extra@.len(),
+                        decreases front.rights_extra@.len() - ri,
+                    {
+                        rights.push(front.rights_extra[ri].clone());
+                        ri += 1;
+                    }
+                    if let Some(r) = &front.right0 {
+                        rights.push(r.clone());
+                    }
                     let res_cred = match front.cred { Some(c) => Some(c), None => gref.peer_cred };
-                    (n, fl, from_addr, res_cred, front.sec_ctx.clone())
+                    (n, avail, from_addr, rights, res_cred, front.sec_ctx.clone())
                 };
                 if let Some(sc) = msec {
                     g.borrow_mut().last_msg_secctx = Some(sc);
                 }
                 vfs::vops::drop_val(g);
-                return Ok((n, full, from_addr, Vec::new(), mcred));
+                if poff >= 0 {
+                    let nv = (poff as usize).saturating_add(n);
+                    self.common.peek_off.store(if nv > (i32::MAX as usize) { i32::MAX } else { nv as i32 });
+                }
+                return Ok((n, full, from_addr, rights, mcred));
             } else {
-                let lim = self.limit();
-                let rx_len = g.borrow().rx.len();
-                let was_full = g.borrow().rx_bytes >= lim || rx_len >= MAX_DGRAM_QLEN;
                 let Some(mut m) = g.borrow_mut().rx.pop_front() else {
                     let pcred = g.borrow().peer_cred;
                     vfs::vops::drop_val(g);
@@ -1302,9 +1416,8 @@ impl Socket for Unix {
                     res_cred
                 };
                 vfs::vops::drop_val(g);
-                if was_full {
-                    self.wake_peer();
-                }
+                self.common.peek_off.store(peek_off_after_read(self.common.peek_off.load_relaxed(), full));
+                self.wake_peer();
                 self.note_ipc_recv(n);
                 return Ok((n, full, from_addr, rights, res_cred));
             }
@@ -1312,6 +1425,10 @@ impl Socket for Unix {
         if g.borrow().rx.len() == 0 {
             let pcred = g.borrow().peer_cred;
             vfs::vops::drop_val(g);
+            let se = self.common.err.swap(0);
+            if se != 0 {
+                return Err(se);
+            }
             return Ok((0, 0, None, Vec::new(), pcred));
         }
         // stream: across messages; rights come with the first message read
@@ -1450,13 +1567,51 @@ impl Socket for Unix {
             return r | 0x8000;
         }
         if g.stream.len() != 0 || !vfs::vops::vecdeque_is_empty(&g.rx) { r |= POLLIN; }
-        if g.shut_rd || g.peer_shut_wr { r |= POLLIN | POLLRDHUP; }
+        let rcv_shut = g.shut_rd || g.peer_shut_wr;
+        if rcv_shut { r |= POLLIN | POLLRDHUP; }
         if (g.shut_rd && g.shut_wr) || g.peer_gone { r |= POLLHUP | POLLIN; }
+        let own_shut_wr = g.shut_wr;
         let peer = upgrade_peer(&g.peer);
         let connected = g.state == State::Connected;
         vfs::vops::drop_val(g);
         match peer {
-            Some(p) => { let pg = p.inner.lock_irqsave(); if pg.rx_bytes < p.limit() && (self.ty == SOCK_STREAM || pg.rx.len() < MAX_DGRAM_QLEN) { r |= POLLOUT; } }
+            Some(p) => {
+                let mut pg = p.inner.lock_irqsave();
+                let out_lim = if self.ty == SOCK_STREAM { self.common.sndbuf.load_relaxed() as usize } else { p.limit() };
+                // unix_dgram_poll(): not writable while the peer's queue is
+                // past its max_dgram_qlen, unless we are that peer's peer.
+                let qlen_ok = self.ty != SOCK_DGRAM || pg.rx.len() <= p.max_qlen || match upgrade_peer(&pg.peer) {
+                    Some(pp) => match self.me.upgrade() {
+                        Some(me_s) => Shared::ptr_eq(&pp, &me_s),
+                        None => false,
+                    },
+                    None => false,
+                };
+                // unix_writable(): a datagram or seqpacket socket is writable
+                // only while at most a quarter of the room is in use, so a
+                // full queue is not reported writable after one dequeue.
+                let room_ok = if self.ty == SOCK_STREAM { pg.rx_bytes < out_lim } else { pg.rx_bytes <= out_lim / 4 };
+                if room_ok && qlen_ok {
+                    r |= POLLOUT;
+                } else if self.ty == SOCK_DGRAM {
+                    // unix_dgram_peer_wake_me(): ask the peer to wake us when
+                    // it takes a message; registered under its lock, so a
+                    // dequeue after this check finds us.
+                    let pgm = pg.borrow_mut();
+                    let mut have = false;
+                    let mut wi: usize = 0;
+                    while wi < pgm.poll_waiters.len()
+                        decreases pgm.poll_waiters@.len() - wi,
+                    {
+                        if WeakShared::ptr_eq(&pgm.poll_waiters[wi], &self.me) { have = true; }
+                        wi += 1;
+                    }
+                    if !have { pgm.poll_waiters.push(self.me.clone()); }
+                }
+                // unix_shutdown(): the peer's SHUT_RD sets our SEND_SHUTDOWN;
+                // with our receive side shut too, sk_shutdown == SHUTDOWN_MASK.
+                if self.ty != SOCK_DGRAM && rcv_shut && (own_shut_wr || pg.shut_rd) { r |= POLLHUP; }
+            }
             None if self.ty == SOCK_DGRAM => r |= POLLOUT,
             None => if connected { r |= POLLOUT; },
         }
@@ -1507,16 +1662,31 @@ impl Socket for Unix {
 
     #[verifier::exec_allows_no_decreases_clause]
     fn release(&self) {
-        let (peer, mut backlog, bound_abs, node, rx) = {
+        let (peer, mut backlog, bound_abs, node, rx, had_unread, waiters) = {
             let mut g = self.inner.lock_irqsave();
+            let had_unread = g.stream.len() != 0 || !vfs::vops::vecdeque_is_empty(&g.rx);
             g.state = State::Closed;
             g.stream = crate::process::PipeRing::new();
             let rx = vfs::vops::mem_replace(&mut g.rx, VecDeque::new());
+            g.rx_bytes = 0;
             let bl = vfs::vops::mem_replace(&mut g.backlog, VecDeque::new());
-            (g.peer.take(), bl, g.bound_abstract.take(), g.bound_at.take(), rx)
+            let w = vfs::vops::mem_replace(&mut g.poll_waiters, Vec::new());
+            (g.peer.take(), bl, g.bound_abstract.take(), g.bound_at.take(), rx, had_unread, w)
         };
+        // unix_release_sock(): wake_up_interruptible_all(&u->peer_wait), so a
+        // sender polling for room here sees this socket gone.
+        let mut wi: usize = 0;
+        while wi < waiters.len()
+            decreases waiters@.len() - wi,
+        {
+            if let Some(w) = waiters[wi].upgrade() { w.common.wake(); }
+            wi += 1;
+        }
         if let Some(p) = upgrade_peer(&peer) {
             if self.ty != SOCK_DGRAM {
+                if had_unread {
+                    p.common.err.store(ECONNRESET);
+                }
                 let mut pg = p.inner.lock_irqsave();
                 pg.peer_gone = true;
                 pg.peer_shut_wr = true;
@@ -1596,9 +1766,29 @@ impl Socket for Unix {
 }
 
 impl Unix {
+    /// A stream that was full has room again: wake the sender's pollers, and
+    /// the writers, which sleep on this (the receiving) socket's queue.
+    fn wake_drained(&self, peer_opt: Option<Shared<Unix>>) {
+        if let Some(p) = peer_opt {
+            p.common.wake();
+            self.common.wq.wake_all();
+        }
+    }
+
     fn wake_peer(&self) {
-        let p = upgrade_peer(&self.inner.lock_irqsave().peer);
+        let (p, waiters) = {
+            let mut g = self.inner.lock_irqsave();
+            let w = vfs::vops::mem_replace(&mut g.poll_waiters, Vec::new());
+            (upgrade_peer(&g.peer), w)
+        };
         if let Some(p) = p { p.common.wake(); }
+        let mut wi: usize = 0;
+        while wi < waiters.len()
+            decreases waiters@.len() - wi,
+        {
+            if let Some(w) = waiters[wi].upgrade() { w.common.wake(); }
+            wi += 1;
+        }
         self.common.wq.wake_all();
         self.common.hub.notify();
     }

@@ -70,7 +70,7 @@ fn ptrace_set_trace(id: u32, step: bool, syscall: bool) {
     map.insert(id, m);
 }
 
-fn ptrace_put_u32_le(buf: &mut [u8; 128], off: usize, v: u32)
+pub(crate) fn ptrace_put_u32_le(buf: &mut [u8; 128], off: usize, v: u32)
     requires
         off + 4 <= 128,
 {
@@ -143,7 +143,8 @@ pub(crate) fn ptrace_may_access_mode(me: &Arc<Process>, target: &Arc<Process>, m
     if me.pid == target.pid {
         return Ok(());
     }
-    let mc = me.cred();
+    // __ptrace_may_access(): current_cred(), the calling thread's.
+    let mc = crate::perm::current();
     let tc = target.cred();
     // PR_GET_DUMPABLE is stored inverted (0 => dumpable)
     let dumpable_mode = match target.prctl.lock_irqsave().get(&3) {
@@ -157,11 +158,11 @@ pub(crate) fn ptrace_may_access_mode(me: &Arc<Process>, target: &Arc<Process>, m
 }
 
 pub fn ptrace_syscall_enter(_regs: &mut uapi::PtRegs) {
-    ptrace_notify_event(PTRACE_NOTIFY_SYSCALL_ENTER, 0, None);
+    ptrace_notify_event(PTRACE_NOTIFY_SYSCALL_ENTER, PTRACE_EVENTMSG_SYSCALL_ENTRY, None);
 }
 
 pub fn ptrace_syscall_exit(_regs: &mut uapi::PtRegs) {
-    ptrace_notify_event(PTRACE_NOTIFY_SYSCALL_EXIT, 0, None);
+    ptrace_notify_event(PTRACE_NOTIFY_SYSCALL_EXIT, PTRACE_EVENTMSG_SYSCALL_EXIT, None);
 }
 
 #[verifier::exec_allows_no_decreases_clause]
@@ -234,7 +235,8 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
         return;
     }
     let opts = th.ptrace_opts.load();
-    let stop_sig = if event == PTRACE_NOTIFY_SYSCALL_ENTER || event == PTRACE_NOTIFY_SYSCALL_EXIT {
+    let is_syscall_stop = event == PTRACE_NOTIFY_SYSCALL_ENTER || event == PTRACE_NOTIFY_SYSCALL_EXIT;
+    let stop_sig = if is_syscall_stop {
         let meta_sys = match PTRACE_META.lock_irqsave().get(&th.tid) {
             Some(m) => m.syscall_trace,
             None => false,
@@ -242,6 +244,8 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
         if !meta_sys && !th.ptrace_syscall.load() {
             return;
         }
+        // ptrace_report_syscall(): PTRACE_GETEVENTMSG gives ENTRY or EXIT during the stop.
+        ptrace_set_event_msg(th.tid, msg);
         ptrace_syscall_stop_sig(opts)
     } else if event == PTRACE_EVENT_EXEC {
         let opt_bit = ptrace_event_opt_bit(event);
@@ -264,12 +268,31 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
         crate::signal::SIGTRAP | (event << 8)
     };
 
-    let si = crate::signal::info(crate::signal::SIGTRAP, ((stop_sig as i32) << 8) | 0x7f);
+    // ptrace_do_notify(): the stop's siginfo carries its exit code as si_code,
+    // and the tracee's own pid and uid (task_pid_vnr(current), current_uid()).
+    let mut si = crate::signal::info(crate::signal::SIGTRAP, stop_sig as i32);
+    let self_vtid = p.ns.lock_irqsave().pid.vpid_of(th.tid);
+    ptrace_put_u32_le(&mut si, 16, self_vtid);
+    ptrace_put_u32_le(&mut si, 20, crate::nsproxy::uid_to_ns(crate::perm::current_uid()));
     *th.ptrace_siginfo.lock_irqsave() = si;
     th.ptrace_stop_sig.store(stop_sig);
     th.ptrace_stop_reported.store(false);
     th.ptrace_resume_sig.store(0);
     th.ptrace_stopped.store(true);
+    // A tracer that exits detaches its tracees (exit_ptrace()), so none stays
+    // stopped for it. Its exit clears ptracer_pid and then ptrace_stopped
+    // (process.rs): with this store before the reread, either the reread
+    // sees the tracer gone or that clearing comes after the store and ends
+    // the stop. b98 and b101 each showed a tracee left in tracing stop with
+    // TracerPid 0 after its tracer exited (ptrace.skip_after).
+    let _ = crate::sysreg::cpu_op(crate::sysreg::CpuOp::FenceSeqCst, 0);
+    if th.ptracer_pid.load() == 0 {
+        th.ptrace_stopped.store(false);
+        if is_syscall_stop {
+            ptrace_set_event_msg(th.tid, 0);
+        }
+        return;
+    }
 
     if let Some(tracer) = process::find_process(tpid) {
         let (ign, nocldstop) = {
@@ -298,6 +321,9 @@ pub fn ptrace_notify_event(event: u32, msg: u64, regs: Option<&mut uapi::PtRegs>
                 || ((p_ref.pending.load() | th_ref.pending.load()) & (1u64 << (crate::signal::SIGKILL - 1))) != 0
         };
         th.ptrace_wq.wait_until(pred);
+    }
+    if is_syscall_stop {
+        ptrace_set_event_msg(th.tid, 0);
     }
     let rsig = th.ptrace_resume_sig.swap(0);
     if rsig > 0 && rsig <= 64 && rsig != crate::signal::SIGKILL {
@@ -355,7 +381,7 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
             0
         };
         if (seize_opts & PTRACE_O_SUSPEND_SECCOMP) != 0
-            && (!crate::perm::has(crate::perm::CAP_SYS_ADMIN) || me.seccomp_mode.load_relaxed() != 0)
+            && (!crate::perm::has(crate::perm::CAP_SYS_ADMIN) || (match crate::process::current_thread() { Some(ct) => ct.seccomp_mode.load_relaxed(), None => 0u32 }) != 0)
         {
             return Err(EPERM);
         }
@@ -458,7 +484,55 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
             Ok(0)
         }
         PTRACE_PEEKUSR | PTRACE_POKEUSR => Err(EIO),
+        0x4209 => {
+            // PTRACE_PEEKSIGINFO, ptrace_peek_siginfo(): struct
+            // ptrace_peeksiginfo_args { u64 off; u32 flags; s32 nr; } at addr.
+            let mut a = [0u8; 16];
+            copy_from_user(&mut a, addr).map_err(|_| EFAULT)?;
+            let off = vfs::vops::u64_from_le([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
+            let flags = (a[8] as u32) | ((a[9] as u32) << 8u32) | ((a[10] as u32) << 16u32) | ((a[11] as u32) << 24u32);
+            let nr_raw = (a[12] as u32) | ((a[13] as u32) << 8u32) | ((a[14] as u32) << 16u32) | ((a[15] as u32) << 24u32);
+            // PTRACE_PEEKSIGINFO_SHARED is the only flag; nr is signed.
+            if flags & !1u32 != 0 { return Err(EINVAL); }
+            if nr_raw > 0x7fff_ffffu32 { return Err(EINVAL); }
+            let q: alloc::vec::Vec<(u32, crate::signal::Info)> = if flags & 1u32 != 0 {
+                target.sigq.lock_irqsave().clone()
+            } else {
+                target_th.sigq.lock_irqsave().clone()
+            };
+            let nr_u = nr_raw as usize;
+            let mut i: usize = 0;
+            while i < nr_u
+                invariant i <= nr_u,
+                decreases nr_u - i,
+            {
+                let idx = match off.checked_add(i as u64) {
+                    Some(x) => x,
+                    None => break,
+                };
+                if idx >= q.len() as u64 { break; }
+                let si = q[idx as usize].1;
+                let step = match (i as u64).checked_mul(128u64) {
+                    Some(x) => x,
+                    None => break,
+                };
+                let dst = match data.checked_add(step) {
+                    Some(d) => d,
+                    None => break,
+                };
+                if copy_to_user(dst, &si).is_err() {
+                    if i == 0 { return Err(EFAULT); }
+                    break;
+                }
+                i += 1;
+            }
+            Ok(i as i64)
+        }
         PTRACE_GETSIGINFO => {
+            // A group-stop trap of a tracee not seized has no siginfo.
+            if target_th.ptrace_no_siginfo.load() {
+                return Err(EINVAL);
+            }
             let si = *target_th.ptrace_siginfo.lock_irqsave();
             copy_to_user(data, &si).map_err(|_| EFAULT)?;
             Ok(0)
@@ -466,6 +540,9 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
         PTRACE_SETSIGINFO => {
             let mut si = [0u8; 128];
             copy_from_user(&mut si, data).map_err(|_| EFAULT)?;
+            if target_th.ptrace_no_siginfo.load() {
+                return Err(EINVAL);
+            }
             *target_th.ptrace_siginfo.lock_irqsave() = si;
             Ok(0)
         }
@@ -536,12 +613,170 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
         PTRACE_SETOPTIONS => {
             let opts = ptrace_validate_options(data)?;
             if (opts & PTRACE_O_SUSPEND_SECCOMP) != 0
-                && (!crate::perm::has(crate::perm::CAP_SYS_ADMIN) || me.seccomp_mode.load_relaxed() != 0)
+                && (!crate::perm::has(crate::perm::CAP_SYS_ADMIN) || (match crate::process::current_thread() { Some(ct) => ct.seccomp_mode.load_relaxed(), None => 0u32 }) != 0)
             {
                 return Err(EPERM);
             }
             target_th.ptrace_opts.store(opts);
             Ok(0)
+        }
+        PTRACE_SECCOMP_GET_METADATA => {
+            // seccomp_get_metadata(): CAP_SYS_ADMIN and no seccomp of the caller's own;
+            // addr is the size of struct seccomp_metadata { filter_off, flags }.
+            if !crate::perm::has(crate::perm::CAP_SYS_ADMIN) || (match crate::process::current_thread() { Some(ct) => ct.seccomp_mode.load_relaxed(), None => 0u32 }) != 0 {
+                return Err(EACCES);
+            }
+            let size: usize = if addr < 16 { addr as usize } else { 16usize };
+            if size < 8 {
+                return Err(EINVAL);
+            }
+            let off: u64 = read_val(data).map_err(|_| EFAULT)?;
+            let flags = crate::seccomp::filter_log_flag_nth(&*target_th, off)?;
+            let mut md = [0u8; 16];
+            let offb = vfs::vops::u64_to_le(off);
+            let flb = vfs::vops::u64_to_le(flags as u64);
+            let mut bi: usize = 0;
+            while bi < 8usize
+                invariant
+                    0 <= bi <= 8usize,
+                decreases 8usize - bi,
+            {
+                md[bi] = offb[bi];
+                md[bi + 8] = flb[bi];
+                bi += 1;
+            }
+            ptrace_copy_prefix_to_user(data, &md, size)?;
+            Ok(size as i64)
+        }
+        PTRACE_GET_SYSCALL_INFO | PTRACE_SET_SYSCALL_INFO => {
+            let msg = match PTRACE_META.lock_irqsave().get(&th_id) {
+                Some(m) => m.event_msg,
+                None => 0,
+            };
+            let op = syscall_info_op(target_th.ptrace_stop_sig.load(), msg);
+            let task = target_th.task_get().ok_or(ESRCH)?;
+            let frame = task.user_frame();
+            let mut r = uapi::PtRegs::default();
+            crate::sched::arch_sched_op(crate::sched::ArchSchedOp::ReadPtRegs { frame, out: &mut r });
+            if request == PTRACE_GET_SYSCALL_INFO {
+                // ptrace_get_syscall_info()
+                let mut info = [0u8; 88];
+                let mut words: [u64; 11] = [0u64; 11];
+                words[0] = (op as u64) | ((AUDIT_ARCH_AARCH64_PTRACE as u64) << 32);
+                words[1] = r.user_regs.pc;
+                words[2] = r.user_regs.sp;
+                if op == PTRACE_SYSCALL_INFO_ENTRY || op == PTRACE_SYSCALL_INFO_SECCOMP {
+                    // syscall_get_nr() and syscall_get_arguments(): orig_x0, x1..x5.
+                    words[3] = (r.syscallno as i64) as u64;
+                    words[4] = r.orig_x0;
+                    words[5] = r.user_regs.regs[1];
+                    words[6] = r.user_regs.regs[2];
+                    words[7] = r.user_regs.regs[3];
+                    words[8] = r.user_regs.regs[4];
+                    words[9] = r.user_regs.regs[5];
+                    if op == PTRACE_SYSCALL_INFO_SECCOMP {
+                        words[10] = msg & 0xffff_ffff;
+                    }
+                } else if op == PTRACE_SYSCALL_INFO_EXIT {
+                    // syscall_get_error(): an error value is IS_ERR_VALUE(x0).
+                    let x0 = r.user_regs.regs[0];
+                    words[3] = x0;
+                    words[4] = if x0 >= ((-4095i64) as u64) { 1 } else { 0 };
+                }
+                let mut wi: usize = 0;
+                while wi < 11usize
+                    invariant
+                        0 <= wi <= 11usize,
+                    decreases 11usize - wi,
+                {
+                    let b = vfs::vops::u64_to_le(words[wi]);
+                    let mut bi: usize = 0;
+                    while bi < 8usize
+                        invariant
+                            0 <= bi <= 8usize,
+                            0 <= wi < 11usize,
+                        decreases 8usize - bi,
+                    {
+                        info[wi * 8 + bi] = b[bi];
+                        bi += 1;
+                    }
+                    wi += 1;
+                }
+                let actual = syscall_info_size(op);
+                let wsize: usize = if addr < actual as u64 { addr as usize } else { actual };
+                ptrace_copy_prefix_to_user(data, &info, wsize)?;
+                Ok(actual as i64)
+            } else {
+                // ptrace_set_syscall_info()
+                if addr < PTRACE_SYSCALL_INFO_SIZE as u64 {
+                    return Err(EINVAL);
+                }
+                let raw = ptrace_read_prefix_from_user(data, PTRACE_SYSCALL_INFO_SIZE)?;
+                // Reserved for future use: reserved and flags.
+                if raw[1] != 0 || raw[2] != 0 || raw[3] != 0 {
+                    return Err(EINVAL);
+                }
+                // Changing the type of the stop is not supported.
+                if raw[0] != op {
+                    return Err(EINVAL);
+                }
+                let mut words: [u64; 7] = [0u64; 7];
+                let mut wi: usize = 0;
+                while wi < 7usize
+                    invariant
+                        0 <= wi <= 7usize,
+                        raw@.len() == PTRACE_SYSCALL_INFO_SIZE,
+                    decreases 7usize - wi,
+                {
+                    let mut b = [0u8; 8];
+                    let mut bi: usize = 0;
+                    while bi < 8usize
+                        invariant
+                            0 <= bi <= 8usize,
+                            0 <= wi < 7usize,
+                            raw@.len() == PTRACE_SYSCALL_INFO_SIZE,
+                        decreases 8usize - bi,
+                    {
+                        b[bi] = raw[24 + wi * 8 + bi];
+                        bi += 1;
+                    }
+                    words[wi] = vfs::vops::u64_from_le(b);
+                    wi += 1;
+                }
+                if op == PTRACE_SYSCALL_INFO_ENTRY || op == PTRACE_SYSCALL_INFO_SECCOMP {
+                    // ptrace_set_syscall_info_entry(): nr must be an int or a sign-extended one.
+                    #[verifier::truncate]
+                    let nr = words[0] as i32;
+                    if ((nr as i64) as u64) != words[0] {
+                        return Err(ERANGE);
+                    }
+                    // syscall_set_nr(): -1 skips the syscall with -ENOSYS as its result,
+                    // and the arguments are left alone (x0 holds the result).
+                    r.syscallno = nr;
+                    if nr == -1 {
+                        r.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
+                    } else {
+                        // syscall_set_arguments(): x0..x5, and orig_x0 = x0.
+                        let mut ai: usize = 0;
+                        while ai < 6usize
+                            invariant
+                                0 <= ai <= 6usize,
+                            decreases 6usize - ai,
+                        {
+                            r.user_regs.regs[ai] = words[ai + 1];
+                            ai += 1;
+                        }
+                        r.orig_x0 = words[1];
+                    }
+                } else if op == PTRACE_SYSCALL_INFO_EXIT {
+                    // ptrace_set_syscall_info_exit(): rval is the result either way.
+                    r.user_regs.regs[0] = words[0];
+                } else {
+                    return Err(EINVAL);
+                }
+                crate::sched::arch_sched_op(crate::sched::ArchSchedOp::WritePtRegs { frame, regs: &r });
+                Ok(0)
+            }
         }
         PTRACE_GETEVENTMSG => {
             let msg = {
@@ -579,6 +814,147 @@ pub fn sys_ptrace(request: i64, pid: i64, addr: u64, data: u64) -> R {
                         bi += 1;
                     }
                     target_th.tpidr.store(vfs::vops::u64_from_le(tls));
+                }
+            } else if addr == NT_ARM_SYSTEM_CALL {
+                // system_call_get()/system_call_set(): the stopped task's syscallno,
+                // which the syscall path uses after a syscall-entry or seccomp stop.
+                let task = target_th.task_get().ok_or(ESRCH)?;
+                let frame = task.user_frame();
+                let mut pt_regs = uapi::PtRegs::default();
+                crate::sched::arch_sched_op(crate::sched::ArchSchedOp::ReadPtRegs {
+                    frame,
+                    out: &mut pt_regs,
+                });
+                let mut nr = vfs::vops::i32_to_le(pt_regs.syscallno);
+                if request == PTRACE_GETREGSET {
+                    ptrace_copy_prefix_to_user(iov.iov_base, &nr, len)?;
+                } else {
+                    let in_buf = ptrace_read_prefix_from_user(iov.iov_base, len)?;
+                    let mut bi: usize = 0;
+                    while bi < len
+                        invariant
+                            0 <= bi <= len,
+                            len <= USER_SYSCALL_SIZE,
+                            in_buf@.len() == len,
+                        decreases len - bi,
+                    {
+                        nr[bi] = in_buf[bi];
+                        bi += 1;
+                    }
+                    pt_regs.syscallno = vfs::vops::i32_from_le(nr);
+                    crate::sched::arch_sched_op(crate::sched::ArchSchedOp::WritePtRegs {
+                        frame,
+                        regs: &pt_regs,
+                    });
+                }
+            } else if addr == NT_ARM_PAC_MASK || addr == NT_ARM_PAC_ENABLED_KEYS
+                || addr == NT_ARM_PACA_KEYS || addr == NT_ARM_PACG_KEYS
+            {
+                // pac_mask_get(), pac_enabled_keys_get/set(), pac_address_keys_get/set(),
+                // pac_generic_keys_get/set(): EINVAL without pointer authentication.
+                if crate::sched::arch_sched_op(crate::sched::ArchSchedOp::KernelPacStatus) == 0 {
+                    return Err(EINVAL);
+                }
+                if addr == NT_ARM_PAC_MASK {
+                    // ptrauth_user_pac_mask(): bits 54 to 48 (48-bit user addresses,
+                    // TBI on), the same for data and instructions. No set.
+                    if request == PTRACE_SETREGSET {
+                        return Err(EOPNOTSUPP);
+                    }
+                    let m = vfs::vops::u64_to_le(0x007f_0000_0000_0000u64);
+                    let mut raw: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                    let mut k: usize = 0;
+                    while k < 16
+                        invariant 0 <= k <= 16, raw@.len() == k,
+                        decreases 16 - k,
+                    {
+                        raw.push(m[k % 8]);
+                        k += 1;
+                    }
+                    ptrace_copy_prefix_to_user(iov.iov_base, &raw, len)?;
+                } else if addr == NT_ARM_PAC_ENABLED_KEYS {
+                    // Levia keeps all four address keys enabled (PR_PAC_APIAKEY |
+                    // APIBKEY | APDAKEY | APDBKEY); a write that disables one is
+                    // refused, where Linux would apply it.
+                    let cur = vfs::vops::u64_to_le(0xfu64);
+                    if request == PTRACE_GETREGSET {
+                        ptrace_copy_prefix_to_user(iov.iov_base, &cur, len)?;
+                    } else if len == USER_PAC_ENABLED_SIZE {
+                        let in_buf = ptrace_read_prefix_from_user(iov.iov_base, len)?;
+                        let v = vfs::vops::u64_from_le([
+                            in_buf[0], in_buf[1], in_buf[2], in_buf[3],
+                            in_buf[4], in_buf[5], in_buf[6], in_buf[7],
+                        ]);
+                        if v != 0xf {
+                            return Err(EINVAL);
+                        }
+                    }
+                } else {
+                    // The keys as user_pac_*_keys lays them out: each __uint128_t
+                    // little endian, low word first, in pac_keys' order (APIA, APIB,
+                    // APDA, APDB, then APGA).
+                    let first: usize = if addr == NT_ARM_PACA_KEYS { 0 } else { 8 };
+                    let words: usize = if addr == NT_ARM_PACA_KEYS { 8 } else { 2 };
+                    let mut raw: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                    let mut w: usize = 0;
+                    while w < words
+                        invariant
+                            0 <= w <= words,
+                            words <= 8,
+                            first + words <= 10,
+                            raw@.len() == w * 8,
+                        decreases words - w,
+                    {
+                        let b = vfs::vops::u64_to_le(target_th.pac_keys[first + w].load());
+                        let mut k: usize = 0;
+                        while k < 8
+                            invariant
+                                0 <= k <= 8,
+                                raw@.len() == w * 8 + k,
+                            decreases 8 - k,
+                        {
+                            raw.push(b[k]);
+                            k += 1;
+                        }
+                        w += 1;
+                    }
+                    if request == PTRACE_GETREGSET {
+                        ptrace_copy_prefix_to_user(iov.iov_base, &raw, len)?;
+                    } else {
+                        // A short write replaces the keys it covers and keeps the rest.
+                        let in_buf = ptrace_read_prefix_from_user(iov.iov_base, len)?;
+                        let mut bi: usize = 0;
+                        while bi < len
+                            invariant
+                                0 <= bi <= len,
+                                len <= raw@.len(),
+                                in_buf@.len() == len,
+                                raw@.len() == words * 8,
+                            decreases len - bi,
+                        {
+                            vfs::vops::vec_set(&mut raw, bi, in_buf[bi]);
+                            bi += 1;
+                        }
+                        let mut w2: usize = 0;
+                        while w2 < words
+                            invariant
+                                0 <= w2 <= words,
+                                words <= 8,
+                                first + words <= 10,
+                                raw@.len() == words * 8,
+                            decreases words - w2,
+                        {
+                            let o = w2 * 8;
+                            let v = vfs::vops::u64_from_le([
+                                raw[o], raw[o + 1], raw[o + 2], raw[o + 3],
+                                raw[o + 4], raw[o + 5], raw[o + 6], raw[o + 7],
+                            ]);
+                            target_th.pac_keys[first + w2].store(v);
+                            w2 += 1;
+                        }
+                        // A new key ID: the next switch to the thread installs them.
+                        target_th.pac_key_id.store(crate::process::PAC_KEY_SEQ.fetch_add(1));
+                    }
                 }
             } else {
                 let task = target_th.task_get().ok_or(ESRCH)?;

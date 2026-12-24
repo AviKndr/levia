@@ -93,6 +93,9 @@ struct BinderRefTable {
 enum BufRef {
     LocalNode { node: Shared<BinderNode>, is_strong: bool },
     RemoteHandle { desc: u32, is_strong: bool },
+    /// A descriptor installed from an fd array: the receiver borrows it, and
+    /// freeing the buffer closes it.
+    ArrayFd(i32),
 }
 
 struct BufRefs {
@@ -149,7 +152,8 @@ enum BinderWork {
         from_tid: u32,
         min_priority: u32,
         sender_sched: Option<BinderSchedState>,
-        deferred_fds: Vec<(usize, Shared<File>)>,
+        /// Offset in the buffer, file, and whether it came in an fd array.
+        deferred_fds: Vec<(usize, Shared<File>, bool)>,
         debug_id: u32,
         pre_boosted_tid: u32,
         saved_pre_boost: Option<BinderSchedState>,
@@ -226,7 +230,8 @@ pub struct BinderContext {
 
 struct BinderFile {
     proc: Shared<BinderProc>,
-    nonblock: bool,
+    /// The open file's O_NONBLOCK: as it was opened, then as FIONBIO says.
+    nonblock: AtomicBoolCell,
 }
 
 exec static BINDER_FILES: SpinLock<BTreeMap<usize, WeakShared<BinderProc>>> =
@@ -258,7 +263,7 @@ fn current_tid() -> u32 {
 
 fn current_pid_uid() -> (u32, u32) {
     match current_process() {
-        Some(p) => (p.pid, p.cred().euid),
+        Some(p) => (p.pid, crate::perm::current_euid()),
         None => (0, 0),
     }
 }
@@ -896,6 +901,19 @@ fn release_buf_refs(proc: &Shared<BinderProc>, br: BufRefs) {
             BufRef::RemoteHandle { desc, is_strong } => {
                 proc_dec_ref_by_desc(proc, *desc, *is_strong);
             }
+            BufRef::ArrayFd(fd) => {
+                // binder_transaction_buffer_release(): only in the receiver,
+                // whose descriptor it is. Without this every descriptor sent
+                // over hwbinder leaked, and `dumpsys` waited for the end of
+                // a pipe the audio service still held.
+                let mine = match current_process() {
+                    Some(p) => p.pid == proc.pid,
+                    None => false,
+                };
+                if mine {
+                    let _ = crate::syscall::close_fd(*fd);
+                }
+            }
         }
         i += 1;
     }
@@ -938,10 +956,9 @@ fn proc_lookup_handle_pinned(proc: &Shared<BinderProc>, handle: u32, is_strong: 
     if is_strong && bref.strong == 0 {
         return None;
     }
+    // A node whose owner died still resolves: a call to it is answered with
+    // BR_DEAD_REPLY, and its handle can be passed on.
     let mut inner = bref.node.inner.lock_irqsave();
-    if inner.dead {
-        return None;
-    }
     if bref.node.ptr != 0 {
         if is_strong {
             if !inner.has_strong_ref && inner.internal_strong_refs == 0 && inner.local_strong_refs == 0 {
@@ -1472,7 +1489,9 @@ fn process_transaction(
     } else {
         let handle = (target_val & 0xffff_ffffu64) as u32;
         let Some(node) = proc_lookup_handle_pinned(sender, handle, true) else {
-            deliver_reply_work(sender, tid, BinderWork::FailedReply(false));
+            // No context manager is a dead target; any other handle is a bad one.
+            let why = if handle == 0 { BinderWork::DeadReply(false) } else { BinderWork::FailedReply(false) };
+            deliver_reply_work(sender, tid, why);
             return Ok(());
         };
         let tpin = if node.ptr != 0 { Some(node.clone()) } else { None };
@@ -1531,7 +1550,7 @@ fn process_transaction(
     let (user_va, layout, deferred_fds, pending_ref_nodes, buf_obj_refs, secctx_rel_extra): (
         u64,
         BinderBufLayout,
-        Vec<(usize, Shared<File>)>,
+        Vec<(usize, Shared<File>, bool)>,
         Vec<Shared<BinderNode>>,
         Vec<BufRef>,
         Option<usize>,
@@ -1632,7 +1651,7 @@ fn process_transaction(
         }
     }
 
-    let mut deferred_fds: Vec<(usize, Shared<File>)> = Vec::new();
+    let mut deferred_fds: Vec<(usize, Shared<File>, bool)> = Vec::new();
     let mut extra_buf: Vec<u8> = Vec::new();
     let mut ptr_fixups: Vec<(usize, usize, usize)> = Vec::new(); // (obj_idx, extra_off, len)
     let mut deferred_ptr_patches: Vec<(usize, u64)> = Vec::new(); // (off_in_extra, value_u64)
@@ -1717,7 +1736,7 @@ fn process_transaction(
                 fail_txn(sender, tid, &target_proc, &active_reply_meta, 6);
                 return Ok(());
             };
-            deferred_fds.push((obj_off + 8, f));
+            deferred_fds.push((obj_off + 8, f, false));
         } else if ty == BINDER_TYPE_PTR {
             if payload.len() < 40 || obj_off > payload.len() - 40 {
                 release_buf_refs(&target_proc, BufRefs { target: target_pin, objs: buf_obj_refs });
@@ -1862,7 +1881,7 @@ fn process_transaction(
                     return Ok(());
                 };
                 // Negative sentinel offset encodes extra-area offset: handle below cleanly!
-                deferred_fds.push((usize::MAX / 2 + e_off, f));
+                deferred_fds.push((usize::MAX / 2 + e_off, f, true));
                 fdi += 1;
             }
         }
@@ -2484,8 +2503,8 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
                         if inner.dead {
                             let mut q = proc.work.lock_irqsave();
                             q.dead_notifs_inflight.insert(cookie, false);
-                            push_thread_todo(&mut q, tid, BinderWork::DeadBinder(cookie));
-                            wake_wq = take_thread_wq(&q, tid);
+                            q.todo.push_back(BinderWork::DeadBinder(cookie));
+                            wake_wq = pop_one_looper_wq(&mut q);
                         } else {
                             inner.death_listeners.push((Shared::downgrade(proc), cookie));
                         }
@@ -2526,8 +2545,8 @@ fn process_write_slice(proc: &Shared<BinderProc>, tid: u32, kbuf: &[u8]) -> Resu
                 }
                 if let Some(w) = wake_wq {
                     w.wake_all();
-                    proc.hub.notify();
                 }
+                proc.hub.notify();
             }
         } else if cmd == BC_DEAD_BINDER_DONE {
             if kbuf.len() - consumed < 8 { return Err(EINVAL); }
@@ -2659,6 +2678,18 @@ impl BinderOutBuf {
     }
 }
 
+/// Whether a read may take work queued for the whole process, as Linux's
+/// binder_available_for_proc_work_ilocked() decides it: once, before the read
+/// takes anything. A thread with work of its own is in the middle of a call. A
+/// request added behind that call's BR_TRANSACTION_COMPLETE would run at the
+/// thread's next binder call, under whatever locks it holds by then.
+fn read_takes_proc_work(looper: bool, stack: usize, outbound_sync: usize, own_work: usize) -> (r: bool)
+    ensures
+        r <==> looper && stack == 0 && outbound_sync == 0 && own_work == 0,
+{
+    looper && stack == 0 && outbound_sync == 0 && own_work == 0
+}
+
 fn process_read_buffer(
     proc: &Shared<BinderProc>,
     ubuf: u64,
@@ -2691,6 +2722,7 @@ fn process_read_buffer(
         let mut todo_empty = false;
         let mut did_relay = false;
         let mut sleep_wq: Option<Shared<WaitQueue>> = None;
+        let mut takes_proc = false;
         let mut batch: usize = 0;
         while batch < 256usize
             invariant
@@ -2711,16 +2743,22 @@ fn process_read_buffer(
                 let mut q = proc.work.lock_irqsave();
                 let mut picked = None;
                 let mut from_th = false;
-                let mut can_proc = false;
                 let mut wq_empty: Option<Shared<WaitQueue>> = None;
                 if let Some(th) = q.threads.get_mut(&tid) {
+                    if batch == 1 {
+                        takes_proc = read_takes_proc_work(
+                            th.looper_entered || th.looper_registered,
+                            th.txn_stack.len(),
+                            th.outbound_sync as usize,
+                            th.todo.len(),
+                        );
+                    }
                     picked = th.todo.pop_front();
                     if picked.is_some() {
                         from_th = true;
                     }
-                    can_proc = (th.looper_entered || th.looper_registered) && th.txn_stack.is_empty() && th.outbound_sync == 0;
                 }
-                if picked.is_none() && can_proc && !q.is_frozen && !q.cg_frozen {
+                if picked.is_none() && takes_proc && !q.is_frozen && !q.cg_frozen {
                     picked = q.todo.pop_front();
                 }
                 let rwp = if let Some(ref pitem) = picked {
@@ -2764,11 +2802,11 @@ fn process_read_buffer(
                     }
                     false
                 };
+                todo_empty = picked.is_none() && (q.todo.len() == 0 || takes_proc);
                 (picked, from_th, rwp, wq_empty)
             };
             let Some(item) = next_opt else {
                 sleep_wq = empty_sleep_wq;
-                todo_empty = true;
                 break;
             };
             match item {
@@ -2942,6 +2980,10 @@ fn process_read_buffer(
                     out.push_u32_le(BR_DEAD_BINDER);
                     out.push_u64_le(cookie);
                     got_any = true;
+                    // One notice ends the read: its handler makes calls, and
+                    // libbinder would run a second notice from this buffer
+                    // inside them, under the handler's locks.
+                    break;
                 }
                 BinderWork::ClearDeathDone(cookie) => {
                     if max_bytes < out.len() || max_bytes - out.len() < 12 {
@@ -3014,20 +3056,41 @@ fn process_read_buffer(
                                 f
                             };
                             if let Some(ref frames) = al_frames {
+                                let mut array_fds: Vec<BufRef> = Vec::new();
                                 let mut fi: usize = 0;
                                 while fi < deferred_fds.len()
                                     invariant 0usize <= fi <= deferred_fds@.len(),
                                     decreases deferred_fds@.len() - fi,
                                 {
-                                    let (rel_off, ref fref) = deferred_fds[fi];
+                                    let (rel_off, ref fref, in_array) = deferred_fds[fi];
                                     let fd_val: u32 = match ft.alloc(0, crate::process::Fd { file: fref.clone(), cloexec: true }) {
-                                        Ok(new_fd) => new_fd as u32,
+                                        Ok(new_fd) => {
+                                            if in_array {
+                                                array_fds.push(BufRef::ArrayFd(new_fd as i32));
+                                            }
+                                            new_fd as u32
+                                        }
                                         Err(_) => 0xffff_ffffu32,
                                     };
                                     let mut fdb = [0u8; 4];
                                     w32(&mut fdb, 0, fd_val);
                                     write_frames(frames, buf_off.saturating_add(rel_off), &fdb);
                                     fi += 1;
+                                }
+                                if !array_fds.is_empty() {
+                                    // The buffer cannot be freed yet: its address is not out.
+                                    let mut q = proc.work.lock_irqsave();
+                                    let mut br = match q.buf_refs.remove(&buf_off) {
+                                        Some(b) => b,
+                                        None => BufRefs { target: None, objs: Vec::new() },
+                                    };
+                                    while let Some(a) = array_fds.pop()
+                                        decreases array_fds@.len(),
+                                    {
+                                        br.objs.push(a);
+                                    }
+                                    let _ = q.buf_refs.insert(buf_off, br);
+                                    sync_buf_meta_counts(proc, &q);
                                 }
                             }
                         }
@@ -3135,9 +3198,6 @@ fn process_read_buffer(
             break;
         }
         if nonblock {
-            if !out.is_empty() {
-                break;
-            }
             return Err(EAGAIN);
         }
         if proc.dead.load() {
@@ -3228,6 +3288,10 @@ impl CharDevice for BinderFile {
     fn write(&self, _: u64, _: &[u8]) -> VfsResult<usize> { Err(EINVAL) }
     fn ioctl(&self, cmd: u32, arg: u64) -> VfsResult<i64> {
         let tid = current_tid();
+        if cmd == crate::syscall_fs::DEV_FIONBIO {
+            self.nonblock.store(arg != 0);
+            return Ok(0);
+        }
         if cmd == BINDER_VERSION {
             let ver = BINDER_CURRENT_PROTOCOL_VERSION;
             if write_val(arg, &ver).is_err() { return Err(EFAULT); }
@@ -3464,7 +3528,7 @@ impl CharDevice for BinderFile {
             let mut new_rc = read_consumed;
             let mut rc_err: i32 = 0;
             if read_size > read_consumed {
-                match process_read_buffer(&self.proc, read_buffer, read_size, read_consumed, self.nonblock) {
+                match process_read_buffer(&self.proc, read_buffer, read_size, read_consumed, self.nonblock.load()) {
                     Ok(v) => new_rc = v,
                     Err(e) => rc_err = e,
                 }
@@ -3552,7 +3616,7 @@ impl CharDeviceNode for BinderDev {
             BINDER_PROCS_ACTIVE.store(true);
         }
         let nonblock = (flags & crate::process::O_NONBLOCK) != 0;
-        Ok(Some(vfs::CharDeviceHandle::new(Arc::new(BinderFile { proc, nonblock }))))
+        Ok(Some(vfs::CharDeviceHandle::new(Arc::new(BinderFile { proc, nonblock: AtomicBoolCell::new(nonblock) }))))
     }
 }
 

@@ -235,7 +235,10 @@ impl PidNs {
         pid_ns_chain_find(self.clone(), ancestor.id).is_some()
     }
 
-    pub fn register_host_id(self: &Arc<PidNs>, host_id: u32) -> Result<u32, i32> {
+    /// Gives `host_id` a number in this namespace and each one above it up to the
+    /// root (whose number is the host id). clone3's set_tid: `want[i]` is the number
+    /// asked for `i` levels above this one; levels past the list take the next free.
+    pub fn register_host_id(self: &Arc<PidNs>, host_id: u32, want: &[u32]) -> Result<u32, i32> {
         if self.id == 0 {
             return Ok(host_id);
         }
@@ -259,9 +262,17 @@ impl PidNs {
             decreases chain.len(),
         {
             let Some(ns) = chain.pop() else { break };
+            let depth: usize = if self.level >= ns.level { (self.level - ns.level) as usize } else { usize::MAX };
             let res = {
                 let mut g = ns.map.lock_irqsave_inv();
-                let r = g.borrow_mut().register_id(host_id);
+                let r = if depth < want.len() {
+                    match g.borrow_mut().register_id_at(host_id, want[depth]) {
+                        Ok(vp) => Ok((vp, true)),
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    g.borrow_mut().register_id(host_id)
+                };
                 g.unlock();
                 r
             };
@@ -767,27 +778,70 @@ pub fn ns_capable(target: &Arc<UserNs>, cap: u32) -> bool {
         Some(u) => u,
         None => current().user,
     };
+    let has_cap = (c.cap_eff & (1u64 << (cap as u64))) != 0;
     let mut ns = target.clone();
     loop
         invariant
             cap < 64u32,
         decreases ns.level,
     {
-        if ns.id == mine.id {
-            return (c.cap_eff & (1u64 << (cap as u64))) != 0;
-        }
-        if ns.level <= mine.level {
-            return false;
+        let parent = match &ns.parent {
+            Some(p) => Some((p.id, p.level)),
+            None => None,
+        };
+        match ns_cap_step(ns.id, ns.level, ns.owner, parent, mine.id, mine.level, c.euid, has_cap) {
+            Some(r) => return r,
+            None => {}
         }
         match ns.parent.clone() {
             Some(p) if p.level < ns.level => {
-                if p.id == mine.id && ns.owner == c.euid {
-                    return true;
-                }
                 ns = p;
             }
             _ => return false,
         }
+    }
+}
+
+/// One level of cap_capable()'s walk up from the target's user namespace
+/// `ns`: Some(answer) once decided, None to go on to its parent. In the
+/// caller's own namespace its effective set decides; a namespace at or above
+/// the caller's level that is not the caller's gives nothing; a child of the
+/// caller's namespace created by the caller's euid gives everything.
+pub fn ns_cap_step(
+    ns_id: u32,
+    ns_level: u32,
+    ns_owner: u32,
+    parent: Option<(u32, u32)>,
+    mine_id: u32,
+    mine_level: u32,
+    euid: u32,
+    has_cap: bool,
+) -> (r: Option<bool>)
+    ensures
+        ns_id == mine_id ==> r == Some(has_cap),
+        (ns_id != mine_id && ns_level <= mine_level) ==> r == Some(false),
+        r == Some(true) ==> (ns_id == mine_id && has_cap) || (ns_id != mine_id && ns_level > mine_level
+            && parent.is_some() && parent.unwrap().0 == mine_id && parent.unwrap().1 < ns_level && ns_owner == euid),
+        r.is_none() ==> ns_id != mine_id && ns_level > mine_level && parent.is_some()
+            && parent.unwrap().1 < ns_level && !(parent.unwrap().0 == mine_id && ns_owner == euid),
+{
+    if ns_id == mine_id {
+        return Some(has_cap);
+    }
+    if ns_level <= mine_level {
+        return Some(false);
+    }
+    match parent {
+        Some((pid, plevel)) => {
+            if plevel >= ns_level {
+                Some(false)
+            } else if pid == mine_id && ns_owner == euid {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        None => Some(false),
     }
 }
 
@@ -959,7 +1013,7 @@ pub fn sys_unshare(flags: u64) -> Result<i64, i32> {
     let vroot = crate::storage::ns().root(); // it sleeps: not under the fs lock
     let chrooted = p.fs.lock_irqsave().root != vroot;
     let old = p.ns.lock_irqsave().clone();
-    let cred = p.cred();
+    let cred = crate::perm::current();
     let (n, c) = copy(f & ALL_NS, &old, &cred, chrooted, true)?;
     if (f & clone_files) != 0 {
         process::unshare_files(&p)?;
@@ -989,8 +1043,12 @@ pub fn sys_unshare(flags: u64) -> Result<i64, i32> {
     p.ns_is_init_mnt.store(is_init_mnt);
     p.ns_is_init_pid.store(is_init_pid);
     p.ns_is_all_init.store(is_all_init);
-    *p.cred.lock_irqsave() = c;
-    p.sync_cred_mirrors(&c);
+    {
+        let me = process::current_thread();
+        let ths = p.threads.lock_irqsave().clone();
+        let mut g = p.cred.lock_irqsave();
+        let _ = p.commit_cred_locked(&mut *g, &me, &ths, c, false);
+    }
     Ok(0)
 }
 
@@ -1129,14 +1187,16 @@ pub fn sys_setns(fd: i32, nstype: u64) -> (res: Result<i64, i32>)
                 me.ns_is_all_init.store(all_init);
             }
             if joining_user {
-                let mut c = *me.cred.lock_irqsave();
+                let mut c = perm::current();
                 c.userns = tgt.user.id;
                 c.cap_inh = 0;
                 c.cap_prm = perm::CAP_FULL;
                 c.cap_eff = perm::CAP_FULL;
                 c.cap_bnd = perm::CAP_FULL;
-                *me.cred.lock_irqsave() = c;
-                me.sync_cred_mirrors(&c);
+                let me_t = process::current_thread();
+                let ths = me.threads.lock_irqsave().clone();
+                let mut g = me.cred.lock_irqsave();
+                let _ = me.commit_cred_locked(&mut *g, &me_t, &ths, c, false);
             }
             if (nstype & CLONE_NEWTIME) != 0 {
                 let mm = me.mm.lock_irqsave().clone();
@@ -1323,14 +1383,16 @@ pub fn sys_setns(fd: i32, nstype: u64) -> (res: Result<i64, i32>)
             return Err(EPERM);
         }
         me.ns.lock_irqsave().user = target.clone();
-        let mut c = *me.cred.lock_irqsave();
+        let mut c = perm::current();
         c.userns = target.id;
         c.cap_inh = 0;
         c.cap_prm = perm::CAP_FULL;
         c.cap_eff = perm::CAP_FULL;
         c.cap_bnd = perm::CAP_FULL;
-        *me.cred.lock_irqsave() = c;
-        me.sync_cred_mirrors(&c);
+        let me_t = process::current_thread();
+        let ths = me.threads.lock_irqsave().clone();
+        let mut g = me.cred.lock_irqsave();
+        let _ = me.commit_cred_locked(&mut *g, &me_t, &ths, c, false);
     } else if vfs::vops::str_eq(kind, "pid") || vfs::vops::str_eq(kind, "pid_for_children") {
         let target = if let Some(PinnedNs::Pid(ref p)) = f.pinned_ns {
             p.clone()
@@ -1628,8 +1690,8 @@ pub fn write_timens_offsets(p: &process::Process, data: &[u8]) -> Result<usize, 
 
 /// A host id, as the calling process's user namespace sees it.
 pub fn uid_to_ns(id: u32) -> u32 {
-    if let Some(p) = process::current_process() {
-        if p.cred_userns.load_relaxed() == 0 {
+    if process::current_process().is_some() {
+        if crate::sched::current_cred_userns_fast() == 0 {
             return id;
         }
     }
@@ -1637,8 +1699,8 @@ pub fn uid_to_ns(id: u32) -> u32 {
     if u.id == 0 { id } else { u.from_host(id, false) }
 }
 pub fn gid_to_ns(id: u32) -> u32 {
-    if let Some(p) = process::current_process() {
-        if p.cred_userns.load_relaxed() == 0 {
+    if process::current_process().is_some() {
+        if crate::sched::current_cred_userns_fast() == 0 {
             return id;
         }
     }
@@ -1646,8 +1708,8 @@ pub fn gid_to_ns(id: u32) -> u32 {
     if u.id == 0 { id } else { u.from_host(id, true) }
 }
 pub fn gid_from_ns(id: u32) -> Option<u32> {
-    if let Some(p) = process::current_process() {
-        if p.cred_userns.load_relaxed() == 0 {
+    if process::current_process().is_some() {
+        if crate::sched::current_cred_userns_fast() == 0 {
             return Some(id);
         }
     }

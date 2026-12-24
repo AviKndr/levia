@@ -52,6 +52,18 @@ pub const ERESTART_RESTARTBLOCK: i32 = 516;
 pub const NR_RESTART_SYSCALL: u64 = 128;
 pub const EINTR: i32 = 4;
 
+/// A call that sets a signal mask for its duration (ppoll, pselect6,
+/// epoll_pwait) leaves that mask in force past its return only when a
+/// signal interrupted it; it is then restored once the signal is handled.
+/// Any other result restores it at once: restore_saved_sigmask_unless() in
+/// poll_select_finish() and epoll_pwait().
+pub fn call_mask_outlives_return(err: i32) -> (res: bool)
+    ensures
+        res <==> (err == EINTR || err == ERESTARTSYS || err == ERESTARTNOHAND),
+{
+    err == EINTR || err == ERESTARTSYS || err == ERESTARTNOHAND
+}
+
 pub const SA_NOCLDSTOP: u64 = 1;
 #[allow(dead_code)]
 pub const SA_SIGINFO: u64 = 4;
@@ -70,7 +82,12 @@ pub const SIG_SETMASK: i32 = 2;
 #[allow(dead_code)]
 pub const SS_ONSTACK: i32 = 1;
 pub const SS_DISABLE: i32 = 2;
-pub const MINSIGSTKSZ: u64 = 2048;
+/// arm64's MINSIGSTKSZ (arch/arm64/include/uapi/asm/signal.h), also the
+/// AT_MINSIGSTKSZ the ELF loader reports.
+pub const MINSIGSTKSZ: u64 = 5120;
+/// SS_AUTODISARM: accepted as Linux accepts it; Levia does not disarm the
+/// stack during the handler (README known gaps).
+pub const SS_AUTODISARM: i32 = i32::MIN;
 
 pub const UNBLOCKABLE: u64 = (1u64 << (SIGKILL - 1u32)) | (1u64 << (SIGSTOP - 1u32));
 
@@ -79,6 +96,42 @@ pub type Info = [u8; 128];
 
 pub const SI_USER: i32 = 0;
 pub const SI_KERNEL: i32 = 0x80;
+/// SIGPOLL si_code values: the reason kill_fasync() was called.
+pub const POLL_IN: i32 = 1;
+pub const POLL_OUT: i32 = 2;
+pub const POLL_MSG: i32 = 3;
+pub const POLL_ERR: i32 = 4;
+pub const POLL_PRI: i32 = 5;
+pub const POLL_HUP: i32 = 6;
+
+/// band_table[] in fs/fcntl.c: the poll bits si_band carries for each POLL_* reason
+/// (~0 for any other, as send_sigio_to_task() does).
+pub const fn poll_reason_band(reason: i32) -> (band: u64)
+    ensures
+        reason == POLL_IN ==> band == 0x41u64,
+        reason == POLL_OUT ==> band == 0x304u64,
+        reason == POLL_MSG ==> band == 0x441u64,
+        reason == POLL_ERR ==> band == 0x8u64,
+        reason == POLL_PRI ==> band == 0x82u64,
+        reason == POLL_HUP ==> band == 0x18u64,
+        (reason < POLL_IN || reason > POLL_HUP) ==> band == 0xffff_ffff_ffff_ffffu64,
+{
+    if reason == POLL_IN {
+        0x41 // EPOLLIN | EPOLLRDNORM
+    } else if reason == POLL_OUT {
+        0x304 // EPOLLOUT | EPOLLWRNORM | EPOLLWRBAND
+    } else if reason == POLL_MSG {
+        0x441 // EPOLLIN | EPOLLRDNORM | EPOLLMSG
+    } else if reason == POLL_ERR {
+        0x8 // EPOLLERR
+    } else if reason == POLL_PRI {
+        0x82 // EPOLLPRI | EPOLLRDBAND
+    } else if reason == POLL_HUP {
+        0x18 // EPOLLHUP | EPOLLERR
+    } else {
+        0xffff_ffff_ffff_ffff
+    }
+}
 #[allow(dead_code)]
 pub const SI_QUEUE: i32 = -1;
 pub const SI_TIMER: i32 = -2;
@@ -559,6 +612,11 @@ pub const fn validate_sigaltstack(
 ) -> (res: Result<(u64, u64, i32), i32>)
     ensures
         cur_on_alt ==> res == Err::<(u64, u64, i32), i32>(-1i32),
+        !cur_on_alt && (ss_flags & !SS_AUTODISARM) != 0i32 && (ss_flags & !SS_AUTODISARM) != SS_ONSTACK
+            && (ss_flags & !SS_AUTODISARM) != SS_DISABLE ==> res == Err::<(u64, u64, i32), i32>(-22i32),
+        res.is_err() ==> (res.unwrap_err() == -1i32 || res.unwrap_err() == -22i32
+            || res.unwrap_err() == -12i32 || res.unwrap_err() == -14i32),
+        res.is_ok() ==> (res.unwrap().2 == 0i32 || res.unwrap().2 == SS_DISABLE),
         res.is_ok() && res.unwrap().2 == SS_DISABLE ==> (res.unwrap().0 == 0u64 && res.unwrap().1 == 0u64),
         res.is_ok() && res.unwrap().2 == 0i32 ==> (
             res.unwrap().1 >= MINSIGSTKSZ
@@ -568,10 +626,12 @@ pub const fn validate_sigaltstack(
     if cur_on_alt {
         return Err(-1);
     }
-    if ss_flags != 0 && ss_flags != SS_DISABLE {
+    // do_sigaltstack(): the mode, less SS_FLAG_BITS, is 0, SS_ONSTACK or SS_DISABLE.
+    let mode = ss_flags & !SS_AUTODISARM;
+    if mode != 0 && mode != SS_ONSTACK && mode != SS_DISABLE {
         return Err(-22);
     }
-    if ss_flags == SS_DISABLE {
+    if mode == SS_DISABLE {
         return Ok((0, 0, SS_DISABLE));
     }
     if ss_size < MINSIGSTKSZ {
@@ -748,6 +808,18 @@ pub const fn is_restart_errno(ret: i64) -> (yes: bool) {
         || ret == -(ERESTARTNOINTR as i64)
         || ret == -(ERESTARTNOHAND as i64)
         || ret == -(ERESTART_RESTARTBLOCK as i64)
+}
+
+/// Whether a clock's time is wall-clock time, counted from the Unix epoch:
+/// CLOCK_REALTIME (0), CLOCK_REALTIME_ALARM (8) and CLOCK_TAI (11). TAI is
+/// REALTIME plus the kernel's TAI offset, which is 0 here (adjtimex reports
+/// `tai` 0). An absolute deadline on such a clock has to be converted to the
+/// monotonic clock that kernel deadlines are kept in.
+pub const fn clock_is_wall_time(clk: u32) -> (res: bool)
+    ensures
+        res <==> (clk == 0u32 || clk == 8u32 || clk == 11u32),
+{
+    clk == 0 || clk == 8 || clk == 11
 }
 
 /// Decode static (`2`, `3`) or dynamic (`clk < 0`) POSIX CPU clock IDs into
@@ -1383,6 +1455,33 @@ pub const fn deliverable_nonzero(own: u64, shared: u64, blocked: u64) -> (yes: b
     yes
 }
 
+/// The pending signals `blocked` does not hold back (SIGKILL and SIGSTOP never are).
+pub const fn deliverable_bits(own: u64, shared: u64, blocked: u64) -> (m: u64)
+    ensures
+        m == (own | shared) & !spec_sanitize_mask(blocked),
+        (m != 0u64) <==> (spec_deliverable_mask(own, blocked) != 0u64 || spec_deliverable_mask(shared, blocked) != 0u64),
+{
+    let eff = sanitize_sigmask(blocked);
+    let m = (own | shared) & !eff;
+    proof {
+        assert((((own | shared) & !eff) != 0u64) <==> ((own & !eff) != 0u64 || (shared & !eff) != 0u64)) by (bit_vector);
+    }
+    m
+}
+
+/// Whether the default action of `sig` ends the process (Term or Core): every signal
+/// that `default_action` does not class as Ignore, Stop or Cont.
+pub const fn kills_by_default(sig: u32) -> (yes: bool)
+    ensures
+        yes <==> (spec_valid_sig(sig)
+            && !(sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT
+                || sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU)),
+{
+    1 <= sig && sig <= 64
+        && !(sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH || sig == SIGCONT
+            || sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU)
+}
+
 pub const fn has_exit_work(deliverable: bool, stopped: bool, ptrace_stopped: bool) -> (yes: bool)
     ensures yes <==> (deliverable || stopped || ptrace_stopped),
 {
@@ -1588,6 +1687,117 @@ pub fn dequeue_sigq_entry(q: &mut Vec<(u32, Info)>, sig: u32) -> (out: (Info, bo
     (taken, false)
 }
 
+/// Drop every queued entry whose signal is in `mask`, as prepare_signal()'s
+/// flush_sigqueue_mask() does when SIGCONT meets queued stop signals or a stop
+/// signal meets a queued SIGCONT.
+pub fn sigq_remove_mask(q: &mut Vec<(u32, Info)>, mask: u64)
+    ensures
+        final(q).len() <= old(q).len(),
+        forall|k: int| 0 <= k < final(q).len() ==> (spec_sig_bit((#[trigger] final(q)[k]).0) & mask) == 0u64,
+{
+    let n = q.len();
+    let mut out: Vec<(u32, Info)> = Vec::new();
+    let mut k: usize = 0;
+    while k < n
+        invariant
+            0 <= k <= n,
+            n == q.len(),
+            out.len() <= k,
+            forall|m: int| 0 <= m < out.len() ==> (spec_sig_bit((#[trigger] out[m]).0) & mask) == 0u64,
+        decreases n - k,
+    {
+        let s = q[k].0;
+        if (bit(s) & mask) == 0 {
+            let si = q[k].1;
+            out.push((s, si));
+        }
+        k += 1;
+    }
+    *q = out;
+}
+
+/// A process as will_become_orphaned_pgrp() and has_stopped_jobs() see it.
+#[derive(Clone, Copy)]
+pub struct PgrpMember {
+    pub pgid: u32,
+    pub pid: u32,
+    pub sid: u32,
+    pub parent_pid: u32,
+    pub parent_pgid: u32,
+    pub parent_sid: u32,
+    pub alive: bool,
+    pub stopped: bool,
+}
+
+/// `m` ties group `pgid` to the rest of its session: a live member other than
+/// `ignored` whose parent is not init and sits in another group of the same
+/// session.
+pub open spec fn spec_pgrp_link(m: PgrpMember, pgid: u32, ignored: u32) -> bool {
+    m.pgid == pgid && m.alive && m.pid != ignored && m.parent_pid != 1u32
+        && m.parent_pgid != pgid && m.parent_sid == m.sid
+}
+
+/// will_become_orphaned_pgrp(): no member but `ignored` ties group `pgid` to
+/// another group of its session. The job-control stop signals do nothing in
+/// such a group, and an exit that orphans one with a stopped member sends it
+/// SIGHUP and SIGCONT.
+pub fn pgrp_will_be_orphaned(ms: &Vec<PgrpMember>, pgid: u32, ignored: u32) -> (yes: bool)
+    ensures
+        yes <==> (forall|k: int| 0 <= k < ms@.len() ==> !spec_pgrp_link(#[trigger] ms@[k], pgid, ignored)),
+{
+    let n = ms.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == ms@.len(),
+            forall|k: int| 0 <= k < i ==> !spec_pgrp_link(#[trigger] ms@[k], pgid, ignored),
+        decreases n - i,
+    {
+        let m = ms[i];
+        if m.pgid == pgid && m.alive && m.pid != ignored && m.parent_pid != 1u32
+            && m.parent_pgid != pgid && m.parent_sid == m.sid
+        {
+            assert(spec_pgrp_link(ms@[i as int], pgid, ignored));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// has_stopped_jobs(): some member of group `pgid` is stopped.
+pub fn pgrp_has_stopped(ms: &Vec<PgrpMember>, pgid: u32) -> (yes: bool)
+    ensures
+        yes <==> (exists|k: int| 0 <= k < ms@.len() && (#[trigger] ms@[k]).pgid == pgid && ms@[k].stopped),
+{
+    let n = ms.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 <= i <= n,
+            n == ms@.len(),
+            forall|k: int| 0 <= k < i ==> !((#[trigger] ms@[k]).pgid == pgid && ms@[k].stopped),
+        decreases n - i,
+    {
+        if ms[i].pgid == pgid && ms[i].stopped {
+            assert(ms@[i as int].pgid == pgid && ms@[i as int].stopped);
+            return true;
+        }
+        i += 1;
+    }
+    true && false
+}
+
+/// The code a group-stop trap reports (do_jobctl_trap()): the stop signal,
+/// with PTRACE_EVENT_STOP above it for a seized tracee.
+pub const fn group_stop_trap_code(sig: u32, seized: bool) -> (code: u32)
+    requires sig <= 64,
+    ensures code == if seized { sig | (128u32 << 8u32) } else { sig },
+{
+    if seized { sig | (128u32 << 8u32) } else { sig }
+}
+
 pub const fn prepare_force_sig(
     sig: u32,
     sa_handler: usize,
@@ -1717,7 +1927,12 @@ pub const fn restart_remaining_timespec(deadline_ns: u64, now_ns: u64) -> (ts: u
     }
 }
 
-pub const fn timer_arm_delay_ns(at: u64, cur: u64, is_cpu_clk: bool) -> (delay: u64) {
+pub const fn timer_arm_delay_ns(at: u64, cur: u64, is_cpu_clk: bool) -> (delay: u64)
+    ensures
+        at <= cur ==> delay == 0,
+        at > cur ==> delay >= at - cur,
+        at > cur && is_cpu_clk ==> delay >= 1_000_000,
+{
     let raw = at.saturating_sub(cur);
     if raw == 0 {
         0
@@ -1728,7 +1943,28 @@ pub const fn timer_arm_delay_ns(at: u64, cur: u64, is_cpu_clk: bool) -> (delay: 
     }
 }
 
-pub const fn timer_clamp_overrun_add(cur_overrun: i32, missed: u64, extra: u64) -> (next: i32) {
+/// The wait before a process CPU clock short of `at` can reach it, with
+/// `running` threads using time at once. At least 1 ms.
+pub const fn process_cpu_timer_delay_ns(at: u64, cur: u64, running: u64) -> (delay: u64)
+    ensures
+        at <= cur ==> delay == 0,
+        at > cur ==> delay >= 1_000_000,
+        at > cur ==> delay <= 1_000_000 || delay <= at - cur,
+{
+    if at <= cur {
+        0
+    } else {
+        let left = at - cur;
+        let part = if running > 1 { left / running } else { left };
+        if part < 1_000_000u64 { 1_000_000u64 } else { part }
+    }
+}
+
+pub const fn timer_clamp_overrun_add(cur_overrun: i32, missed: u64, extra: u64) -> (next: i32)
+    ensures
+        next >= cur_overrun,
+        missed == 0 && extra == 0 ==> next == cur_overrun,
+{
     let sum = missed.saturating_add(extra);
     let max_i32 = i32::MAX as u64;
     let delta = if sum > max_i32 { i32::MAX } else { sum as i32 };

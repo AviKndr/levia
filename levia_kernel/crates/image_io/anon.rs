@@ -320,8 +320,10 @@ pub const EPOLLWAKEUP: u32 = 1u32 << 29;
 pub const EPOLL_CTL_ADD: u32 = 1;
 pub const EPOLL_CTL_DEL: u32 = 2;
 pub const EPOLL_CTL_MOD: u32 = 3;
+/// EPOLLEXCLUSIVE_OK_BITS: EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLWAKEUP |
+/// EPOLLET | EPOLLEXCLUSIVE (no EPOLLPRI or EPOLLRDHUP).
 pub const EPOLL_EXCLUSIVE_OK: u32 =
-    EPOLLEXCLUSIVE | EPOLLIN | (POLLOUT as u32) | 0x2000 | 0x2 | 0x8 | 0x10 | EPOLLET | EPOLLWAKEUP;
+    EPOLLEXCLUSIVE | EPOLLIN | (POLLOUT as u32) | 0x8 | 0x10 | EPOLLET | EPOLLWAKEUP;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct EpollWatchState {
@@ -399,7 +401,7 @@ pub fn epoll_ctl_apply(events: u32) -> (w: EpollWatchState)
 }
 
 pub open spec fn spec_epoll_edge_mask() -> u16 {
-    POLLIN | POLLPRI | POLLERR | POLLHUP | POLLRDHUP
+    POLLIN | POLLOUT | POLLPRI | POLLERR | POLLHUP | POLLRDHUP
 }
 
 pub fn epoll_eval_watch(
@@ -432,7 +434,7 @@ pub fn epoll_eval_watch(
         return (None, EpollWatchState { events: w.events, last: cleared_last, last_gen: w.last_gen, disabled: w.disabled });
     }
     if (w.events & EPOLLET) != 0 {
-        let edge_bits: u16 = POLLIN | POLLPRI | POLLERR | POLLHUP | POLLRDHUP;
+        let edge_bits: u16 = POLLIN | POLLOUT | POLLPRI | POLLERR | POLLHUP | POLLRDHUP;
         let gen_edge = cur_gen != 0 && cur_gen != w.last_gen && ((now & edge_bits) != 0);
         if (now & !w.last) == 0 && !gen_edge {
             return (None, EpollWatchState { events: w.events, last: cleared_last, last_gen: w.last_gen, disabled: w.disabled });

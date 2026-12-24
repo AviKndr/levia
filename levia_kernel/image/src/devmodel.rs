@@ -1024,7 +1024,9 @@ fn sjoin3(a: &str, b: &str, c: &str) -> String {
     s
 }
 
-fn is_ascii_ws(b: u8) -> bool {
+fn is_ascii_ws(b: u8) -> (r: bool)
+    ensures r <==> (b == 0x20u8 || b == 0x09u8 || b == 0x0au8 || b == 0x0du8),
+{
     b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
 }
 

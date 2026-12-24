@@ -2,8 +2,8 @@
 #
 #   bazel build //levia_kernel/image
 #   cd ../../vm && IMAGE=$(bazel info bazel-bin)/rust_kernel/image/Image ./run.sh
-load("@rules_rust//rust:defs.bzl", "rust_static_library")
-load("//bazel:rust.bzl", "KERNEL_RUSTC_ENV", "KERNEL_RUSTC_FLAGS")
+load("@rules_rust//rust:defs.bzl", "rust_static_library", "rust_test")
+load("//bazel:rust.bzl", "HOST_TARGET_COMPATIBLE_WITH", "KERNEL_RUSTC_ENV", "KERNEL_RUSTC_FLAGS")
 load(":image.bzl", "rust_image", "rust_uts_release")
 
 package(default_visibility = ["//visibility:public"])
@@ -44,6 +44,7 @@ rust_static_library(
         "src/fanotify.rs",
         "src/fuse.rs",
         "src/futex.rs",
+        "src/gem.rs",
         "src/hotplug.rs",
         "src/input.rs",
         "src/io_uring.rs",
@@ -156,4 +157,27 @@ rust_image(
     name = "image",
     lib = ":image_lib",
     lds = "image.ld",
+)
+
+# The image's own files that need little of the rest of the kernel, run on the host.
+rust_test(
+    name = "image_host_test",
+    srcs = [
+        "src/devmodel.rs",
+        "src/gem.rs",
+        "src/net/xfrm.rs",
+        "src/net/xtables.rs",
+        "tests/tests.rs",
+    ],
+    crate_root = "tests/tests.rs",
+    edition = "2021",
+    proc_macro_deps = ["//levia_kernel/verus/erase"],
+    target_compatible_with = HOST_TARGET_COMPATIBLE_WITH,
+    deps = [
+        "//levia_kernel/crates/dt:dt_host",
+        "//levia_kernel/crates/image_io:image_io_host",
+        "//levia_kernel/crates/image_net:image_net_host",
+        "//levia_kernel/crates/sync:sync_host",
+        "//levia_kernel/crates/vfs:vfs_host",
+    ],
 )

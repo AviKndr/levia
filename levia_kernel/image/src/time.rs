@@ -362,7 +362,12 @@ struct Timer {
     action: Action,
 }
 
-fn timer_less(a_exp: u64, a_seq: u64, b_exp: u64, b_seq: u64) -> bool {
+fn timer_less(a_exp: u64, a_seq: u64, b_exp: u64, b_seq: u64) -> (less: bool)
+    ensures
+        less ==> a_exp <= b_exp,
+        a_exp == b_exp ==> less == (a_seq < b_seq),
+        a_exp != b_exp ==> less == (a_exp < b_exp),
+{
     a_exp < b_exp || (a_exp == b_exp && a_seq < b_seq)
 }
 
@@ -605,11 +610,8 @@ pub fn cpu_stop() {
 fn advance_timekeeper_ticks(cpu: usize, missed: u64, now_cnt: u64, mono_ns: u64) {
     let tk = crate::hotplug::timekeeper();
     let is_tk = cpu == tk;
-    let mut prev_j: u64 = 0;
-    let mut new_j: u64 = 0;
-    let mut slew_active = false;
     if is_tk {
-        slew_active = NTP_SLEW_ACTIVE.load_relaxed();
+        let slew_active = NTP_SLEW_ACTIVE.load_relaxed();
         if slew_active {
             let mut ntp = NTP_STATE.lock_irqsave();
             let el = mono_ns.saturating_sub(ntp.last_slew_ns);
@@ -620,8 +622,7 @@ fn advance_timekeeper_ticks(cpu: usize, missed: u64, now_cnt: u64, mono_ns: u64)
             }
         }
         let delta_j = missed.saturating_add(1);
-        prev_j = JIFFIES.fetch_add(delta_j);
-        new_j = prev_j.wrapping_add(delta_j);
+        let _ = JIFFIES.fetch_add(delta_j);
     }
     if REALTIME_BASE_SET.load_relaxed()
         && (is_tk || (tk < MAX_CPUS && CPU_TIME.on(tk).tick_stopped.load_relaxed()))
@@ -636,7 +637,16 @@ fn advance_timekeeper_ticks(cpu: usize, missed: u64, now_cnt: u64, mono_ns: u64)
             RT_COARSE.sec.store(rs);
         }
     }
-    if is_tk && (slew_active || (prev_j >> 5u64) != (new_j >> 5u64)) {
+    // update_vsyscall() runs at every timekeeping update, so the vDSO's
+    // coarse clocks are at most a tick old. b102 updated the page every 32
+    // ticks, and only on the timekeeper, and CLOCK_REALTIME_COARSE read up to
+    // 122 ms behind CLOCK_REALTIME (p85.c; stock: 7 ms). glibc's time() reads
+    // it: across a 3 s wait it counted 2 s in 12 of 66 trials started 10 to
+    // 110 ms after a second boundary (p86.c; stock and b103: none), which
+    // pidfd_test's whole-second checks would fail on. While the
+    // timekeeper's tick is stopped a ticking CPU keeps the page current, as
+    // it does RT_COARSE; vdso::update() never moves it backwards.
+    if is_tk || (tk < MAX_CPUS && CPU_TIME.on(tk).tick_stopped.load_relaxed()) {
         crate::vdso::update(now_cnt);
     }
 }
@@ -1108,7 +1118,7 @@ pub fn adjtimex_apply(
     set_sec: i64,
     set_sub: i64,
 ) -> Result<([i64; 8], i32, u64), i32> {
-    sched::ntp_validate_timex(modes, tick, set_sec, set_sub, crate::perm::has(crate::perm::CAP_SYS_TIME))?;
+    sched::ntp_validate_timex(modes, tick, set_sec, set_sub, freq, crate::perm::has(crate::perm::CAP_SYS_TIME))?;
     if modes & sched::ADJ_SETOFFSET != 0 {
         let ns = if modes & sched::ADJ_NANO != 0 {
             set_sub

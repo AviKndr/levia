@@ -91,20 +91,6 @@ pub fn should_add_secondary_cpu(aff: u64, me: u64, n: usize) -> (add: bool)
     aff != me && is_valid_cpu(n)
 }
 
-pub fn cache_line_align_down(addr: u64) -> (aligned: u64)
-    ensures
-        aligned <= addr,
-        (aligned & 63u64) == 0u64,
-        addr - aligned < CACHE_LINE_SIZE,
-{
-    let a = addr & !63;
-    proof {
-        assert((a <= addr) && ((a & 63u64) == 0u64) && (addr - a < 64u64)) by (bit_vector)
-            requires a == (addr & !63u64);
-    }
-    a
-}
-
 pub fn encode_last_cpu_on(aff_before: i64, ret: i64) -> (packed: u64) {
     ((aff_before as u64) << 32) | (ret as u32 as u64)
 }
@@ -817,17 +803,25 @@ pub fn membarrier_ipi(cpu_mask: u64) {
         decreases MAX_CPUS - c3,
     {
         if ((target_mask >> c3) & 1u64) != 0 {
-            let mut spins: u32 = 0;
+            // Wait until the target acks or goes offline, as Linux
+            // smp_call_function_many(wait=1) does: returning early would let
+            // sys_membarrier report a barrier that never happened. Re-send the
+            // IPI periodically in case the first one was coalesced or lost.
+            // The u64 bound only satisfies the termination proof: it is never
+            // reached in practice (2^64 spins).
+            let mut spins: u64 = 0;
             while MEMBARRIER_ACK[c3].load() != seq
                 && is_cpu_online_mask(ONLINE.load(), c3)
-                && spins < 10_000_000u32
+                && spins < u64::MAX
                 invariant
                     0 <= c3 < MAX_CPUS,
-                    0 <= spins <= 10_000_000u32,
-                decreases 10_000_000u32 - spins,
+                decreases u64::MAX - spins,
             {
                 crate::sysreg::spin_loop_hint();
                 spins += 1;
+                if spins & 0xf_ffffu64 == 0 {
+                    crate::gic::send_ipi(c3, crate::gic::IPI_CALL_FUNC);
+                }
             }
         }
         c3 += 1;
@@ -848,14 +842,28 @@ pub(crate) struct BootParams {
     pub(crate) pac_active: u64,         // offset 112: 1 if kernel FEAT_PAuth active
     pub(crate) apia_lo: u64,            // offset 120: boot kernel APIAKeyLo_EL1
     pub(crate) apia_hi: u64,            // offset 128: boot kernel APIAKeyHi_EL1
+    // offset 136, for hotplug_cpu_off_park (x6), all physical: boot_l0,
+    // &park[4] (an empty kexec segment list), secondary_entry,
+    // kexec_trampoline_start.
+    pub(crate) park: [u64; 8],
 }
 
 #[no_mangle]
 pub(crate) static mut SECONDARY_BOOT: BootParams = BootParams {
     mair: 0, tcr: 0, ttbr0: 0, ttbr1: 0, sctlr: 0, vbar: 0, stacks: [0; MAX_CPUS],
-    pac_active: 0, apia_lo: 0, apia_hi: 0,
+    pac_active: 0, apia_lo: 0, apia_hi: 0, park: [0; 8],
 };
 
+// hotplug_cpu_off_park: if CPU_OFF returns (HVF), the CPU waits for
+// STATE[cpu] == UP_REQUESTED and then enters secondary_entry the way PSCI
+// CPU_ON would, with the MMU and caches off, at its physical address: it goes
+// through kexec_trampoline_start with an empty segment list.
+// After a kexec the kernel's page tables it ran on are gone, so it leaves them
+// before CPU_OFF: it runs from the boot identity map, which the next kernel
+// builds again at the same place, and uses only physical addresses. Until
+// batch 66 it read SECONDARY_BOOT.park through the old tables afterwards,
+// which worked only while the TLB held that page (m12b boot 2: CPUs 1-3 never
+// came back when the linker put it more than 16 KiB from STATE).
 core::arch::global_asm!(
     r#"
     .section .text, "ax", @progbits
@@ -864,53 +872,52 @@ core::arch::global_asm!(
 hotplug_cpu_off_park:
     bti     c
     // x0 = cpu, x1 = hvc (1=hvc, 0=smc), x2 = &STATE[cpu], x3 = &OFF_RESULT[cpu],
-    // x4 = &CPU_OFF_RETURNED, x5 = &CPU_OFF_RESUMED.
-    // Never touches [sp] or SP_EL0 after entry: if PSCI CPU_OFF returns (e.g.
-    // across kexec under HVF) after the old boot stack / Task were overwritten,
-    // we wait on STATE[cpu] and branch directly to secondary_entry.
+    // x4 = &CPU_OFF_RETURNED, x5 = &CPU_OFF_RESUMED, x6 = &SECONDARY_BOOT.park.
+    // Never touches [sp] or SP_EL0 after entry: the old boot stack and Task
+    // may be overwritten by then. A linear-map address is LINEAR | physical.
     msr     daifset, #0xf
     msr     sp_el0, xzr
-    mov     x19, x0
-    mov     x20, x2
-    mov     x21, x3
-    mov     x22, x4
-    mov     x23, x5
-    mov     x24, x1
-    mov     x29, xzr
-    mov     x30, xzr
-    movz    x0, #0x0002
+    mov     x19, x0                 // x19-x27 survive the PSCI call (SMCCC)
+    and     x20, x2, #0xffffffffffff
+    and     x21, x3, #0xffffffffffff
+    and     x22, x4, #0xffffffffffff
+    and     x23, x5, #0xffffffffffff
+    ldp     x24, x26, [x6]          // boot_l0 (maps P at P), empty segment list
+    ldp     x25, x27, [x6, #16]     // secondary_entry, kexec_trampoline_start
+    msr     ttbr0_el1, x24
+    isb
+    adr     x9, 6f
+    and     x9, x9, #0xffffffffffff
+    br      x9
+6:  movz    x0, #0x0002
     movk    x0, #0x8400, lsl #16
-    mov     x1, xzr
-    mov     x2, xzr
-    mov     x3, xzr
-    cbz     x24, 1f
+    cbz     x1, 1f                  // CPU_OFF takes no arguments: x1 only picks the conduit
     hvc     #0
     b       2f
 1:
     smc     #0
 2:
-    tlbi    vmalle1
-    dsb     nsh
-    isb
     stlr    x0, [x21]
 3:
-    ldaxr   x6, [x22]
-    add     x6, x6, #1
-    stlxr   w7, x6, [x22]
+    ldaxr   x8, [x22]
+    add     x8, x8, #1
+    stlxr   w7, x8, [x22]
     cbnz    w7, 3b
 4:
-    ldar    x6, [x20]
-    cmp     x6, #3
+    ldar    x8, [x20]
+    cmp     x8, #3
     b.eq    5f
     wfe
     b       4b
 5:
-    ldaxr   x6, [x23]
-    add     x6, x6, #1
-    stlxr   w7, x6, [x23]
+    ldaxr   x8, [x23]
+    add     x8, x8, #1
+    stlxr   w7, x8, [x23]
     cbnz    w7, 5b
-    mov     x0, x19
-    b       secondary_entry
+    mov     x1, x26
+    mov     x2, x25
+    mov     x0, x19                 // the trampoline passes x0 on to x2
+    br      x27                     // physical: MMU, caches, PAC off there
 
     .balign 16
     .globl secondary_entry

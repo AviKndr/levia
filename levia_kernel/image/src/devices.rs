@@ -1822,7 +1822,7 @@ pub fn populate(fs: &vfs::FsHandle) {
         let _ = fs.create(net_ino, "tun", S_IFCHR | 0o666, mkdev(10, 200));
     }
     if let Ok(dh_ino) = mkdir_or_lookup_res(fs, root, "dma_heap", 0o755) {
-        let _ = fs.create(dh_ino, "system", S_IFCHR | 0o666, mkdev(249, 0));
+        let _ = fs.create(dh_ino, "system", S_IFCHR | 0o444, mkdev(249, 0));
     }
     let _ = fs.symlink(root, "fd", "/proc/self/fd");
     let _ = fs.symlink(root, "stdin", "/proc/self/fd/0");

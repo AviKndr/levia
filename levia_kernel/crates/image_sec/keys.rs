@@ -35,6 +35,7 @@ pub const KEYCTL_NEGATE: u32 = 13;
 pub const KEYCTL_SET_REQKEY_KEYRING: u32 = 14;
 pub const KEYCTL_SET_TIMEOUT: u32 = 15;
 pub const KEYCTL_ASSUME_AUTHORITY: u32 = 16;
+pub const KEYCTL_SESSION_TO_PARENT: u32 = 18;
 pub const KEYCTL_INVALIDATE: u32 = 21;
 pub const KEYCTL_GET_PERSISTENT: u32 = 22;
 pub const KEYCTL_MAX_CMD: u32 = KEYCTL_GET_PERSISTENT;
@@ -398,6 +399,7 @@ pub fn validate_keyctl_cmd(cmd: u32) -> (res: Result<u32, i32>)
         (cmd == KEYCTL_INSTANTIATE || cmd == KEYCTL_NEGATE || cmd == KEYCTL_ASSUME_AUTHORITY)
             ==> res == Err::<u32, i32>(EINVAL),
         (cmd > KEYCTL_MAX_CMD) ==> res == Err::<u32, i32>(EOPNOTSUPP),
+        cmd == KEYCTL_SESSION_TO_PARENT ==> res == Ok::<u32, i32>(cmd),
 {
     match cmd {
         KEYCTL_GET_KEYRING_ID
@@ -414,6 +416,7 @@ pub fn validate_keyctl_cmd(cmd: u32) -> (res: Result<u32, i32>)
         | KEYCTL_READ
         | KEYCTL_SET_REQKEY_KEYRING
         | KEYCTL_SET_TIMEOUT
+        | KEYCTL_SESSION_TO_PARENT
         | KEYCTL_INVALIDATE
         | KEYCTL_GET_PERSISTENT => Ok(cmd),
         KEYCTL_INSTANTIATE | KEYCTL_NEGATE | KEYCTL_ASSUME_AUTHORITY => Err(EINVAL),

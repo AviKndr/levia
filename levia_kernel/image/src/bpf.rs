@@ -6,6 +6,9 @@ extern crate alloc;
 
 use crate::anon::{install_anon, AnonFile, AnonHandle, PollHub, POLLIN, POLLOUT};
 use crate::module::{arch_exec_op, ArchExecOp};
+#[cfg(verus_keep_ghost)]
+use image_bpf::cells::spec_width_ok;
+use image_bpf::cells::{atomic_next, cells_load, cells_read, cells_store, cells_update, cells_write, ValBuf};
 use crate::process;
 use crate::syscall::file;
 use crate::uaccess::{copy_from_user, copy_to_user, read_cstr};
@@ -20,7 +23,7 @@ use sync::spin::SpinLock;
 use vfs::errno::*;
 use vfs::vops::{
     bytes_eq, bytes_slice_to_utf8_string, bytes_starts_with, str_eq, u16_from_be, u16_from_le,
-    u16_to_le, u32_from_be, u32_from_le, u32_to_le, u64_from_be, u64_from_le, u64_to_le,
+    u16_to_le, u32_from_be, u32_from_le, u32_to_le, u64_from_le, u64_to_le,
     vec_extend_from_slice, vec_from_slice, vec_zeroed,
 };
 use vfs::{Attr, DirEntry, FileSystem, Ino, SetAttr, StatFs, S_IFDIR, S_IFREG};
@@ -31,9 +34,9 @@ use vstd::prelude::*;
 use verus_erase::verus;
 
 pub use image_sec::bpf::{
-    branch_target, compute_prog_tag, eval_alu32_word, eval_alu64_word, eval_jmp_cond_word,
+    branch_target, compute_prog_tag, eval_alu32_word, eval_alu64_word, eval_end_word, eval_jmp_cond_word, eval_movsx_word,
     in_mem_region, insn_mem_bytes, jit_calc_order, lpm_prefix_matches, validate_btf_bytes,
-    validate_map_create, BpfInsn, BpfMapMeta, BPF_ABS, BPF_ADD, BPF_ALU, BPF_ALU64, BPF_ANY,
+    validate_map_create, BpfInsn, BpfMapMeta, BPF_ABS, BPF_ADD, BPF_ALU, BPF_ALU64,
     BPF_ATOMIC, BPF_ATOMIC_CMPXCHG, BPF_ATOMIC_FETCH, BPF_ATOMIC_XCHG, BPF_BTF_GET_FD_BY_ID,
     BPF_BTF_LOAD, BPF_CALL, BPF_CGROUP_DEVICE, BPF_CGROUP_GETSOCKOPT, BPF_CGROUP_INET4_BIND,
     BPF_CGROUP_INET4_CONNECT, BPF_CGROUP_INET6_BIND, BPF_CGROUP_INET6_CONNECT,
@@ -405,24 +408,6 @@ pub fn jit_emit_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Option
     jit_emit_buffer(&code)
 }
 
-pub proof fn theorem_jit_emit_soundness(code: Seq<u32>, img: JitImage)
-    requires
-        spec_aarch64_jit_code_valid(code),
-        spec_jit_image_sound(img),
-        img.len == code.len() * 4,
-    ensures
-        4 <= img.len && img.len <= 262_144,
-        (img.len % 4) == 0,
-        (img.len as u64) <= img.map_bytes,
-        img.map_bytes <= (4096usize << img.order) as u64,
-        img.base + img.map_bytes + 4096u64 <= BPF_JIT_VA_LIMIT,
-        forall|i: int| 0 <= i < code.len() ==> (
-            spec_aarch64_insn_valid(#[trigger] code[i])
-            && (i * 4 + 4) <= img.len
-        ),
-{
-}
-
 fn jit_compile_with_maps(insns: &[BpfInsn], map_tokens: &[u64]) -> (res: Option<JitImage>)
     ensures
         res.is_some() ==> spec_jit_image_sound(res.unwrap()),
@@ -751,18 +736,6 @@ fn u32_is_power_of_two(x: u32) -> bool {
     x != 0 && (x & (x - 1)) == 0
 }
 
-fn swap_u16(x: u16) -> u16 {
-    u16_from_be(u16_to_le(x))
-}
-
-fn swap_u32(x: u32) -> u32 {
-    u32_from_be(u32_to_le(x))
-}
-
-fn swap_u64(x: u64) -> u64 {
-    u64_from_be(u64_to_le(x))
-}
-
 fn push_u16_le(out: &mut Vec<u8>, v: u16) {
     let b = u16_to_le(v);
     vec_extend_from_slice(out, &b);
@@ -972,6 +945,30 @@ fn reg_next_id<T>(reg: &[(u32, T)], start: u32) -> Option<u32> {
     best
 }
 
+/// The entry with the longest prefix that covers `key`.
+fn lpm_find<V>(entries: &[(u32, Vec<u8>, V)], key: &[u8]) -> (res: Option<usize>)
+    ensures
+        res.is_some() ==> res.unwrap() < entries@.len(),
+{
+    let mut best_idx: Option<usize> = None;
+    let mut best_plen: u32 = 0;
+    let mut i: usize = 0;
+    while i < entries.len()
+        invariant
+            0 <= i <= entries@.len(),
+            best_idx.is_some() ==> best_idx.unwrap() < entries@.len(),
+        decreases entries@.len() - i,
+    {
+        let plen = entries[i].0;
+        if lpm_prefix_matches(key, entries[i].1.as_slice(), plen) && (best_idx.is_none() || plen >= best_plen) {
+            best_idx = Some(i);
+            best_plen = plen;
+        }
+        i += 1;
+    }
+    best_idx
+}
+
 fn kv_find<V>(entries: &[(Vec<u8>, V)], key: &[u8]) -> (res: Option<usize>)
     ensures
         res.is_some() ==> res.unwrap() < entries@.len(),
@@ -1043,27 +1040,27 @@ fn kv_lru_evict<T>(entries: &mut Vec<(Vec<u8>, (u64, T))>) {
     entries.remove(min_idx);
 }
 
-fn make_zero_percpu(ncpus: usize, vsz: usize) -> (out: Vec<Vec<u8>>)
+fn make_zero_percpu(ncpus: usize, vsz: usize) -> (out: Vec<Arc<ValBuf>>)
     ensures
         out@.len() == ncpus,
-        forall|k: int| 0 <= k < out@.len() ==> out@[k]@.len() == vsz,
+        forall|k: int| 0 <= k < out@.len() ==> (#[trigger] out@[k]).len == vsz,
 {
-    let mut per: Vec<Vec<u8>> = Vec::with_capacity(ncpus);
+    let mut per: Vec<Arc<ValBuf>> = Vec::with_capacity(ncpus);
     let mut c: usize = 0;
     while c < ncpus
         invariant
             0 <= c <= ncpus,
             per@.len() == c,
-            forall|k: int| 0 <= k < c ==> per@[k]@.len() == vsz,
+            forall|k: int| 0 <= k < c ==> (#[trigger] per@[k]).len == vsz,
         decreases ncpus - c,
     {
-        per.push(vec_zeroed(vsz));
+        per.push(Arc::new(ValBuf::zeroed(vsz)));
         c += 1;
     }
     per
 }
 
-fn gather_percpu_slices(slices: &[Vec<u8>], stride: usize, vsz: usize, ncpus: usize) -> Vec<u8> {
+fn gather_percpu_slices(slices: &[Arc<ValBuf>], stride: usize, vsz: usize, ncpus: usize) -> Vec<u8> {
     if ncpus == 0 {
         return Vec::new();
     }
@@ -1079,10 +1076,10 @@ fn gather_percpu_slices(slices: &[Vec<u8>], stride: usize, vsz: usize, ncpus: us
             out@.len() == total,
         decreases ncpus - c,
     {
-        let n = min_usize(vsz, slices[c].len());
+        let n = min_usize(vsz, slices[c].len);
         if let Some(off) = mul_checked_usize(c, stride) {
             if off <= out.len() && out.len() - off >= n {
-                slice_copy(&mut out, off, slices[c].as_slice(), 0, n);
+                slice_copy(&mut out, off, slices[c].to_vec().as_slice(), 0, n);
             }
         }
         c += 1;
@@ -1090,41 +1087,41 @@ fn gather_percpu_slices(slices: &[Vec<u8>], stride: usize, vsz: usize, ncpus: us
     out
 }
 
-fn split_percpu_val(val: &[u8], stride: usize, vsz: usize, ncpus: usize) -> (out: Vec<Vec<u8>>)
+fn split_percpu_val(val: &[u8], stride: usize, vsz: usize, ncpus: usize) -> (out: Vec<Arc<ValBuf>>)
     ensures
         out@.len() == ncpus,
-        forall|k: int| 0 <= k < out@.len() ==> out@[k]@.len() == vsz,
+        forall|k: int| 0 <= k < out@.len() ==> (#[trigger] out@[k]).len == vsz,
 {
-    let mut per: Vec<Vec<u8>> = Vec::with_capacity(ncpus);
+    let mut per: Vec<Arc<ValBuf>> = Vec::with_capacity(ncpus);
     let mut c: usize = 0;
     while c < ncpus
         invariant
             0 <= c <= ncpus,
             per@.len() == c,
-            forall|k: int| 0 <= k < c ==> per@[k]@.len() == vsz,
+            forall|k: int| 0 <= k < c ==> (#[trigger] per@[k]).len == vsz,
         decreases ncpus - c,
     {
         if let Some(off) = mul_checked_usize(c, stride) {
             if off <= val.len() && val.len() - off >= vsz {
-                per.push(vec_from_slice(&val[off..off + vsz]));
+                per.push(Arc::new(ValBuf::new(&val[off..off + vsz])));
             } else {
-                per.push(vec_zeroed(vsz));
+                per.push(Arc::new(ValBuf::zeroed(vsz)));
             }
         } else {
-            per.push(vec_zeroed(vsz));
+            per.push(Arc::new(ValBuf::zeroed(vsz)));
         }
         c += 1;
     }
     per
 }
 
-fn write_percpu_cpu(slices: &mut Vec<Vec<u8>>, cpu: usize, val: &[u8], vsz: usize) {
-    if cpu < slices.len() && val.len() >= vsz && slices[cpu].len() >= vsz {
-        slice_copy(&mut slices[cpu], 0, val, 0, vsz);
+fn write_percpu_cpu(slices: &[Arc<ValBuf>], cpu: usize, val: &[u8], vsz: usize) {
+    if cpu < slices.len() && val.len() >= vsz && slices[cpu].len >= vsz {
+        let _ = cells_write(slices[cpu].cells.as_slice(), 0, &val[..vsz]);
     }
 }
 
-fn write_percpu_all(slices: &mut Vec<Vec<u8>>, val: &[u8], stride: usize, vsz: usize, ncpus: usize) {
+fn write_percpu_all(slices: &[Arc<ValBuf>], val: &[u8], stride: usize, vsz: usize, ncpus: usize) {
     let mut c: usize = 0;
     while c < ncpus && c < slices.len()
         invariant
@@ -1133,8 +1130,8 @@ fn write_percpu_all(slices: &mut Vec<Vec<u8>>, val: &[u8], stride: usize, vsz: u
         decreases ncpus - c,
     {
         if let Some(off) = mul_checked_usize(c, stride) {
-            if off <= val.len() && val.len() - off >= vsz && slices[c].len() >= vsz {
-                slice_copy(&mut slices[c], 0, &val[off..off + vsz], 0, vsz);
+            if off <= val.len() && val.len() - off >= vsz && slices[c].len >= vsz {
+                let _ = cells_write(slices[c].cells.as_slice(), 0, &val[off..off + vsz]);
             }
         }
         c += 1;
@@ -1503,14 +1500,28 @@ pub(crate) struct RingbufState {
     producer_pos: u64,
 }
 
+/// Where a program finds a map value: the map's own words. A replaced or
+/// deleted element lives until the last program that looked it up ends, as
+/// RCU gives on Linux.
+pub(crate) enum ValRef {
+    Own(Arc<ValBuf>),
+    /// Words of the map's `fast_array_u64` from this index.
+    Fast(usize),
+    /// Frame of an array user space can map, and the offset in it.
+    Page(usize, usize),
+    /// A value of such an array that crosses a page: a copy, what it held, and
+    /// where it goes back to.
+    Split(Vec<u8>, Vec<u8>, usize),
+}
+
 pub(crate) enum MapStorage {
-    Hash(Vec<(Vec<u8>, Vec<u8>)>),
-    LruHash { map: Vec<(Vec<u8>, (u64, Vec<u8>))>, seq: u64 },
-    PerCpuHash(Vec<(Vec<u8>, Vec<Vec<u8>>)>),
-    LruPerCpuHash { map: Vec<(Vec<u8>, (u64, Vec<Vec<u8>>))>, seq: u64 },
-    Array(Vec<Vec<u8>>),
-    PerCpuArray(Vec<Vec<Vec<u8>>>),
-    LpmTrie(Vec<(u32, Vec<u8>, Vec<u8>)>),
+    Hash(Vec<(Vec<u8>, Arc<ValBuf>)>),
+    LruHash { map: Vec<(Vec<u8>, (u64, Arc<ValBuf>))>, seq: u64 },
+    PerCpuHash(Vec<(Vec<u8>, Vec<Arc<ValBuf>>)>),
+    LruPerCpuHash { map: Vec<(Vec<u8>, (u64, Vec<Arc<ValBuf>>))>, seq: u64 },
+    Array(Vec<Arc<ValBuf>>),
+    PerCpuArray(Vec<Vec<Arc<ValBuf>>>),
+    LpmTrie(Vec<(u32, Vec<u8>, Arc<ValBuf>)>),
     SockMap(Vec<Option<SockSlot>>),
     SockHash(Vec<(Vec<u8>, SockSlot)>),
     Ringbuf(RingbufState),
@@ -1706,7 +1717,7 @@ impl BpfMap {
         match (kind, st) {
             (0, MapStorage::Hash(m)) => {
                 match kv_find(m.as_slice(), key) {
-                    Some(i) => Ok(vec_from_slice(m[i].1.as_slice())),
+                    Some(i) => Ok(m[i].1.to_vec()),
                     None => Err(ENOENT),
                 }
             }
@@ -1715,7 +1726,7 @@ impl BpfMap {
                 match kv_find(map.as_slice(), key) {
                     Some(i) => {
                         map[i].1.0 = *seq;
-                        Ok(vec_from_slice(map[i].1.1.as_slice()))
+                        Ok(map[i].1.1.to_vec())
                     }
                     None => Err(ENOENT),
                 }
@@ -1726,7 +1737,7 @@ impl BpfMap {
                 if let Some(c) = cpu_opt {
                     let idx = if c < slices.len() { c } else { 0 };
                     if idx >= slices.len() { return Err(ENOENT); }
-                    return Ok(vec_from_slice(slices[idx].as_slice()));
+                    return Ok(slices[idx].to_vec());
                 }
                 Ok(gather_percpu_slices(slices.as_slice(), stride, vsz, ncpus))
             }
@@ -1738,7 +1749,7 @@ impl BpfMap {
                 if let Some(c) = cpu_opt {
                     let idx = if c < slices.len() { c } else { 0 };
                     if idx >= slices.len() { return Err(ENOENT); }
-                    return Ok(vec_from_slice(slices[idx].as_slice()));
+                    return Ok(slices[idx].to_vec());
                 }
                 Ok(gather_percpu_slices(slices.as_slice(), stride, vsz, ncpus))
             }
@@ -1751,7 +1762,7 @@ impl BpfMap {
                     mmap_frames_rw(mf.as_slice(), idx.saturating_mul(elem_sz), false, &[], &mut out);
                     Ok(out)
                 } else {
-                    Ok(vec_from_slice(a[idx].as_slice()))
+                    Ok(a[idx].to_vec())
                 }
             }
             (0, MapStorage::PerCpuArray(a)) => {
@@ -1761,31 +1772,13 @@ impl BpfMap {
                 if let Some(c) = cpu_opt {
                     let ci = if c < slices.len() { c } else { 0 };
                     if ci >= slices.len() { return Err(ENOENT); }
-                    return Ok(vec_from_slice(slices[ci].as_slice()));
+                    return Ok(slices[ci].to_vec());
                 }
                 Ok(gather_percpu_slices(slices.as_slice(), stride, vsz, ncpus))
             }
             (0, MapStorage::LpmTrie(entries)) => {
-                let mut best_idx: Option<usize> = None;
-                let mut best_plen: u32 = 0;
-                let mut i: usize = 0;
-                while i < entries.len()
-                    invariant
-                        0 <= i <= entries@.len(),
-                        best_idx.is_some() ==> best_idx.unwrap() < entries@.len(),
-                    decreases entries@.len() - i,
-                {
-                    let plen = entries[i].0;
-                    if lpm_prefix_matches(key, entries[i].1.as_slice(), plen) {
-                        if best_idx.is_none() || plen >= best_plen {
-                            best_idx = Some(i);
-                            best_plen = plen;
-                        }
-                    }
-                    i += 1;
-                }
-                match best_idx {
-                    Some(bi) => Ok(vec_from_slice(entries[bi].2.as_slice())),
+                match lpm_find(entries.as_slice(), key) {
+                    Some(bi) => Ok(entries[bi].2.to_vec()),
                     None => Err(ENOENT),
                 }
             }
@@ -1825,7 +1818,7 @@ impl BpfMap {
                 }
                 match ex {
                     Some(i) => {
-                        m[i].1 = vec_from_slice(&val[..vsz]);
+                        m[i].1 = Arc::new(ValBuf::new(&val[..vsz]));
                     }
                     None => {
                         let eff_max = if self.map_type == BPF_MAP_TYPE_SK_STORAGE && max_e == 0 {
@@ -1834,7 +1827,7 @@ impl BpfMap {
                             max_e
                         };
                         if m.len() >= eff_max { return Err(E2BIG); }
-                        m.push((vec_from_slice(key), vec_from_slice(&val[..vsz])));
+                        m.push((vec_from_slice(key), Arc::new(ValBuf::new(&val[..vsz]))));
                         #[verifier::truncate]
                         let ec = m.len() as u32;
                         self.entry_count.store(ec);
@@ -1851,13 +1844,13 @@ impl BpfMap {
                 }
                 match ex {
                     Some(i) => {
-                        map[i].1 = (*seq, vec_from_slice(&val[..vsz]));
+                        map[i].1 = (*seq, Arc::new(ValBuf::new(&val[..vsz])));
                     }
                     None => {
                         if map.len() >= max_e {
                             kv_lru_evict(map);
                         }
-                        map.push((vec_from_slice(key), (*seq, vec_from_slice(&val[..vsz]))));
+                        map.push((vec_from_slice(key), (*seq, Arc::new(ValBuf::new(&val[..vsz])))));
                         #[verifier::truncate]
                         let ec = map.len() as u32;
                         self.entry_count.store(ec);
@@ -1873,11 +1866,11 @@ impl BpfMap {
                 if let Some(c) = cpu_opt {
                     if val.len() < vsz { return Err(EINVAL); }
                     match ex {
-                        Some(i) => write_percpu_cpu(&mut m[i].1, c, val, vsz),
+                        Some(i) => write_percpu_cpu(m[i].1.as_slice(), c, val, vsz),
                         None => {
                             if m.len() >= max_e { return Err(E2BIG); }
-                            let mut per = make_zero_percpu(ncpus, vsz);
-                            write_percpu_cpu(&mut per, c, val, vsz);
+                            let per = make_zero_percpu(ncpus, vsz);
+                            write_percpu_cpu(per.as_slice(), c, val, vsz);
                             m.push((vec_from_slice(key), per));
                             #[verifier::truncate]
                             let ec = m.len() as u32;
@@ -1914,11 +1907,11 @@ impl BpfMap {
                     match idx_after {
                         Some(i) => {
                             map[i].1.0 = *seq;
-                            write_percpu_cpu(&mut map[i].1.1, c, val, vsz);
+                            write_percpu_cpu(map[i].1.1.as_slice(), c, val, vsz);
                         }
                         None => {
-                            let mut per = make_zero_percpu(ncpus, vsz);
-                            write_percpu_cpu(&mut per, c, val, vsz);
+                            let per = make_zero_percpu(ncpus, vsz);
+                            write_percpu_cpu(per.as_slice(), c, val, vsz);
                             map.push((vec_from_slice(key), (*seq, per)));
                         }
                     }
@@ -1943,8 +1936,8 @@ impl BpfMap {
                     Some(ref sv) => sv.as_slice(),
                     None => val,
                 };
-                if src.len() < vsz || a[idx].len() < vsz { return Err(EINVAL); }
-                slice_copy(&mut a[idx], 0, src, 0, vsz);
+                if src.len() < vsz || a[idx].len < vsz { return Err(EINVAL); }
+                let _ = cells_write(a[idx].cells.as_slice(), 0, &src[..vsz]);
                 if let Some(ref mf) = self.mmap_frames {
                     let elem_sz = align8_usize(vsz);
                     mmap_frames_rw(mf.as_slice(), idx.saturating_mul(elem_sz), true, &src[..vsz], &mut []);
@@ -1973,7 +1966,7 @@ impl BpfMap {
                 if idx >= a.len() { return Err(E2BIG); }
                 if let Some(c) = cpu_opt {
                     if val.len() < vsz { return Err(EINVAL); }
-                    write_percpu_cpu(&mut a[idx], c, val, vsz);
+                    write_percpu_cpu(a[idx].as_slice(), c, val, vsz);
                     if let Some(ref cells) = self.fast_array_u64 {
                         if vsz >= 8 && (vsz % 8) == 0 {
                             let words = vsz / 8;
@@ -1992,7 +1985,7 @@ impl BpfMap {
                         }
                     }
                 } else {
-                    write_percpu_all(&mut a[idx], val, stride, vsz, ncpus);
+                    write_percpu_all(a[idx].as_slice(), val, stride, vsz, ncpus);
                     if let Some(ref cells) = self.fast_array_u64 {
                         if vsz >= 8 && (vsz % 8) == 0 {
                             let words = vsz / 8;
@@ -2042,12 +2035,12 @@ impl BpfMap {
                 match found {
                     Some(fi) => {
                         if base_flags == BPF_NOEXIST { return Err(EEXIST); }
-                        entries[fi].2 = vec_from_slice(&val[..vsz]);
+                        entries[fi].2 = Arc::new(ValBuf::new(&val[..vsz]));
                     }
                     None => {
                         if base_flags == BPF_EXIST { return Err(ENOENT); }
                         if entries.len() >= max_e { return Err(E2BIG); }
-                        entries.push((plen, vec_from_slice(key), vec_from_slice(&val[..vsz])));
+                        entries.push((plen, vec_from_slice(key), Arc::new(ValBuf::new(&val[..vsz]))));
                         #[verifier::truncate]
                         let ec = entries.len() as u32;
                         self.entry_count.store(ec);
@@ -2154,6 +2147,129 @@ impl BpfMap {
                 Ok(Vec::new())
             }
             _ => Err(EINVAL),
+        }
+    }
+    /// The value a program's lookup of `key` returns a pointer to.
+    fn lookup_ref(&self, key: &[u8], cpu: usize) -> (r: Option<ValRef>)
+        ensures
+            // a value in the fast cells lies wholly in them
+            r matches Some(ValRef::Fast(base)) ==> self.fast_array_u64 is Some
+                && base + self.value_size / 8 <= self.fast_array_u64->0@.len(),
+            // and one in a frame does not leave it
+            r matches Some(ValRef::Page(pg, off)) ==> off + self.value_size <= 4096,
+    {
+        let ncpus = max_usize(crate::smp::possible(), 1);
+        let vsz = self.value_size as usize;
+        let ci = if cpu < ncpus { cpu } else { 0 };
+        if let Some(ref cells) = self.fast_array_u64 {
+            let idx = g32(key, 0) as usize;
+            let words = vsz / 8;
+            let row = if self.map_type == BPF_MAP_TYPE_PERCPU_ARRAY { idx.saturating_mul(ncpus).saturating_add(ci) } else { idx };
+            let base = row.saturating_mul(words);
+            if idx < self.max_entries as usize && base < cells.len() && words <= cells.len() - base {
+                return Some(ValRef::Fast(base));
+            }
+            return None;
+        }
+        if let Some(ref mf) = self.mmap_frames {
+            if self.map_type == BPF_MAP_TYPE_ARRAY {
+                let idx = g32(key, 0) as usize;
+                if idx >= self.max_entries as usize {
+                    return None;
+                }
+                let at = idx.saturating_mul(align8_usize(vsz));
+                if vsz <= 4096 && at % 4096 <= 4096 - vsz && at / 4096 < mf.len() {
+                    return Some(ValRef::Page(at / 4096, at % 4096));
+                }
+                let mut buf = vec_zeroed(vsz);
+                mmap_frames_rw(mf.as_slice(), at, false, &[], &mut buf);
+                let was = buf.clone();
+                return Some(ValRef::Split(buf, was, at));
+            }
+        }
+        if self.map_type == BPF_MAP_TYPE_SOCKMAP || self.map_type == BPF_MAP_TYPE_SOCKHASH {
+            // the socket's cookie, not a value a program can change
+            return match self.op(0, key, &[], 0, Some(cpu)) {
+                Ok(v) => Some(ValRef::Own(Arc::new(ValBuf::new(v.as_slice())))),
+                Err(_) => None,
+            };
+        }
+        let mut g = self.storage.lock_irqsave();
+        let st: &mut MapStorage = &mut *g;
+        match st {
+            MapStorage::Hash(m) => {
+                let i = kv_find(m.as_slice(), key)?;
+                Some(ValRef::Own(Arc::clone(&m[i].1)))
+            }
+            MapStorage::LruHash { map, seq } => {
+                *seq = seq.wrapping_add(1);
+                let i = kv_find(map.as_slice(), key)?;
+                map[i].1.0 = *seq;
+                Some(ValRef::Own(Arc::clone(&map[i].1.1)))
+            }
+            MapStorage::PerCpuHash(m) => {
+                let i = kv_find(m.as_slice(), key)?;
+                if ci >= m[i].1.len() { return None; }
+                Some(ValRef::Own(Arc::clone(&m[i].1[ci])))
+            }
+            MapStorage::LruPerCpuHash { map, seq } => {
+                *seq = seq.wrapping_add(1);
+                let i = kv_find(map.as_slice(), key)?;
+                map[i].1.0 = *seq;
+                if ci >= map[i].1.1.len() { return None; }
+                Some(ValRef::Own(Arc::clone(&map[i].1.1[ci])))
+            }
+            MapStorage::Array(a) => {
+                let idx = g32(key, 0) as usize;
+                if idx >= a.len() { return None; }
+                Some(ValRef::Own(Arc::clone(&a[idx])))
+            }
+            MapStorage::PerCpuArray(a) => {
+                let idx = g32(key, 0) as usize;
+                if idx >= a.len() || ci >= a[idx].len() { return None; }
+                Some(ValRef::Own(Arc::clone(&a[idx][ci])))
+            }
+            MapStorage::LpmTrie(entries) => {
+                let bi = lpm_find(entries.as_slice(), key)?;
+                Some(ValRef::Own(Arc::clone(&entries[bi].2)))
+            }
+            MapStorage::SockMap(_) | MapStorage::SockHash(_) | MapStorage::Ringbuf(_) => None,
+        }
+    }
+
+    /// The words of a value of this map; None for one in a frame or a copy.
+    fn ref_cells<'a>(&'a self, v: &'a ValRef) -> (r: Option<&'a [AtomicU64Cell]>)
+        ensures
+            r.is_some() ==> v is Own || v is Fast,
+    {
+        match v {
+            ValRef::Own(b) => Some(b.cells.as_slice()),
+            ValRef::Fast(base) => {
+                let words = (self.value_size as usize) / 8;
+                match self.fast_array_u64 {
+                    Some(ref cells) if *base <= cells.len() && words <= cells.len() - *base => Some(&cells.as_slice()[*base..*base + words]),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The address a program gets for the value; 0 if there is none.
+    fn ref_addr(&self, v: &ValRef) -> u64 {
+        if let Some(cells) = self.ref_cells(v) {
+            if cells.len() == 0 {
+                return 0;
+            }
+            return arch_exec_op(ArchExecOp::BpfCellAddr(&cells[0]), 0, 0, 0, &mut [], &[]).0;
+        }
+        match v {
+            ValRef::Page(pg, off) => match self.mmap_frames {
+                Some(ref mf) if *pg < mf.len() => sat_add_u64(mf[*pg].get().va() as u64, *off as u64),
+                _ => 0,
+            },
+            ValRef::Split(buf, _, _) => arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut [], buf).0,
+            _ => 0,
         }
     }
 }
@@ -2852,7 +2968,8 @@ struct JitRtState {
     sk_uid: u32,
     retval: i32,
     retval_set: bool,
-    map_bufs: Vec<(Arc<BpfMap>, Vec<u8>, Vec<u8>, u64)>,
+    /// Values the program has looked up: map, value, address, length.
+    map_vals: Vec<(Arc<BpfMap>, ValRef, u64, usize)>,
     rb_resvs: Vec<(Arc<BpfMap>, Vec<u8>, u64)>,
     cb_bufs: Vec<(Vec<u8>, u64)>,
     retired_bufs: Vec<Vec<u8>>,
@@ -2980,25 +3097,169 @@ fn rt_map_by_pc(rt_id: u64, pc: usize) -> Option<u64> {
     None
 }
 
-fn rt_entry_addr_in_bounds(rt: &JitRtState, addr: u64, sz: usize) -> bool {
+/// The looked-up map value that holds `sz` bytes at `addr`.
+fn rt_find_val(rt: &JitRtState, addr: u64, sz: usize) -> (r: Option<usize>)
+    ensures
+        r matches Some(j) ==> j < rt.map_vals@.len()
+            && spec_within(addr, sz, rt.map_vals@[j as int].2 as int, rt.map_vals@[j as int].3 as nat),
+{
+    let mut j: usize = 0;
+    while j < rt.map_vals.len()
+        invariant
+            0 <= j <= rt.map_vals@.len(),
+        decreases rt.map_vals@.len() - j,
+    {
+        let s = rt.map_vals[j].2;
+        if in_mem_region(addr, sz, s, sat_add_u64(s, rt.map_vals[j].3 as u64)) {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Hands a value to the running program: its address, or 0.
+fn rt_add_val(rt_id: u64, m: Arc<BpfMap>, v: ValRef) -> u64 {
+    let ptr = m.ref_addr(&v);
+    if ptr == 0 {
+        return 0;
+    }
+    let len = m.value_size as usize;
+    let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+    let g = &mut *g_lock;
+    let mut i: usize = 0;
+    while i < g.len()
+        invariant
+            0 <= i <= g@.len(),
+        decreases g@.len() - i,
+    {
+        if g[i].0 == rt_id {
+            if let Some(j) = rt_find_val(&g[i].1, ptr, len) {
+                if g[i].1.map_vals[j].2 == ptr {
+                    return ptr;
+                }
+            }
+            g[i].1.map_vals.push((m, v, ptr, len));
+            return ptr;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// BPF_ATOMIC on a map value; None if `addr` is not in one.
+fn rt_atomic(rt_id: u64, addr: u64, sz: usize, imm: i32, src: u64, r0: u64) -> (r: Option<Result<u64, i32>>)
+    ensures
+        r matches Some(Ok(_)) ==> spec_width_ok(sz),
+{
+    let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+    let g = &*g_lock;
+    let mut i: usize = 0;
+    while i < g.len()
+        invariant
+            0 <= i <= g@.len(),
+        decreases g@.len() - i,
+    {
+        if g[i].0 == rt_id {
+            let j = rt_find_val(&g[i].1, addr, sz)?;
+            let e = &g[i].1.map_vals[j];
+            if let Some(cells) = e.0.ref_cells(&e.1) {
+                return Some(cells_update(cells, sat_sub_u64(addr, e.2) as usize, sz, imm, src, r0));
+            }
+            if (sz != 4 && sz != 8) || addr % (sz as u64) != 0 {
+                return Some(Err(EFAULT));
+            }
+            // In a frame that user space can map, or a private copy.
+            let mut cur = [0u8; 8];
+            rt_raw_read(&g[i].1, addr, &mut cur[..sz]);
+            let mut old = u64_from_le(cur);
+            // Each retry is another CPU's progress; the count only shows an end.
+            let mut tries = u64::MAX;
+            while tries > 0
+                invariant
+                    sz == 4 || sz == 8,
+                    addr % (sz as u64) == 0,
+                    i < g@.len(),
+                    spec_rt_owns(&g@[i as int].1, addr, sz),
+                decreases tries,
+            {
+                tries -= 1;
+                let Some(next) = atomic_next(imm, sz, old, src, r0) else { return Some(Err(EINVAL)); };
+                let seen = rt_raw_cas(&g[i].1, addr, sz, old, next);
+                if seen == old {
+                    return Some(Ok(old));
+                }
+                old = seen;
+            }
+            return Some(Err(EFAULT));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `sz` bytes at `addr` lie in the `len` bytes at `base`.
+spec fn spec_within(addr: u64, sz: usize, base: int, len: nat) -> bool {
+    base <= addr && addr + sz <= base + len
+}
+
+/// The memory a running program may touch: its stack, its context, its packet,
+/// the map values and ring-buffer records it was given, and the keys and stacks
+/// of its callbacks. This is what "in bounds" means for the interpreter, and
+/// rt_raw_read(), rt_raw_write() and rt_raw_cas(), the only raw accesses it
+/// makes, require it, whatever the checker made of the program.
+spec fn spec_rt_owns(rt: &JitRtState, addr: u64, sz: usize) -> bool {
+    ||| spec_within(addr, sz, rt.stack_base as int, (rt.stack_top - rt.stack_base) as nat) && rt.stack_base <= rt.stack_top
+    ||| spec_within(addr, sz, rt.ctx_base as int, (rt.ctx_end - rt.ctx_base) as nat) && rt.ctx_base <= rt.ctx_end
+    ||| rt.pkt_base != 0 && rt.pkt_base <= rt.pkt_end
+        && spec_within(addr, sz, rt.pkt_base as int, (rt.pkt_end - rt.pkt_base) as nat)
+    ||| exists|j: int| 0 <= j < rt.map_vals@.len()
+        && #[trigger] spec_within(addr, sz, rt.map_vals@[j].2 as int, rt.map_vals@[j].3 as nat)
+    ||| exists|j: int| 0 <= j < rt.rb_resvs@.len()
+        && #[trigger] spec_within(addr, sz, rt.rb_resvs@[j].2 as int, rt.rb_resvs@[j].1@.len())
+    ||| exists|j: int| 0 <= j < rt.cb_bufs@.len()
+        && #[trigger] spec_within(addr, sz, rt.cb_bufs@[j].1 as int, rt.cb_bufs@[j].0@.len())
+}
+
+fn rt_raw_read(_rt: &JitRtState, addr: u64, out: &mut [u8])
+    requires
+        spec_rt_owns(_rt, addr, old(out)@.len() as usize),
+    ensures
+        final(out)@.len() == old(out)@.len(),
+{
+    let _ = arch_exec_op(ArchExecOp::BpfMemReadBytes, addr, 0, 0, out, &[]);
+}
+
+fn rt_raw_write(_rt: &JitRtState, addr: u64, data: &[u8])
+    requires
+        spec_rt_owns(_rt, addr, data@.len() as usize),
+{
+    let _ = arch_exec_op(ArchExecOp::BpfMemWriteBytes, addr, 0, 0, &mut [], data);
+}
+
+/// Compare-and-exchange of 4 or 8 bytes: what was there.
+fn rt_raw_cas(_rt: &JitRtState, addr: u64, sz: usize, old: u64, new: u64) -> (seen: u64)
+    requires
+        sz == 4 || sz == 8,
+        addr % (sz as u64) == 0,
+        spec_rt_owns(_rt, addr, sz),
+{
+    let mut w = [0u8; 8];
+    arch_exec_op(ArchExecOp::BpfMemCas, addr, old, new, &mut w[..sz], &[]).0
+}
+
+fn rt_entry_addr_in_bounds(rt: &JitRtState, addr: u64, sz: usize) -> (ok: bool)
+    ensures
+        ok ==> spec_rt_owns(rt, addr, sz),
+{
     if in_mem_region(addr, sz, rt.stack_base, rt.stack_top)
         || in_mem_region(addr, sz, rt.ctx_base, rt.ctx_end)
         || (rt.pkt_base != 0 && in_mem_region(addr, sz, rt.pkt_base, rt.pkt_end))
     {
         return true;
     }
-    let mut j: usize = 0;
-    while j < rt.map_bufs.len()
-        invariant
-            0 <= j <= rt.map_bufs@.len(),
-        decreases rt.map_bufs@.len() - j,
-    {
-        let s = rt.map_bufs[j].3;
-        let e = sat_add_u64(s, rt.map_bufs[j].2.len() as u64);
-        if in_mem_region(addr, sz, s, e) {
-            return true;
-        }
-        j += 1;
+    if rt_find_val(rt, addr, sz).is_some() {
+        return true;
     }
     let mut k: usize = 0;
     while k < rt.rb_resvs.len()
@@ -3009,6 +3270,7 @@ fn rt_entry_addr_in_bounds(rt: &JitRtState, addr: u64, sz: usize) -> bool {
         let s = rt.rb_resvs[k].2;
         let e = sat_add_u64(s, rt.rb_resvs[k].1.len() as u64);
         if in_mem_region(addr, sz, s, e) {
+            proof { assert(spec_within(addr, sz, rt.rb_resvs@[k as int].2 as int, rt.rb_resvs@[k as int].1@.len())); }
             return true;
         }
         k += 1;
@@ -3022,6 +3284,7 @@ fn rt_entry_addr_in_bounds(rt: &JitRtState, addr: u64, sz: usize) -> bool {
         let s = rt.cb_bufs[cbi].1;
         let e = sat_add_u64(s, rt.cb_bufs[cbi].0.len() as u64);
         if in_mem_region(addr, sz, s, e) {
+            proof { assert(spec_within(addr, sz, rt.cb_bufs@[cbi as int].1 as int, rt.cb_bufs@[cbi as int].0@.len())); }
             return true;
         }
         cbi += 1;
@@ -3041,23 +3304,6 @@ fn rt_pkt_in_bounds(addr: u64, sz: usize, rt_id: u64) -> bool {
         if g[i].0 == rt_id {
             let rt = &g[i].1;
             return rt.pkt_base != 0 && in_mem_region(addr, sz, rt.pkt_base, rt.pkt_end);
-        }
-        i += 1;
-    }
-    false
-}
-
-fn rt_addr_in_bounds(addr: u64, sz: usize, rt_id: u64) -> bool {
-    let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
-    let g = &*g_lock;
-    let mut i: usize = 0;
-    while i < g.len()
-        invariant
-            0 <= i <= g@.len(),
-        decreases g@.len() - i,
-    {
-        if g[i].0 == rt_id {
-            return rt_entry_addr_in_bounds(&g[i].1, addr, sz);
         }
         i += 1;
     }
@@ -3098,7 +3344,8 @@ fn rt_ctx_bounds(rt_id: u64) -> (u64, u64) {
     (0, 0)
 }
 
-/// Consolidated safe-checked memory read/write helper (backed by `arch_exec_op` TCB boundary).
+/// Memory access for a running program and its helpers: EFAULT unless the
+/// program owns every byte (spec_rt_owns).
 fn verified_mem_rw(
     addr: u64,
     sz: usize,
@@ -3106,25 +3353,72 @@ fn verified_mem_rw(
     write_val: Option<u64>,
     write_bytes: Option<&[u8]>,
 ) -> Result<Vec<u8>, i32> {
-    if !rt_addr_in_bounds(addr, sz, rt_id) {
-        return Err(EFAULT);
-    }
-    if let Some(wb) = write_bytes {
-        let n = min_usize(sz, wb.len());
-        let _ = arch_exec_op(ArchExecOp::BpfMemWriteBytes, addr, 0, 0, &mut [], &wb[..n]);
-        Ok(Vec::new())
-    } else if let Some(v) = write_val {
-        let (err, _) = arch_exec_op(ArchExecOp::BpfMemWriteVal, addr, v, sz as u64, &mut [], &[]);
-        if err != 0 {
+    if let Some(v) = write_val {
+        if sz != 1 && sz != 2 && sz != 4 && sz != 8 {
             return Err(EINVAL);
         }
-        Ok(Vec::new())
-    } else {
-        let mut dst = vec_zeroed(sz);
-        let _ = arch_exec_op(ArchExecOp::BpfMemReadBytes, addr, 0, 0, &mut dst, &[]);
-        Ok(dst)
+        // A store to a map value is one access, as other CPUs see it.
+        if let Some(Ok(_)) = rt_atomic(rt_id, addr, sz, BPF_ATOMIC_XCHG, v, 0) {
+            return Ok(Vec::new());
+        }
+    }
+    let mut dst = if write_val.is_none() && write_bytes.is_none() { vec_zeroed(sz) } else { Vec::new() };
+    let g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+    let g = &*g_lock;
+    let mut i: usize = 0;
+    while i < g.len()
+        invariant
+            0 <= i <= g@.len(),
+            write_val.is_some() ==> sz <= 8,
+            write_val.is_none() && write_bytes.is_none() ==> dst@.len() == sz,
+        decreases g@.len() - i,
+    {
+        if g[i].0 == rt_id {
+            let rt = &g[i].1;
+            if !rt_entry_addr_in_bounds(rt, addr, sz) {
+                return Err(EFAULT);
+            }
+            if let Some(wb) = write_bytes {
+                let n = min_usize(sz, wb.len());
+                proof { lemma_rt_owns_less(rt, addr, sz, n); }
+                rt_raw_write(rt, addr, &wb[..n]);
+            } else if let Some(v) = write_val {
+                rt_raw_write(rt, addr, &u64_to_le(v)[..sz]);
+            } else {
+                rt_raw_read(rt, addr, &mut dst);
+            }
+            return Ok(dst);
+        }
+        i += 1;
+    }
+    Err(EFAULT)
+}
+
+proof fn lemma_rt_owns_less(rt: &JitRtState, addr: u64, sz: usize, n: usize)
+    requires
+        spec_rt_owns(rt, addr, sz),
+        n <= sz,
+    ensures
+        spec_rt_owns(rt, addr, n),
+{
+    if exists|j: int| 0 <= j < rt.map_vals@.len()
+        && #[trigger] spec_within(addr, sz, rt.map_vals@[j].2 as int, rt.map_vals@[j].3 as nat) {
+        let j = choose|j: int| 0 <= j < rt.map_vals@.len()
+            && #[trigger] spec_within(addr, sz, rt.map_vals@[j].2 as int, rt.map_vals@[j].3 as nat);
+        assert(spec_within(addr, n, rt.map_vals@[j].2 as int, rt.map_vals@[j].3 as nat));
+    } else if exists|j: int| 0 <= j < rt.rb_resvs@.len()
+        && #[trigger] spec_within(addr, sz, rt.rb_resvs@[j].2 as int, rt.rb_resvs@[j].1@.len()) {
+        let j = choose|j: int| 0 <= j < rt.rb_resvs@.len()
+            && #[trigger] spec_within(addr, sz, rt.rb_resvs@[j].2 as int, rt.rb_resvs@[j].1@.len());
+        assert(spec_within(addr, n, rt.rb_resvs@[j].2 as int, rt.rb_resvs@[j].1@.len()));
+    } else if exists|j: int| 0 <= j < rt.cb_bufs@.len()
+        && #[trigger] spec_within(addr, sz, rt.cb_bufs@[j].1 as int, rt.cb_bufs@[j].0@.len()) {
+        let j = choose|j: int| 0 <= j < rt.cb_bufs@.len()
+            && #[trigger] spec_within(addr, sz, rt.cb_bufs@[j].1 as int, rt.cb_bufs@[j].0@.len());
+        assert(spec_within(addr, n, rt.cb_bufs@[j].1 as int, rt.cb_bufs@[j].0@.len()));
     }
 }
+
 
 fn ringbuf_write_bytes(rb: &RingbufState, start_off: usize, bytes: &[u8]) {
     if rb.max_entries == 0 || rb.max_entries > usize::MAX - 4096 || rb.frames.len() <= 2 {
@@ -3207,39 +3501,39 @@ fn ringbuf_emit(m: &BpfMap, data: &[u8], discard: bool) -> Result<(), i32> {
     Ok(())
 }
 
-fn bpf_collect_map_entries(m: &BpfMap) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+fn bpf_collect_map_keys(m: &BpfMap) -> Vec<Vec<u8>> {
+    let mut entries: Vec<Vec<u8>> = Vec::new();
     let g = m.storage.lock_irqsave();
     match &*g {
         MapStorage::Array(a) => {
             let mut ai: usize = 0;
-            while ai < a.len() && entries.len() < 1024
+            while ai < a.len()
                 invariant 0 <= ai <= a@.len(),
                 decreases a@.len() - ai,
             {
                 #[verifier::truncate]
                 let k32 = ai as u32;
-                entries.push((vec_from_slice(&u32_to_le(k32)), a[ai].clone()));
+                entries.push(vec_from_slice(&u32_to_le(k32)));
                 ai += 1;
             }
         }
         MapStorage::Hash(h) => {
             let mut hi: usize = 0;
-            while hi < h.len() && entries.len() < 1024
+            while hi < h.len()
                 invariant 0 <= hi <= h@.len(),
                 decreases h@.len() - hi,
             {
-                entries.push((h[hi].0.clone(), h[hi].1.clone()));
+                entries.push(h[hi].0.clone());
                 hi += 1;
             }
         }
         MapStorage::LruHash { map, .. } => {
             let mut hi: usize = 0;
-            while hi < map.len() && entries.len() < 1024
+            while hi < map.len()
                 invariant 0 <= hi <= map@.len(),
                 decreases map@.len() - hi,
             {
-                entries.push((map[hi].0.clone(), map[hi].1.1.clone()));
+                entries.push(map[hi].0.clone());
                 hi += 1;
             }
         }
@@ -3248,49 +3542,49 @@ fn bpf_collect_map_entries(m: &BpfMap) -> Vec<(Vec<u8>, Vec<u8>)> {
     entries
 }
 
-fn bpf_stage_foreach_kv(rt_id: u64, m: &Arc<BpfMap>, k_bytes: Vec<u8>, v_bytes: Vec<u8>) -> (u64, u64) {
-    let mut k_keep = k_bytes.clone();
-    let k_map = k_bytes;
-    let mut v_keep = v_bytes;
-    let (kptr, _) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut [], &k_keep);
-    let mut hit_vptr: Option<u64> = None;
-    let bucket = bpf_rt_bucket(rt_id);
-    {
-        let mut g_lock = BPF_RTS[bucket].lock_irqsave();
-        let g = &mut *g_lock;
-        let mut i: usize = 0;
-        while i < g.len()
-            invariant 0 <= i <= g@.len(),
-            decreases g@.len() - i,
-        {
-            if g[i].0 == rt_id {
-                let mbufs = &g[i].1.map_bufs;
-                let mut j: usize = 0;
-                while j < mbufs.len()
-                    invariant i < g@.len(), 0 <= j <= mbufs@.len(),
-                    decreases mbufs@.len() - j,
-                {
-                    if mbufs[j].0.id == m.id && bytes_eq(mbufs[j].1.as_slice(), k_keep.as_slice()) {
-                        hit_vptr = Some(mbufs[j].3);
-                        break;
-                    }
-                    j += 1;
-                }
-                g[i].1.cb_bufs.push((k_keep, kptr));
-                if let Some(vp) = hit_vptr {
-                    return (kptr, vp);
-                }
-                let (vp, _) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut [], &v_keep);
-                let _ = &k_map;
-                g[i].1.map_bufs.push((Arc::clone(m), k_map, v_keep, vp));
-                return (kptr, vp);
-            }
-            i += 1;
-        }
+/// Key and value addresses for a for_each callback; None if the element has
+/// gone since the keys were collected.
+fn bpf_stage_foreach_kv(rt_id: u64, m: &Arc<BpfMap>, key: Vec<u8>) -> Option<(u64, u64)> {
+    let v = m.lookup_ref(key.as_slice(), crate::percpu::this_cpu())?;
+    let vptr = rt_add_val(rt_id, Arc::clone(m), v);
+    let (kptr, _) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut [], &key);
+    if vptr == 0 {
+        return None;
     }
-    let _ = &mut k_keep;
-    let _ = &mut v_keep;
-    (0, 0)
+    let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
+    let g = &mut *g_lock;
+    let mut i: usize = 0;
+    while i < g.len()
+        invariant 0 <= i <= g@.len(),
+        decreases g@.len() - i,
+    {
+        if g[i].0 == rt_id {
+            g[i].1.cb_bufs.push((key, kptr));
+            return Some((kptr, vptr));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The next element from `keys[from..]` that still exists: where to go on
+/// after it, and its key and value addresses.
+fn bpf_next_foreach(rt_id: u64, m: &Arc<BpfMap>, keys: &[Vec<u8>], from: usize) -> (r: Option<(usize, u64, u64)>)
+    ensures
+        r matches Some(n) ==> from < n.0 <= keys@.len(),
+{
+    let mut i = from;
+    while i < keys.len()
+        invariant
+            from <= i,
+        decreases keys@.len() - i,
+    {
+        if let Some((kptr, vptr)) = bpf_stage_foreach_kv(rt_id, m, keys[i].clone()) {
+            return Some((i + 1, kptr, vptr));
+        }
+        i += 1;
+    }
+    None
 }
 
 #[verifier::exec_allows_no_decreases_clause]
@@ -3347,122 +3641,10 @@ pub(crate) extern "C" fn jit_helper_trampoline(
             if (r1 >> 32) != 0x4000_0000 {
                 return 0;
             }
-            #[verifier::truncate]
-            let target_id = r1 as u32;
-            let bucket = bpf_rt_bucket(rt_id);
-            let mut m_opt: Option<Arc<BpfMap>> = None;
-            let mut key_small = [0u8; 64];
-            let mut key_vec: Vec<u8> = Vec::new();
-            let mut key_len: usize = 0;
-            let mut hit_ptr: Option<u64> = None;
-            {
-                let g_lock = BPF_RTS[bucket].lock_irqsave();
-                let g = &*g_lock;
-                let mut i: usize = 0;
-                while i < g.len()
-                    invariant
-                        0 <= i <= g@.len(),
-                        key_small@.len() == 64,
-                    decreases g@.len() - i,
-                {
-                    if g[i].0 == rt_id {
-                        let rt = &g[i].1;
-                        let mut mi: usize = 0;
-                        while mi < rt.prog_maps.len()
-                            invariant
-                                i < g@.len(),
-                                0 <= mi <= rt.prog_maps@.len(),
-                            decreases rt.prog_maps@.len() - mi,
-                        {
-                            if rt.prog_maps[mi].1.id == target_id {
-                                m_opt = Some(Arc::clone(&rt.prog_maps[mi].1));
-                                break;
-                            }
-                            mi += 1;
-                        }
-                        if let Some(ref m) = m_opt {
-                            let sz = m.key_size as usize;
-                            key_len = sz;
-                            if rt_entry_addr_in_bounds(rt, r2, sz) {
-                                if sz <= 64 {
-                                    if sz > 0 {
-                                        let _ = arch_exec_op(ArchExecOp::BpfMemReadBytes, r2, 0, 0, &mut key_small[..sz], &[]);
-                                    }
-                                    let mbufs = &rt.map_bufs;
-                                    let mut j: usize = 0;
-                                    while j < mbufs.len()
-                                        invariant
-                                            i < g@.len(),
-                                            sz <= 64usize,
-                                            key_small@.len() == 64usize,
-                                            0 <= j <= mbufs@.len(),
-                                        decreases mbufs@.len() - j,
-                                    {
-                                        if mbufs[j].0.id == m.id && bytes_eq(mbufs[j].1.as_slice(), &key_small[..sz]) {
-                                            hit_ptr = Some(mbufs[j].3);
-                                            break;
-                                        }
-                                        j += 1;
-                                    }
-                                } else {
-                                    let mut kv = vec_zeroed(sz);
-                                    let _ = arch_exec_op(ArchExecOp::BpfMemReadBytes, r2, 0, 0, &mut kv, &[]);
-                                    let mbufs = &rt.map_bufs;
-                                    let mut j: usize = 0;
-                                    while j < mbufs.len()
-                                        invariant
-                                            i < g@.len(),
-                                            0 <= j <= mbufs@.len(),
-                                        decreases mbufs@.len() - j,
-                                    {
-                                        if mbufs[j].0.id == m.id && bytes_eq(mbufs[j].1.as_slice(), kv.as_slice()) {
-                                            hit_ptr = Some(mbufs[j].3);
-                                            break;
-                                        }
-                                        j += 1;
-                                    }
-                                    key_vec = kv;
-                                }
-                            } else {
-                                m_opt = None;
-                            }
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            if let Some(hp) = hit_ptr {
-                return hp;
-            }
-            let Some(m) = m_opt else { return 0; };
-            let key = if key_len <= 64 {
-                vec_from_slice(&key_small[..key_len])
-            } else {
-                key_vec
-            };
-            let Ok(v) = m.op(0, &key, &[], 0, Some(cpu)) else { return 0; };
-            if v.is_empty() {
-                return 0;
-            }
-            let (ptr, _) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut [], &v);
-            {
-                let mut g_lock = BPF_RTS[bucket].lock_irqsave();
-                let g = &mut *g_lock;
-                let mut i: usize = 0;
-                while i < g.len()
-                    invariant
-                        0 <= i <= g@.len(),
-                    decreases g@.len() - i,
-                {
-                    if g[i].0 == rt_id {
-                        g[i].1.map_bufs.push((m, key, v, ptr));
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            ptr
+            let Some(m) = rt_find_map(rt_id, r1) else { return 0; };
+            let Ok(key) = verified_mem_rw(r2, m.key_size as usize, rt_id, None, None) else { return 0; };
+            let Some(v) = m.lookup_ref(key.as_slice(), cpu) else { return 0; };
+            rt_add_val(rt_id, m, v)
         }
         BPF_FUNC_MAP_UPDATE_ELEM => {
             let Some(m) = rt_find_map(rt_id, r1) else { return bpf_neg_err(EINVAL); };
@@ -3472,39 +3654,7 @@ pub(crate) extern "C" fn jit_helper_trampoline(
             let Ok(val) = verified_mem_rw(r3, m.value_size as usize, rt_id, None, None) else {
                 return bpf_neg_err(EFAULT);
             };
-            let r = m.op(1, &key, &val, r4, Some(cpu));
-            if r.is_ok() {
-                let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
-                let g = &mut *g_lock;
-                let mut i: usize = 0;
-                while i < g.len()
-                    invariant
-                        0 <= i <= g@.len(),
-                    decreases g@.len() - i,
-                {
-                    if g[i].0 == rt_id {
-                        let mbufs = &mut g[i].1.map_bufs;
-                        let mut j: usize = 0;
-                        while j < mbufs.len()
-                            invariant
-                                0 <= j <= mbufs@.len(),
-                            decreases mbufs@.len() - j,
-                        {
-                            if mbufs[j].0.id == m.id
-                                && bytes_eq(mbufs[j].1.as_slice(), key.as_slice())
-                                && mbufs[j].2.len() == val.len()
-                            {
-                                slice_copy(&mut mbufs[j].2, 0, val.as_slice(), 0, val.len());
-                                break;
-                            }
-                            j += 1;
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            match r {
+            match m.op(1, &key, &val, r4, Some(cpu)) {
                 Ok(_) => 0,
                 Err(e) => bpf_neg_err(e),
             }
@@ -3514,36 +3664,6 @@ pub(crate) extern "C" fn jit_helper_trampoline(
             let Ok(key) = verified_mem_rw(r2, m.key_size as usize, rt_id, None, None) else {
                 return bpf_neg_err(EFAULT);
             };
-            {
-                let mut g_lock = BPF_RTS[bpf_rt_bucket(rt_id)].lock_irqsave();
-                let g = &mut *g_lock;
-                let mut i: usize = 0;
-                while i < g.len()
-                    invariant
-                        0 <= i <= g@.len(),
-                    decreases g@.len() - i,
-                {
-                    if g[i].0 == rt_id {
-                        let rt = &mut g[i].1;
-                        let mbufs = &mut rt.map_bufs;
-                        let mut j: usize = 0;
-                        while j < mbufs.len()
-                            invariant
-                                0 <= j <= mbufs@.len(),
-                            decreases mbufs@.len() - j,
-                        {
-                            if mbufs[j].0.id == m.id && bytes_eq(mbufs[j].1.as_slice(), key.as_slice()) {
-                                let (_, _, vb, _) = mbufs.remove(j);
-                                rt.retired_bufs.push(vb);
-                            } else {
-                                j += 1;
-                            }
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
-            }
             match m.op(2, &key, &[], 0, None) {
                 Ok(_) => 0,
                 Err(e) => bpf_neg_err(e),
@@ -3897,77 +4017,27 @@ pub(crate) extern "C" fn jit_helper_trampoline(
                 let sk_k = r2 as u32;
                 vec_from_slice(&u32_to_le(sk_k))
             };
-            let mut hit_ptr: Option<u64> = None;
-            {
-                let g_lock = BPF_RTS[bucket].lock_irqsave();
-                let g = &*g_lock;
-                let mut i: usize = 0;
-                while i < g.len()
-                    invariant 0 <= i <= g@.len(),
-                    decreases g@.len() - i,
-                {
-                    if g[i].0 == rt_id {
-                        let mbufs = &g[i].1.map_bufs;
-                        let mut j: usize = 0;
-                        while j < mbufs.len()
-                            invariant i < g@.len(), 0 <= j <= mbufs@.len(),
-                            decreases mbufs@.len() - j,
-                        {
-                            if mbufs[j].0.id == m.id && bytes_eq(mbufs[j].1.as_slice(), key.as_slice()) {
-                                hit_ptr = Some(mbufs[j].3);
-                                break;
-                            }
-                            j += 1;
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
+            if let Some(v) = m.lookup_ref(key.as_slice(), cpu) {
+                return rt_add_val(rt_id, m, v);
             }
-            if let Some(hp) = hit_ptr {
-                return hp;
+            if (r4 & 1) == 0 {
+                return 0;
             }
-            let val_vec = match m.op(0, &key, &[], 0, None) {
-                Ok(v) if !v.is_empty() => v,
-                _ => {
-                    if (r4 & 1) == 0 {
-                        return 0;
-                    }
-                    let vsz = m.value_size as usize;
-                    let init_val = if r3 != 0 {
-                        match verified_mem_rw(r3, vsz, rt_id, None, None) {
-                            Ok(iv) => iv,
-                            Err(_) => return 0,
-                        }
-                    } else {
-                        vec_zeroed(vsz)
-                    };
-                    if m.op(1, &key, &init_val, BPF_ANY, None).is_err() {
-                        return 0;
-                    }
-                    match m.op(0, &key, &[], 0, None) {
-                        Ok(v) if !v.is_empty() => v,
-                        _ => return 0,
-                    }
+            let vsz = m.value_size as usize;
+            let init_val = if r3 != 0 {
+                match verified_mem_rw(r3, vsz, rt_id, None, None) {
+                    Ok(iv) => iv,
+                    Err(_) => return 0,
                 }
+            } else {
+                vec_zeroed(vsz)
             };
-            let (ptr, _) = arch_exec_op(ArchExecOp::BpfSlicePtr, 0, 0, 0, &mut [], &val_vec);
-            {
-                let mut g_lock = BPF_RTS[bucket].lock_irqsave();
-                let g = &mut *g_lock;
-                let mut i: usize = 0;
-                while i < g.len()
-                    invariant 0 <= i <= g@.len(),
-                    decreases g@.len() - i,
-                {
-                    if g[i].0 == rt_id {
-                        g[i].1.map_bufs.push((m, key, val_vec, ptr));
-                        break;
-                    }
-                    i += 1;
-                }
+            // Another CPU may have made the element first: then use that one.
+            let _ = m.op(1, &key, &init_val, BPF_NOEXIST, None);
+            match m.lookup_ref(key.as_slice(), cpu) {
+                Some(v) => rt_add_val(rt_id, m, v),
+                None => 0,
             }
-            ptr
         }
         BPF_FUNC_SK_FULLSOCK => r1,
         BPF_FUNC_GET_SOCKET_COOKIE => {
@@ -4078,7 +4148,7 @@ pub(crate) extern "C" fn jit_helper_trampoline(
             if cb_pc >= prog.insns.len() {
                 return bpf_neg_err(EINVAL);
             }
-            let entries = bpf_collect_map_entries(&m);
+            let entries = bpf_collect_map_keys(&m);
             if entries.is_empty() {
                 return 0;
             }
@@ -4105,12 +4175,10 @@ pub(crate) extern "C" fn jit_helper_trampoline(
                 invariant 0 <= ei <= entries@.len(),
                 decreases entries@.len() - ei,
             {
-                let k_cur = entries[ei].0.clone();
-                let v_cur = entries[ei].1.clone();
-                let (kptr, vptr) = bpf_stage_foreach_kv(rt_id, &m, k_cur, v_cur);
-                if kptr == 0 || vptr == 0 {
-                    break;
-                }
+                let Some((kptr, vptr)) = bpf_stage_foreach_kv(rt_id, &m, entries[ei].clone()) else {
+                    ei += 1;
+                    continue;
+                };
                 let mut cb_regs = [0u64; 11];
                 cb_regs[1] = r1;
                 cb_regs[2] = kptr;
@@ -4195,6 +4263,66 @@ fn fast_write_buf(slice: &mut [u8], off: usize, sz: usize, val: u64) -> Result<(
     }
 }
 
+/// The words of the value a fast-interpreter map-value address points into, if
+/// `sz` bytes there are inside the value.
+fn mv_cells<'a>(prog: &'a BpfProg, mv: &'a [(usize, ValRef)], addr: u64, sz: usize) -> (r: Option<&'a [AtomicU64Cell]>)
+    ensures
+        r.is_some() ==> ((addr >> 16) & 0xffff) < mv@.len(),
+{
+    let slot = ((addr >> 16) & 0xffffu64) as usize;
+    let boff = (addr & 0xffffu64) as usize;
+    if slot >= mv.len() || mv[slot].0 >= prog.maps.len() {
+        return None;
+    }
+    let m = &prog.maps[mv[slot].0].1;
+    if boff > m.value_size as usize || (m.value_size as usize) - boff < sz {
+        return None;
+    }
+    m.ref_cells(&mv[slot].1)
+}
+
+/// Copies a lookup's key from wherever the program keeps it.
+fn fast_read_key(prog: &BpfProg, ctx: &[u8], pkt: &[u8], stack: &[u8], mv: &[(usize, ValRef)], kaddr: u64, out: &mut [u8]) -> (ok: bool)
+    ensures
+        final(out)@.len() == old(out)@.len(),
+{
+    let n = out.len();
+    let low = kaddr & 0x0fff_ffff_ffff_ffffu64;
+    let src: &[u8] = match kaddr >> 60 {
+        1 => ctx,
+        2 => stack,
+        3 => pkt,
+        5 => {
+            let fi = ((kaddr >> 36) & 0xffffu64) as usize;
+            proof {
+                assert((kaddr >> 16) & 0xfffu64 <= 0xfffu64) by (bit_vector);
+                assert(kaddr & 0xffffu64 <= 0xffffu64) by (bit_vector);
+            }
+            let at = (((kaddr >> 16) & 0xfffu64) as usize) * 8 + ((kaddr & 0xffffu64) as usize);
+            if fi >= prog.maps.len() || n > 64 || (kaddr & 0xffffu64) + (n as u64) > prog.maps[fi].1.value_size as u64 {
+                return false;
+            }
+            return match prog.maps[fi].1.fast_array_u64 {
+                Some(ref cells) => cells_read(cells.as_slice(), at, out),
+                None => false,
+            };
+        }
+        6 => {
+            return match mv_cells(prog, mv, kaddr, n) {
+                Some(cells) => cells_read(cells, (kaddr & 0xffffu64) as usize, out),
+                None => false,
+            };
+        }
+        _ => return false,
+    };
+    let at = low as usize;
+    if at > src.len() || src.len() - at < n {
+        return false;
+    }
+    vfs::vops::slice_copy(out, &src[at..at + n]);
+    true
+}
+
 fn eval_fast_array_interp(prog: &BpfProg, ctx: &[u8]) -> Option<Result<u64, i32>> {
     const TAG_MASK: u64 = 0xf000_0000_0000_0000;
     const CTX_TAG: u64 = 0x1000_0000_0000_0000;
@@ -4274,38 +4402,22 @@ fn eval_fast_array_interp(prog: &BpfProg, ctx: &[u8]) -> Option<Result<u64, i32>
                 let is64 = ins.class() == BPF_ALU64;
                 if ins.op() == BPF_END {
                     let v = regs[ins.dst()];
-                    regs[ins.dst()] = match (ins.is_src_reg(), ins.imm) {
-                        (false, 16) => {
-                            #[verifier::truncate]
-                            let v16 = v as u16;
-                            v16 as u64
-                        }
-                        (false, 32) => {
-                            #[verifier::truncate]
-                            let v32 = v as u32;
-                            v32 as u64
-                        }
-                        (false, 64) => v,
-                        (true, 16) => {
-                            #[verifier::truncate]
-                            let v16 = v as u16;
-                            swap_u16(v16) as u64
-                        }
-                        (true, 32) => {
-                            #[verifier::truncate]
-                            let v32 = v as u32;
-                            swap_u32(v32) as u64
-                        }
-                        (true, 64) => swap_u64(v),
-                        _ => {
+                    regs[ins.dst()] = match eval_end_word(is64 || ins.is_src_reg(), ins.imm, v) {
+                        Some(w) => w,
+                        None => {
                             res = Some(Err(EINVAL));
                             break;
                         }
                     };
                 } else if ins.op() == BPF_MOV && ins.off != 0 {
-                    if !touched_fa { return None; }
-                    res = Some(Err(EINVAL));
-                    break;
+                    let v = regs[ins.src()];
+                    regs[ins.dst()] = match eval_movsx_word(is64, ins.off, v) {
+                        Some(w) => w,
+                        None => {
+                            res = Some(Err(EINVAL));
+                            break;
+                        }
+                    };
                 } else if is64 {
                     let a = regs[ins.dst()];
                     let b = if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 };
@@ -4437,51 +4549,22 @@ fn eval_fast_array_interp(prog: &BpfProg, ctx: &[u8]) -> Option<Result<u64, i32>
                                             res = Some(Err(EINVAL));
                                             break;
                                         }
-                                    } else if ci < cells.len() && sz == 4 && (boff & 3usize) == 0usize {
-                                        let sh = if (boff & 4usize) != 0 { 32u64 } else { 0u64 };
-                                        let fmask = 0xffff_ffffu64 << sh;
-                                        let cell = &cells[ci];
-                                        let mut tries: u32 = 0;
-                                        let mut cas_ok = false;
-                                        let mut old32_out = 0u64;
-                                        let mut bad_op = false;
-                                        while tries < 64u32
-                                            invariant 0 <= tries <= 64u32, sh == 0u64 || sh == 32u64,
-                                            decreases 64u32 - tries,
-                                        {
-                                            let full_cur = cell.load_relaxed();
-                                            let cur = (full_cur >> sh) & 0xffff_ffffu64;
-                                            let v32 = src_val & 0xffff_ffffu64;
-                                            let next32 = if ins.imm == BPF_ATOMIC_XCHG {
-                                                v32
-                                            } else if ins.imm == BPF_ATOMIC_CMPXCHG {
-                                                if cur == (regs[0] & 0xffff_ffffu64) { v32 } else { cur }
-                                            } else {
-                                                match base_op {
-                                                    0x00 => cur.wrapping_add(v32) & 0xffff_ffffu64,
-                                                    0x40 => cur | v32,
-                                                    0x50 => cur & v32,
-                                                    0xa0 => cur ^ v32,
-                                                    _ => { bad_op = true; break; }
+                                    } else if sz == 4 && (boff & 3usize) == 0usize && base_cell <= 4096 {
+                                        match cells_update(cells.as_slice(), base_cell * 8 + boff, sz, ins.imm, src_val, regs[0]) {
+                                            Ok(old) => {
+                                                touched_fa = true;
+                                                if ins.imm == BPF_ATOMIC_CMPXCHG {
+                                                    regs[0] = old;
+                                                } else if is_fetch {
+                                                    regs[ins.src()] = old;
                                                 }
-                                            };
-                                            let full_next = (full_cur & !fmask) | (next32 << sh);
-                                            if cell.compare_exchange(full_cur, full_next).is_ok() {
-                                                old32_out = cur;
-                                                cas_ok = true;
+                                                done_fa = true;
+                                            }
+                                            Err(EINVAL) => {
+                                                res = Some(Err(EINVAL));
                                                 break;
                                             }
-                                            tries += 1;
-                                        }
-                                        if bad_op { res = Some(Err(EINVAL)); break; }
-                                        if cas_ok {
-                                            touched_fa = true;
-                                            if ins.imm == BPF_ATOMIC_CMPXCHG {
-                                                regs[0] = old32_out;
-                                            } else if is_fetch {
-                                                regs[ins.src()] = old32_out;
-                                            }
-                                            done_fa = true;
+                                            Err(_) => {}
                                         }
                                     }
                                 }
@@ -4704,10 +4787,8 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
     let cpu = crate::percpu::this_cpu();
     let ncpus = max_usize(crate::smp::possible(), 1);
     let mut stack = [0u8; 512];
-    let mut mv_bufs = [[0u8; 64]; 8];
-    let mut mv_keys = [[0u8; 64]; 8];
-    let mut mv_meta: [(usize, usize, usize, bool); 8] = [(0usize, 0usize, 0usize, false); 8];
-    let mut mv_cnt: usize = 0;
+    // Values looked up in maps without fast cells: map index, value.
+    let mut mv: Vec<(usize, ValRef)> = Vec::new();
     let mut touched_fa = false;
     let mut regs = [0u64; 11];
     regs[1] = CTX_TAG;
@@ -4723,11 +4804,6 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
             0 <= budget <= 1_000_000,
             prog.insns@.len() <= MAX_BPF_INSNS,
             stack@.len() == 512,
-            mv_bufs@.len() == 8,
-            mv_keys@.len() == 8,
-            mv_meta@.len() == 8,
-            mv_cnt <= 8usize,
-            forall|k: int| 0 <= k < 8 ==> mv_bufs@[k]@.len() == 64 && mv_keys@[k]@.len() == 64,
         decreases budget,
     {
         budget -= 1;
@@ -4784,62 +4860,22 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
                 let is64 = ins.class() == BPF_ALU64;
                 if ins.op() == BPF_END {
                     let v = regs[ins.dst()];
-                    regs[ins.dst()] = match (ins.is_src_reg(), ins.imm) {
-                        (false, 16) => {
-                            #[verifier::truncate]
-                            let v16 = v as u16;
-                            v16 as u64
-                        }
-                        (false, 32) => {
-                            #[verifier::truncate]
-                            let v32 = v as u32;
-                            v32 as u64
-                        }
-                        (false, 64) => v,
-                        (true, 16) => {
-                            #[verifier::truncate]
-                            let v16 = v as u16;
-                            swap_u16(v16) as u64
-                        }
-                        (true, 32) => {
-                            #[verifier::truncate]
-                            let v32 = v as u32;
-                            swap_u32(v32) as u64
-                        }
-                        (true, 64) => swap_u64(v),
-                        _ => {
+                    regs[ins.dst()] = match eval_end_word(is64 || ins.is_src_reg(), ins.imm, v) {
+                        Some(w) => w,
+                        None => {
                             res = Some(Err(EINVAL));
                             break;
                         }
                     };
                 } else if ins.op() == BPF_MOV && ins.off != 0 {
                     let v = regs[ins.src()];
-                    regs[ins.dst()] = match ins.off {
-                        8 => {
-                            #[verifier::truncate]
-                            let s8 = v as i8;
-                            (s8 as i64) as u64
-                        }
-                        16 => {
-                            #[verifier::truncate]
-                            let s16 = v as i16;
-                            (s16 as i64) as u64
-                        }
-                        32 => {
-                            #[verifier::truncate]
-                            let s32 = v as i32;
-                            (s32 as i64) as u64
-                        }
-                        _ => {
+                    regs[ins.dst()] = match eval_movsx_word(is64, ins.off, v) {
+                        Some(w) => w,
+                        None => {
                             res = Some(Err(EINVAL));
                             break;
                         }
                     };
-                    if !is64 {
-                        #[verifier::truncate]
-                        let d32 = regs[ins.dst()] as u32;
-                        regs[ins.dst()] = d32 as u64;
-                    }
                 } else if is64 {
                     let a = regs[ins.dst()];
                     let b = if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 };
@@ -4888,12 +4924,13 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
                 } else if tag == PKT_TAG && addr >= PKT_TAG && (addr - PKT_TAG) < 0x1000_0000u64 {
                     fast_read_buf(pkt, (addr - PKT_TAG) as usize, sz)
                 } else if tag == MV_TAG {
-                    let slot = ((addr >> 16) & 0xfu64) as usize;
                     let boff = (addr & 0xffffu64) as usize;
-                    if slot < mv_cnt && boff <= mv_meta[slot].2 && mv_meta[slot].2 - boff >= sz {
-                        fast_read_buf(&mv_bufs[slot], boff, sz)
-                    } else {
-                        Err(EFAULT)
+                    match mv_cells(prog, mv.as_slice(), addr, sz) {
+                        Some(cells) => match cells_load(cells, boff, sz) {
+                            Some(v) => Ok(v),
+                            None => Err(EFAULT),
+                        },
+                        None => Err(EFAULT),
                     }
                 } else if tag == FA_TAG {
                     let fi = ((addr >> 36) & 0xffffu64) as usize;
@@ -5041,57 +5078,22 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
                                             res = Some(Err(EINVAL));
                                             break;
                                         }
-                                    } else if ci < cells.len() && sz == 4 && (boff & 3usize) == 0usize {
-                                        let sh = if (boff & 4usize) != 0 { 32u64 } else { 0u64 };
-                                        let fmask = 0xffff_ffffu64 << sh;
-                                        let cell = &cells[ci];
-                                        let mut tries: u32 = 0;
-                                        let mut cas_ok = false;
-                                        let mut old32_out = 0u64;
-                                        let mut bad_op = false;
-                                        while tries < 64u32
-                                            invariant 0 <= tries <= 64u32, sh == 0u64 || sh == 32u64,
-                                            decreases 64u32 - tries,
-                                        {
-                                            let full_cur = cell.load_relaxed();
-                                            let cur = (full_cur >> sh) & 0xffff_ffffu64;
-                                            let v32 = src_val & 0xffff_ffffu64;
-                                            let next32 = if ins.imm == BPF_ATOMIC_XCHG {
-                                                v32
-                                            } else if ins.imm == BPF_ATOMIC_CMPXCHG {
-                                                if cur == (regs[0] & 0xffff_ffffu64) { v32 } else { cur }
-                                            } else {
-                                                match base_op {
-                                                    0x00 => cur.wrapping_add(v32) & 0xffff_ffffu64,
-                                                    0x40 => cur | v32,
-                                                    0x50 => cur & v32,
-                                                    0xa0 => cur ^ v32,
-                                                    _ => {
-                                                        bad_op = true;
-                                                        break;
-                                                    }
+                                    } else if sz == 4 && (boff & 3usize) == 0usize && base_cell <= 4096 {
+                                        match cells_update(cells.as_slice(), base_cell * 8 + boff, sz, ins.imm, src_val, regs[0]) {
+                                            Ok(old) => {
+                                                touched_fa = true;
+                                                if ins.imm == BPF_ATOMIC_CMPXCHG {
+                                                    regs[0] = old;
+                                                } else if is_fetch {
+                                                    regs[ins.src()] = old;
                                                 }
-                                            };
-                                            let full_next = (full_cur & !fmask) | (next32 << sh);
-                                            if cell.compare_exchange(full_cur, full_next).is_ok() {
-                                                old32_out = cur;
-                                                cas_ok = true;
+                                                done_fa = true;
+                                            }
+                                            Err(EINVAL) => {
+                                                res = Some(Err(EINVAL));
                                                 break;
                                             }
-                                            tries += 1;
-                                        }
-                                        if bad_op {
-                                            res = Some(Err(EINVAL));
-                                            break;
-                                        }
-                                        if cas_ok {
-                                            touched_fa = true;
-                                            if ins.imm == BPF_ATOMIC_CMPXCHG {
-                                                regs[0] = old32_out;
-                                            } else if is_fetch {
-                                                regs[ins.src()] = old32_out;
-                                            }
-                                            done_fa = true;
+                                            Err(_) => {}
                                         }
                                     }
                                 }
@@ -5105,46 +5107,23 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
                             break;
                         }
                     } else if tag == MV_TAG {
-                        let slot = ((addr >> 16) & 0xfu64) as usize;
                         let boff = (addr & 0xffffu64) as usize;
-                        if slot >= mv_cnt || boff > mv_meta[slot].2 || mv_meta[slot].2 - boff < sz {
-                            res = Some(Err(EFAULT));
-                            break;
-                        }
-                        let cur = match fast_read_buf(&mv_bufs[slot], boff, sz) {
+                        let done = match mv_cells(prog, mv.as_slice(), addr, sz) {
+                            Some(cells) => cells_update(cells, boff, sz, ins.imm, src_val, regs[0]),
+                            None => Err(EFAULT),
+                        };
+                        let cur = match done {
                             Ok(v) => v,
                             Err(e) => {
                                 res = Some(Err(e));
                                 break;
                             }
                         };
-                        let next = if ins.imm == BPF_ATOMIC_XCHG {
-                            src_val
-                        } else if ins.imm == BPF_ATOMIC_CMPXCHG {
-                            if cur == regs[0] { src_val } else { cur }
-                        } else {
-                            match base_op {
-                                0x00 => cur.wrapping_add(src_val),
-                                0x40 => cur | src_val,
-                                0x50 => cur & src_val,
-                                0xa0 => cur ^ src_val,
-                                _ => {
-                                    res = Some(Err(EINVAL));
-                                    break;
-                                }
-                            }
-                        };
-                        if let Err(e) = fast_write_buf(&mut mv_bufs[slot], boff, sz, next) {
-                            res = Some(Err(e));
-                            break;
-                        }
-                        mv_meta[slot].3 = true;
-                        #[verifier::truncate]
-                        let cur32 = cur as u32;
+                        touched_fa = true;
                         if ins.imm == BPF_ATOMIC_CMPXCHG {
-                            regs[0] = if sz == 4 { cur32 as u64 } else { cur };
+                            regs[0] = cur;
                         } else if is_fetch {
-                            regs[ins.src()] = if sz == 4 { cur32 as u64 } else { cur };
+                            regs[ins.src()] = cur;
                         }
                     } else if tag == STK_TAG && addr >= STK_TAG && (addr - STK_TAG) < 512u64 {
                         let soff = (addr - STK_TAG) as usize;
@@ -5155,32 +5134,18 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
                                 break;
                             }
                         };
-                        let next = if ins.imm == BPF_ATOMIC_XCHG {
-                            src_val
-                        } else if ins.imm == BPF_ATOMIC_CMPXCHG {
-                            if cur == regs[0] { src_val } else { cur }
-                        } else {
-                            match base_op {
-                                0x00 => cur.wrapping_add(src_val),
-                                0x40 => cur | src_val,
-                                0x50 => cur & src_val,
-                                0xa0 => cur ^ src_val,
-                                _ => {
-                                    res = Some(Err(EINVAL));
-                                    break;
-                                }
-                            }
+                        let Some(next) = atomic_next(ins.imm, sz, cur, src_val, regs[0]) else {
+                            res = Some(Err(EINVAL));
+                            break;
                         };
                         if let Err(e) = fast_write_buf(&mut stack, soff, sz, next) {
                             res = Some(Err(e));
                             break;
                         }
-                        #[verifier::truncate]
-                        let cur32 = cur as u32;
                         if ins.imm == BPF_ATOMIC_CMPXCHG {
-                            regs[0] = if sz == 4 { cur32 as u64 } else { cur };
+                            regs[0] = cur;
                         } else if is_fetch {
-                            regs[ins.src()] = if sz == 4 { cur32 as u64 } else { cur };
+                            regs[ins.src()] = cur;
                         }
                     } else {
                         if !touched_fa {
@@ -5196,16 +5161,13 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
                     } else if tag == STK_TAG && addr >= STK_TAG && (addr - STK_TAG) < 512u64 {
                         fast_write_buf(&mut stack, (addr - STK_TAG) as usize, sz, val)
                     } else if tag == MV_TAG {
-                        let slot = ((addr >> 16) & 0xfu64) as usize;
                         let boff = (addr & 0xffffu64) as usize;
-                        if slot < mv_cnt && boff <= mv_meta[slot].2 && mv_meta[slot].2 - boff >= sz {
-                            let wr = fast_write_buf(&mut mv_bufs[slot], boff, sz, val);
-                            if wr.is_ok() {
-                                mv_meta[slot].3 = true;
+                        match mv_cells(prog, mv.as_slice(), addr, sz) {
+                            Some(cells) if cells_store(cells, boff, sz, val) => {
+                                touched_fa = true;
+                                Ok(())
                             }
-                            wr
-                        } else {
-                            Err(EFAULT)
+                            _ => Err(EFAULT),
                         }
                     } else if tag == FA_TAG {
                         let fi = ((addr >> 36) & 0xffffu64) as usize;
@@ -5347,41 +5309,8 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
                             break;
                         }
                         let kaddr = regs[2];
-                        let ktag = kaddr & TAG_MASK;
                         let mut key_buf = [0u8; 64];
-                        let ksrc_ok = if ktag == STK_TAG && kaddr >= STK_TAG && (kaddr - STK_TAG) < 512u64 {
-                            let off = (kaddr - STK_TAG) as usize;
-                            if off <= 512usize && 512usize - off >= ksz {
-                                let mut ki: usize = 0;
-                                while ki < ksz
-                                    invariant 0 <= ki <= ksz, ksz <= 64usize, off + ksz <= 512usize, key_buf@.len() == 64usize, stack@.len() == 512usize,
-                                    decreases ksz - ki,
-                                {
-                                    key_buf[ki] = stack[off + ki];
-                                    ki += 1;
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        } else if ktag == CTX_TAG && kaddr >= CTX_TAG && (kaddr - CTX_TAG) < 0x1000_0000u64 {
-                            let off = (kaddr - CTX_TAG) as usize;
-                            if off <= ctx.len() && ctx.len() - off >= ksz {
-                                let mut ki: usize = 0;
-                                while ki < ksz
-                                    invariant 0 <= ki <= ksz, ksz <= 64usize, off + ksz <= ctx@.len(), key_buf@.len() == 64usize,
-                                    decreases ksz - ki,
-                                {
-                                    key_buf[ki] = ctx[off + ki];
-                                    ki += 1;
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
+                        let ksrc_ok = fast_read_key(prog, ctx, pkt, &stack, mv.as_slice(), kaddr, &mut key_buf[..ksz]);
                         if !ksrc_ok {
                             if !touched_fa { return None; }
                             res = Some(Err(EFAULT));
@@ -5414,58 +5343,19 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
                         {
                             regs[0] = 0;
                         } else {
-                            let mut hit_slot: Option<usize> = None;
-                            let mut si: usize = 0;
-                            while si < mv_cnt
-                                invariant 0 <= si <= mv_cnt, mv_cnt <= 8usize,
-                                    ksz <= 64usize, key_buf@.len() == 64usize,
-                                    mv_keys@.len() == 8usize,
-                                    forall|x: int| 0 <= x < 8 ==> mv_keys@[x]@.len() == 64usize,
-                                    hit_slot.is_some() ==> hit_slot.unwrap() < mv_cnt,
-                                decreases mv_cnt - si,
-                            {
-                                if mv_meta[si].0 == fi && mv_meta[si].1 == ksz && bytes_eq(&mv_keys[si][..ksz], &key_buf[..ksz]) {
-                                    hit_slot = Some(si);
-                                    break;
-                                }
-                                si += 1;
-                            }
-                            if let Some(hs) = hit_slot {
-                                regs[0] = MV_TAG | ((hs as u64) << 16);
-                            } else if mv_cnt >= 8usize {
-                                if !touched_fa { return None; }
-                                res = Some(Err(ENOMEM));
-                                break;
-                            } else if let Ok(v) = m.op(0, &key_buf[..ksz], &[], 0, Some(cpu)) {
-                                if v.is_empty() || v.len() > 64 {
-                                    regs[0] = 0;
-                                } else {
-                                    let slot = mv_cnt;
-                                    let vlen = v.len();
-                                    let mut ki: usize = 0;
-                                    while ki < ksz
-                                        invariant 0 <= ki <= ksz, ksz <= 64usize, slot < 8usize, mv_keys@.len() == 8,
-                                            forall|x: int| 0 <= x < 8 ==> mv_keys@[x]@.len() == 64,
-                                        decreases ksz - ki,
-                                    {
-                                        mv_keys[slot][ki] = key_buf[ki];
-                                        ki += 1;
+                            match m.lookup_ref(&key_buf[..ksz], cpu) {
+                                Some(v) => {
+                                    // A tag holds 16 bits of slot. Only a program that
+                                    // loops over that many lookups gets here.
+                                    if mv.len() >= 65536 {
+                                        if !touched_fa { return None; }
+                                        res = Some(Err(ENOMEM));
+                                        break;
                                     }
-                                    let mut vi: usize = 0;
-                                    while vi < vlen
-                                        invariant 0 <= vi <= vlen, vlen <= 64usize, vlen == v@.len(), slot < 8usize, mv_bufs@.len() == 8,
-                                            forall|x: int| 0 <= x < 8 ==> mv_bufs@[x]@.len() == 64,
-                                        decreases vlen - vi,
-                                    {
-                                        mv_bufs[slot][vi] = v[vi];
-                                        vi += 1;
-                                    }
-                                    mv_meta[slot] = (fi, ksz, vlen, false);
-                                    mv_cnt += 1;
-                                    regs[0] = MV_TAG | ((slot as u64) << 16);
+                                    regs[0] = MV_TAG | ((mv.len() as u64) << 16);
+                                    mv.push((fi, v));
                                 }
-                            } else {
-                                regs[0] = 0;
+                                None => regs[0] = 0,
                             }
                         }
                     } else if fid == BPF_FUNC_KTIME_GET_NS || fid == BPF_FUNC_KTIME_GET_BOOT_NS || fid == BPF_FUNC_KTIME_GET_COARSE_NS {
@@ -5566,21 +5456,6 @@ fn eval_fast_interp(prog: &BpfProg, ctx: &mut [u8], pkt: &mut [u8]) -> Option<Re
         Some(r) => r,
         None => Ok(regs[0]),
     };
-    let mut fi_s: usize = 0;
-    while fi_s < mv_cnt
-        invariant 0 <= fi_s <= mv_cnt, mv_cnt <= 8usize,
-        decreases mv_cnt - fi_s,
-    {
-        if mv_meta[fi_s].3 {
-            let map_idx = mv_meta[fi_s].0;
-            let klen = mv_meta[fi_s].1;
-            let vlen = mv_meta[fi_s].2;
-            if map_idx < prog.maps.len() && klen <= 64 && vlen <= 64 {
-                let _ = prog.maps[map_idx].1.op(1, &mv_keys[fi_s][..klen], &mv_bufs[fi_s][..vlen], 0, Some(cpu));
-            }
-        }
-        fi_s += 1;
-    }
     Some(final_res)
 }
 
@@ -5597,7 +5472,7 @@ fn eval_bpf_interp_at(
 ) -> Result<u64, i32> {
     let mut regs = init_regs;
     let mut call_frames: Vec<(usize, [u64; 5])> = Vec::new();
-    let mut foreach_iter: Vec<(usize, usize, u64, u64, u64, Arc<BpfMap>, Vec<(Vec<u8>, Vec<u8>)>, usize)> = Vec::new();
+    let mut foreach_iter: Vec<(usize, usize, u64, u64, u64, Arc<BpfMap>, Vec<Vec<u8>>, usize)> = Vec::new();
     let mut pc: usize = start_pc;
     let mut budget: usize = max_budget;
     let mut ires: Result<u64, i32> = Ok(0);
@@ -5663,62 +5538,22 @@ fn eval_bpf_interp_at(
                 let is64 = ins.class() == BPF_ALU64;
                 if ins.op() == BPF_END {
                     let v = regs[ins.dst()];
-                    regs[ins.dst()] = match (ins.is_src_reg(), ins.imm) {
-                        (false, 16) => {
-                            #[verifier::truncate]
-                            let v16 = v as u16;
-                            v16 as u64
-                        }
-                        (false, 32) => {
-                            #[verifier::truncate]
-                            let v32 = v as u32;
-                            v32 as u64
-                        }
-                        (false, 64) => v,
-                        (true, 16) => {
-                            #[verifier::truncate]
-                            let v16 = v as u16;
-                            swap_u16(v16) as u64
-                        }
-                        (true, 32) => {
-                            #[verifier::truncate]
-                            let v32 = v as u32;
-                            swap_u32(v32) as u64
-                        }
-                        (true, 64) => swap_u64(v),
-                        _ => {
+                    regs[ins.dst()] = match eval_end_word(is64 || ins.is_src_reg(), ins.imm, v) {
+                        Some(w) => w,
+                        None => {
                             ires = Err(EINVAL);
                             break 'vm;
                         }
                     };
                 } else if ins.op() == BPF_MOV && ins.off != 0 {
                     let v = regs[ins.src()];
-                    regs[ins.dst()] = match ins.off {
-                        8 => {
-                            #[verifier::truncate]
-                            let s8 = v as i8;
-                            (s8 as i64) as u64
-                        }
-                        16 => {
-                            #[verifier::truncate]
-                            let s16 = v as i16;
-                            (s16 as i64) as u64
-                        }
-                        32 => {
-                            #[verifier::truncate]
-                            let s32 = v as i32;
-                            (s32 as i64) as u64
-                        }
-                        _ => {
+                    regs[ins.dst()] = match eval_movsx_word(is64, ins.off, v) {
+                        Some(w) => w,
+                        None => {
                             ires = Err(EINVAL);
                             break 'vm;
                         }
                     };
-                    if !is64 {
-                        #[verifier::truncate]
-                        let d32 = regs[ins.dst()] as u32;
-                        regs[ins.dst()] = d32 as u64;
-                    }
                 } else if is64 {
                     let a = regs[ins.dst()];
                     let b = if ins.is_src_reg() { regs[ins.src()] } else { (ins.imm as i64) as u64 };
@@ -5824,42 +5659,35 @@ fn eval_bpf_interp_at(
                         ires = Err(EINVAL);
                         break 'vm;
                     }
-                    let old_b = match verified_mem_rw(addr, sz, rt_id, None, None) {
-                        Ok(b) => b,
+                    let val = regs[ins.src()];
+                    let done = match rt_atomic(rt_id, addr, sz, ins.imm, val, regs[0]) {
+                        Some(r) => r,
+                        // The program's own stack: nobody else sees it.
+                        None => match verified_mem_rw(addr, sz, rt_id, None, None) {
+                            Err(e) => Err(e),
+                            Ok(b) => {
+                                let cur = if sz == 4 { g32(&b, 0) as u64 } else { g64(&b, 0) };
+                                match atomic_next(ins.imm, sz, cur, val, regs[0]) {
+                                    None => Err(EINVAL),
+                                    Some(next) => match verified_mem_rw(addr, sz, rt_id, Some(next), None) {
+                                        Ok(_) => Ok(cur),
+                                        Err(e) => Err(e),
+                                    },
+                                }
+                            }
+                        },
+                    };
+                    let cur = match done {
+                        Ok(c) => c,
                         Err(e) => {
                             ires = Err(e);
                             break 'vm;
                         }
                     };
-                    let cur = if sz == 4 { g32(&old_b, 0) as u64 } else { g64(&old_b, 0) };
-                    let val = regs[ins.src()];
-                    let base_op = ins.imm & !BPF_ATOMIC_FETCH;
-                    let next = if ins.imm == BPF_ATOMIC_XCHG {
-                        val
-                    } else if ins.imm == BPF_ATOMIC_CMPXCHG {
-                        if cur == regs[0] { val } else { cur }
-                    } else {
-                        match base_op {
-                            0x00 => cur.wrapping_add(val),
-                            0x40 => cur | val,
-                            0x50 => cur & val,
-                            0xa0 => cur ^ val,
-                            _ => {
-                                ires = Err(EINVAL);
-                                break 'vm;
-                            }
-                        }
-                    };
-                    if let Err(e) = verified_mem_rw(addr, sz, rt_id, Some(next), None) {
-                        ires = Err(e);
-                        break 'vm;
-                    }
-                    #[verifier::truncate]
-                    let cur32 = cur as u32;
                     if ins.imm == BPF_ATOMIC_CMPXCHG {
-                        regs[0] = if sz == 4 { cur32 as u64 } else { cur };
-                    } else if (ins.imm & BPF_ATOMIC_FETCH) != 0 || ins.imm == BPF_ATOMIC_XCHG {
-                        regs[ins.src()] = if sz == 4 { cur32 as u64 } else { cur };
+                        regs[0] = cur;
+                    } else if (ins.imm & BPF_ATOMIC_FETCH) != 0 {
+                        regs[ins.src()] = cur;
                     }
                 } else {
                     let val = if ins.class() == BPF_STX { regs[ins.src()] } else { (ins.imm as i64) as u64 };
@@ -5921,18 +5749,14 @@ fn eval_bpf_interp_at(
                     };
                     if cont_fe {
                         if let Some(mut fe) = foreach_iter.pop() {
-                            if regs[0] == 0 && fe.7 < fe.6.len() {
-                                let idx = fe.7;
-                                fe.7 = idx + 1;
+                            let next = if regs[0] == 0 { bpf_next_foreach(rt_id, &fe.5, fe.6.as_slice(), fe.7) } else { None };
+                            if let Some((after, kptr, vptr)) = next {
+                                fe.7 = after;
                                 fe.4 = sat_add_u64(fe.4, 1);
                                 let cb_pc = fe.1;
                                 let map_tok = fe.2;
                                 let cb_ctx = fe.3;
-                                let m_arc = Arc::clone(&fe.5);
-                                let k_next = fe.6[idx].0.clone();
-                                let v_next = fe.6[idx].1.clone();
                                 foreach_iter.push(fe);
-                                let (kptr, vptr) = bpf_stage_foreach_kv(rt_id, &m_arc, k_next, v_next);
                                 regs[1] = map_tok;
                                 regs[2] = kptr;
                                 regs[3] = vptr;
@@ -5989,16 +5813,12 @@ fn eval_bpf_interp_at(
                         } else if let Some(m) = rt_find_map(rt_id, regs[1]) {
                             let cb_pc = (regs[2] & 0xffff_ffffu64) as usize;
                             if cb_pc < prog.insns.len() {
-                                let entries = bpf_collect_map_entries(&m);
-                                if entries.is_empty() {
-                                    regs[0] = 0;
-                                } else {
-                                    let k0 = entries[0].0.clone();
-                                    let v0 = entries[0].1.clone();
-                                    let (kptr, vptr) = bpf_stage_foreach_kv(rt_id, &m, k0, v0);
+                                let entries = bpf_collect_map_keys(&m);
+                                regs[0] = 0;
+                                if let Some((after, kptr, vptr)) = bpf_next_foreach(rt_id, &m, entries.as_slice(), 0) {
                                     call_frames.push((pc + 1, [regs[6], regs[7], regs[8], regs[9], regs[10]]));
                                     let fdepth = call_frames.len();
-                                    foreach_iter.push((fdepth, cb_pc, regs[1], regs[3], 1, m, entries, 1));
+                                    foreach_iter.push((fdepth, cb_pc, regs[1], regs[3], 1, m, entries, after));
                                     regs[2] = kptr;
                                     regs[4] = regs[3];
                                     regs[3] = vptr;
@@ -6231,7 +6051,7 @@ fn eval_prog_with_sock(
                 sk_uid,
                 retval: init_retval,
                 retval_set: false,
-                map_bufs: Vec::new(),
+                map_vals: Vec::new(),
                 rb_resvs: Vec::new(),
                 cb_bufs: Vec::new(),
                 retired_bufs: Vec::new(),
@@ -6260,7 +6080,7 @@ fn eval_prog_with_sock(
         let mut dec = SOCKMAP_PASS;
         let mut rv = init_retval;
         let mut rv_set = false;
-        let mut bufs: Vec<(Arc<BpfMap>, Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut vals: Vec<(Arc<BpfMap>, ValRef, u64, usize)> = Vec::new();
         let mut i: usize = 0;
         while i < g.len()
             invariant
@@ -6271,20 +6091,13 @@ fn eval_prog_with_sock(
                 dec = g[i].1.decision;
                 rv = g[i].1.retval;
                 rv_set = g[i].1.retval_set;
-                while !g[i].1.map_bufs.is_empty()
-                    invariant
-                        i < g@.len(),
-                    decreases g@[i as int].1.map_bufs@.len(),
-                {
-                    let (m, key, val_buf, _) = g[i].1.map_bufs.remove(0);
-                    bufs.push((m, key, val_buf));
-                }
+                vals = vfs::vops::mem_replace(&mut g[i].1.map_vals, Vec::new());
                 g.remove(i);
                 break;
             }
             i += 1;
         }
-        (dec, bufs, rv, rv_set)
+        (dec, vals, rv, rv_set)
     };
     rt_guard.rt_id = 0;
     let _ = &rt_guard;
@@ -6301,14 +6114,18 @@ fn eval_prog_with_sock(
         d.verdict = if r_i32 == 0 { 0 } else { 1 };
     }
 
-    let cpu = crate::percpu::this_cpu();
     let mut bi: usize = 0;
     while bi < drained_bufs.len()
         invariant
             0 <= bi <= drained_bufs@.len(),
         decreases drained_bufs@.len() - bi,
     {
-        let _ = drained_bufs[bi].0.op(1, drained_bufs[bi].1.as_slice(), drained_bufs[bi].2.as_slice(), BPF_ANY, Some(cpu));
+        let e = &drained_bufs[bi];
+        if let (ValRef::Split(buf, was, at), Some(mf)) = (&e.1, &e.0.mmap_frames) {
+            if !bytes_eq(buf.as_slice(), was.as_slice()) {
+                mmap_frames_rw(mf.as_slice(), *at, true, buf.as_slice(), &mut []);
+            }
+        }
         bi += 1;
     }
     if let Some(start) = t0 {
@@ -7604,7 +7421,7 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                     let vsz = value_size as usize;
                     let me = max_entries as usize;
                     if map_type == BPF_MAP_TYPE_PERCPU_ARRAY {
-                        let mut outer: Vec<Vec<Vec<u8>>> = Vec::with_capacity(me);
+                        let mut outer: Vec<Vec<Arc<ValBuf>>> = Vec::with_capacity(me);
                         let mut ei: usize = 0;
                         while ei < me
                             invariant
@@ -7616,14 +7433,14 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                         }
                         MapStorage::PerCpuArray(outer)
                     } else {
-                        let mut outer: Vec<Vec<u8>> = Vec::with_capacity(me);
+                        let mut outer: Vec<Arc<ValBuf>> = Vec::with_capacity(me);
                         let mut ei: usize = 0;
                         while ei < me
                             invariant
                                 0 <= ei <= me,
                             decreases me - ei,
                         {
-                            outer.push(vec_zeroed(vsz));
+                            outer.push(Arc::new(ValBuf::zeroed(vsz)));
                             ei += 1;
                         }
                         MapStorage::Array(outer)
@@ -8157,6 +7974,7 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
                     || mt == BPF_MAP_TYPE_SOCKHASH
                     || mt == BPF_MAP_TYPE_PROG_ARRAY
                     || mt == BPF_MAP_TYPE_PERF_EVENT_ARRAY
+                    || mm.mmap_frames.is_some()
                 {
                     maps_ok_fast = false;
                     maps_array_only = false;
@@ -8454,7 +8272,7 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             let data_in = g64(&attr, 16);
             let data_out = g64(&attr, 24);
             let raw_rep = g32(&attr, 32);
-            let repeat = if raw_rep < 1 { 1 } else if raw_rep > 1024 { 1024 } else { raw_rep };
+            let repeat = if raw_rep < 1 { 1 } else { raw_rep };
             let prog_id = {
                 let f = file(fd)?;
                 let process::Kind::Anon(a) = &f.kind else { return Err(EBADF); };
@@ -8484,9 +8302,15 @@ pub fn sys_bpf(cmd: u32, uattr: u64, size: u32) -> Result<i64, i32> {
             while ri < repeat
                 invariant
                     0 <= ri <= repeat,
-                    1 <= repeat <= 1024,
+                    1 <= repeat,
                 decreases repeat - ri,
             {
+                if ri % 64 == 63 {
+                    if crate::signal::pending_for_current() {
+                        return Err(EINTR);
+                    }
+                    crate::sched::cond_resched();
+                }
                 retval = run_prog(&prog, &pkt);
                 ri += 1;
             }

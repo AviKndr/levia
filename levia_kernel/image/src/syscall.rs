@@ -72,6 +72,7 @@ pub const ABI_O_RDONLY: u32 = 0;
 pub const ABI_O_WRONLY: u32 = 1;
 pub const ABI_O_RDWR: u32 = 2;
 pub const ABI_O_CREAT: u32 = 0o100;
+pub const ABI_O_NOCTTY: u32 = 0o400;
 pub const ABI_O_EXCL: u32 = 0o200;
 pub const ABI_O_TRUNC: u32 = 0o1000;
 pub const ABI_O_APPEND: u32 = 0o2000;
@@ -80,6 +81,8 @@ pub const ABI_O_ASYNC: u32 = 0o20000;
 pub const ABI_O_DIRECTORY: u32 = 0o40000;
 pub const ABI_O_NOFOLLOW: u32 = 0o100000;
 pub const ABI_O_DIRECT: u32 = 0o200000;
+/// arm64's O_LARGEFILE, which 64-bit open() forces on (force_o_largefile()).
+pub const ABI_O_LARGEFILE: u32 = 0o400000;
 #[allow(dead_code)]
 pub const ABI_O_NOATIME: u32 = 0o1000000;
 pub const ABI_O_CLOEXEC: u32 = 0o2000000;
@@ -140,7 +143,9 @@ pub const MS_SYNC_FLAG: u32 = 4;
 
 // FD table & poll ABI constants
 pub const FD_CLOEXEC: u32 = 1;
-pub const NOFILE_MAX_CAP: usize = 1_048_576;
+/// The highest RLIMIT_NOFILE that can take effect: sysctl_nr_open_max, as
+/// process::NR_OPEN_MAX.
+pub const NOFILE_MAX_CAP: usize = 2_147_483_584;
 pub const POLL_MIN_NFDS_LIMIT: usize = 1024;
 pub const FCNTL_SETFL_MASK: u32 = ABI_O_APPEND | ABI_O_NONBLOCK | ABI_O_ASYNC | ABI_O_DIRECT;
 pub const CLOSE_RANGE_UNSHARE: u32 = 2;
@@ -156,6 +161,8 @@ pub const POLLOUT: u16 = 4;
 pub const POLLERR: u16 = 8;
 pub const POLLHUP: u16 = 16;
 pub const POLLNVAL: u16 = 32;
+pub const POLLRDNORM: u16 = 0x0040;
+pub const POLLWRNORM: u16 = 0x0100;
 
 // Wait, clone, rlimit, cred, misc ABI constants
 pub const WNOHANG_FLAG: u32 = 1;
@@ -219,6 +226,10 @@ pub const PR_GET_KEEPCAPS: u32 = 7;
 pub const PR_SET_KEEPCAPS: u32 = 8;
 pub const PR_SET_NAME: u32 = 15;
 pub const PR_GET_NAME: u32 = 16;
+pub const PR_TIMER_CREATE_RESTORE_IDS: u32 = 77;
+const PR_TIMER_CREATE_RESTORE_IDS_OFF: u64 = 0;
+const PR_TIMER_CREATE_RESTORE_IDS_ON: u64 = 1;
+const PR_TIMER_CREATE_RESTORE_IDS_GET: u64 = 2;
 pub const PR_GET_SECCOMP: u32 = 21;
 pub const PR_SET_SECCOMP: u32 = 22;
 pub const PR_CAPBSET_READ: u32 = 23;
@@ -583,6 +594,21 @@ pub const fn open_keep_flags(flags: u32, is_tmpfile: bool) -> (kept: u32)
     kept
 }
 
+/// The status flags open() leaves in struct file (f_flags), which F_GETFL reports:
+/// build_open_how() keeps only O_PATH_FLAGS with O_PATH (O_CLOEXEC is never stored),
+/// do_dentry_open() drops O_NOCTTY, and 64-bit open() forces O_LARGEFILE otherwise.
+pub const fn open_f_flags(kept: u32) -> (ff: u32)
+    ensures
+        (kept & ABI_O_PATH) != 0u32 ==> ff == (kept & (ABI_O_PATH | ABI_O_DIRECTORY | ABI_O_NOFOLLOW)),
+        (kept & ABI_O_PATH) == 0u32 ==> ff == ((kept & !ABI_O_NOCTTY) | ABI_O_LARGEFILE),
+{
+    if (kept & ABI_O_PATH) != 0 {
+        kept & (ABI_O_PATH | ABI_O_DIRECTORY | ABI_O_NOFOLLOW)
+    } else {
+        (kept & !ABI_O_NOCTTY) | ABI_O_LARGEFILE
+    }
+}
+
 #[verifier::spinoff_prover]
 #[allow(dead_code)]
 pub const fn open_file_rw_caps(kept_flags: u32) -> (rw: (bool, bool))
@@ -674,6 +700,7 @@ pub const fn validate_openat2_how(flags: u64, mode: u64, resolve: u64) -> (res: 
     ensures
         res.is_ok() <==> (
             (resolve & !RESOLVE_VALID_MASK) == 0u64
+            && !((resolve & RESOLVE_BENEATH_FLAG) != 0u64 && (resolve & RESOLVE_IN_ROOT_FLAG) != 0u64)
             && (flags & !OPENAT2_VALID_FLAGS_MASK) == 0u64
             && ((flags & (ABI_O_PATH as u64)) == 0u64 || (flags & !OPENAT2_OPATH_VALID_MASK) == 0u64)
             && (mode & !0o7777u64) == 0u64
@@ -682,6 +709,9 @@ pub const fn validate_openat2_how(flags: u64, mode: u64, resolve: u64) -> (res: 
         res.is_err() ==> res.unwrap_err() == EINVAL,
 {
     if (resolve & !RESOLVE_VALID_MASK) != 0 {
+        return Err(EINVAL);
+    }
+    if (resolve & RESOLVE_BENEATH_FLAG) != 0 && (resolve & RESOLVE_IN_ROOT_FLAG) != 0 {
         return Err(EINVAL);
     }
     if (flags & !OPENAT2_VALID_FLAGS_MASK) != 0 {
@@ -1607,18 +1637,22 @@ pub const fn fcntl_validate_setsig(arg: u64) -> (res: Result<u32, i32>)
     }
 }
 
-pub const fn fcntl_encode_setown(arg: u64) -> (out: (u32, i32))
+pub const fn fcntl_encode_setown(arg: u64) -> (out: Result<(u32, i32), i32>)
     ensures
-        ((arg as i32) < 0i32) ==> out.0 == 2u32,
-        ((arg as i32) >= 0i32) ==> (out.0 == 1u32 && out.1 == (arg as i32)),
+        ((arg as i32) == i32::MIN) ==> out == Err::<(u32, i32), i32>(EINVAL),
+        ((arg as i32) < 0i32 && (arg as i32) != i32::MIN) ==> out == Ok::<(u32, i32), i32>((2u32, (-(arg as i32)) as i32)),
+        ((arg as i32) >= 0i32) ==> out == Ok::<(u32, i32), i32>((1u32, arg as i32)),
 {
     #[verifier::truncate]
     let pid = arg as i32;
     if pid < 0 {
-        let neg_pid = if pid == i32::MIN { i32::MIN } else { -pid };
-        (2u32, neg_pid)
+        // f_setown(): "avoid overflow below"
+        if pid == i32::MIN {
+            return Err(EINVAL);
+        }
+        Ok((2u32, -pid))
     } else {
-        (1u32, pid)
+        Ok((1u32, pid))
     }
 }
 
@@ -1626,10 +1660,14 @@ pub const fn fcntl_validate_setown_ex(owner_type: i32, pid: i32) -> (res: Result
     ensures
         res.is_ok() <==> (0i32 <= owner_type && owner_type <= 2i32 && pid >= 0i32),
         res.is_ok() ==> res.unwrap() == (owner_type as u32, pid),
-        res.is_err() ==> res.unwrap_err() == EINVAL,
+        !(0i32 <= owner_type && owner_type <= 2i32) ==> res == Err::<(u32, i32), i32>(EINVAL),
+        (0i32 <= owner_type && owner_type <= 2i32 && pid < 0i32) ==> res == Err::<(u32, i32), i32>(ESRCH),
 {
-    if owner_type < 0 || owner_type > 2 || pid < 0 {
+    if owner_type < 0 || owner_type > 2 {
         Err(EINVAL)
+    } else if pid < 0 {
+        // f_setown_ex(): find_vpid() finds nothing for a negative pid.
+        Err(ESRCH)
     } else {
         Ok((owner_type as u32, pid))
     }
@@ -1766,7 +1804,10 @@ pub const fn poll_mask_revents(raw: u16, want: u16) -> (masked: u16)
         ((raw & POLLNVAL) != 0u16) ==> ((masked & POLLNVAL) != 0u16),
         (want == 0u16 && (raw & (POLLERR | POLLHUP | POLLNVAL)) == 0u16) ==> masked == 0u16,
 {
-    let masked = raw & (want | POLLERR | POLLHUP | POLLNVAL);
+    let expanded: u16 = raw
+        | (if (raw & POLLIN) != 0 { POLLRDNORM } else { 0u16 })
+        | (if (raw & POLLOUT) != 0 { POLLWRNORM } else { 0u16 });
+    let masked = expanded & (want | POLLERR | POLLHUP | POLLNVAL);
     proof {
         assert(
             ((masked & !(want | 8u16 | 16u16 | 32u16)) == 0u16)
@@ -1775,7 +1816,13 @@ pub const fn poll_mask_revents(raw: u16, want: u16) -> (masked: u16)
                 && (((raw & 32u16) != 0u16) ==> ((masked & 32u16) != 0u16))
                 && ((want == 0u16 && (raw & (8u16 | 16u16 | 32u16)) == 0u16) ==> masked == 0u16)
         ) by (bit_vector)
-            requires masked == (raw & (want | 8u16 | 16u16 | 32u16));
+            requires
+                expanded == (
+                    raw
+                        | (if (raw & 1u16) != 0u16 { 0x0040u16 } else { 0u16 })
+                        | (if (raw & 4u16) != 0u16 { 0x0100u16 } else { 0u16 })
+                ),
+                masked == (expanded & (want | 8u16 | 16u16 | 32u16));
     }
     masked
 }
@@ -2161,7 +2208,7 @@ pub fn validate_clone3_args(
         64usize <= size && size <= 4096usize,
     ensures
         res.is_ok() ==> (
-            spec_clone_common_consistent(flags & 0xffff_ffffu64)
+            spec_clone_common_consistent(flags & 0xffff_ff7fu64)
             && !((flags & ABI_CLONE_SIGHAND) != 0u64 && (flags & ABI_CLONE_CLEAR_SIGHAND) != 0u64)
             && ((flags & (ABI_CLONE_THREAD | ABI_CLONE_PARENT)) != 0u64 ==> exit_signal == 0u64)
             && exit_signal <= 64u64
@@ -2200,11 +2247,13 @@ pub fn validate_clone3_args(
     if (flags & ABI_CLONE_INTO_CGROUP) != 0 && size < 88 {
         return Err(EINVAL);
     }
-    let low_flags = flags & 0xffff_ffffu64;
+    // clone3 takes CLONE_NEWTIME (0x80); only legacy clone() reads that bit as
+    // part of CSIGNAL, which is what the shared check rejects it for.
+    let low_flags = flags & 0xffff_ff7fu64;
     validate_clone_common_flags(low_flags)?;
     proof {
         assert((low_flags & ABI_CLONE_SIGHAND) == (flags & ABI_CLONE_SIGHAND)) by (bit_vector)
-            requires low_flags == (flags & 0xffff_ffffu64);
+            requires low_flags == (flags & 0xffff_ff7fu64);
     }
     if stack != 0 {
         let ua_stack = crate::uaccess::untagged_user_va(stack);
@@ -2364,6 +2413,7 @@ pub fn cred_setuid(prev: &crate::perm::Cred, u: u32, secbits: u64) -> (res: Resu
         res.is_ok() ==> ({
             let (nc, clear_amb) = res.unwrap();
             spec_cred_cap_wf(nc)
+                && u != NOCHANGE_ID
                 && nc.euid == u
                 && nc.fsuid == u
                 && (spec_cred_has(*prev, crate::perm::CAP_SETUID) ==> (nc.uid == u && nc.suid == u))
@@ -2378,8 +2428,14 @@ pub fn cred_setuid(prev: &crate::perm::Cred, u: u32, secbits: u64) -> (res: Resu
                     ==> (clear_amb && ((secbits & SECBIT_KEEP_CAPS) == 0u64 ==> (nc.cap_prm == 0u64 && nc.cap_eff == 0u64))))
                 && (((secbits & SECBIT_NO_SETUID_FIXUP) == 0u64 && prev.euid == 0u32 && nc.euid != 0u32 && nc.fsuid != 0u32) ==> nc.cap_eff == 0u64)
         }),
-        res.is_err() ==> (!spec_cred_has(*prev, crate::perm::CAP_SETUID) && u != prev.uid && u != prev.suid && match res { Err(e) => e == EPERM, Ok(_) => false }),
+        res.is_err() ==> (
+            (u == NOCHANGE_ID && match res { Err(e) => e == EINVAL, Ok(_) => false })
+            || (u != NOCHANGE_ID && !spec_cred_has(*prev, crate::perm::CAP_SETUID) && u != prev.uid && u != prev.suid && match res { Err(e) => e == EPERM, Ok(_) => false })
+        ),
 {
+    if u == NOCHANGE_ID {
+        return Err(EINVAL);
+    }
     let mut c = *prev;
     if prev.has(crate::perm::CAP_SETUID) {
         c.uid = u;
@@ -2391,7 +2447,6 @@ pub fn cred_setuid(prev: &crate::perm::Cred, u: u32, secbits: u64) -> (res: Resu
         return Err(EPERM);
     }
     c.fsuid = c.euid;
-    c.fsgid = c.egid;
     let clear_amb = cred_fix_caps(prev, &mut c, secbits);
     Ok((c, clear_amb))
 }
@@ -2440,7 +2495,6 @@ pub fn cred_setreuid(
         c.suid = c.euid;
     }
     c.fsuid = c.euid;
-    c.fsgid = c.egid;
     let clear_amb = cred_fix_caps(prev, &mut c, secbits);
     Ok((c, clear_amb))
 }
@@ -2459,7 +2513,12 @@ pub fn cred_setresuid(
         res.is_ok() ==> ({
             let (nc, clear_amb) = res.unwrap();
             spec_cred_cap_wf(nc)
-                && nc.fsuid == nc.euid
+                && (((r == NOCHANGE_ID || r == prev.uid)
+                    && (e == NOCHANGE_ID || (e == prev.euid && e == prev.fsuid))
+                    && (s == NOCHANGE_ID || s == prev.suid)) ==> (nc == *prev && !clear_amb))
+                && (!((r == NOCHANGE_ID || r == prev.uid)
+                    && (e == NOCHANGE_ID || (e == prev.euid && e == prev.fsuid))
+                    && (s == NOCHANGE_ID || s == prev.suid)) ==> nc.fsuid == nc.euid)
                 && (r == NOCHANGE_ID ==> nc.uid == prev.uid)
                 && (r != NOCHANGE_ID ==> nc.uid == r)
                 && (e == NOCHANGE_ID ==> nc.euid == prev.euid)
@@ -2478,6 +2537,14 @@ pub fn cred_setresuid(
         }),
         res.is_err() ==> (!spec_cred_has(*prev, crate::perm::CAP_SETUID) && match res { Err(e) => e == EPERM, Ok(_) => false }),
 {
+    // kernel/sys.c: nothing to change (each given ID is already the old one,
+    // and a given euid is also the old fsuid) returns 0 untouched.
+    if (r == NOCHANGE_ID || r == prev.uid)
+        && (e == NOCHANGE_ID || (e == prev.euid && e == prev.fsuid))
+        && (s == NOCHANGE_ID || s == prev.suid)
+    {
+        return Ok((*prev, false));
+    }
     if !prev.has(crate::perm::CAP_SETUID) {
         if r != NOCHANGE_ID && r != prev.uid && r != prev.euid && r != prev.suid {
             return Err(EPERM);
@@ -2500,7 +2567,6 @@ pub fn cred_setresuid(
         c.suid = s;
     }
     c.fsuid = c.euid;
-    c.fsgid = c.egid;
     let clear_amb = cred_fix_caps(prev, &mut c, secbits);
     Ok((c, clear_amb))
 }
@@ -2512,6 +2578,7 @@ pub fn cred_setgid(prev: &crate::perm::Cred, g: u32) -> (res: Result<crate::perm
         res.is_ok() ==> ({
             let nc = res.unwrap();
             spec_cred_cap_wf(nc)
+                && g != NOCHANGE_ID
                 && nc.egid == g
                 && nc.fsgid == g
                 && nc.cap_eff == prev.cap_eff
@@ -2523,8 +2590,14 @@ pub fn cred_setgid(prev: &crate::perm::Cred, g: u32) -> (res: Result<crate::perm
                     && nc.sgid == prev.sgid
                 ))
         }),
-        res.is_err() ==> (!spec_cred_has(*prev, crate::perm::CAP_SETGID) && g != prev.gid && g != prev.sgid && match res { Err(e) => e == EPERM, Ok(_) => false }),
+        res.is_err() ==> (
+            (g == NOCHANGE_ID && match res { Err(e) => e == EINVAL, Ok(_) => false })
+            || (g != NOCHANGE_ID && !spec_cred_has(*prev, crate::perm::CAP_SETGID) && g != prev.gid && g != prev.sgid && match res { Err(e) => e == EPERM, Ok(_) => false })
+        ),
 {
+    if g == NOCHANGE_ID {
+        return Err(EINVAL);
+    }
     let mut c = *prev;
     if prev.has(crate::perm::CAP_SETGID) {
         c.gid = g;
@@ -2535,7 +2608,6 @@ pub fn cred_setgid(prev: &crate::perm::Cred, g: u32) -> (res: Result<crate::perm
     } else {
         return Err(EPERM);
     }
-    c.fsuid = c.euid;
     c.fsgid = c.egid;
     Ok(c)
 }
@@ -2575,7 +2647,6 @@ pub fn cred_setregid(prev: &crate::perm::Cred, r: u32, e: u32) -> (res: Result<c
     if r != NOCHANGE_ID || (e != NOCHANGE_ID && e != old_r) {
         c.sgid = c.egid;
     }
-    c.fsuid = c.euid;
     c.fsgid = c.egid;
     Ok(c)
 }
@@ -2587,7 +2658,12 @@ pub fn cred_setresgid(prev: &crate::perm::Cred, r: u32, e: u32, s: u32) -> (res:
         res.is_ok() ==> ({
             let nc = res.unwrap();
             spec_cred_cap_wf(nc)
-                && nc.fsgid == nc.egid
+                && (((r == NOCHANGE_ID || r == prev.gid)
+                    && (e == NOCHANGE_ID || (e == prev.egid && e == prev.fsgid))
+                    && (s == NOCHANGE_ID || s == prev.sgid)) ==> nc == *prev)
+                && (!((r == NOCHANGE_ID || r == prev.gid)
+                    && (e == NOCHANGE_ID || (e == prev.egid && e == prev.fsgid))
+                    && (s == NOCHANGE_ID || s == prev.sgid)) ==> nc.fsgid == nc.egid)
                 && nc.cap_eff == prev.cap_eff
                 && nc.cap_prm == prev.cap_prm
                 && (r == NOCHANGE_ID ==> nc.gid == prev.gid)
@@ -2604,6 +2680,12 @@ pub fn cred_setresgid(prev: &crate::perm::Cred, r: u32, e: u32, s: u32) -> (res:
         }),
         res.is_err() ==> (!spec_cred_has(*prev, crate::perm::CAP_SETGID) && match res { Err(e) => e == EPERM, Ok(_) => false }),
 {
+    if (r == NOCHANGE_ID || r == prev.gid)
+        && (e == NOCHANGE_ID || (e == prev.egid && e == prev.fsgid))
+        && (s == NOCHANGE_ID || s == prev.sgid)
+    {
+        return Ok(*prev);
+    }
     if !prev.has(crate::perm::CAP_SETGID) {
         if r != NOCHANGE_ID && r != prev.gid && r != prev.egid && r != prev.sgid {
             return Err(EPERM);
@@ -2625,17 +2707,24 @@ pub fn cred_setresgid(prev: &crate::perm::Cred, r: u32, e: u32, s: u32) -> (res:
     if s != NOCHANGE_ID {
         c.sgid = s;
     }
-    c.fsuid = c.euid;
     c.fsgid = c.egid;
     Ok(c)
 }
 
-pub const fn validate_setgroups_count(sz: usize) -> (res: Result<(), i32>)
+/// Linux's NGROUPS_MAX: setgroups() takes up to this many groups.
+pub const LINUX_NGROUPS_MAX: u32 = 65536;
+
+/// setgroups(2)'s checks before it reads the list, in Linux's order:
+/// may_setgroups() (EPERM), then `(unsigned)gidsetsize > NGROUPS_MAX` (EINVAL).
+pub const fn validate_setgroups_request(cnt: u32, allowed: bool, has_cap: bool) -> (res: Result<(), i32>)
     ensures
-        res.is_ok() <==> sz <= crate::perm::NGROUPS_MAX,
-        res.is_err() ==> res.unwrap_err() == EINVAL,
+        (!allowed || !has_cap) ==> res == Err::<(), i32>(EPERM),
+        (allowed && has_cap && cnt > LINUX_NGROUPS_MAX) ==> res == Err::<(), i32>(EINVAL),
+        res.is_ok() <==> (allowed && has_cap && cnt <= LINUX_NGROUPS_MAX),
 {
-    if sz > crate::perm::NGROUPS_MAX {
+    if !allowed || !has_cap {
+        Err(EPERM)
+    } else if cnt > LINUX_NGROUPS_MAX {
         Err(EINVAL)
     } else {
         Ok(())
@@ -3265,6 +3354,78 @@ fn dispatch_enosys(nr: usize) -> (res: R)
     Err(ENOSYS)
 }
 
+/// AT_VECTOR_SIZE on arm64: the words of mm->saved_auxv.
+const PRCTL_AUXV_WORDS: usize = 54;
+
+/// validate_prctl_map_addr(): start_code, end_code, start_data, end_data,
+/// start_brk, brk, start_stack, arg_start, arg_end, env_start and env_end each
+/// in [mmap_min_addr, TASK_SIZE), and the pairs in order. RLIMIT_DATA is not
+/// checked: nothing here limits the data size.
+fn prctl_mm_map_ok(v: &[u64], min_addr: u64) -> (ok: bool)
+    requires
+        v@.len() == 11,
+    ensures
+        ok ==> (v@[0] < v@[1] && v@[2] <= v@[3] && v@[4] <= v@[5] && v@[7] <= v@[8] && v@[9] <= v@[10]),
+        ok ==> forall|i: int| 0 <= i < 11 ==> (#[trigger] v@[i] < crate::usermm::TASK_SIZE && v@[i] >= min_addr),
+{
+    let mut i: usize = 0;
+    while i < 11
+        invariant
+            i <= 11,
+            v@.len() == 11,
+            forall|j: int| 0 <= j < i ==> (#[trigger] v@[j] < crate::usermm::TASK_SIZE && v@[j] >= min_addr),
+        decreases 11 - i,
+    {
+        if v[i] >= crate::usermm::TASK_SIZE || v[i] < min_addr {
+            return false;
+        }
+        i += 1;
+    }
+    v[0] < v[1] && v[2] <= v[3] && v[4] <= v[5] && v[7] <= v[8] && v[9] <= v[10]
+}
+
+/// The vector PR_SET_MM_AUXV and PR_SET_MM_MAP install: `len` bytes from the
+/// caller, the rest zero, the last pair AT_NULL.
+fn prctl_read_auxv(ptr: u64, len: usize) -> (r: Result<Vec<u64>, i32>)
+    requires
+        len <= PRCTL_AUXV_WORDS * 8,
+    ensures
+        r.is_ok() ==> (r.unwrap()@.len() == PRCTL_AUXV_WORDS
+            && r.unwrap()@[PRCTL_AUXV_WORDS - 2] == 0 && r.unwrap()@[PRCTL_AUXV_WORDS - 1] == 0),
+        r.is_err() ==> r.unwrap_err() == EFAULT,
+{
+    let mut got = vfs::vops::vec_zeroed(len);
+    if len > 0 && copy_from_user(got.as_mut_slice(), ptr).is_err() {
+        return Err(EFAULT);
+    }
+    let mut raw: Vec<u8> = Vec::with_capacity(PRCTL_AUXV_WORDS * 8);
+    let mut bi: usize = 0;
+    while bi < PRCTL_AUXV_WORDS * 8
+        invariant
+            bi <= PRCTL_AUXV_WORDS * 8,
+            raw@.len() == bi,
+        decreases PRCTL_AUXV_WORDS * 8 - bi,
+    {
+        raw.push(if bi < got.len() { got[bi] } else { 0u8 });
+        bi += 1;
+    }
+    let mut out: Vec<u64> = Vec::with_capacity(PRCTL_AUXV_WORDS);
+    let mut i: usize = 0;
+    while i < PRCTL_AUXV_WORDS - 2
+        invariant
+            i <= PRCTL_AUXV_WORDS - 2,
+            out@.len() == i,
+            raw@.len() == PRCTL_AUXV_WORDS * 8,
+        decreases PRCTL_AUXV_WORDS - 2 - i,
+    {
+        out.push(read_u64_le_at(&raw, i * 8));
+        i += 1;
+    }
+    out.push(0);
+    out.push(0);
+    Ok(out)
+}
+
 fn read_u64_le_at(b: &[u8], off: usize) -> (v: u64)
     requires off + 8 <= b@.len(),
 {
@@ -3301,7 +3462,11 @@ fn read_u16_le_at(b: &[u8], off: usize) -> (v: u16)
     vfs::vops::u16_from_le([b[off], b[off + 1]])
 }
 
-fn div_rem_euclid_1e9(x: i128) -> (i64, i64) {
+fn div_rem_euclid_1e9(x: i128) -> (r: (i64, i64))
+    ensures
+        0 <= r.1 < 1_000_000_000,
+        i64::MIN <= x <= i64::MAX ==> x == r.0 * 1_000_000_000 + r.1,
+{
     let mut q = x / 1_000_000_000i128;
     let mut r = x % 1_000_000_000i128;
     if r < 0 {
@@ -3333,11 +3498,20 @@ fn bytes_to_lossy_string(b: &[u8]) -> String {
     }
 }
 
-fn kcmp_ord(a: u64, b: u64) -> i64 {
+fn kcmp_ord(a: u64, b: u64) -> (r: i64)
+    ensures
+        (r == 0) <==> (a == b),
+        (r == 1) <==> (a < b),
+        (r == 2) <==> (a > b),
+{
     if a == b { 0 } else if a < b { 1 } else { 2 }
 }
 
-fn clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+fn clamp_u64(v: u64, lo: u64, hi: u64) -> (r: u64)
+    ensures
+        lo <= hi ==> lo <= r && r <= hi,
+        lo <= v && v <= hi ==> r == v,
+{
     if v < lo { lo } else if v > hi { hi } else { v }
 }
 
@@ -3586,22 +3760,30 @@ fn sys_clone3(regs: &mut PtRegs, args: u64, size: usize) -> R {
     let set_tid_size = read_u64_le_at(&raw, 72);
     let cg_raw = read_u64_le_at(&raw, 80);
     let sp = validate_clone3_args(flags, exit_signal, stack, stack_size, set_tid, set_tid_size, size)?;
-    let req_tid: Option<u32> = if set_tid_size > 0 {
+    // copy_clone_args_from_user() reads every set_tid entry; alloc_pid() takes
+    // none below 1 (the upper bound is checked per namespace).
+    let mut req_tids: Vec<u32> = Vec::new();
+    if set_tid_size > 0 {
         let old = crate::nsproxy::current();
         let cap_cr = crate::nsproxy::ns_capable(&old.user, crate::perm::CAP_CHECKPOINT_RESTORE);
         let cap_admin = crate::nsproxy::ns_capable(&old.user, crate::perm::CAP_SYS_ADMIN);
-        require_cap(cap_cr || cap_admin)?;
-        let tid0: i32 = match read_val(set_tid) {
-            Ok(v) => v,
-            Err(e) => return Err(efault(e)),
-        };
-        if tid0 <= 0 {
-            return Err(EINVAL);
+        let mut si: u64 = 0;
+        while si < set_tid_size && si < 32
+            decreases 32u64 - si,
+        {
+            let addr = match set_tid.checked_add(si * 4) { Some(a) => a, None => return Err(EFAULT) };
+            let t: i32 = match read_val(addr) {
+                Ok(v) => v,
+                Err(e) => return Err(efault(e)),
+            };
+            if t <= 0 {
+                return Err(EINVAL);
+            }
+            req_tids.push(t as u32);
+            si += 1;
         }
-        Some(tid0 as u32)
-    } else {
-        None
-    };
+        require_cap(cap_cr || cap_admin)?;
+    }
     let target_cg = if flags & ABI_CLONE_INTO_CGROUP != 0 {
         let cg_fd = cg_raw as i32;
         let f = file(cg_fd)?;
@@ -3626,7 +3808,7 @@ fn sys_clone3(regs: &mut PtRegs, args: u64, size: usize) -> R {
             Err(e) => return Err(efault(e)),
         };
     }
-    let tid = process::clone_into_tid(regs, (flags & !(ABI_CLONE_CLEAR_SIGHAND | ABI_CLONE_INTO_CGROUP | ABI_CLONE_PIDFD)) | exit_signal, sp, parent_tid, tls, child_tid, target_cg, req_tid)?;
+    let tid = process::clone_into_tid(regs, (flags & !(ABI_CLONE_CLEAR_SIGHAND | ABI_CLONE_INTO_CGROUP | ABI_CLONE_PIDFD | ABI_CLONE_NEWTIME)) | exit_signal, sp, parent_tid, tls, child_tid, target_cg, req_tids, flags & ABI_CLONE_CLEAR_SIGHAND != 0, flags & ABI_CLONE_NEWTIME != 0)?;
     if flags & ABI_CLONE_PIDFD != 0 {
         let pfd = crate::anon::alloc_pidfd_for(tid)?;
         match write_val(pidfd, &pfd) {
@@ -3811,15 +3993,31 @@ fn sys_execve(regs: &mut PtRegs, dirfd: i32, path: u64, argv: u64, envp: u64, fl
     }
     let p = read_cstr(path, PATH_MAX)?;
     let v = ns();
+    // do_execveat_common(): bprm->filename is the name as passed for
+    // AT_FDCWD or an absolute name, else /dev/fd/N/name, or /dev/fd/N for
+    // AT_EMPTY_PATH (comm then comes from the file).
+    let comm_from_dentry = p.is_empty() && dirfd != AT_FDCWD;
+    let filename = if dirfd == AT_FDCWD || vfs::vops::str_starts_with(&p, "/") {
+        p.clone()
+    } else if p.is_empty() {
+        dev_fd_path(dirfd)
+    } else {
+        let mut s = dev_fd_path(dirfd);
+        s.push('/');
+        s.push_str(&p);
+        s
+    };
     let (l, hint) = if p.is_empty() {
         if flags & AT_EMPTY_PATH == 0 { return Err(ENOENT); }
         if dirfd == AT_FDCWD {
             (base(dirfd)?, dev_fd_path(dirfd))
         } else {
             let ff = file(dirfd)?;
+            // do_open_execat(): what is not a regular file (a pidfd, pipe,
+            // socket or other anon inode) is EACCES.
             let l = match ff.loc() {
                 Some((_, loc)) => loc,
-                None => return Err(EBADF),
+                None => return Err(EACCES),
             };
             let h = match ff.path.clone() {
                 Some(hp) => hp,
@@ -3855,8 +4053,34 @@ fn sys_execve(regs: &mut PtRegs, dirfd: i32, path: u64, argv: u64, envp: u64, fl
     let mut arg_budget: usize = clamp_u64(rlim_stack / 4, 128 * 1024, 2 * 1024 * 1024) as usize;
     let a = read_str_array(argv, &mut arg_budget)?;
     let e = read_str_array(envp, &mut arg_budget)?;
-    crate::elf::exec_loc(regs, l, &hint, &a, &e)?;
+    crate::elf::exec_loc(regs, l, &hint, &filename, comm_from_dentry, &a, &e)?;
     Ok(0)
+}
+
+/// struct rusage for a reported child (getrusage(p, RUSAGE_BOTH) in wait_task_zombie()):
+/// `ut` is its whole CPU time, `stime` the system part.
+/// struct rusage as 18 words.
+pub type RusageWords = [u64; 18];
+
+fn child_rusage_words(ut: u64, stime: u64, cru: &process::ChildRusage) -> (ru: RusageWords)
+    ensures
+        ru[2] == stime / 1_000_000_000u64,
+        ru[3] == (stime % 1_000_000_000u64) / 1000u64,
+{
+    let mut ru = [0u64; 18];
+    let ut_only = ut.saturating_sub(stime);
+    ru[0] = ut_only / 1_000_000_000;
+    ru[1] = (ut_only % 1_000_000_000) / 1000;
+    ru[2] = stime / 1_000_000_000;
+    ru[3] = (stime % 1_000_000_000) / 1000;
+    ru[4] = cru.maxrss_kb;
+    ru[8] = cru.minflt;
+    ru[9] = cru.majflt;
+    ru[11] = cru.inblock;
+    ru[12] = cru.oublock;
+    ru[16] = cru.nvcsw;
+    ru[17] = cru.nivcsw;
+    ru
 }
 
 fn sys_wait4(pid: i64, status: u64, options: u32, rusage: u64) -> R {
@@ -3889,19 +4113,7 @@ fn sys_wait4(pid: i64, status: u64, options: u32, rusage: u64) -> R {
         }
         if rusage != 0 {
             require_user_range(rusage, 144)?;
-            let mut ru = [0u64; 18];
-            let ut_only = ut.saturating_sub(stime);
-            ru[0] = ut_only / 1_000_000_000;
-            ru[1] = (ut_only % 1_000_000_000) / 1000;
-            ru[2] = stime / 1_000_000_000;
-            ru[3] = (stime % 1_000_000_000) / 1000;
-            ru[4] = cru.maxrss_kb;
-            ru[8] = cru.minflt;
-            ru[9] = cru.majflt;
-            ru[11] = cru.inblock;
-            ru[12] = cru.oublock;
-            ru[16] = cru.nvcsw;
-            ru[17] = cru.nivcsw;
+            let ru = child_rusage_words(ut, stime, &cru);
             match write_val(rusage, &ru) {
                 Ok(_) => {}
                 Err(e) => return Err(efault(e)),
@@ -3912,7 +4124,7 @@ fn sys_wait4(pid: i64, status: u64, options: u32, rusage: u64) -> R {
 }
 
 /// waitid(2): which children, which events; the answer in a siginfo.
-fn sys_waitid(idtype: u32, id: i32, infop: u64, options: u32, _ru: u64) -> R {
+fn sys_waitid(idtype: u32, id: i32, infop: u64, options: u32, ru: u64) -> R {
     const WNOHANG: u32 = 1;
     const WSTOPPED: u32 = 2;
     const WEXITED: u32 = 4;
@@ -3956,9 +4168,16 @@ fn sys_waitid(idtype: u32, id: i32, infop: u64, options: u32, _ru: u64) -> R {
         _ => return Err(EINVAL),
     };
     let wait_flags = (options & (WNOHANG | WSTOPPED | WEXITED | WCONTINUED)) | if pidfd_nb { WNOHANG } else { 0 };
-    let (vpid, st, ut, _, uid, _) = process::wait_opts(pid, wait_flags, options & WNOWAIT != 0)?;
+    let (vpid, st, ut, stime, uid, cru) = process::wait_opts(pid, wait_flags, options & WNOWAIT != 0)?;
     if vpid == 0 && pidfd_nb && options & WNOHANG == 0 {
         return Err(EAGAIN);
+    }
+    // SYSCALL_DEFINE5(waitid): the rusage of a reported child goes to the fifth argument.
+    if vpid != 0 && ru != 0 {
+        let words = child_rusage_words(ut, stime, &cru);
+        if write_val(ru, &words).is_err() {
+            return Err(EFAULT);
+        }
     }
     if infop != 0 {
         require_user_range(infop, 128)?;
@@ -4066,7 +4285,7 @@ fn sys_prlimit64(pid: u32, res: u32, new: u64, old: u64) -> R {
     };
     let uns = p.ns.lock_irqsave().user.clone();
     if p.pid != me.pid && !crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SYS_RESOURCE) {
-        let mc = me.cred();
+        let mc = crate::perm::current();
         let tc = p.cred();
         let same = (mc.uid == tc.uid || mc.euid == tc.uid)
             && (mc.uid == tc.suid || mc.euid == tc.suid)
@@ -4085,6 +4304,13 @@ fn sys_prlimit64(pid: u32, res: u32, new: u64, old: u64) -> R {
         validate_rlimit_update(res, n[0], n[1], cur[1], nr_open, has_cap)?;
         p.rlimits.lock_irqsave()[res_idx] = n;
         if res == RLIMIT_CPU {
+            if p.rlimit_cpu_soft.load() == u64::MAX && p.rlimit_cpu_hard.load() == u64::MAX {
+                // Not counted until now: start from what the process has used.
+                p.rlimit_cpu_run_ns.store(p.cpu_ns());
+            }
+            if n[0] != u64::MAX || n[1] != u64::MAX {
+                sched::RLIMIT_CPU_USED.store(true);
+            }
             p.rlimit_cpu_soft.store(n[0]);
             p.rlimit_cpu_hard.store(n[1]);
             p.rlimit_cpu_sent.store(0);
@@ -4190,7 +4416,7 @@ fn sys_kill(pid: i32, sig: u32) -> R {
         if hp == me.pid {
             if sig != 0 {
                 let vpid = if pns.id == 0 { cur_pid } else { crate::nsproxy::vpid_for_current(me.pid) };
-                signal::send_process_info(&me, sig, signal::info_from_process_fast(sig, signal::SI_USER, vpid, me.cred_uid.load_relaxed()));
+                signal::send_process_info(&me, sig, signal::info_from_process_fast(sig, signal::SI_USER, vpid, crate::sched::current_cred_uid_fast()));
             }
             return Ok(0);
         }
@@ -4289,6 +4515,19 @@ fn sys_kill(pid: i32, sig: u32) -> R {
             }
         }
     }
+    // kill_pid_info(): the id of any thread names its thread group, so
+    // kill(gettid(), sig) from a non-leader thread signals the process.
+    if pid > 0 && raw_targets.is_empty() {
+        if let Some(hp) = h_pos {
+            let th_opt = match process::TIDS.lock_irqsave().get(&hp) {
+                Some(x) => Some(x.clone()),
+                None => None,
+            };
+            if let Some(th) = th_opt {
+                raw_targets.push(th.process.clone());
+            }
+        }
+    }
     let mut targets: Vec<Arc<process::Process>> = Vec::new();
     let mut ti: usize = 0;
     while ti < raw_targets.len()
@@ -4307,7 +4546,10 @@ fn sys_kill(pid: i32, sig: u32) -> R {
         decreases targets.len() - i,
     {
         let p = &targets[i];
-        if crate::perm::may_signal(&p.cred()) && crate::landlock::check_scope_signal(p).is_ok() {
+        // check_kill_permission(): SIGCONT may also go to any task in the
+        // caller's session, whatever its credentials.
+        let cont_same_session = sig == signal::SIGCONT && p.sid.load() == me.sid.load();
+        if (cont_same_session || crate::perm::may_signal(&p.cred())) && crate::landlock::check_scope_signal(p).is_ok() {
             allowed.push(p.clone());
         }
         i += 1;
@@ -4347,7 +4589,12 @@ fn sys_tgkill(tgid: Option<i32>, tid: i32, sig: u32) -> R {
     if let Some(tg) = htgid {
         if t.process.pid != tg { return Err(ESRCH); }
     }
-    if !crate::perm::may_signal(&t.process.cred()) { return Err(EPERM); }
+    let cont_same_session = sig == signal::SIGCONT
+        && match current_process() {
+            Some(me) => me.sid.load() == t.process.sid.load(),
+            None => false,
+        };
+    if !cont_same_session && !crate::perm::may_signal(&t.process.cred()) { return Err(EPERM); }
     crate::landlock::check_scope_signal(&t.process)?;
     if sig == 0 { return Ok(0); }
     if sig >= 32 {
@@ -4413,7 +4660,8 @@ fn sys_sigqueueinfo(tgid: i32, tid: Option<i32>, sig: u32, uinfo: u64) -> R {
     };
     if (code >= 0 || code == signal::SI_TKILL) && p.pid != me.pid { return Err(EPERM); }
     put_le32(&mut info, 0, sig);
-    if !crate::perm::may_signal(&p.cred()) { return Err(EPERM); }
+    let cont_same_session = sig == signal::SIGCONT && p.sid.load() == me.sid.load();
+    if !cont_same_session && !crate::perm::may_signal(&p.cred()) { return Err(EPERM); }
     crate::landlock::check_scope_signal(&p)?;
     if sig == 0 { return Ok(0); }
     if sig >= 32 {
@@ -4502,15 +4750,50 @@ fn sys_timer_create(clock: u32, sev: u64, out: u64) -> R {
             _ => return Err(EINVAL),
         }
     }
+    // do_timer_create(): in PR_TIMER_CREATE_RESTORE_IDS mode the caller names the ID.
+    let req_id: Option<i32> = if p.timer_restore_ids.load() {
+        let r: i32 = match read_val(out) {
+            Ok(x) => x,
+            Err(err) => return Err(efault(err)),
+        };
+        if r < 0 { return Err(EINVAL); }
+        Some(r)
+    } else {
+        None
+    };
     let mut ts = p.timers.lock_irqsave();
-    let mut id: i32 = 0;
-    while id < 1024 && ts.contains_key(&id)
-        invariant 0 <= id <= 1024i32,
-        decreases 1024i32 - id,
-    {
-        id += 1;
-    }
-    if id >= 1024 { return Err(EAGAIN); }
+    // Levia keeps its bound of 1024 live timers per process (Linux has none).
+    if ts.len() >= 1024 { return Err(EAGAIN); }
+    let id: i32 = match req_id {
+        Some(r) => {
+            if ts.contains_key(&r) { return Err(EBUSY); }
+            // posix_timer_add(): move the counter past the requested ID.
+            p.timer_next_id.store((r as u32).wrapping_add(1));
+            r
+        }
+        None => {
+            // posix_timer_add(): the next counter value, masked to 0..INT_MAX, that is free.
+            // Fewer than 1024 IDs are in use, so 1025 tries find one.
+            let mut found: Option<i32> = None;
+            let mut tries: u32 = 0;
+            while tries < 1025 && found.is_none()
+                invariant 0 <= tries <= 1025,
+                decreases 1025 - tries,
+            {
+                let n = p.timer_next_id.load();
+                p.timer_next_id.store(n.wrapping_add(1));
+                let cand = (n & 0x7fff_ffff) as i32;
+                if !ts.contains_key(&cand) {
+                    found = Some(cand);
+                }
+                tries += 1;
+            }
+            match found {
+                Some(c) => c,
+                None => return Err(EAGAIN),
+            }
+        }
+    };
     ts.insert(id, signal::PTimer {
         clock,
         signo,
@@ -4524,6 +4807,7 @@ fn sys_timer_create(clock: u32, sev: u64, out: u64) -> R {
         overrun: 0,
         last_overrun: 0,
         queued: false,
+        seq: p.timer_seq.fetch_add(1),
     });
     vfs::vops::drop_val(ts);
     match write_val(out, &id) {
@@ -4580,7 +4864,7 @@ fn sys_timer_settime(id: i32, flags: u32, new: u64, old: u64) -> R {
         None => return Err(EINVAL),
     };
     let now = signal::clock_now_for(&p, clock, ctid);
-    let (at, gen, clock) = {
+    let (at, gen, clock, signo) = {
         let mut ts = p.timers.lock_irqsave();
         let t = match ts.get_mut(&id) {
             Some(x) => x,
@@ -4591,8 +4875,18 @@ fn sys_timer_settime(id: i32, flags: u32, new: u64, old: u64) -> R {
         t.overrun = 0;
         t.queued = false;
         t.expiry = if value == 0 { 0 } else if flags & 1 != 0 { if value == 0 { 1 } else { value } } else { now.saturating_add(value) };
-        (t.expiry, t.gen, t.clock)
+        (t.expiry, t.gen, t.clock, t.signo)
     };
+    // __posixtimer_deliver_signal(): a signal queued before the re-arm is dropped.
+    purge_timer_sigq(&p.sigq, &p.pending, signo, id);
+    let ths = p.threads.lock_irqsave().clone();
+    let mut thi: usize = 0;
+    while thi < ths.len()
+        decreases ths.len() - thi,
+    {
+        purge_timer_sigq(&ths[thi].sigq, &ths[thi].pending, signo, id);
+        thi += 1;
+    }
     if at != 0 { signal::timer_arm(&p, id, at, gen, clock); }
     Ok(0)
 }
@@ -4609,6 +4903,41 @@ fn sys_rt_sigaction(sig: u32, act: u64, old: u64, size: usize) -> R {
         None
     };
     let o = signal::set_action(sig, new)?;
+    if let Some(n) = new {
+        let now_ignored = n.sa_handler == signal::SIG_IGN
+            || (n.sa_handler == signal::SIG_DFL && signal::is_default_ignore(sig));
+        if o.sa_handler == signal::SIG_IGN && !now_ignored {
+            // do_sigaction() -> posixtimer_sig_unignore(): a process-directed timer
+            // whose signal was ignored while waiting to be delivered queues it again.
+            if let Some(p) = current_process() {
+                let mut requeue: Vec<(i32, u64)> = Vec::new();
+                {
+                    let ts = p.timers.lock_irqsave();
+                    let ids = vfs::vops::btree_keys(&*ts);
+                    let mut k: usize = 0;
+                    while k < ids.len()
+                        decreases ids.len() - k,
+                    {
+                        if let Some(tm) = ts.get(&ids[k]) {
+                            if tm.signo == sig && tm.queued && tm.notify == 0 {
+                                requeue.push((ids[k], tm.value));
+                            }
+                        }
+                        k += 1;
+                    }
+                }
+                let mut r: usize = 0;
+                while r < requeue.len()
+                    decreases requeue.len() - r,
+                {
+                    let (tmr, val) = requeue[r];
+                    purge_timer_sigq(&p.sigq, &p.pending, sig, tmr);
+                    signal::send_process_info(&p, sig, signal::timer_info(sig, tmr, val));
+                    r += 1;
+                }
+            }
+        }
+    }
     if old != 0 {
         match write_val(old, &o) {
             Ok(_) => {}
@@ -4625,12 +4954,6 @@ fn sys_rt_sigprocmask(how: u32, set: u64, old: u64, size: usize) -> R {
         None => return Err(EINVAL),
     };
     let cur = t.sigmask.load();
-    if old != 0 {
-        match write_val(old, &cur) {
-            Ok(_) => {}
-            Err(e) => return Err(efault(e)),
-        }
-    }
     if set != 0 {
         let s: u64 = match read_val(set) {
             Ok(x) => x,
@@ -4638,6 +4961,12 @@ fn sys_rt_sigprocmask(how: u32, set: u64, old: u64, size: usize) -> R {
         };
         let n = match how { 0 => cur | s, 1 => cur & !s, 2 => s, _ => return Err(EINVAL) };
         t.sigmask.store(n & !((1 << 8) | (1 << 18)));
+    }
+    if old != 0 {
+        match write_val(old, &cur) {
+            Ok(_) => {}
+            Err(e) => return Err(efault(e)),
+        }
     }
     Ok(0)
 }
@@ -4663,38 +4992,47 @@ fn sys_rt_sigsuspend(set: u64) -> R {
 }
 const EINTR_: i32 = signal::EINTR;
 
-fn sys_sigaltstack(ss: u64, old: u64) -> R {
+/// sigaltstack(2): the new stack is read first (EFAULT), validated by
+/// `validate_sigaltstack()` (EPERM while running on the current one, EINVAL
+/// for a bad mode, ENOMEM under MINSIGSTKSZ), and the old one is written only
+/// if that succeeded, as Linux does.
+fn sys_sigaltstack(ss: u64, old: u64, user_sp: u64) -> R {
     let t = match current_thread() {
         Some(x) => x,
         None => return Err(EINVAL),
     };
-    let cur = *t.altstack.lock_irqsave();
-    if old != 0 {
-        let mut b = [0u8; 24];
-        put_le64(&mut b, 0, cur.0);
-        put_le32(&mut b, 8, cur.2);
-        put_le64(&mut b, 16, cur.1);
-        match copy_to_user(old, &b) {
-            Ok(_) => {}
-            Err(e) => return Err(efault(e)),
-        }
-    }
+    let mut req: Option<(u64, i32, u64)> = None;
     if ss != 0 {
         let mut b = [0u8; 24];
         match copy_from_user(&mut b, ss) {
             Ok(_) => {}
             Err(e) => return Err(efault(e)),
         }
-        let sp = read_u64_le_at(&b, 0);
-        let flags = read_u32_le_at(&b, 8);
-        let size = read_u64_le_at(&b, 16);
-        if flags & 2 != 0 {
-            *t.altstack.lock_irqsave() = (0, 0, 2);
-            t.has_altstack.store(false);
-        } else {
-            if size < 2048 { return Err(ENOMEM); }
-            *t.altstack.lock_irqsave() = (sp, size, 0);
-            t.has_altstack.store(true);
+        #[verifier::truncate]
+        let fl = read_u32_le_at(&b, 8) as i32;
+        req = Some((read_u64_le_at(&b, 0), fl, read_u64_le_at(&b, 16)));
+    }
+    let cur = *t.altstack.lock_irqsave();
+    let on_alt = cur.1 != 0 && cur.2 != 2 && crate::signal::is_on_altstack(user_sp, cur.0, cur.1);
+    if let Some((sp, flags, size)) = req {
+        match crate::signal::validate_sigaltstack(sp, size, flags, on_alt) {
+            Ok((vsp, vsize, vflags)) => {
+                *t.altstack.lock_irqsave() = (vsp, vsize, if vflags == 0 { 0u32 } else { 2u32 });
+                t.has_altstack.store(vflags == 0);
+            }
+            Err(e) => return Err(-e),
+        }
+    }
+    if old != 0 {
+        // sas_ss_flags(): SS_DISABLE with no stack, SS_ONSTACK while on it.
+        let oflags: u32 = if cur.1 == 0 || cur.2 == 2 { 2 } else if on_alt { 1 } else { 0 };
+        let mut b = [0u8; 24];
+        put_le64(&mut b, 0, cur.0);
+        put_le32(&mut b, 8, oflags);
+        put_le64(&mut b, 16, cur.1);
+        match copy_to_user(old, &b) {
+            Ok(_) => {}
+            Err(e) => return Err(efault(e)),
         }
     }
     Ok(0)
@@ -4773,8 +5111,10 @@ fn clock_ns_signed(id: u32) -> Result<i128, i32> {
     } else {
         0
     };
+    if signal::clock_is_wall_time(id) {
+        return Ok(crate::time::realtime_ns() as i128); // REALTIME, _ALARM, TAI (offset 0)
+    }
     match id {
-        0 | 8 | 11 => Ok(crate::time::realtime_ns() as i128),    // REALTIME, _ALARM, TAI (offset 0)
         1 | 4 | 7 | 9 => Ok(i128_sat_add(crate::time::now_ns() as i128, off)), // MONOTONIC, _RAW, BOOTTIME, _ALARM
         // the coarse clocks: read the published vDSO seqlock snapshot so syscall
         // and vDSO coarse readers never skew across an in-flight tick update.
@@ -4863,7 +5203,7 @@ fn sys_clock_nanosleep(id: u32, flags: u32, req: u64, rem: u64) -> R {
         let off = if id == 1 || id == 7 || id == 9 { crate::nsproxy::timens_offset_ns(id) } else { 0 };
         let diff = i128_sat_sub(d as i128, off);
         let host_d = if diff > 0 { if diff > u64::MAX as i128 { u64::MAX } else { diff as u64 } } else { 0 };
-        if id == 0 || id == 8 {
+        if signal::clock_is_wall_time(id) {
             deadline_after(crate::time::now_ns(), host_d.saturating_sub(crate::time::realtime_ns()))
         } else {
             host_d
@@ -4888,12 +5228,17 @@ fn itimer_cb(pid: u32, pidfd_id: u64, k: usize, gen: u64) {
         None => return,
     };
     if p.pidfd_id != pidfd_id { return; }
+    let now = itimer_now(&p, k);
+    let mut early: u64 = 0;
     let rearm = {
         let mut t_lock = p.itimers.lock_irqsave();
         let t = &mut *t_lock;
         if t[k].2 != gen || t[k].0 == 0 { return; }
-        if t[k].1 > 0 {
-            let now = crate::time::now_ns();
+        if k != 0 && now < t[k].0 {
+            // The process has not used the time yet.
+            early = t[k].0;
+            None
+        } else if t[k].1 > 0 {
             if now >= t[k].0 {
                 let missed = (now - t[k].0) / t[k].1;
                 t[k].0 = t[k].0.saturating_add(missed.saturating_add(1).saturating_mul(t[k].1));
@@ -4907,24 +5252,42 @@ fn itimer_cb(pid: u32, pidfd_id: u64, k: usize, gen: u64) {
             None
         }
     };
+    if early != 0 {
+        itimer_arm(&p, k, early, gen);
+        return;
+    }
     let sig = if k == 0 { signal::SIGALRM } else if k == 1 { 26u32 } else { 27u32 };
-    signal::send_process(&p, sig);
+    // it_real_fn() signals the leader; the CPU timers' tick signals the
+    // thread it interrupted.
+    let to = signal::SigTarget { tid: 0, current: k != 0, running: k != 0 };
+    signal::send_process_info_to(&p, sig, signal::info(sig, signal::SI_KERNEL), to);
     if let Some(at) = rearm { itimer_arm(&p, k, at, gen); }
 }
 
-/// Arm kind `k` of `p` to fire at `at` (now_ns() time). The virtual and
-/// profiling timers count wall time here, not CPU time (bug M6-11).
+/// The clock of kind `k`: wall time, the process's user time (it_virtual), or
+/// its user and system time (it_prof), as set_cpu_itimer() has them.
+fn itimer_now(p: &process::Process, k: usize) -> u64 {
+    if k == 0 { return crate::time::now_ns(); }
+    let total = p.cpu_ns();
+    if k == 1 { total.saturating_sub(p.stime_ns.load()) } else { total }
+}
+
+/// Arm kind `k` of `p` to fire at `at` on its clock.
 #[verifier::exec_allows_no_decreases_clause]
 fn itimer_arm(p: &alloc::sync::Arc<process::Process>, k: usize, at: u64, gen: u64) {
     let pid = p.pid;
     let pidfd_id = p.pidfd_id;
-    let delay = at.saturating_sub(crate::time::now_ns());
+    let now = itimer_now(p, k);
+    let delay = if k == 0 { at.saturating_sub(now) } else { p.cpu_timer_delay(at, now) };
     crate::time::start_timer(delay, crate::time::Action::call(move || {
         itimer_cb(pid, pidfd_id, k, gen);
     }));
 }
 
-fn tv_ns(v: [i64; 2]) -> Result<u64, i32> {
+fn tv_ns(v: [i64; 2]) -> (r: Result<u64, i32>)
+    ensures
+        r.is_ok() <==> v@[0] >= 0 && 0 <= v@[1] < 1_000_000,
+{
     if v[0] < 0 || v[1] < 0 || v[1] >= 1_000_000 { return Err(EINVAL); }
     Ok((v[0] as u64).saturating_mul(1_000_000_000).saturating_add((v[1] as u64) * 1000))
 }
@@ -4932,9 +5295,10 @@ fn tv_ns(v: [i64; 2]) -> Result<u64, i32> {
 fn itimer_get(p: &process::Process, k: usize) -> [i64; 4]
     requires k < 3,
 {
+    let now = itimer_now(p, k);
     let t_lock = p.itimers.lock_irqsave();
     let t = (&*t_lock)[k];
-    let sub = t.0.saturating_sub(crate::time::now_ns());
+    let sub = t.0.saturating_sub(now);
     let left = if t.0 == 0 { 0 } else if sub > 1000 { sub } else { 1000 };
     let i0 = (t.1 / 1_000_000_000) as i64;
     let i1 = ((t.1 % 1_000_000_000) / 1000) as i64;
@@ -4983,12 +5347,13 @@ fn sys_setitimer(which: u32, new: u64, old: u64) -> R {
             Err(e) => return Err(efault(e)),
         }
     }
+    let now = itimer_now(&p, k);
     let (at, gen) = {
         let mut t_lock = p.itimers.lock_irqsave();
         let t = &mut *t_lock;
         t[k].2 = t[k].2.wrapping_add(1);
         t[k].1 = interval;
-        t[k].0 = if value == 0 { 0 } else { crate::time::now_ns().saturating_add(value) };
+        t[k].0 = if value == 0 { 0 } else { now.saturating_add(value) };
         (t[k].0, t[k].2)
     };
     if at != 0 { itimer_arm(&p, k, at, gen); }
@@ -5212,6 +5577,57 @@ pub fn poll_file_non_epoll(f: &File, want: u16, consume: bool) -> u16 {
     poll_mask_revents(r, want)
 }
 
+/// poll_select_set_timeout() for pselect6()/ppoll(): the deadline of a
+/// nonzero timeout at `tmo`, so the time left can be written back, and whether
+/// the caller's personality has STICKY_TIMEOUTS.
+fn poll_select_deadline(tmo: u64) -> (res: (Option<u64>, bool))
+    ensures
+        (tmo == 0 || res.1) ==> res.0.is_none(),
+{
+    let sticky = match current_process() {
+        Some(p) => p.personality.load() & 0x0400_0000 != 0,
+        None => false,
+    };
+    let end: Option<u64> = if tmo != 0 && !sticky {
+        match get_ts(tmo) {
+            Ok(t) => if t != 0 { Some(crate::time::now_ns().saturating_add(t)) } else { None },
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    (end, sticky)
+}
+
+/// poll_select_finish(): with a timeout pointer, the time left (0 once past)
+/// is written back whatever the result, except for a zero timeout or under
+/// STICKY_TIMEOUTS. A restart that cannot carry the time left (sticky, or the
+/// write faulted) becomes EINTR.
+fn poll_select_finish(tmo: u64, end: Option<u64>, sticky: bool, r: R) -> (res: R)
+    ensures
+        (tmo == 0 || r.is_ok() || r.unwrap_err() != signal::ERESTARTNOHAND) ==> res == r,
+        res.is_err() ==> (res == r || res.unwrap_err() == EINTR),
+{
+    if tmo == 0 {
+        return r;
+    }
+    let restart_eintr = match r {
+        Err(code) => code == signal::ERESTARTNOHAND,
+        Ok(_) => false,
+    };
+    if sticky {
+        return if restart_eintr { Err(EINTR) } else { r };
+    }
+    match end {
+        None => r,
+        Some(e) => {
+            let rem = e.saturating_sub(crate::time::now_ns());
+            let ts: [i64; 2] = [(rem / 1_000_000_000) as i64, (rem % 1_000_000_000) as i64];
+            if write_val(tmo, &ts).is_err() && restart_eintr { Err(EINTR) } else { r }
+        }
+    }
+}
+
 #[verifier::exec_allows_no_decreases_clause]
 fn sys_ppoll(fds: u64, nfds: usize, tmo: u64, sigmask: u64) -> R {
     let buf_len = validate_ppoll_nfds(nfds, rlimit_nofile())?;
@@ -5272,10 +5688,22 @@ fn sys_ppoll(fds: u64, nfds: usize, tmo: u64, sigmask: u64) -> R {
             }
         }
     }
-    let mut buf = vfs::vops::vec_zeroed(buf_len);
+    let mut buf = match vfs::vops::try_vec_zeroed(buf_len) {
+        Some(b) => b,
+        None => {
+            let err_r: R = Err(ENOMEM);
+            restore_mask(old, &err_r);
+            return Err(ENOMEM);
+        }
+    };
     match copy_from_user(&mut buf, fds) {
         Ok(_) => {}
-        Err(e) => return Err(efault(e)),
+        Err(e) => {
+            // The mask set for the call is undone on this error too.
+            let err_r: R = Err(efault(e));
+            restore_mask(old, &err_r);
+            return err_r;
+        }
     }
     let single_sock = if nfds == 1 && buf.len() >= 6 {
         let fd = read_i32_le_at(&buf, 0);
@@ -5333,8 +5761,22 @@ fn sys_ppoll(fds: u64, nfds: usize, tmo: u64, sigmask: u64) -> R {
     } else {
         let in_buf = buf;
         let ft_opt = files().ok();
-        let mut resolved: Vec<Option<Shared<File>>> = Vec::with_capacity(nfds);
-        let mut watch_files: Vec<Shared<File>> = Vec::with_capacity(nfds);
+        let mut resolved: Vec<Option<Shared<File>>> = match vfs::vops::try_vec_with_capacity(nfds) {
+            Some(v) => v,
+            None => {
+                let err_r: R = Err(ENOMEM);
+                restore_mask(old, &err_r);
+                return Err(ENOMEM);
+            }
+        };
+        let mut watch_files: Vec<Shared<File>> = match vfs::vops::try_vec_with_capacity(nfds) {
+            Some(v) => v,
+            None => {
+                let err_r: R = Err(ENOMEM);
+                restore_mask(old, &err_r);
+                return Err(ENOMEM);
+            }
+        };
         let mut ri: usize = 0;
         let max_slots = in_buf.len() / 8;
         while ri < nfds && ri < max_slots
@@ -5475,7 +5917,11 @@ fn restore_mask(old: Option<u64>, r: &R) {
         Some(x) => x,
         None => return,
     };
-    if r.is_err() {
+    let interrupted = match r {
+        Err(e) => signal::call_mask_outlives_return(*e),
+        Ok(_) => false,
+    };
+    if interrupted {
         *t.saved_mask.lock_irqsave() = Some(old);
         t.has_saved_mask.store(true);
     } else {
@@ -5550,8 +5996,29 @@ fn pselect_store_mask(p: u64, v: &Vec<u64>, words: usize) -> Result<(), i32> {
 }
 
 fn sys_pselect6(nfds: usize, rd: u64, wr: u64, ex: u64, tmo: u64, sig: u64) -> R {
-    let words = validate_pselect6_nfds(nfds, rlimit_nofile())?;
+    let _ = validate_pselect6_nfds(nfds, rlimit_nofile())?;
     if nfds > usize::MAX / 2 { return Err(EINVAL); }
+    // core_sys_select(): n is cut to the fd table's size, max_fds, and bits
+    // past it are neither read nor written back. Linux's table holds 64 fds,
+    // then 128 << k (alloc_fdtable()); the masks stay proportional to it.
+    // Up to 64 the cut never applies, so the table is not locked for it.
+    let nfds = if nfds <= 64 { nfds } else {
+        let tlen = match files() {
+            Ok(ft) => ft.fds_len(),
+            Err(_) => 0,
+        };
+        let mut max_fds: usize = 64;
+        while max_fds < tlen && max_fds < nfds
+            invariant
+                64 <= max_fds,
+                nfds <= usize::MAX / 2,
+            decreases usize::MAX - max_fds,
+        {
+            max_fds = if max_fds == 64 { 128 } else { max_fds * 2 };
+        }
+        if nfds > max_fds { max_fds } else { nfds }
+    };
+    let words = validate_pselect6_nfds(nfds, rlimit_nofile())?;
     // Fast scalar path for nfds <= 64 and no sigmask swap (zero 640B array init,
     // grouped per-stripe FD lock).
     if words == 1 && sig == 0 {
@@ -5903,7 +6370,8 @@ fn sys_capget(hdr: u64, data: u64) -> R {
     };
     if data == 0 { return Ok(0); }
     require_user_range(data, 12 * words)?;
-    let c = p.cred();
+    // cap_get_target_pid(): pid 0 is the calling thread's own credentials.
+    let c = if pid == 0 { crate::perm::current() } else { p.cred() };
     let sets = [c.cap_eff, c.cap_prm, c.cap_inh];
     let mut w: usize = 0;
     while w < words
@@ -5967,7 +6435,7 @@ fn sys_capset(hdr: u64, data: u64) -> R {
         w += 1;
     }
     if words == 1 {
-        let c = me.cred();
+        let c = crate::perm::current();
         sets[0] = sets[0] | (c.cap_eff & !0xffff_ffff);
         sets[1] = sets[1] | (c.cap_prm & !0xffff_ffff);
         sets[2] = sets[2] | (c.cap_inh & !0xffff_ffff);
@@ -6531,7 +6999,7 @@ fn priority_targets(which: i32, who: u32) -> Result<Vec<alloc::sync::Arc<process
             }
         }
         2 => {
-            let uid = if who == 0 { cur.cred().uid } else { who };
+            let uid = if who == 0 { crate::perm::current().uid } else { who };
             let procs = process::all_processes();
             let mut i: usize = 0;
             while i < procs.len()
@@ -6777,19 +7245,19 @@ fn apply_uid_cred(op: UidCredOp) -> R {
         None => return Err(EPERM),
     };
     let uns = crate::nsproxy::current().user;
-    let secbits = match p.prctl.lock_irqsave().get(&PR_SET_SECUREBITS) {
-        Some(v) => *v,
-        None => 0,
-    };
-    let drop_amb = {
+    let me = current_thread();
+    let ths = p.threads.lock_irqsave().clone();
+    let (drop_amb, cred_before, cred_after) = {
         let mut g = p.cred.lock_irqsave();
+        let own = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
+        let cred_before = crate::perm::pick_cred(own, *g);
+        let secbits = cred_before.securebits as u64;
         if uns.id == 0 {
-            let (nc, drop_amb) = eval_uid_cred(&*g, secbits, &op)?;
-            *g = nc;
-            p.sync_cred_mirrors(&nc);
-            drop_amb
+            let (nc, drop_amb) = eval_uid_cred(&cred_before, secbits, &op)?;
+            let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
+            (drop_amb, cred_before, nc)
         } else {
-            let prev = *g;
+            let prev = cred_before;
             let mut ns_prev = prev;
             ns_prev.userns = 0;
             ns_prev.uid = uns.from_host(prev.uid, false);
@@ -6818,11 +7286,11 @@ fn apply_uid_cred(op: UidCredOp) -> R {
             nc.sgid = prev.sgid;
             nc.fsgid = prev.fsgid;
             nc.userns = prev.userns;
-            *g = nc;
-            p.sync_cred_mirrors(&nc);
-            drop_amb
+            let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
+            (drop_amb, cred_before, nc)
         }
     };
+    crate::perm::reset_dumpable_on_cred_change(&p, &cred_before, &cred_after);
     if drop_amb {
         p.prctl.lock_irqsave().insert(PR_CAP_AMBIENT, 0);
     }
@@ -6835,13 +7303,16 @@ fn apply_gid_cred(op: GidCredOp<'_>) -> R {
         None => return Err(EPERM),
     };
     let uns = crate::nsproxy::current().user;
+    let me = current_thread();
+    let ths = p.threads.lock_irqsave().clone();
     let mut g = p.cred.lock_irqsave();
+    let own = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
+    let cred_before = crate::perm::pick_cred(own, *g);
     if uns.id == 0 {
-        let nc = eval_gid_cred(&*g, &op)?;
-        *g = nc;
-        p.sync_cred_mirrors(&nc);
+        let nc = eval_gid_cred(&cred_before, &op)?;
+        let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
     } else {
-        let prev = *g;
+        let prev = cred_before;
         let mut ns_prev = prev;
         ns_prev.userns = 0;
         ns_prev.uid = uns.from_host(prev.uid, false);
@@ -6870,13 +7341,16 @@ fn apply_gid_cred(op: GidCredOp<'_>) -> R {
             match uns.to_host(nc.fsgid, true) { Some(v) => v, None => return Err(EINVAL) }
         } else { prev.fsgid };
         nc.userns = prev.userns;
-        *g = nc;
-        p.sync_cred_mirrors(&nc);
+        let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
     }
+    let own_after = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
+    let cred_after = crate::perm::pick_cred(own_after, *g);
+    vfs::vops::drop_val(g);
+    crate::perm::reset_dumpable_on_cred_change(&p, &cred_before, &cred_after);
     Ok(0)
 }
 
-fn purge_timer_sigq(
+pub(crate) fn purge_timer_sigq(
     q: &sync::spin::SpinLock<Vec<(u32, signal::Info)>>,
     pend: &AtomicU64Cell,
     signo: u32,
@@ -6965,16 +7439,23 @@ pub fn dispatch(regs: &mut PtRegs) {
     {
         let off_raw = regs.user_regs.regs[3] as i64;
         if off_raw >= 0 {
-            if let Ok(n) = sys_read(
+            let res = sys_read(
                 regs.user_regs.regs[0] as i32,
                 regs.user_regs.regs[1],
                 regs.user_regs.regs[2] as usize,
                 Some(off_raw as u64),
-            ) {
-                regs.user_regs.regs[0] = n as u64;
-                regs.syscallno = -1;
-                return;
+            );
+            match res {
+                Ok(n) => {
+                    regs.user_regs.regs[0] = n as u64;
+                    regs.syscallno = -1;
+                }
+                Err(e) => {
+                    // Never re-run a failed call through the table.
+                    regs.user_regs.regs[0] = encode_syscall_ret(Err(e));
+                }
             }
+            return;
         }
     }
     if nr == 68
@@ -6983,16 +7464,23 @@ pub fn dispatch(regs: &mut PtRegs) {
     {
         let off_raw = regs.user_regs.regs[3] as i64;
         if off_raw >= 0 {
-            if let Ok(n) = sys_write(
+            let res = sys_write(
                 regs.user_regs.regs[0] as i32,
                 regs.user_regs.regs[1],
                 regs.user_regs.regs[2] as usize,
                 Some(off_raw as u64),
-            ) {
-                regs.user_regs.regs[0] = n as u64;
-                regs.syscallno = -1;
-                return;
+            );
+            match res {
+                Ok(n) => {
+                    regs.user_regs.regs[0] = n as u64;
+                    regs.syscallno = -1;
+                }
+                Err(e) => {
+                    // Never re-run a failed call through the table.
+                    regs.user_regs.regs[0] = encode_syscall_ret(Err(e));
+                }
             }
+            return;
         }
     }
     if nr == 98
@@ -7033,23 +7521,47 @@ pub fn dispatch(regs: &mut PtRegs) {
             return;
         }
     }
+    let mut traced_skip = false;
     let nr = if (sflags & sched::SFLAG_PTRACED) != 0 {
+        // As arm64 el0_svc_common(): a user-issued syscall(-1) returns -ENOSYS even
+        // if the tracer skips it without setting x0.
+        if regs.syscallno == -1 {
+            regs.user_regs.regs[0] = (-(ENOSYS as i64)) as u64;
+        }
+        let sc_before = regs.syscallno;
         crate::ptrace::ptrace_syscall_enter(regs);
-        let new_nr = regs.user_regs.regs[8] as usize;
-        regs.syscallno = new_nr as i32;
-        new_nr
+        // syscall_trace_enter() returns regs->syscallno: a tracer changes the syscall
+        // with NT_ARM_SYSTEM_CALL, not x8. -1 skips it with x0 as the result, after
+        // secure_computing() has seen it; another number runs as invoke_syscall()'s
+        // unsigned scno (ENOSYS when out of range).
+        if regs.syscallno == -1 {
+            traced_skip = true;
+            0xffff_ffffusize
+        } else if regs.syscallno != sc_before { regs.syscallno as u32 as usize } else { nr }
     } else {
         nr
     };
+    let sc_before_seccomp = regs.syscallno;
     if (sflags & sched::SFLAG_SECCOMP) != 0
         && !sched::current_seccomp_fast_allow(nr)
-        && !crate::seccomp::check_syscall(regs, nr)
+        && !crate::seccomp::check_syscall(regs, nr, false)
     {
         if (sched::current_syscall_fast_flags() & sched::SFLAG_PTRACED) != 0 {
             crate::ptrace::ptrace_syscall_exit(regs);
         }
         return;
     }
+    if traced_skip {
+        crate::ptrace::ptrace_syscall_exit(regs);
+        return;
+    }
+    // A SECCOMP_RET_TRACE tracer may have changed the syscall; check_syscall() skipped
+    // a negative one and re-ran the filters on the new one, as __seccomp_filter() does.
+    let nr = if regs.syscallno != sc_before_seccomp && regs.syscallno >= 0 {
+        regs.syscallno as usize
+    } else {
+        nr
+    };
     if is_rt_sigreturn_nr(nr) {
         // rt_sigreturn: the frame it restores is the result
         signal::sigreturn(regs);
@@ -7059,20 +7571,12 @@ pub fn dispatch(regs: &mut PtRegs) {
         }
         return;
     }
-    sched::current_syscall_enter(
-        nr as u64,
-        regs.user_regs.regs[0],
-        regs.user_regs.regs[1],
-        regs.user_regs.sp,
-        regs.user_regs.pc,
-    );
     let sys_t0 = if crate::obs::syscall_hist_enabled() { crate::time::now_ns() } else { 0 };
     let x0 = dispatch_inner(regs, nr);
     if sys_t0 != 0 {
         let lat = crate::time::now_ns().saturating_sub(sys_t0);
         crate::obs::record_syscall_lat(nr, lat, (x0 as i64) < 0 && (x0 as i64) >= -4095);
     }
-    sched::current_syscall_exit();
     if (nr == 221 || nr == 281) && x0 == 0 {
         if let Some(th) = process::current_thread() {
             let tpid = th.ptracer_pid.load();
@@ -7337,6 +7841,10 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         52 => {
             let f = file(a0 as i32)?;
             if f.is_path() { return Err(EBADF); }
+            // pidfs_setattr(): a pidfd's inode takes no chmod.
+            if let Kind::Anon(a) = &f.kind {
+                if a.as_pidfd().is_some() { return Err(EOPNOTSUPP); }
+            }
             let (v, l) = match f.loc() {
                 Some(x) => x,
                 None => return Err(EBADF),
@@ -7381,6 +7889,38 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         55 => {
             let f = file(a0 as i32)?;
             if f.is_path() { return Err(EBADF); }
+            // pidfs_setattr(): a pidfd's inode takes no chown.
+            if let Kind::Anon(a) = &f.kind {
+                if a.as_pidfd().is_some() { return Err(EOPNOTSUPP); }
+            }
+            let anon_pipe = match crate::syscall_fs::pipe_of(&f) {
+                Some(pp) => if pp.fifo_key.is_none() { Some(pp) } else { None },
+                None => None,
+            };
+            if let Some(pp) = anon_pipe {
+                // chown_common() on the pipefs inode (pipe(2) only, not a named FIFO).
+                let a = vfs::Attr { mode: vfs::S_IFIFO | 0o600, nlink: 1, uid: pp.owner_uid.load(), gid: pp.owner_gid.load(), ..Default::default() };
+                let c = crate::perm::current();
+                let uns = crate::nsproxy::current().user;
+                let (ru, rg) = (a1 as u32, a2 as u32);
+                let uid_opt = if ru != u32::MAX {
+                    Some(if uns.id != 0 { uns.to_host(ru, false).ok_or(EINVAL)? } else { ru })
+                } else { None };
+                let gid_opt = if rg != u32::MAX {
+                    Some(if uns.id != 0 { uns.to_host(rg, true).ok_or(EINVAL)? } else { rg })
+                } else { None };
+                if !crate::perm::capable_wrt_inode(&a, crate::perm::CAP_CHOWN) {
+                    if let Some(u) = uid_opt {
+                        if u != a.uid || c.fsuid != a.uid { return Err(EPERM); }
+                    }
+                    if let Some(g) = gid_opt {
+                        if c.fsuid != a.uid || (g != a.gid && !c.in_group(g)) { return Err(EPERM); }
+                    }
+                }
+                if let Some(u) = uid_opt { pp.owner_uid.store(u); }
+                if let Some(g) = gid_opt { pp.owner_gid.store(g); }
+                return Ok(0);
+            }
             let (v, l) = match f.loc() {
                 Some(x) => x,
                 None => return Err(EBADF),
@@ -7390,28 +7930,14 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             Ok(0)
         }
         56 => sys_openat(a0 as i32, a1, a2 as u32, a3 as u32),
-        57 => {
-            let proc_ = match current_process() {
-                Some(x) => x,
-                None => return Err(EBADF),
-            };
-            let t = files()?;
-            let fd_file = t.close(a0 as i32)?;
-            if proc_.posix_lock_bloom.load_relaxed() != 0 && crate::locks::has_any_locks() {
-                if let Some(key) = crate::locks::inode_key(&fd_file) {
-                    crate::locks::release_posix_locks_for_proc(&proc_, key);
-                }
-            }
-            vfs::vops::drop_val(fd_file);
-            Ok(0)
-        }
+        57 => close_fd(a0 as i32),
         58 => {
             crate::tty::vhangup_current()?;
             Ok(0)
         }
         59 => sys_pipe2(a0, a1 as u32),
         60 => crate::pstore_quota::sys_quotactl(a0 as u32, a1, a2 as u32, a3),
-        61 => sys_getdents64(a0 as i32, a1, a2 as usize),
+        61 => sys_getdents64(a0 as i32, a1, a2 as u32 as usize),
         62 => sys_lseek(a0 as i32, a1 as i64, a2 as u32),
         63 => sys_read(a0 as i32, a1, a2 as usize, None),
         64 => sys_write(a0 as i32, a1, a2 as usize, None),
@@ -7441,9 +7967,15 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             } else {
                 0
             };
-            sys_pselect6(a0 as usize, a1, a2, a3, a4, sm)
+            let (end, sticky) = poll_select_deadline(a4);
+            let r = sys_pselect6(a0 as usize, a1, a2, a3, a4, sm);
+            poll_select_finish(a4, end, sticky, r)
         }
-        73 => sys_ppoll(a0, a1 as usize, a2, a3),
+        73 => {
+            let (end, sticky) = poll_select_deadline(a2);
+            let r = sys_ppoll(a0, a1 as usize, a2, a3);
+            poll_select_finish(a2, end, sticky, r)
+        }
         78 => sys_readlinkat(a0 as i32, a1, a2, a3 as usize),
         79 => {
             const AT_NO_AUTOMOUNT: u32 = 0x800;
@@ -7651,7 +8183,7 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         129 => sys_kill(a0 as i32, a1 as u32),
         130 => sys_tgkill(None, a0 as i32, a1 as u32),
         131 => sys_tgkill(Some(a0 as i32), a1 as i32, a2 as u32),
-        132 => sys_sigaltstack(a0, a1),
+        132 => sys_sigaltstack(a0, a1, regs.user_regs.sp),
         133 => sys_rt_sigsuspend(a0),
         134 => sys_rt_sigaction(a0 as u32, a1, a2, a3 as usize),
         135 => sys_rt_sigprocmask(a0 as u32, a1, a2, a3 as usize),
@@ -7746,8 +8278,14 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         151 => Ok(crate::perm::setfsuid(a0 as u32) as i64),
         152 => Ok(crate::perm::setfsgid(a0 as u32) as i64),
         159 => {
-            let cnt = a0 as usize;
-            validate_setgroups_count(cnt)?;
+            // gidsetsize is an int: Linux compares it as unsigned.
+            #[verifier::truncate]
+            let cnt32 = a0 as u32;
+            let user = crate::nsproxy::current().user;
+            let allowed = user.setgroups_allowed.load();
+            let has_cap = crate::nsproxy::ns_capable(&user, crate::perm::CAP_SETGID);
+            validate_setgroups_request(cnt32, allowed, has_cap)?;
+            let cnt = cnt32 as usize;
             if cnt > 0 {
                 require_user_range(a1, cnt * 4)?;
             }
@@ -7756,7 +8294,7 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             while k < cnt
                 invariant
                     0 <= k <= cnt,
-                    cnt <= crate::perm::NGROUPS_MAX,
+                    cnt <= LINUX_NGROUPS_MAX as usize,
                 decreases cnt - k,
             {
                 let addr = match a1.checked_add(4 * k as u64) {
@@ -7774,9 +8312,10 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
                 list.push(hg);
                 k += 1;
             }
-            let user = crate::nsproxy::current().user;
-            let allowed = user.setgroups_allowed.load();
-            let has_cap = crate::nsproxy::ns_capable(&user, crate::perm::CAP_SETGID);
+            // A credential holds at most 64 groups (README known gaps).
+            if cnt > crate::perm::NGROUPS_MAX {
+                return Err(ENOMEM);
+            }
             apply_gid_cred(GidCredOp::SetGroups(&list, allowed, has_cap))
         }
         90 => sys_capget(a0, a1),
@@ -7929,8 +8468,8 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         184 => crate::mqueue::sys_mq_notify(a0 as i32, a1),
         185 => crate::mqueue::sys_mq_getsetattr(a0 as i32, a1, a2),
         234 => sys_remap_file_pages(a0, a1, a2, a3),
-        235 => crate::numa_mm::sys_mbind(a0, a1, a2, a3, a4, a5 as u32),
-        236 => crate::numa_mm::sys_get_mempolicy(a0, a1, a2, a3, a4),
+        235 => crate::numa_mm::sys_mbind(untag(a0), a1, a2, a3, a4, a5 as u32),
+        236 => crate::numa_mm::sys_get_mempolicy(a0, a1, a2, untag(a3), a4),
         237 => crate::numa_mm::sys_set_mempolicy(a0 as i32, a1, a2),
         238 => crate::numa_mm::sys_migrate_pages(a0 as i32, a1, a2, a3),
         239 => crate::numa_mm::sys_move_pages(a0 as i32, a1, a2, a3, a4, a5 as i32),
@@ -7984,8 +8523,10 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         87 => crate::anon::sys_timerfd_gettime(a0 as i32, a1),
         269 => crate::net::sys_sendmmsg(a0 as i32, a1, a2 as u32, a3 as u32),
         214 => sys_brk(a0),
-        215 => sys_munmap(a0, a1),
-        216 => sys_mremap(a0, a1, a2, a3 as u32, a4),
+        // The memory calls ignore the tag of an address (untagged_addr());
+        // mremap()'s new address and mmap()'s must have none.
+        215 => sys_munmap(untag(a0), a1),
+        216 => sys_mremap(untag(a0), a1, a2, a3 as u32, a4),
         217 => crate::keys::sys_add_key(a0, a1, a2, a3 as usize, a4 as i32),
         218 => crate::keys::sys_request_key(a0, a1, a2, a3 as i32),
         219 => crate::keys::sys_keyctl(a0 as u32, a1, a2, a3, a4),
@@ -8024,8 +8565,9 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         223 => sys_fadvise64(a0 as i32, a1 as i64, a2 as i64, a3 as u32),
         224 => crate::zram::sys_swapon(a0, a1 as u32),
         225 => crate::zram::sys_swapoff(a0),
-        226 => sys_mprotect(a0, a1, a2 as u32),
+        226 => sys_mprotect(untag(a0), a1, a2 as u32),
         227 => {
+            let a0 = untag(a0);
             let flags = a2 as u32;
             let end = match validate_msync_args(a0, a1, flags)? {
                 Some(x) => x,
@@ -8061,8 +8603,8 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             usermm::sync_range(&mut g, a0, end, false);
             Ok(0)
         }
-        228 => sys_mlock(a0, a1, 0),
-        229 => sys_munlock(a0, a1),
+        228 => sys_mlock(untag(a0), a1, 0),
+        229 => sys_munlock(untag(a0), a1),
         230 => sys_mlockall(a0 as u32),
         231 => {
             let mm = match process::current_mm() {
@@ -8072,9 +8614,9 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
             mm.lock().munlockall();
             Ok(0)
         }
-        232 => sys_mincore(a0, a1, a2),
-        284 => sys_mlock(a0, a1, a2 as u32),
-        233 => sys_madvise(a0, a1, a2 as u32),
+        232 => sys_mincore(untag(a0), a1, a2),
+        284 => sys_mlock(untag(a0), a1, a2 as u32),
+        233 => sys_madvise(untag(a0), a1, a2 as u32),
         260 => sys_wait4(a0 as i32 as i64, a1, a2 as u32, a3),
         261 => sys_prlimit64(a0 as u32, a1 as u32, a2, a3),
         276 => sys_renameat2(a0 as i32, a1, a2 as i32, a3, a4 as u32),
@@ -8148,7 +8690,7 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         445 => crate::landlock::sys_landlock_add_rule(a0 as i32, a1 as u32, a2, a3 as u32),
         446 => crate::landlock::sys_landlock_restrict_self(a0 as i32, a1 as u32),
         449 => crate::futex::waitv(a0, a1 as u32, a2 as u32, a3, a4 as u32),
-        450 => crate::numa_mm::sys_set_mempolicy_home_node(a0, a1, a2, a3),
+        450 => crate::numa_mm::sys_set_mempolicy_home_node(untag(a0), a1, a2, a3),
         451 => sys_cachestat(a0 as i32, a1, a2, a3 as u32),
         457 => sys_statmount(a0, a1, a2 as usize, a3 as u32),
         458 => sys_listmount(a0, a1, a2 as usize, a3 as u32),
@@ -8160,7 +8702,7 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
         459 => crate::landlock::sys_lsm_get_self_attr(a0 as u32, a1, a2, a3 as u32),
         460 => crate::landlock::sys_lsm_set_self_attr(a0 as u32, a1, a2 as u32, a3 as u32),
         461 => crate::landlock::sys_lsm_list_modules(a0, a1, a2 as u32),
-        462 => sys_mseal(a0, a1, a2),
+        462 => sys_mseal(untag(a0), a1, a2),
         468 => sys_file_getattr(a0 as i32, a1, a2, a3 as usize, a4 as u32),
         469 => sys_file_setattr(a0 as i32, a1, a2, a3 as usize, a4 as u32),
         472 => sys_fchroot(a0 as i32, a1 as u32),
@@ -8204,7 +8746,12 @@ fn call_table(regs: &mut PtRegs, nr: usize, a0: u64, a1: u64, a2: u64, a3: u64, 
                                         let is_mem_fs = vfs::vops::str_eq(fs_name, "tmpfs")
                                             || vfs::vops::str_eq(fs_name, "ramfs")
                                             || vfs::vops::str_eq(fs_name, "hugetlbfs");
-                                        let is_mount_root = l.ino == fs.root();
+                                        // d_mountpoint root of this mount (a bind mount's root
+                                        // is the bound inode, not the filesystem root).
+                                        let is_mount_root = match v.mount_root(l.mnt) {
+                                            Some(ino) => ino == l.ino,
+                                            None => false,
+                                        };
                                         let mut mapped_a = hit.attr;
                                         mapped_a.uid = crate::nsproxy::uid_to_ns(hit.attr.uid);
                                         mapped_a.gid = crate::nsproxy::gid_to_ns(hit.attr.gid);
@@ -8321,6 +8868,23 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
         None => return Err(EINVAL),
     };
     match opt {
+        PR_TIMER_CREATE_RESTORE_IDS => {
+            // posixtimer_create_prctl(), for CRIU.
+            if arg3 != 0 || arg4 != 0 || arg5 != 0 {
+                return Err(EINVAL);
+            }
+            if arg == PR_TIMER_CREATE_RESTORE_IDS_OFF {
+                p.timer_restore_ids.store(false);
+                Ok(0)
+            } else if arg == PR_TIMER_CREATE_RESTORE_IDS_ON {
+                p.timer_restore_ids.store(true);
+                Ok(0)
+            } else if arg == PR_TIMER_CREATE_RESTORE_IDS_GET {
+                Ok(if p.timer_restore_ids.load() { 1 } else { 0 })
+            } else {
+                Err(EINVAL)
+            }
+        }
         PR_SET_NAME => {
             let t = match current_thread() {
                 Some(x) => x,
@@ -8383,28 +8947,42 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
         PR_SET_DUMPABLE => { let v = validate_prctl_bool_flag(arg)?; prctl_set(&p, PR_GET_DUMPABLE, prctl_dumpable_encode(v)); Ok(0) }
         PR_GET_DUMPABLE => Ok(prctl_dumpable_decode(prctl_get(&p, PR_GET_DUMPABLE)) as i64),
         PR_SET_KEEPCAPS => {
-            let next = prctl_set_keepcaps(prctl_get(&p, PR_SET_SECUREBITS), arg)?;
-            prctl_set(&p, PR_SET_SECUREBITS, next);
+            let me = current_thread();
+            let ths = p.threads.lock_irqsave().clone();
+            let mut g = p.cred.lock_irqsave();
+            let own = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
+            let mut nc = crate::perm::pick_cred(own, *g);
+            let _ = prctl_set_keepcaps(nc.securebits as u64, arg)?;
+            nc.securebits = if arg != 0 {
+                nc.securebits | crate::perm::SECBIT_KEEP_CAPS
+            } else {
+                nc.securebits & !crate::perm::SECBIT_KEEP_CAPS
+            };
+            let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
             Ok(0)
         }
-        PR_GET_KEEPCAPS => Ok(prctl_get_keepcaps(prctl_get(&p, PR_SET_SECUREBITS)) as i64),
-        PR_GET_SECCOMP => Ok(p.seccomp_mode.load() as i64),
+        PR_GET_KEEPCAPS => Ok(prctl_get_keepcaps(crate::perm::current().securebits as u64) as i64),
+        PR_GET_SECCOMP => Ok((match crate::process::current_thread() { Some(ct) => ct.seccomp_mode.load(), None => 0u32 }) as i64),
         PR_SET_SECCOMP => match arg {
             1 => crate::seccomp::set_mode_strict(),
             2 => crate::seccomp::set_mode_filter(0, arg3),
             _ => Err(EINVAL),
         },
-        PR_CAPBSET_READ => { let cap = validate_prctl_cap(arg)?; Ok(((p.cred().cap_bnd >> cap) & 1) as i64) }
+        PR_CAPBSET_READ => { let cap = validate_prctl_cap(arg)?; Ok(((crate::perm::current().cap_bnd >> cap) & 1) as i64) }
         PR_CAPBSET_DROP => {
             let cap = validate_prctl_cap(arg)?;
             let uns = p.ns.lock_irqsave().user.clone();
             require_cap(crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SETPCAP))?;
+            let me = current_thread();
+            let ths = p.threads.lock_irqsave().clone();
             let mut g = p.cred.lock_irqsave();
-            g.cap_bnd &= !(1u64 << cap);
-            p.sync_cred_mirrors(&*g);
+            let own = match me { Some(ref t) => *t.own_cred.lock_irqsave(), None => None };
+            let mut nc = crate::perm::pick_cred(own, *g);
+            nc.cap_bnd &= !(1u64 << cap);
+            let _ = p.commit_cred_locked(&mut *g, &me, &ths, nc, false);
             Ok(0)
         }
-        PR_GET_SECUREBITS => Ok(prctl_get(&p, PR_SET_SECUREBITS) as i64),
+        PR_GET_SECUREBITS => Ok(crate::perm::current().securebits as i64),
         PR_SET_SECUREBITS => {
             if arg > u32::MAX as u64 { return Err(EPERM); }
             crate::perm::set_securebits_current(arg as u32)?;
@@ -8416,6 +8994,43 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
             prctl_set(&p, opt, val);
             p.timerslack_ns.store(val);
             Ok(0)
+        }
+        // PR_GET_TID_ADDRESS (CONFIG_CHECKPOINT_RESTORE): the calling thread's
+        // clear_child_tid, which CRIU's parasite saves for each thread.
+        40 => {
+            let t = match current_thread() {
+                Some(x) => x,
+                None => return Err(EINVAL),
+            };
+            let v: u64 = t.clear_child_tid.load();
+            match write_val(arg, &v) {
+                Ok(_) => Ok(0),
+                Err(_) => Err(EFAULT),
+            }
+        }
+        // PR_SET_THP_DISABLE: MMF_DISABLE_THP_COMPLETELY, or with
+        // PR_THP_DISABLE_EXCEPT_ADVISED (2) MMF_DISABLE_THP_EXCEPT_ADVISED; flags
+        // only when disabling. Kept in the prctl map, which fork copies and
+        // execve keeps (MMF_INIT_MASK); Linux keeps it per mm, so a CLONE_VM
+        // child that changes it does not change its parent here.
+        41 => {
+            if arg4 != 0 || arg5 != 0 { return Err(EINVAL); }
+            if (arg == 0 && arg3 != 0) || (arg3 & !2u64) != 0 { return Err(EINVAL); }
+            let v: u64 = if arg == 0 { 0 } else if arg3 != 0 { 3 } else { 1 };
+            prctl_set(&p, 41, v);
+            Ok(0)
+        }
+        // PR_GET_THP_DISABLE: 0, 1, or 1 | PR_THP_DISABLE_EXCEPT_ADVISED.
+        42 => {
+            if arg != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 { return Err(EINVAL); }
+            let v = prctl_get(&p, 41);
+            Ok(if v == 1 { 1 } else if v == 3 { 3 } else { 0 })
+        }
+        // PR_PAC_GET_ENABLED_KEYS: Levia keeps all four address keys enabled.
+        61 => {
+            if arg != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 { return Err(EINVAL); }
+            if crate::sched::arch_sched_op(crate::sched::ArchSchedOp::KernelPacStatus) == 0 { return Err(EINVAL); }
+            Ok(0xf)
         }
         PR_GET_TIMERSLACK => Ok(if p.prctl.lock_irqsave().contains_key(&PR_SET_TIMERSLACK) { prctl_get(&p, PR_SET_TIMERSLACK) } else { 50_000 } as i64),
         PR_SET_CHILD_SUBREAPER => { prctl_set(&p, opt, if arg != 0 { 1 } else { 0 }); Ok(0) }
@@ -8430,8 +9045,8 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
         PR_SET_NO_NEW_PRIVS => { validate_prctl_no_new_privs(true, arg, arg3, arg4, arg5)?; prctl_set(&p, opt, 1); Ok(0) }
         PR_GET_NO_NEW_PRIVS => { validate_prctl_no_new_privs(false, arg, arg3, arg4, arg5)?; Ok(prctl_get(&p, PR_SET_NO_NEW_PRIVS) as i64) }
         PR_CAP_AMBIENT => {
-            let c = p.cred();
-            let secbits = prctl_get(&p, PR_SET_SECUREBITS);
+            let c = crate::perm::current();
+            let secbits = c.securebits as u64;
             let raw_amb = prctl_get(&p, PR_CAP_AMBIENT);
             let cp = c.cap_prm;
             let ci = c.cap_inh;
@@ -8465,12 +9080,17 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
             Ok(0)
         }
         35 => { // PR_SET_MM
-            const PR_SET_MM_START_BRK: u64 = 6;
-            const PR_SET_MM_BRK: u64 = 7;
+            const PR_SET_MM_START_CODE: u64 = 1;
+            const PR_SET_MM_ENV_END: u64 = 11;
+            const PR_SET_MM_START_STACK: u64 = 5;
             const PR_SET_MM_ARG_START: u64 = 8;
-            const PR_SET_MM_ARG_END: u64 = 9;
+            const PR_SET_MM_AUXV: u64 = 12;
+            const PR_SET_MM_EXE_FILE: u64 = 13;
             const PR_SET_MM_MAP: u64 = 14;
             const PR_SET_MM_MAP_SIZE: u64 = 15;
+            if arg5 != 0 || (arg4 != 0 && arg != PR_SET_MM_AUXV && arg != PR_SET_MM_MAP && arg != PR_SET_MM_MAP_SIZE) {
+                return Err(EINVAL);
+            }
             if arg == PR_SET_MM_MAP_SIZE {
                 let sz = 104u32;
                 return match write_val(arg3, &sz) {
@@ -8478,50 +9098,115 @@ fn sys_prctl(opt: u32, arg: u64, arg3: u64, arg4: u64, arg5: u64) -> R {
                     Err(e) => Err(efault(e)),
                 };
             }
-            let uns = p.ns.lock_irqsave().user.clone();
-            let cap_ok = crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SYS_RESOURCE)
-                || crate::nsproxy::ns_capable(&uns, crate::perm::CAP_CHECKPOINT_RESTORE);
-            require_cap(cap_ok)?;
+            let min_addr = crate::storage::MMAP_MIN_ADDR.load() as u64;
             let mm = p.mm.lock_irqsave().clone();
             if arg == PR_SET_MM_MAP {
+                // prctl_set_mm_map(): no capability, but for a new exe_fd
                 if arg4 != 104 { return Err(EINVAL); }
                 let mut raw = [0u8; 104];
                 if copy_from_user(&mut raw, arg3).is_err() { return Err(EFAULT); }
-                let start_brk = read_u64_le_at(&raw, 32);
-                let brk = read_u64_le_at(&raw, 40);
-                let arg_start = read_u64_le_at(&raw, 56);
-                let arg_end = read_u64_le_at(&raw, 64);
-                if start_brk >= crate::usermm::TASK_SIZE || brk >= crate::usermm::TASK_SIZE || brk < start_brk {
+                let mut v = [0u64; 11];
+                let mut vi: usize = 0;
+                while vi < 11
+                    decreases 11 - vi,
+                {
+                    v[vi] = read_u64_le_at(&raw, vi * 8);
+                    vi += 1;
+                }
+                if !prctl_mm_map_ok(&v, min_addr) {
                     return Err(EINVAL);
                 }
-                if arg_start >= crate::usermm::TASK_SIZE || arg_end >= crate::usermm::TASK_SIZE || arg_end < arg_start {
+                let auxv_ptr = read_u64_le_at(&raw, 88);
+                let auxv_size = vfs::vops::u32_from_le([raw[96], raw[97], raw[98], raw[99]]);
+                let exe_fd = vfs::vops::u32_from_le([raw[100], raw[101], raw[102], raw[103]]);
+                let new_auxv = if auxv_size != 0 {
+                    if auxv_ptr == 0 || auxv_size as usize > PRCTL_AUXV_WORDS * 8 {
+                        return Err(EINVAL);
+                    }
+                    Some(prctl_read_auxv(auxv_ptr, auxv_size as usize)?)
+                } else {
+                    None
+                };
+                if exe_fd != u32::MAX {
+                    // checkpoint_restore_ns_capable(); the exe link itself is
+                    // not replaced (PR_SET_MM_EXE_FILE is a listed gap)
+                    let uns = p.ns.lock_irqsave().user.clone();
+                    require_cap(crate::nsproxy::ns_capable(&uns, crate::perm::CAP_SYS_ADMIN)
+                        || crate::nsproxy::ns_capable(&uns, crate::perm::CAP_CHECKPOINT_RESTORE))?;
+                }
+                {
+                    let mut g = mm.lock();
+                    g.start_code = v[0];
+                    g.end_code = v[1];
+                    g.start_data = v[2];
+                    g.end_data = v[3];
+                    g.brk_start = v[4];
+                    g.brk = v[5];
+                    g.start_stack = v[6];
+                    if let Some(a) = new_auxv {
+                        g.saved_auxv = a;
+                    }
+                }
+                p.arg_start.store(v[7]);
+                p.arg_end.store(v[8]);
+                p.env_start.store(v[9]);
+                p.env_end.store(v[10]);
+                return Ok(0);
+            }
+            // the single fields: capable(CAP_SYS_RESOURCE)
+            require_cap(crate::perm::has(crate::perm::CAP_SYS_RESOURCE))?;
+            if arg == PR_SET_MM_EXE_FILE {
+                return Ok(0);
+            }
+            if arg == PR_SET_MM_AUXV {
+                // prctl_set_auxv(): the whole vector, zero-filled, its last
+                // pair AT_NULL
+                if arg4 > (PRCTL_AUXV_WORDS * 8) as u64 {
                     return Err(EINVAL);
                 }
-                let mut g = mm.lock();
-                g.brk_start = start_brk;
-                g.brk = brk;
-                if arg_start != 0 && arg_end > arg_start {
-                    p.arg_start.store(arg_start);
-                    p.arg_end.store(arg_end);
-                }
+                let a = prctl_read_auxv(arg3, arg4 as usize)?;
+                mm.lock().saved_auxv = a;
                 return Ok(0);
             }
-            if arg >= 1 && arg <= 13 {
-                if arg3 >= crate::usermm::TASK_SIZE { return Err(EINVAL); }
-                let mut g = mm.lock();
-                if arg == PR_SET_MM_START_BRK {
-                    g.brk_start = arg3;
-                } else if arg == PR_SET_MM_BRK {
-                    if arg3 < g.brk_start { return Err(EINVAL); }
-                    g.brk = arg3;
-                } else if arg == PR_SET_MM_ARG_START {
-                    p.arg_start.store(arg3);
-                } else if arg == PR_SET_MM_ARG_END {
-                    p.arg_end.store(arg3);
-                }
-                return Ok(0);
+            if arg3 >= crate::usermm::TASK_SIZE || arg3 < min_addr {
+                return Err(EINVAL);
             }
-            Err(EINVAL)
+            if arg < PR_SET_MM_START_CODE || arg > PR_SET_MM_ENV_END {
+                return Err(EINVAL);
+            }
+            // prctl_set_mm(): the current fields with this one changed must
+            // pass validate_prctl_map_addr(); the stack, argument and
+            // environment fields need a mapping at or above the address
+            let mut g = mm.lock();
+            let mut v: [u64; 11] = [
+                g.start_code, g.end_code, g.start_data, g.end_data, g.brk_start, g.brk, g.start_stack,
+                p.arg_start.load(), p.arg_end.load(), p.env_start.load(), p.env_end.load(),
+            ];
+            // the options' numbers are not the fields' order: 5 is
+            // start_stack, 6 start_brk, 7 brk
+            let slot: usize = if arg == PR_SET_MM_START_STACK { 6 } else if arg == 6 { 4 } else if arg == 7 { 5 } else { (arg - 1) as usize };
+            v[slot] = arg3;
+            if !prctl_mm_map_ok(&v, min_addr) {
+                return Err(EINVAL);
+            }
+            if arg == PR_SET_MM_START_STACK || arg >= PR_SET_MM_ARG_START {
+                let mapped = g.find(arg3).is_some() || vfs::vops::btree_next_key_u64(&g.vmas, arg3).is_some();
+                if !mapped {
+                    return Err(EFAULT);
+                }
+            }
+            g.start_code = v[0];
+            g.end_code = v[1];
+            g.start_data = v[2];
+            g.end_data = v[3];
+            g.brk_start = v[4];
+            g.brk = v[5];
+            g.start_stack = v[6];
+            p.arg_start.store(v[7]);
+            p.arg_end.store(v[8]);
+            p.env_start.store(v[9]);
+            p.env_end.store(v[10]);
+            Ok(0)
         }
         55 => crate::numa_mm::prctl_tagged_addr(true, arg),
         56 => crate::numa_mm::prctl_tagged_addr(false, 0),
@@ -8660,6 +9345,34 @@ fn sys_futex(uaddr: u64, op: u32, val: u32, tmo: u64, uaddr2: u64, val3: u32) ->
             Err(ENOSYS)
         }
     }
+}
+
+/// `untagged_addr()`: an address without the tag in its top byte.
+fn untag(a: u64) -> (r: u64)
+    ensures
+        r == crate::uaccess::spec_untagged_user_va(a),
+{
+    crate::uaccess::untagged_user_va(a)
+}
+
+/// close(2) in the running process; also how binder ends an fd array.
+pub(crate) fn close_fd(fd: i32) -> (r: R)
+    ensures
+        r.is_ok() ==> r == Ok::<i64, i32>(0i64),
+{
+    let proc_ = match current_process() {
+        Some(x) => x,
+        None => return Err(EBADF),
+    };
+    let t = files()?;
+    let fd_file = t.close(fd)?;
+    if proc_.posix_lock_bloom.load_relaxed() != 0 && crate::locks::has_any_locks() {
+        if let Some(key) = crate::locks::inode_key(&fd_file) {
+            crate::locks::release_posix_locks_for_proc(&proc_, key);
+        }
+    }
+    vfs::vops::drop_val(fd_file);
+    Ok(0)
 }
 
 fn ioprio_thread(who: i32) -> Result<Arc<process::Thread>, i32> {

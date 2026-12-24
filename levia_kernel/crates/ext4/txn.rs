@@ -58,7 +58,6 @@ impl<D: Disk> Ext4<D> {
         self.sb_dirty = false;
         self.sb_other_dirty = false;
         self.bm_committed = None;
-        self.trunc_reuse = None;
         self.blk_rover = 0u64;
         match self.errors_behavior {
             ErrorsBehavior::Continue => {}
@@ -118,7 +117,6 @@ impl<D: Disk> Ext4<D> {
         if self.journal.is_none() {
             return Ok(false);
         }
-        self.trunc_reuse = None;
         match self.flush_dirty_data() {
             Ok(()) => {}
             Err(e) => return Err(e),

@@ -360,3 +360,26 @@ fn test_drm_multi_scanout_atomic_vblank_lease_and_blob() {
         Err(22)
     );
 }
+
+#[test]
+fn test_pty_output_is_never_dropped() {
+    // A full pty used to say it had taken bytes it threw away.
+    let data: Vec<u8> = (0..300_000u32).map(|i| if i % 50 == 0 { b'\n' } else { (i % 251) as u8 | 0x80 }).collect();
+    for onlcr in [false, true] {
+        let mut ring = tty::TtyRing::new();
+        let (mut put, mut out) = (0usize, Vec::new());
+        let mut buf = vec![0u8; 7001];
+        while put < data.len() || ring.len() > 0 {
+            let n = tty::ldisc_slave_write(&mut ring, &data[put..], onlcr);
+            put += n;
+            assert!(ring.len() <= tty::PTY_FLOW_LIMIT + 1);
+            assert!(put == data.len() || ring.len() >= tty::PTY_FLOW_LIMIT);
+            let r = ring.read_into(&mut buf);
+            out.extend_from_slice(&buf[..r]);
+        }
+        let want: Vec<u8> = if onlcr {
+            data.iter().flat_map(|&b| if b == b'\n' { vec![b'\r', b'\n'] } else { vec![b] }).collect()
+        } else { data.clone() };
+        assert!(out == want, "onlcr={onlcr}");
+    }
+}

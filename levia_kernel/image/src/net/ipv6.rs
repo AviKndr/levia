@@ -316,6 +316,8 @@ pub fn rcv(i: &Shared<Iface>, p: &[u8]) {
             0,
             0,
             false,
+            false,
+            false,
         ).is_err() {
             return;
         }
@@ -391,6 +393,8 @@ pub fn rcv(i: &Shared<Iface>, p: &[u8]) {
                 0,
                 0,
                 false,
+                false,
+                fwd_use_xfrm,
             ).is_err() {
                 return;
             }
@@ -479,6 +483,29 @@ pub fn rcv(i: &Shared<Iface>, p: &[u8]) {
     let data: &[u8] = if use_xfrm { xfrm_buf.as_slice() } else if use_reasm { reasm_buf.as_slice() } else { &p[off..] };
     if super::xtables::XTABLES_ACTIVE.load_relaxed() {
         let mut in_mark = xt_fwmark;
+        // Linux runs PRE_ROUTING again on the decapsulated packet with the
+        // sec path attached, so `-m policy --dir in` matches there and in INPUT.
+        if use_xfrm && super::xtables::eval_pkt_v6(
+            &net,
+            super::xtables::XT_HOOK_PRE_ROUTING,
+            src,
+            dst,
+            nh,
+            tclass,
+            false,
+            data,
+            40usize.saturating_add(data.len()),
+            &i.name(),
+            "",
+            &mut in_mark,
+            0,
+            0,
+            false,
+            true,
+            false,
+        ).is_err() {
+            return;
+        }
         if super::xtables::eval_pkt_v6(
             &net,
             super::xtables::XT_HOOK_LOCAL_IN,
@@ -494,6 +521,8 @@ pub fn rcv(i: &Shared<Iface>, p: &[u8]) {
             &mut in_mark,
             0,
             0,
+            false,
+            use_xfrm,
             false,
         ).is_err() {
             return;
@@ -831,6 +860,23 @@ fn output_tc_mc_depth(
     net.snmp.ip6_out_requests.fetch_add(1);
     let mut fwmark = fwmark;
     let src = if inet::is_any(src) { rsrc } else { src };
+    // Linux resolves the xfrm bundle with the route, before LOCAL_OUT, so
+    // `-m policy --dir out` sees it there; xfrm6_output then runs
+    // POST_ROUTING on the plaintext before the transform.
+    let mut xfrm_out: Option<(u8, [u8; 16], [u8; 16], Vec<u8>)> = None;
+    if xfrm_depth > 0 && super::xfrm::XFRM_ACTIVE.load_relaxed() && nh != 50 && nh != 51 && nh != 108 {
+        match super::xfrm::xfrm6_output(
+            vfs::vops::u128_to_be(src),
+            vfs::vops::u128_to_be(dst),
+            nh,
+            payload,
+        ) {
+            Ok(r) => {
+                xfrm_out = r;
+            }
+            Err(e) => return Err(if e == i32::MIN { super::EINVAL } else if e < 0 { -e } else { e }),
+        }
+    }
     if xfrm_depth == 6 && super::xtables::XTABLES_ACTIVE.load_relaxed() {
         let cur_gid = crate::perm::current().gid;
         super::xtables::eval_pkt_v6(
@@ -849,37 +895,55 @@ fn output_tc_mc_depth(
             uid,
             cur_gid,
             true,
+            false,
+            xfrm_out.is_some(),
         )?;
     }
-    if xfrm_depth > 0 && super::xfrm::XFRM_ACTIVE.load_relaxed() && nh != 50 && nh != 51 && nh != 108 {
-        match super::xfrm::xfrm6_output(
-            vfs::vops::u128_to_be(src),
-            vfs::vops::u128_to_be(dst),
-            nh,
-            payload,
-        ) {
-            Ok(Some((np, ns, nd, nbuf))) => {
-                return output_tc_mc_depth(
-                    net,
-                    vfs::vops::u128_from_be(ns),
-                    vfs::vops::u128_from_be(nd),
-                    np,
-                    nbuf.as_slice(),
-                    hop,
-                    tclass,
-                    rthdr,
-                    oif,
-                    mtu,
-                    mc_loop,
-                    forbid_frag,
-                    fwmark,
-                    uid,
-                    xfrm_depth - 1,
-                );
-            }
-            Ok(None) => {}
-            Err(e) => return Err(if e == i32::MIN { super::EINVAL } else if e < 0 { -e } else { e }),
+    if let Some((np, ns, nd, nbuf)) = xfrm_out {
+        if super::xtables::XTABLES_ACTIVE.load_relaxed() {
+            let cur_gid = crate::perm::current().gid;
+            let mut post_mark = fwmark;
+            let pre_ext_len = match ext {
+                Some(ref e) => e.len(),
+                None => 0,
+            };
+            super::xtables::eval_pkt_v6(
+                net,
+                super::xtables::XT_HOOK_POST_ROUTING,
+                src,
+                first_hop,
+                nh,
+                tclass,
+                false,
+                payload,
+                40usize.saturating_add(pre_ext_len).saturating_add(payload.len()),
+                "",
+                &i.name(),
+                &mut post_mark,
+                uid,
+                cur_gid,
+                true,
+                false,
+                true,
+            )?;
         }
+        return output_tc_mc_depth(
+            net,
+            vfs::vops::u128_from_be(ns),
+            vfs::vops::u128_from_be(nd),
+            np,
+            nbuf.as_slice(),
+            hop,
+            tclass,
+            rthdr,
+            oif,
+            mtu,
+            mc_loop,
+            forbid_frag,
+            fwmark,
+            uid,
+            xfrm_depth - 1,
+        );
     }
     let fl = auto_flowlabel_calc(src, first_hop, nh);
     let ext_len = match ext {
@@ -926,6 +990,8 @@ fn output_tc_mc_depth(
             uid,
             cur_gid,
             true,
+            false,
+            false,
         )?;
     }
     if ext.is_none() && i.is_loopback() && payload.len() <= 280 && 40 + payload.len() <= mtu {

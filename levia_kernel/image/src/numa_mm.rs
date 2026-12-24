@@ -130,6 +130,31 @@ impl ProcNumaState {
         self.process_policy
     }
 
+    /// The policy an mbind() set on the range holding `addr`, if any:
+    /// __get_vma_policy(), which get_mempolicy(MPOL_F_ADDR) reports.
+    fn vma_policy_at(&self, addr: u64) -> (r: Option<MemPolicy>)
+        ensures
+            r.is_some() ==> exists|i: int| 0 <= i < self.vma_policies@.len()
+                && (#[trigger] self.vma_policies@[i]).start <= addr && addr < self.vma_policies@[i].end
+                && self.vma_policies@[i].policy == r.unwrap(),
+    {
+        let n = self.vma_policies.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                0 <= i <= n,
+                n == self.vma_policies@.len(),
+            decreases n - i,
+        {
+            let e = self.vma_policies[i];
+            if e.start <= addr && addr < e.end {
+                return Some(e.policy);
+            }
+            i += 1;
+        }
+        None
+    }
+
     fn set_home_node_range(&mut self, start: u64, end: u64, home_node: i8) -> Result<(), i32> {
         if start >= end {
             return Ok(());
@@ -720,8 +745,13 @@ pub fn sys_get_mempolicy(
         let np = NUMA_PROC.lock_irqsave();
         match np.get(&pid) {
             Some(st) => {
+                // do_get_mempolicy(): with MPOL_F_ADDR, a range mbind() never
+                // set reports the default policy, not the task's.
                 let p = if (f32 & MPOL_F_ADDR) != 0u32 {
-                    st.policy_for_addr(addr)
+                    match st.vma_policy_at(addr) {
+                        Some(vp) => vp,
+                        None => MemPolicy::default_policy(),
+                    }
                 } else {
                     st.process_policy
                 };
@@ -743,18 +773,10 @@ pub fn sys_get_mempolicy(
         ((pol.mode as u32) | (pol.flags as u32)) as i32
     };
 
+    // get_policy_nodemask(): empty for the default policy and MPOL_LOCAL
+    // (which MPOL_PREFERRED with no node becomes), else the policy's nodes.
     let out_mask = if pol.mode == MPOL_DEFAULT || pol.mode == MPOL_LOCAL {
-        online_mask
-    } else if pol.mode == MPOL_PREFERRED {
-        if pol.nodemask != 0u64 {
-            pol.nodemask
-        } else {
-            let first = match mask_first_set(online_mask) {
-                Some(b) => b,
-                None => 0u8,
-            };
-            1u64 << (first as u64)
-        }
+        0u64
     } else {
         pol.nodemask
     };
@@ -903,14 +925,17 @@ pub fn sys_migrate_pages(
     old_nodes_ptr: u64,
     new_nodes_ptr: u64,
 ) -> Result<i64, i32> {
-    if pid < 0i32 {
-        return Err(EINVAL);
-    }
+    // kernel_migrate_pages(): both masks are read first (a NULL mask is
+    // empty), then the task is found (no task for a negative pid: ESRCH).
+    let _old_mask = read_user_nodemask(old_nodes_ptr, maxnode)?;
+    let new_mask = read_user_nodemask(new_nodes_ptr, maxnode)?;
     let target = if pid == 0i32 {
         match crate::process::current_process() {
             Some(p) => p,
             None => return Err(ESRCH),
         }
+    } else if pid < 0i32 {
+        return Err(ESRCH);
     } else {
         match crate::process::find_process(pid as u32) {
             Some(p) => p,
@@ -930,12 +955,11 @@ pub fn sys_migrate_pages(
             return Err(EPERM);
         }
     }
-    if old_nodes_ptr == 0u64 || new_nodes_ptr == 0u64 {
-        return Err(EFAULT);
-    }
-    let _old_mask = read_user_nodemask(old_nodes_ptr, maxnode)?;
-    let new_mask = read_user_nodemask(new_nodes_ptr, maxnode)?;
     let online_mask = current_online_mask();
+    // Nodes outside the task's allowed set need CAP_SYS_NICE.
+    if (new_mask & !online_mask) != 0u64 && !crate::perm::has(CAP_SYS_NICE_NR) {
+        return Err(EPERM);
+    }
     if (new_mask & online_mask) == 0u64 {
         return Err(EINVAL);
     }
@@ -1023,7 +1047,7 @@ pub fn sys_move_pages(
             Ok(v) => v,
             Err(()) => return Err(EFAULT),
         };
-        addrs.push(va);
+        addrs.push(crate::uaccess::untagged_user_va(va));
         if nodes_ptr != 0u64 {
             let off_n = (i as u64).checked_mul(4u64).ok_or(EFAULT)?;
             let n_addr = match nodes_ptr.checked_add(off_n) {

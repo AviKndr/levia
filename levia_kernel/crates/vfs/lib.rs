@@ -188,6 +188,9 @@ pub struct WalkFastHit {
     pub ino: Ino,
     pub parent_ino: Ino,
     pub symlinks_followed: bool,
+    /// Non-zero when the only symlink followed was /proc/self: the pid it
+    /// reads as, so the caller can name the file without a second walk.
+    pub self_pid: u32,
     pub attr: Attr,
     pub atime_ns: u32,
     pub mtime_ns: u32,
@@ -202,7 +205,7 @@ pub struct WalkFastHit {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WalkFastRes {
     Hit(WalkFastHit),
-    MountCross { ino: Ino, rest_off: usize },
+    MountCross { ino: Ino, rest_off: usize, symlinks_followed: bool },
     AbsSymlink { target: String, rest_off: usize },
     Err(i32),
     Fallback,
@@ -972,6 +975,12 @@ pub fn parse_oct_u32_range(b: &[u8], s: usize, e: usize) -> (res: Option<u32>)
     }
     Some(val)
 }
+
+/// The mount index stat_of_file() gives a pidfd: past any mount table.
+pub const PIDFS_MNT: usize = 0x100004;
+/// pidfs's st_dev, for a pidfd (mount_dev() of PIDFS_MNT, 0x800 + PIDFS_MNT)
+/// and for a mount of a pidfd alike: Linux has one pidfs superblock.
+pub const PIDFS_DEV: u64 = 0x100804;
 
 pub fn source_dev(source: &str, mnt: usize) -> u64 {
     let b = source.as_bytes();
@@ -2388,6 +2397,10 @@ pub enum FsOp<'a> {
     FsyncFile(bool),
     Forget(u64),
     Fallocate { mode: u32, off: u64, len: u64 },
+    /// pick_link()'s touch_atime(): the walk followed this symlink on a mount
+    /// with `mnt_flags` (`MNT_*`). A filesystem that keeps access times moves
+    /// the link's atime by the relatime rules, without changing its ctime.
+    LinkFollowed { mnt_flags: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2406,6 +2419,8 @@ pub enum Magic {
     LocPath(Loc, String),
     /// An inode of the same filesystem instance.
     Local(Ino),
+    /// Following it fails with this errno (get_link() returning an error).
+    Err(i32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

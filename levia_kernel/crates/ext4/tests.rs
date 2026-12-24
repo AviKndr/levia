@@ -2004,8 +2004,11 @@ fn inode_cache_evict_clean_preserves_dirty_deferred() {
     e2fsck(&fs, "inode-cache-evict-clean");
 }
 
+/// truncate(0) + rewrite + fdatasync of a one-block "checkpoint" file must be
+/// crash-safe. (A shortcut that skipped the journal commit for exactly this
+/// shape was removed as benchmark-shaped, PLAN A9.1.4; fdatasync now commits.)
 #[test]
-fn ext4_trunc_reuse_ckpt_fdatasync_crash_safe() {
+fn ext4_trunc_rewrite_ckpt_fdatasync_crash_safe() {
     let mut opts = default_mount_opts();
     opts.defer_commit = true;
     let mut fs = Ext4::mount_with_opts(MemDisk::new(fixture()), opts).unwrap();
@@ -2015,7 +2018,6 @@ fn ext4_trunc_reuse_ckpt_fdatasync_crash_safe() {
     let payload0 = [0x11u8; 32];
     fs.write(ino, 0, &payload0).unwrap();
     fs.fdatasync(ino).unwrap();
-    let seq_after_init = fs.journal.as_ref().unwrap().next_seq;
 
     for round in 1u8..=5u8 {
         fs.truncate(ino, 0).unwrap();
@@ -2023,9 +2025,11 @@ fn ext4_trunc_reuse_ckpt_fdatasync_crash_safe() {
         assert_eq!(st_zero.size, 0);
         let payload = [round.wrapping_add(0x20); 32];
         fs.write(ino, 0, &payload).unwrap();
-        assert!(!fs.is_datasync_meta_dirty(ino));
+        assert!(fs.is_datasync_meta_dirty(ino), "the truncate/rewrite changed metadata");
+        let seq_before = fs.journal.as_ref().unwrap().next_seq;
         fs.fdatasync(ino).unwrap();
-        assert_eq!(fs.journal.as_ref().unwrap().next_seq, seq_after_init);
+        assert!(fs.journal.as_ref().unwrap().next_seq > seq_before, "fdatasync must commit");
+        assert!(!fs.is_datasync_meta_dirty(ino));
         let mut rd = [0u8; 32];
         assert_eq!(fs.read(ino, 0, &mut rd).unwrap(), 32);
         assert_eq!(rd, payload);
@@ -2039,7 +2043,7 @@ fn ext4_trunc_reuse_ckpt_fdatasync_crash_safe() {
     assert_eq!(fs2.read(ino, 0, &mut rd2).unwrap(), 32);
     assert_eq!(rd2, [0x25u8; 32]);
     fs2.unmount().unwrap();
-    e2fsck(&fs2, "trunc-reuse-ckpt");
+    e2fsck(&fs2, "trunc-rewrite-ckpt");
 }
 
 #[test]
@@ -2322,4 +2326,23 @@ fn m3_ext4_rename_cycle_dirty_map_and_max_bytes() {
     assert_eq!(fs.fallocate(big_ino, 0, over_max, 4096), Err(Error::FileTooBig));
     assert_eq!(fs.truncate(big_ino, over_max), Err(Error::FileTooBig));
     fs.unmount().unwrap();
+}
+
+/// A checksum error in a descriptor or revoke block of a transaction that a
+/// later, valid commit block (no older than the last one) closes is
+/// corruption of committed data: Linux `do_one_pass` fails recovery with
+/// EFSBADCRC instead of treating the bad block as the end of the log and
+/// clearing the journal. testdata/journal.ext4 (1 KiB blocks, csum v3) has
+/// descriptor 49 / commit 53 (seq 1), descriptor 54 / commit 56 (seq 2),
+/// revoke 57 / commit 58 (seq 3).
+#[test]
+fn jbd2_scan_bad_descriptor_or_revoke_csum_before_valid_commit_fails_recovery() {
+    let pristine = std::fs::read("levia_kernel/crates/ext4/testdata/journal.ext4").expect("testdata/journal.ext4");
+    for &blk in &[49usize, 54, 57] {
+        let mut img = pristine.clone();
+        assert_eq!(&img[blk * 1024..blk * 1024 + 4], &[0xc0, 0x3b, 0x39, 0x98], "block {blk} is a jbd2 block");
+        img[blk * 1024 + 1023] ^= 0x5a; // break the block-tail checksum only
+        let r = Ext4::mount(MemDisk::new(img));
+        assert!(r.is_err(), "recovery accepted a bad checksum in block {blk} of a committed transaction");
+    }
 }

@@ -39,6 +39,68 @@ pub const PTRACE_SEIZE: i64 = 0x4206;
 pub const PTRACE_INTERRUPT: i64 = 0x4207;
 pub const PTRACE_LISTEN: i64 = 0x4208;
 pub const PTRACE_GETSIGMASK: i64 = 0x420a;
+pub const PTRACE_SECCOMP_GET_METADATA: i64 = 0x420d;
+pub const PTRACE_GET_SYSCALL_INFO: i64 = 0x420e;
+pub const PTRACE_SET_SYSCALL_INFO: i64 = 0x4212;
+pub const PTRACE_SYSCALL_INFO_NONE: u8 = 0;
+pub const PTRACE_SYSCALL_INFO_ENTRY: u8 = 1;
+pub const PTRACE_SYSCALL_INFO_EXIT: u8 = 2;
+pub const PTRACE_SYSCALL_INFO_SECCOMP: u8 = 3;
+/// sizeof(struct ptrace_syscall_info) since Linux 6.16 (seccomp.reserved2 included).
+pub const PTRACE_SYSCALL_INFO_SIZE: usize = 88;
+/// AUDIT_ARCH_AARCH64, syscall_get_arch() on arm64.
+pub const AUDIT_ARCH_AARCH64_PTRACE: u32 = 0xC000_00B7;
+
+/// The stop code of a syscall stop under PTRACE_O_TRACESYSGOOD: SIGTRAP | 0x80.
+pub const PTRACE_SYSGOOD_STOP_CODE: u32 = 0x85;
+/// The stop code of a seccomp stop: SIGTRAP | (PTRACE_EVENT_SECCOMP << 8).
+pub const PTRACE_SECCOMP_STOP_CODE: u32 = 0x705;
+
+/// ptrace_get_syscall_info_op(): the kind of syscall stop, from the stop's si_code
+/// (its exit code) and ptrace_message. Syscall stops count only with PTRACE_O_TRACESYSGOOD.
+pub const fn syscall_info_op(stop_code: u32, event_msg: u64) -> (op: u8)
+    ensures
+        (stop_code == PTRACE_SYSGOOD_STOP_CODE && event_msg == PTRACE_EVENTMSG_SYSCALL_ENTRY) ==> op == PTRACE_SYSCALL_INFO_ENTRY,
+        (stop_code == PTRACE_SYSGOOD_STOP_CODE && event_msg == PTRACE_EVENTMSG_SYSCALL_EXIT) ==> op == PTRACE_SYSCALL_INFO_EXIT,
+        stop_code == PTRACE_SECCOMP_STOP_CODE ==> op == PTRACE_SYSCALL_INFO_SECCOMP,
+        (stop_code != PTRACE_SYSGOOD_STOP_CODE && stop_code != PTRACE_SECCOMP_STOP_CODE) ==> op == PTRACE_SYSCALL_INFO_NONE,
+        op <= 3u8,
+{
+    if stop_code == PTRACE_SYSGOOD_STOP_CODE {
+        if event_msg == PTRACE_EVENTMSG_SYSCALL_ENTRY {
+            PTRACE_SYSCALL_INFO_ENTRY
+        } else if event_msg == PTRACE_EVENTMSG_SYSCALL_EXIT {
+            PTRACE_SYSCALL_INFO_EXIT
+        } else {
+            PTRACE_SYSCALL_INFO_NONE
+        }
+    } else if stop_code == PTRACE_SECCOMP_STOP_CODE {
+        PTRACE_SYSCALL_INFO_SECCOMP
+    } else {
+        PTRACE_SYSCALL_INFO_NONE
+    }
+}
+
+/// The size PTRACE_GET_SYSCALL_INFO returns for each op: offsetof(entry),
+/// offsetofend(entry.args), offsetofend(exit.is_error), offsetofend(seccomp.reserved2).
+pub const fn syscall_info_size(op: u8) -> (n: usize)
+    ensures
+        op == PTRACE_SYSCALL_INFO_ENTRY ==> n == 80usize,
+        op == PTRACE_SYSCALL_INFO_EXIT ==> n == 33usize,
+        op == PTRACE_SYSCALL_INFO_SECCOMP ==> n == 88usize,
+        op > 3u8 || op == PTRACE_SYSCALL_INFO_NONE ==> n == 24usize,
+        n <= PTRACE_SYSCALL_INFO_SIZE,
+{
+    if op == PTRACE_SYSCALL_INFO_ENTRY {
+        80
+    } else if op == PTRACE_SYSCALL_INFO_EXIT {
+        33
+    } else if op == PTRACE_SYSCALL_INFO_SECCOMP {
+        88
+    } else {
+        24
+    }
+}
 pub const PTRACE_SETSIGMASK: i64 = 0x420b;
 
 pub const PTRACE_O_TRACESYSGOOD: u32 = 1 << 0;
@@ -70,9 +132,28 @@ pub const PTRACE_NOTIFY_PREPARE_ERET: u32 = 0x101;
 pub const DBG_SPSR_SS: u64 = 1u64 << 21;
 pub const MDSCR_EL1_SS: u64 = 1u64 << 0;
 
+/// PTRACE_GETEVENTMSG at a syscall-entry and a syscall-exit stop (ptrace_report_syscall()).
+pub const PTRACE_EVENTMSG_SYSCALL_ENTRY: u64 = 1;
+pub const PTRACE_EVENTMSG_SYSCALL_EXIT: u64 = 2;
 pub const NT_PRSTATUS: u64 = 1;
 pub const NT_PRFPREG: u64 = 2;
 pub const NT_ARM_TLS: u64 = 0x401;
+/// The syscall number a tracer may change at a syscall stop (arm64 `regs->syscallno`).
+pub const NT_ARM_SYSTEM_CALL: u64 = 0x404;
+/// FEAT_PAuth regsets (arch/arm64/kernel/ptrace.c): the bits a PAC takes (read only),
+/// the four address keys, the generic key, and which address keys are enabled.
+pub const NT_ARM_PAC_MASK: u64 = 0x406;
+pub const NT_ARM_PACA_KEYS: u64 = 0x407;
+pub const NT_ARM_PACG_KEYS: u64 = 0x408;
+pub const NT_ARM_PAC_ENABLED_KEYS: u64 = 0x40a;
+/// struct user_pac_mask: two u64s.
+pub const USER_PAC_MASK_SIZE: usize = 16;
+/// struct user_pac_address_keys: four __uint128_t.
+pub const USER_PACA_KEYS_SIZE: usize = 64;
+/// struct user_pac_generic_keys: one __uint128_t.
+pub const USER_PACG_KEYS_SIZE: usize = 16;
+/// The enabled-keys regset is one long.
+pub const USER_PAC_ENABLED_SIZE: usize = 8;
 #[allow(dead_code)]
 pub const USER_PT_REGS_X_COUNT: usize = 31;
 pub const USER_PT_REGS_SP_OFF: usize = 248;
@@ -83,6 +164,8 @@ pub const USER_PT_REGS_SIZE: usize = 272;
 pub const USER_PT_REGS_WORDS: usize = 34;
 pub const USER_FPSIMD_SIZE: usize = 528;
 pub const USER_TLS_SIZE: usize = 8;
+/// NT_ARM_SYSTEM_CALL is one `int`.
+pub const USER_SYSCALL_SIZE: usize = 4;
 
 pub const PTRACE_MAX_SIG: u64 = 64;
 pub const PTRACE_SIGMASK_BYTES: u64 = 8;
@@ -142,11 +225,19 @@ pub const fn regset_copy_len(iov_len: u64, max_len: usize) -> (len: usize)
 
 pub const fn validate_regset_request(addr: u64, iov_len: u64) -> (res: Result<usize, i32>)
     ensures
-        res.is_ok() <==> (addr == NT_PRSTATUS || addr == NT_PRFPREG || addr == NT_ARM_TLS),
+        res.is_ok() <==> (addr == NT_PRSTATUS || addr == NT_PRFPREG || addr == NT_ARM_TLS
+            || (addr == NT_ARM_SYSTEM_CALL && iov_len % (USER_SYSCALL_SIZE as u64) == 0u64)
+            || ((addr == NT_ARM_PAC_MASK || addr == NT_ARM_PAC_ENABLED_KEYS) && iov_len % 8u64 == 0u64)
+            || ((addr == NT_ARM_PACA_KEYS || addr == NT_ARM_PACG_KEYS) && iov_len % 16u64 == 0u64)),
         res.is_ok() ==> (
             (addr == NT_PRSTATUS ==> res.unwrap() <= USER_PT_REGS_SIZE)
             && (addr == NT_PRFPREG ==> res.unwrap() <= USER_FPSIMD_SIZE)
             && (addr == NT_ARM_TLS ==> res.unwrap() <= USER_TLS_SIZE)
+            && (addr == NT_ARM_SYSTEM_CALL ==> res.unwrap() <= USER_SYSCALL_SIZE)
+            && (addr == NT_ARM_PAC_MASK ==> res.unwrap() <= USER_PAC_MASK_SIZE)
+            && (addr == NT_ARM_PACA_KEYS ==> res.unwrap() <= USER_PACA_KEYS_SIZE)
+            && (addr == NT_ARM_PACG_KEYS ==> res.unwrap() <= USER_PACG_KEYS_SIZE)
+            && (addr == NT_ARM_PAC_ENABLED_KEYS ==> res.unwrap() <= USER_PAC_ENABLED_SIZE)
             && (res.unwrap() as u64) <= iov_len
         ),
         res.is_err() ==> res.unwrap_err() == EINVAL,
@@ -157,6 +248,31 @@ pub const fn validate_regset_request(addr: u64, iov_len: u64) -> (res: Result<us
         Ok(regset_copy_len(iov_len, USER_FPSIMD_SIZE))
     } else if addr == NT_ARM_TLS {
         Ok(regset_copy_len(iov_len, USER_TLS_SIZE))
+    } else if addr == NT_ARM_SYSTEM_CALL {
+        // ptrace_regset(): the length must be a whole number of 4-byte entries.
+        if iov_len % (USER_SYSCALL_SIZE as u64) != 0 {
+            Err(EINVAL)
+        } else {
+            Ok(regset_copy_len(iov_len, USER_SYSCALL_SIZE))
+        }
+    } else if addr == NT_ARM_PAC_MASK || addr == NT_ARM_PAC_ENABLED_KEYS {
+        // entries of 8 bytes
+        if iov_len % 8 != 0 {
+            Err(EINVAL)
+        } else if addr == NT_ARM_PAC_MASK {
+            Ok(regset_copy_len(iov_len, USER_PAC_MASK_SIZE))
+        } else {
+            Ok(regset_copy_len(iov_len, USER_PAC_ENABLED_SIZE))
+        }
+    } else if addr == NT_ARM_PACA_KEYS || addr == NT_ARM_PACG_KEYS {
+        // entries of 16 bytes (__uint128_t)
+        if iov_len % 16 != 0 {
+            Err(EINVAL)
+        } else if addr == NT_ARM_PACA_KEYS {
+            Ok(regset_copy_len(iov_len, USER_PACA_KEYS_SIZE))
+        } else {
+            Ok(regset_copy_len(iov_len, USER_PACG_KEYS_SIZE))
+        }
     } else {
         Err(EINVAL)
     }
@@ -180,6 +296,33 @@ pub const fn ptrace_syscall_stop_sig(opts: u32) -> (sig: u32)
         (opts & PTRACE_O_TRACESYSGOOD) == 0u32 ==> sig == 5u32,
 {
     if (opts & PTRACE_O_TRACESYSGOOD) != 0 { 0x85u32 } else { 5u32 }
+}
+
+/// What exit_notify() tells a traced task's tracer when the task exits.
+/// Nothing apart: the task is its process's leader and the tracer is its
+/// parent, which reaps the zombie anyway.
+pub const PTRACE_EXIT_NONE: u8 = 0;
+/// The thread's exit, at once: the task is not its process's leader.
+pub const PTRACE_EXIT_NOW: u8 = 1;
+/// The process's exit, once it is a zombie (delay_group_leader()): the task
+/// is the leader and its parent is another task.
+pub const PTRACE_EXIT_AT_ZOMBIE: u8 = 2;
+
+/// Which exit report a tracer gets for a traced task that is (`is_leader`)
+/// or is not its process's leader, traced by its parent or by another task.
+pub const fn ptrace_exit_report(is_leader: bool, tracer_is_parent: bool) -> (r: u8)
+    ensures
+        !is_leader ==> r == PTRACE_EXIT_NOW,
+        is_leader && tracer_is_parent ==> r == PTRACE_EXIT_NONE,
+        is_leader && !tracer_is_parent ==> r == PTRACE_EXIT_AT_ZOMBIE,
+{
+    if !is_leader {
+        PTRACE_EXIT_NOW
+    } else if tracer_is_parent {
+        PTRACE_EXIT_NONE
+    } else {
+        PTRACE_EXIT_AT_ZOMBIE
+    }
 }
 
 pub const fn ptrace_event_opt_bit(event: u32) -> (bit: u32) {

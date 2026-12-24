@@ -13,7 +13,8 @@ verus! {
 
 pub const SUN_PATH: usize = 108;
 /// Raise dgram queue depth for systemd journal/notify concurrency (Arch sysctl is 512).
-pub const MAX_DGRAM_QLEN: usize = 512;
+/// net.unix.max_dgram_qlen's default (net/unix/af_unix.c: 10).
+pub const UNIX_DEFAULT_MAX_DGRAM_QLEN: i32 = 10;
 /// What a queued message costs beyond its bytes (an skb's overhead).
 pub const MSG_OVERHEAD: usize = 256;
 
@@ -103,16 +104,22 @@ pub fn unix_msg_cost(data_len: usize) -> (res: Option<usize>)
     }
 }
 
+/// Room for one more message of `cost` bytes. `qlen_max` is the receiver's
+/// max_dgram_qlen when the sender is not its peer (unix_recvq_full(): full
+/// once more than that many are queued), else usize::MAX: a datagram or
+/// seqpacket peer is held back only by bytes.
 pub fn unix_can_enqueue(
     rx_bytes: usize,
     cost: usize,
     limit: usize,
     rx_len: usize,
+    qlen_max: usize,
     is_stream: bool,
     force: bool,
 ) -> (ok: bool)
     ensures
-        (!force && ok && !is_stream) ==> rx_len < MAX_DGRAM_QLEN,
+        (!force && ok && !is_stream) ==> rx_len <= qlen_max,
+        (!force && ok && rx_bytes > 0) ==> cost <= limit && rx_bytes <= limit - cost,
 {
     if force {
         return true;
@@ -120,7 +127,7 @@ pub fn unix_can_enqueue(
     if rx_bytes > 0 && (cost > limit || rx_bytes > limit - cost) {
         return false;
     }
-    if !is_stream && rx_len >= MAX_DGRAM_QLEN {
+    if !is_stream && rx_len > qlen_max {
         return false;
     }
     true

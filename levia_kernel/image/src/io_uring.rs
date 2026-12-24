@@ -857,6 +857,15 @@ impl IoUringCore {
                 let mut total = 0usize;
                 let nb = f.nonblock() || rwf_nowait;
                 let n_iov = iovs.len();
+                let one_msg = match &f.kind {
+                    Kind::Socket(sk) => sk.0.sock_type() != crate::net::SOCK_STREAM,
+                    _ => false,
+                };
+                if one_msg && n_iov > 1 {
+                    return Self::io_readv_msg(ctx, &f, &iovs, nb);
+                }
+                // a stream returns once it has something: only the first buffer waits
+                let stream = !matches!(&f.kind, Kind::Inode { .. });
                 let mut ii: usize = 0;
                 while ii < n_iov
                     invariant
@@ -870,7 +879,10 @@ impl IoUringCore {
                     let at = match rw_at { Some(o) => Some(o.saturating_add(total as u64)), None => None };
                     Self::io_direct_align(&f, b, l, at, false)?;
                     let mut k = vfs::vops::vec_zeroed(l.min(MAX_IO_URING_BUF));
-                    let n = (crate::syscall::do_read_with_nb(&f, &mut k, at, nb, false)? as usize).min(k.len());
+                    let n = match crate::syscall::do_read_with_nb(&f, &mut k, at, nb || (stream && total > 0), false) {
+                        Ok(n) => (n as usize).min(k.len()),
+                        Err(e) => return if total > 0 { Ok(total as i64) } else { Err(e) },
+                    };
                     mm_xfer(&ctx.mm, b, None, Some(&k[..n]))?;
                     total = total.saturating_add(n);
                     if n < l { break; }
@@ -909,6 +921,39 @@ impl IoUringCore {
                 Ok(total as i64)
             }
         }
+    }
+
+    /// READV on a message socket: one message over all the buffers.
+    fn io_readv_msg(ctx: &ProcCtx, f: &File, iovs: &Vec<(u64, usize)>, nb: bool) -> (res: Result<i64, i32>)
+        ensures
+            res matches Ok(n) ==> 0 <= n <= MAX_IO_URING_BUF,
+    {
+        let mut sum: usize = 0;
+        let mut i: usize = 0;
+        while i < iovs.len()
+            decreases iovs@.len() - i,
+        {
+            sum = sum.saturating_add(iovs[i].1);
+            i += 1;
+        }
+        let mut k = vfs::vops::vec_zeroed(sum.min(MAX_IO_URING_BUF));
+        let n = (crate::syscall::do_read_with_nb(f, &mut k, None, nb, false)? as usize).min(k.len()).min(MAX_IO_URING_BUF);
+        let mut done: usize = 0;
+        let mut i: usize = 0;
+        while i < iovs.len() && done < n
+            invariant
+                i <= iovs@.len(),
+                done <= n <= k@.len(),
+                n <= MAX_IO_URING_BUF,
+            decreases iovs@.len() - i,
+        {
+            let (b, l) = iovs[i];
+            i += 1;
+            let step = l.min(n - done);
+            if step > 0 { mm_xfer(&ctx.mm, b, None, Some(&k[done..done + step]))?; }
+            done += step;
+        }
+        Ok(done as i64)
     }
 
     fn exec_op_fs(&self, ctx: &ProcCtx, sqe: &DecodedSqe, fd: i32) -> Result<i64, i32> {
@@ -1110,7 +1155,7 @@ impl IoUringCore {
                 let proto = sqe.len;
                 let kind = stype & 0xf;
                 if !matches!(kind, 1 | 2 | 3 | 5 | 6 | 10) { return Err(EINVAL); }
-                let sk = crate::net::create(family, kind, proto)?;
+                let sk = crate::net::create_checked(family, kind, proto, ctx.proc_.cg_v2_raw.load())?;
                 let file = File::new(Kind::Socket(crate::net::SockFile(sk)), process::O_RDWR | (stype & 0o4000));
                 let nfd = Self::io_alloc_fd(ctx, file, stype & 0o2000000 != 0)?;
                 Ok(nfd as i64)
@@ -1445,25 +1490,27 @@ impl IoUringCore {
         let off_out = if (sqe.off as i64) < 0 { None } else { Some(sqe.off) };
         match (pipe_in, pipe_out) {
             (Some(a), Some(b)) => {
+                b.wait_room(nb)?;
                 let mut k = vfs::vops::vec_zeroed(len.min(b.room().max(1)));
                 let n = a.read(&mut k, nb)?.min(k.len());
                 if n == 0 { return Ok(0); }
-                match b.write(&k[..n], nb) {
+                crate::syscall_fs::splice_took(&a, &k[..n], match b.write(&k[..n], nb) {
                     Ok(w) => Ok(w as i64),
                     Err(e) => Err(e),
-                }
+                })
             }
             (Some(a), None) => {
                 let mut k = vfs::vops::vec_zeroed(len);
                 let n = a.read(&mut k, nb)?.min(k.len());
                 if n == 0 { return Ok(0); }
-                crate::syscall::do_write_with_nb(&fo, &k[..n], off_out, false, nb, false)
+                crate::syscall_fs::splice_took(&a, &k[..n], crate::syscall::do_write_with_nb(&fo, &k[..n], off_out, false, nb, false))
             }
             (None, Some(b)) => {
+                b.wait_room(nb)?;
                 let mut k = vfs::vops::vec_zeroed(len.min(b.room().max(1)));
                 let n = (crate::syscall::do_read_with_nb(&fi, &mut k, off_in, nb, false)? as usize).min(k.len());
                 if n == 0 { return Ok(0); }
-                match b.write(&k[..n], nb) {
+                match crate::syscall_fs::splice_into_pipe(&fi, &b, &k[..n], off_in.is_none(), nb) {
                     Ok(w) => Ok(w as i64),
                     Err(e) => Err(e),
                 }
@@ -1725,266 +1772,8 @@ impl IoUringCore {
                 ri += chunk;
             }
 
-            let mut start_bi: usize = 0;
-            let mut cq_avail_fast: u32 = 0;
-            if !force_worker && self.active_chains_n.load_relaxed() == 0 && crate::sched::current_syscall_fast_flags() != 0 {
-                let mut raw = [0u8; 64];
-                let mut sqe_page_buf = [0u8; 2048];
-                let mut contig_sqe_ok = false;
-                if cnt_us >= 2 && cnt_us <= 32 && sq_idxs[0] < sq_ent {
-                    let base_idx = sq_idxs[0];
-                    if (base_idx as usize) + cnt_us <= (sq_ent as usize) {
-                        let (pi0, po0) = sqe_frame_loc(base_idx, sq_ent, sf);
-                        if po0 + cnt_us * 64usize <= PAGE_SIZE {
-                            let mut ci: usize = 1;
-                            let mut is_seq = true;
-                            while ci < cnt_us
-                                invariant
-                                    1 <= ci <= cnt_us <= 32,
-                                    (base_idx as usize) + cnt_us <= (sq_ent as usize),
-                                    sq_ent <= SQ_MAX_ENTRIES,
-                                decreases cnt_us - ci,
-                            {
-                                if (sq_idxs[ci] as usize) != (base_idx as usize) + ci {
-                                    is_seq = false;
-                                    break;
-                                }
-                                ci += 1;
-                            }
-                            if is_seq {
-                                self.sqes_frames[pi0].read_bytes(po0, &mut sqe_page_buf[..cnt_us * 64usize]);
-                                contig_sqe_ok = true;
-                            }
-                        }
-                    }
-                }
-                if contig_sqe_ok
-                    && nf >= 1
-                    && !self.has_cq_overflow.load_relaxed()
-                    && self.timeouts_n.load_relaxed() == 0
-                    && self.hub.sub_count.load_relaxed() == 0
-                    && !self.has_eventfd.load_relaxed()
-                    && (cq_ent as usize) >= cnt_us
-                {
-                    let mut cqe_buf = [0u8; 512];
-                    let mut all_nop = true;
-                    let mut ni: usize = 0;
-                    while ni < cnt_us
-                        invariant
-                            0 <= ni <= cnt_us <= 32,
-                            cqe_buf@.len() == 512usize,
-                            sqe_page_buf@.len() == 2048usize,
-                        decreases cnt_us - ni,
-                    {
-                        let sbase = ni * 64usize;
-                        if sqe_page_buf[sbase] != IORING_OP_NOP || sqe_page_buf[sbase + 1usize] != 0 {
-                            all_nop = false;
-                            break;
-                        }
-                        let cbase = ni * 16usize;
-                        vfs::vops::slice_copy(&mut cqe_buf[cbase..cbase + 8usize], &sqe_page_buf[sbase + 32usize..sbase + 40usize]);
-                        ni += 1;
-                    }
-                    if all_nop {
-                        let mut cq_fast_avail: Option<u32> = None;
-                        {
-                            let mut g = self.cq_lock.lock_irqsave();
-                            if vfs::vops::vecdeque_is_empty(&g.overflow) {
-                                let head_cq = self.ring_u32(8, None);
-                                let tail_cq = self.ring_u32(12, None);
-                                let used = tail_cq.wrapping_sub(head_cq);
-                                let free = cq_ent.saturating_sub(used);
-                                let (pi, po) = cqe_frame_loc(tail_cq, cq_ent, nf);
-                                let mask = cq_ent - 1u32;
-                                let slot = (tail_cq & mask) as usize;
-                                let rem_ring = (cq_ent as usize).saturating_sub(slot);
-                                if free >= cnt && rem_ring >= cnt_us && po + cnt_us * 16usize <= PAGE_SIZE {
-                                    self.rings_frames[pi].write_bytes(po, &cqe_buf[..cnt_us * 16usize]);
-                                    g.total_pushed = g.total_pushed.saturating_add(cnt as u64);
-                                    let new_tail = tail_cq.wrapping_add(cnt);
-                                    self.ring_u32(12, Some(new_tail));
-                                    let _ = self.cq_seq.fetch_add(1);
-                                    cq_fast_avail = Some(new_tail.wrapping_sub(head_cq));
-                                }
-                            }
-                        }
-                        if let Some(av) = cq_fast_avail {
-                            self.ring_u32(0, Some(head.wrapping_add(cnt)));
-                            if self.cq_wq.has_waiters_seqcst() {
-                                let _ = self.cq_wq.wake_all_nofence();
-                            }
-                            return (cnt, av);
-                        }
-                    }
-                }
-                let mut fast_cqes = [(0u64, 0i32, 0u32); 32];
-                let mut fast_n: usize = 0;
-                let mut cached_fd: i32 = -1;
-                let mut cached_file: Option<Shared<File>> = None;
-                let mut si: usize = 0;
-                while si < cnt_us
-                    invariant
-                        0 <= si <= cnt_us <= 32,
-                        0 <= fast_n <= si,
-                        spec_is_pow2(sq_ent),
-                        1u32 <= sq_ent <= SQ_MAX_ENTRIES,
-                        sf <= 1048576usize,
-                        sf == self.sqes_frames@.len(),
-                        (sq_ent as usize) * SQE_SIZE <= sf * PAGE_SIZE,
-                    decreases cnt_us - si,
-                {
-                    let sqe_idx = sq_idxs[si];
-                    if sqe_idx >= sq_ent {
-                        break;
-                    }
-                    if contig_sqe_ok {
-                        let base = si * 64usize;
-                        let op = sqe_page_buf[base];
-                        let fl = sqe_page_buf[base + 1usize];
-                        if op == IORING_OP_NOP && (fl & !IOSQE_CQE_SKIP_SUCCESS) == 0 {
-                            if (fl & IOSQE_CQE_SKIP_SUCCESS) == 0 {
-                                fast_cqes[fast_n] = (read_u64_le(&sqe_page_buf, base + 32usize), 0, 0);
-                                fast_n += 1;
-                            }
-                            si += 1;
-                            continue;
-                        }
-                        vfs::vops::slice_copy(&mut raw, &sqe_page_buf[base..base + 64usize]);
-                    } else {
-                        let (pi, po) = sqe_frame_loc(sqe_idx, sq_ent, sf);
-                        self.sqes_frames[pi].read_bytes(po, &mut raw);
-                    }
-                    let op = raw[0];
-                    let fl = raw[1];
-                    if (fl & !IOSQE_CQE_SKIP_SUCCESS) != 0 || (op != IORING_OP_NOP && op != IORING_OP_READ) {
-                        break;
-                    }
-                    if op == IORING_OP_NOP {
-                        if (fl & IOSQE_CQE_SKIP_SUCCESS) == 0 {
-                            fast_cqes[fast_n] = (read_u64_le(&raw, 32), 0, 0);
-                            fast_n += 1;
-                        }
-                        si += 1;
-                        continue;
-                    }
-                    if (read_u32_le(&raw, 28) & 8) != 0 {
-                        break;
-                    }
-                    let fd = read_i32_le(&raw, 4);
-                    let off = read_u64_le(&raw, 8);
-                    let addr = read_u64_le(&raw, 16);
-                    let len = read_u32_le(&raw, 24);
-                    let ud = read_u64_le(&raw, 32);
-                    let f_ref = if fd == cached_fd && cached_file.is_some() {
-                        match &cached_file {
-                            Some(f) => f,
-                            None => break,
-                        }
-                    } else {
-                        match crate::syscall::file(fd) {
-                            Ok(nf_arc) => {
-                                cached_fd = fd;
-                                cached_file = Some(nf_arc);
-                                match &cached_file {
-                                    Some(f) => f,
-                                    None => break,
-                                }
-                            }
-                            Err(e) => {
-                                if (fl & IOSQE_CQE_SKIP_SUCCESS) == 0 {
-                                    let neg_e = if e == i32::MIN { -EINVAL } else { -e };
-                                    fast_cqes[fast_n] = (ud, neg_e, 0);
-                                    fast_n += 1;
-                                }
-                                si += 1;
-                                continue;
-                            }
-                        }
-                    };
-                    if !matches!(&f_ref.kind, Kind::Inode { .. }) {
-                        break;
-                    }
-                    if len == 4096 && off != u64::MAX && (off & 4095) == 0 && fl == 0 && si + 1 < cnt_us {
-                        let mut raw2 = [0u8; 64];
-                        let mut uaddrs = [0u64; 16];
-                        let mut uds = [0u64; 16];
-                        uaddrs[0] = addr;
-                        uds[0] = ud;
-                        let mut run: usize = 1;
-                        while run < 16 && si + run < cnt_us
-                            invariant
-                                1 <= run <= 16usize,
-                                si + run <= cnt_us <= 32,
-                                spec_is_pow2(sq_ent),
-                                1u32 <= sq_ent <= SQ_MAX_ENTRIES,
-                                sf <= 1048576usize,
-                                sf == self.sqes_frames@.len(),
-                                (sq_ent as usize) * SQE_SIZE <= sf * PAGE_SIZE,
-                            decreases 16usize - run,
-                        {
-                            let idx_n = sq_idxs[si + run];
-                            if idx_n >= sq_ent {
-                                break;
-                            }
-                            let (pi2, po2) = sqe_frame_loc(idx_n, sq_ent, sf);
-                            self.sqes_frames[pi2].read_bytes(po2, &mut raw2);
-                            if raw2[0] != IORING_OP_READ
-                                || raw2[1] != 0
-                                || read_i32_le(&raw2, 4) != fd
-                                || read_u32_le(&raw2, 24) != 4096
-                                || (read_u32_le(&raw2, 28) & 8) != 0
-                                || read_u64_le(&raw2, 8) != off.saturating_add((run as u64) * 4096u64)
-                            {
-                                break;
-                            }
-                            uaddrs[run] = read_u64_le(&raw2, 16);
-                            uds[run] = read_u64_le(&raw2, 32);
-                            run += 1;
-                        }
-                        if run >= 2 {
-                            let mut out_r = [0i32; 16];
-                            if crate::syscall_fs::io_uring_fast_read_batch_pages(f_ref, off, &uaddrs[..run], &mut out_r) {
-                                let mut rk: usize = 0;
-                                while rk < run
-                                    invariant
-                                        0 <= rk <= run <= 16usize,
-                                        fast_n <= si + rk,
-                                        si + run <= cnt_us <= 32,
-                                    decreases run - rk,
-                                {
-                                    fast_cqes[fast_n] = (uds[rk], out_r[rk], 0);
-                                    fast_n += 1;
-                                    rk += 1;
-                                }
-                                si += run;
-                                continue;
-                            }
-                        }
-                    }
-                    let rw_at = io_uring_rw_offset(off);
-                    let res = match crate::syscall_fs::sys_read_file_pub(f_ref, addr, len as usize, rw_at) {
-                        Ok(n) => n as i32,
-                        Err(e) => if e == i32::MIN { -EINVAL } else { -e },
-                    };
-                    if !(res >= 0 && (fl & IOSQE_CQE_SKIP_SUCCESS) != 0) {
-                        fast_cqes[fast_n] = (ud, res, 0);
-                        fast_n += 1;
-                    }
-                    si += 1;
-                }
-                if si == cnt_us {
-                    self.ring_u32(0, Some(head.wrapping_add(cnt)));
-                    let cq_avail = self.push_cqes_batch(&fast_cqes[..fast_n]);
-                    return (cnt, cq_avail);
-                }
-                if si > 0 {
-                    head = head.wrapping_add(si as u32);
-                    if fast_n > 0 {
-                        cq_avail_fast = self.push_cqes_batch(&fast_cqes[..fast_n]);
-                    }
-                    start_bi = si;
-                }
-            }
+            let start_bi: usize = 0;
+            let cq_avail_fast: u32 = 0;
 
             let z = DecodedSqe {
                 opcode: 0, flags: 0, ioprio: 0, fd: 0, off: 0, addr: 0, len: 0,

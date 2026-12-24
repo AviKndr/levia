@@ -307,6 +307,130 @@ impl HeldLocks {
         }
     }
 
+    /// Record the first lock of an empty stack; false if one is held already
+    /// (the caller then takes the checked path).
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    pub fn push_first(&mut self, h: Held) -> (ok: bool)
+        requires
+            old(self).wf(),
+            spec_valid_class(h.class),
+        ensures
+            final(self).wf(),
+            ok <==> old(self).n == 0,
+            ok ==> final(self)@ == seq![h],
+            !ok ==> final(self)@ == old(self)@,
+    {
+        if self.n != 0 {
+            return false;
+        }
+        self.held[0] = h;
+        self.n = 1;
+        proof {
+            assert(final(self)@ =~= seq![h]);
+        }
+        true
+    }
+
+    /// pop_matching(), trying the innermost entry first: locks are mostly
+    /// released in the reverse order.
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    pub fn pop(&mut self, class: u32, instance: usize) -> (ok: bool)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            ok ==> final(self).n == old(self).n - 1 && exists|idx: int| 0 <= idx < old(self).n
+                && old(self)@[idx].class == class && old(self)@[idx].instance == instance
+                && #[trigger] old(self)@.remove(idx) == final(self)@,
+            !ok ==> final(self)@ == old(self)@,
+    {
+        let n = self.n;
+        if n > 0 && self.held[n - 1].class == class && self.held[n - 1].instance == instance {
+            self.n = n - 1;
+            proof {
+                assert(old(self)@.remove(n - 1) =~= final(self)@);
+            }
+            return true;
+        }
+        self.pop_matching(class, instance)
+    }
+
+    /// A sleeping lock is being taken with `pre` as the preempt count. 0: it
+    /// was the first lock and sleeping is allowed. Bit 0: other locks are
+    /// held, nothing recorded. Bit 1: in atomic context, with the number of
+    /// spinlocks held from bit 8 up.
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    pub fn enter_mutex(&mut self, h: Held, pre: u32, irqs_off: bool) -> (r: u64)
+        requires
+            old(self).wf(),
+            spec_valid_class(h.class),
+        ensures
+            final(self).wf(),
+            old(self).n == 0 ==> final(self)@ == seq![h],
+            old(self).n != 0 ==> final(self)@ == old(self)@,
+            r == 0 ==> old(self).n == 0 && pre == 0 && !irqs_off,
+    {
+        let spins = self.spinlocks() as u64;
+        let first = self.push_first(h);
+        let atomic = spins > 0 || pre > 0 || irqs_off;
+        let r = (if atomic { 2u64 | (spins << 8) } else { 0u64 }) | (if first { 0u64 } else { 1u64 });
+        proof {
+            assert((2u64 | (spins << 8)) | 0u64 != 0u64 && (2u64 | (spins << 8)) | 1u64 != 0u64) by (bit_vector);
+            assert(0u64 | 1u64 != 0u64) by (bit_vector);
+        }
+        r
+    }
+
+    /// The held classes if there are at most eight, else usize::MAX.
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    pub fn classes_to(&self, out: &mut [u32; 8]) -> (r: usize)
+        requires
+            self.wf(),
+        ensures
+            r <= 8 ==> r == self.n && forall|j: int| 0 <= j < r ==> #[trigger] final(out)@[j] == self@[j].class,
+    {
+        if self.n > 8 {
+            return usize::MAX;
+        }
+        let mut i: usize = 0;
+        while i < self.n
+            invariant
+                self.wf(),
+                self.n <= 8,
+                0 <= i <= self.n,
+                forall|j: int| 0 <= j < i ==> #[trigger] out@[j] == self@[j].class,
+            decreases self.n - i,
+        {
+            out[i] = self.held[i].class;
+            i += 1;
+        }
+        self.n
+    }
+
+    /// Copy the held entries.
+    #[cfg_attr(not(verus_keep_ghost), inline(always))]
+    pub fn copy_to(&self, out: &mut HeldLocks)
+        requires
+            self.wf(),
+        ensures
+            final(out).n == self.n,
+            forall|j: int| 0 <= j < self.n ==> #[trigger] final(out).held@[j] == self.held@[j],
+    {
+        out.n = self.n;
+        let mut i: usize = 0;
+        while i < self.n
+            invariant
+                self.wf(),
+                out.n == self.n,
+                0 <= i <= self.n,
+                forall|j: int| 0 <= j < i ==> #[trigger] out.held@[j] == self.held@[j],
+            decreases self.n - i,
+        {
+            out.held[i] = self.held[i];
+            i += 1;
+        }
+    }
+
     pub fn spinlocks(&self) -> (cnt: usize)
         ensures
             cnt <= MAX_HELD,
@@ -1226,6 +1350,10 @@ impl DepGraph {
     }
 }
 
+// Own Z3 instance: alone this needs rlimit 2-3 on macOS and Linux x86_64, but
+// after the rest of the module's queries in a shared instance it exceeded the
+// default 10 on Linux x86_64 (CI run 48888980102).
+#[verifier::spinoff_prover]
 proof fn lemma_abs_cycle_iff_reaches(
     valid: spec_fn(u32) -> bool,
     edge0: spec_fn(u32, u32) -> bool,

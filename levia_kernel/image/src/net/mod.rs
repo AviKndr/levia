@@ -332,6 +332,9 @@ pub struct Common {
     pub sndtimeo: AtomicU64Cell,
     pub rcvbuf: AtomicU32Cell,
     pub sndbuf: AtomicU32Cell,
+    /// sk_userlocks' SOCK_SNDBUF_LOCK (1) and SOCK_RCVBUF_LOCK (2): set by
+    /// SO_SNDBUF and SO_RCVBUF, read and written by SO_BUF_LOCK.
+    pub userlocks: AtomicU32Cell,
     pub reuseaddr: AtomicBoolCell,
     pub reuseport: AtomicBoolCell,
     pub keepalive: AtomicBoolCell,
@@ -384,6 +387,7 @@ impl Common {
             sndtimeo: AtomicU64Cell::new(0),
             rcvbuf: AtomicU32Cell::new(min_u32(rdef, 425984)),
             sndbuf: AtomicU32Cell::new(min_u32(sdef, 425984)),
+            userlocks: AtomicU32Cell::new(0),
             reuseaddr: AtomicBoolCell::new(false),
             reuseport: AtomicBoolCell::new(false),
             keepalive: AtomicBoolCell::new(false),
@@ -1182,12 +1186,19 @@ pub fn create(family: u16, ty: u32, proto: u32) -> Result<SocketHandle, i32> {
 
 pub fn sys_socket(family: u32, ty: u32, proto: u32) -> R {
     let kind = validate_sock_type(ty)?;
-    let s = create(family as u16, kind, proto)?;
+    let s = create_checked(family as u16, kind, proto, crate::sched::current_cg_v2_raw())?;
+    install(s, ty)
+}
+
+/// socket creation shared by socket(2) and IORING_OP_SOCKET: create the socket
+/// and run the BPF_CGROUP_INET_SOCK_CREATE program of `raw_cg` (the caller's
+/// cgroup; an io_uring worker passes the submitter's).
+pub(crate) fn create_checked(family: u16, kind: u32, proto: u32, raw_cg: u64) -> Result<SocketHandle, i32> {
+    let s = create(family, kind, proto)?;
     let fam = s.family();
     if (fam == AF_INET || fam == AF_INET6)
         && (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & (1u64 << 2u64)) != 0
     {
-        let raw_cg = crate::sched::current_cg_v2_raw();
         if crate::cgroup::v2_raw_has_bpf_type(raw_cg, 2) {
             let cookie = s.common().cookie;
             let mut ctx = [0u8; 80];
@@ -1216,7 +1227,7 @@ pub fn sys_socket(family: u32, ty: u32, proto: u32) -> R {
             }
         }
     }
-    install(s, ty)
+    Ok(s)
 }
 
 pub fn sys_socketpair(family: u32, ty: u32, proto: u32, sv: u64) -> R {
@@ -1495,6 +1506,19 @@ fn put_net_io_buf(v: Vec<u8>) {
             g.push(v);
         }
     }
+}
+
+/// True when a `BPF_CGROUP_INET_INGRESS` program may run for the current
+/// task on an `family` socket. Receive paths that copy straight into user
+/// memory must not be used then: the program has to see the data first.
+pub(crate) fn cgroup_skb_ingress_may_apply(family: u16) -> bool {
+    if (crate::bpf::CGROUP_BPF_MASK.load_relaxed() & 1u64) == 0 {
+        return false;
+    }
+    if family != AF_INET && family != AF_INET6 {
+        return false;
+    }
+    crate::cgroup::v2_raw_has_bpf_type(crate::sched::current_cg_v2_raw(), 0)
 }
 
 pub(crate) fn cgroup_skb_allow(family: u16, attach_type: u32, payload_len: usize) -> Result<bool, i32> {
@@ -2542,6 +2566,8 @@ const SO_ZEROCOPY: u32 = 60;
 const SO_BINDTOIFINDEX: u32 = 62;
 const SO_PASSPIDFD: u32 = 76;
 const SO_PEERPIDFD: u32 = 77;
+const SO_BUF_LOCK: u32 = 72;
+const SOCK_BUF_LOCK_MASK: u32 = 3;
 const SO_PASSRIGHTS: u32 = 83;
 
 fn set_bool_sockopt(x: &AtomicBoolCell, v: &[u8]) -> R {
@@ -2622,6 +2648,7 @@ pub fn sys_setsockopt(fd: i32, level: u32, name: u32, val: u64, len: u32) -> R {
             let max_s = max_u32(wm_max.saturating_mul(2), 4096);
             let x = packet::decode_sockopt_i32(&v, false)?;
             c.sndbuf.store(min_u32(clamp_sndbuf(x), max_s));
+            c.userlocks.fetch_or(1);
             Ok(0)
         }
         SO_RCVBUF => {
@@ -2629,18 +2656,28 @@ pub fn sys_setsockopt(fd: i32, level: u32, name: u32, val: u64, len: u32) -> R {
             let max_r = max_u32(rm_max.saturating_mul(2), 2048);
             let x = packet::decode_sockopt_i32(&v, false)?;
             c.rcvbuf.store(min_u32(clamp_rcvbuf(x), max_r));
+            c.userlocks.fetch_or(2);
             Ok(0)
         }
         SO_SNDBUFFORCE => {
             if !crate::nsproxy::ns_capable(&c.ns.owner, crate::perm::CAP_NET_ADMIN) { return Err(EPERM); }
             let x = packet::decode_sockopt_i32(&v, false)?;
             c.sndbuf.store(clamp_sndbuf(x));
+            c.userlocks.fetch_or(1);
             Ok(0)
         }
         SO_RCVBUFFORCE => {
             if !crate::nsproxy::ns_capable(&c.ns.owner, crate::perm::CAP_NET_ADMIN) { return Err(EPERM); }
             let x = packet::decode_sockopt_i32(&v, false)?;
             c.rcvbuf.store(clamp_rcvbuf(x));
+            c.userlocks.fetch_or(2);
+            Ok(0)
+        }
+        SO_BUF_LOCK => {
+            // sk_setsockopt(): only the two buffer locks
+            let x = packet::decode_sockopt_i32(&v, false)?;
+            if (x as u32) & !SOCK_BUF_LOCK_MASK != 0 { return Err(EINVAL); }
+            c.userlocks.store((c.userlocks.load() & !SOCK_BUF_LOCK_MASK) | (x as u32));
             Ok(0)
         }
         SO_PRIORITY => { c.priority.store(packet::decode_sockopt_i32(&v, false)? as u32); Ok(0) }
@@ -2785,6 +2822,7 @@ fn kernel_getsockopt_val(s: &SocketHandle, level: u32, name: u32, len: i32, val:
         SO_PEEK_OFF => Ok(opt_i32(c.peek_off.load())),
         SO_SNDBUF => Ok(opt_i32(c.sndbuf.load() as i32)),
         SO_RCVBUF => Ok(opt_i32(c.rcvbuf.load() as i32)),
+        SO_BUF_LOCK => Ok(opt_i32((c.userlocks.load() & SOCK_BUF_LOCK_MASK) as i32)),
         SO_PRIORITY => Ok(opt_i32(c.priority.load() as i32)),
         SO_MARK => Ok(opt_i32(c.mark.load() as i32)),
         SO_RCVLOWAT => Ok(opt_i32(c.rcvlowat.load() as i32)),
@@ -2862,7 +2900,9 @@ fn kernel_getsockopt_val(s: &SocketHandle, level: u32, name: u32, len: i32, val:
             if pid == 0 { return Err(ENODATA); }
             Ok(opt_i32(crate::anon::alloc_pidfd_for(pid)? as i32))
         }
-        _ => s.getopt(level, name),
+        // sk_getsockopt(): an option it does not know is ENOPROTOOPT for every
+        // family; no protocol answers a SOL_SOCKET get.
+        _ => Err(ENOPROTOOPT),
     }
 }
 
@@ -5359,7 +5399,13 @@ pub fn sysctl_net_entry(rel: &str, net: &ns::NetNs) -> Option<(bool, u16, Vec<St
 
     let rb = rel.as_bytes();
     if rb.is_empty() {
-        return Some((true, 0o555, svec_from_slice(&["core", "ipv4", "ipv6"])));
+        return Some((true, 0o555, svec_from_slice(&["core", "ipv4", "ipv6", "unix"])));
+    }
+    if vfs::vops::bytes_eq(rb, b"unix") {
+        return Some((true, 0o555, svec_from_slice(&["max_dgram_qlen"])));
+    }
+    if vfs::vops::bytes_eq(rb, b"unix/max_dgram_qlen") {
+        return Some((false, 0o644, Vec::new()));
     }
     if vfs::vops::bytes_eq(rb, b"core") {
         return Some((true, 0o555, svec_from_slice(&CORE_FILES)));
@@ -5879,6 +5925,11 @@ fn sysctl_net_write(rel: &str, rb: &[u8], net: &ns::NetNs, mode: u16, b: &[u8]) 
         return Ok((String::new(), wlen));
     }
     let Some(x) = parse_i32_ascii(sb) else { return Err(EINVAL); };
+    if vfs::vops::bytes_eq(rb, b"unix/max_dgram_qlen") {
+        if x < 0 { return Err(EINVAL); }
+        net.sysctl.max_dgram_qlen.store(x);
+        return Ok((String::new(), wlen));
+    }
     if vfs::vops::bytes_starts_with(rb, b"core/") {
         if x < 0 { return Err(EINVAL); }
         if vfs::vops::bytes_eq(rb, b"core/bpf_jit_enable") {
@@ -6037,6 +6088,7 @@ fn sysctl_net_read(rel: &str, rb: &[u8], net: &ns::NetNs) -> Result<(String, usi
     else if vfs::vops::bytes_eq(rb, b"core/busy_read") { fmt_i64_ln(crate::net::iface::BUSY_READ.load() as i64) }
     else if vfs::vops::bytes_eq(rb, b"core/busy_poll") { fmt_i64_ln(crate::net::iface::BUSY_POLL.load() as i64) }
     else if vfs::vops::bytes_eq(rb, b"core/somaxconn") { fmt_i64_ln(net.sysctl.somaxconn.load() as i64) }
+    else if vfs::vops::bytes_eq(rb, b"unix/max_dgram_qlen") { fmt_i64_ln(net.sysctl.max_dgram_qlen.load() as i64) }
     else if vfs::vops::bytes_eq(rb, b"core/rmem_max") { fmt_i64_ln(net.sysctl.rmem_max.load() as i64) }
     else if vfs::vops::bytes_eq(rb, b"core/wmem_max") { fmt_i64_ln(net.sysctl.wmem_max.load() as i64) }
     else if vfs::vops::bytes_eq(rb, b"core/rmem_default") { fmt_i64_ln(net.sysctl.rmem_default.load() as i64) }

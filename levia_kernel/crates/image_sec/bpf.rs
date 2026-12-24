@@ -713,71 +713,271 @@ pub struct ScalarBounds {
     pub smax: i64,
 }
 
+// ---- Concrete ALU semantics -------------------------------------------------
+// What each ALU instruction computes (Documentation/bpf/standardization/
+// instruction-set.rst). The interpreters run the eval_* functions below, whose
+// ensures are these specs, and the checker's scalar bounds are proved against
+// the same specs (image_bpf::scalar_alu_bounds), so the two cannot disagree
+// about a value.
+
+pub open spec fn spec_bswap16(v: u16) -> u16 {
+    (v << 8u16) | (v >> 8u16)
+}
+
+pub open spec fn spec_bswap32(v: u32) -> u32 {
+    ((v & 0xffu32) << 24u32) | ((v & 0xff00u32) << 8u32) | ((v >> 8u32) & 0xff00u32) | (v >> 24u32)
+}
+
+pub open spec fn spec_bswap64(v: u64) -> u64 {
+    ((spec_bswap32(v as u32) as u64) << 32u64) | (spec_bswap32((v >> 32u64) as u32) as u64)
+}
+
+pub fn bswap16_word(v: u16) -> (res: u16)
+    ensures res == spec_bswap16(v),
+{
+    (v << 8u16) | (v >> 8u16)
+}
+
+pub fn bswap32_word(v: u32) -> (res: u32)
+    ensures res == spec_bswap32(v),
+{
+    ((v & 0xffu32) << 24u32) | ((v & 0xff00u32) << 8u32) | ((v >> 8u32) & 0xff00u32) | (v >> 24u32)
+}
+
+pub fn bswap64_word(v: u64) -> (res: u64)
+    ensures res == spec_bswap64(v),
+{
+    #[verifier::truncate]
+    let lo = v as u32;
+    #[verifier::truncate]
+    let hi = (v >> 32u64) as u32;
+    ((bswap32_word(lo) as u64) << 32u64) | (bswap32_word(hi) as u64)
+}
+
+/// BPF_END of width `bits` on a little-endian machine. `swap` is set for
+/// BPF_ALU|BPF_TO_BE and for BPF_ALU64 (bswap, which swaps whatever the
+/// source bit says); BPF_ALU|BPF_TO_LE only truncates.
+pub open spec fn spec_end_word(swap: bool, bits: i32, v: u64) -> Option<u64> {
+    if bits == 16 {
+        Some(if swap { spec_bswap16(v as u16) as u64 } else { (v as u16) as u64 })
+    } else if bits == 32 {
+        Some(if swap { spec_bswap32(v as u32) as u64 } else { (v as u32) as u64 })
+    } else if bits == 64 {
+        Some(if swap { spec_bswap64(v) } else { v })
+    } else {
+        None
+    }
+}
+
+pub fn eval_end_word(swap: bool, bits: i32, v: u64) -> (res: Option<u64>)
+    ensures res == spec_end_word(swap, bits, v),
+{
+    #[verifier::truncate]
+    let v16 = v as u16;
+    #[verifier::truncate]
+    let v32 = v as u32;
+    match bits {
+        16 => Some(if swap { bswap16_word(v16) as u64 } else { v16 as u64 }),
+        32 => Some(if swap { bswap32_word(v32) as u64 } else { v32 as u64 }),
+        64 => Some(if swap { bswap64_word(v) } else { v }),
+        _ => None,
+    }
+}
+
+/// BPF_MOV with a non-zero offset: sign-extend the low `off` bits, to 64 bits
+/// (BPF_ALU64) or to 32 with the upper half cleared (BPF_ALU).
+pub open spec fn spec_movsx_word(is64: bool, off: i16, v: u64) -> Option<u64> {
+    let s: Option<i64> = if off == 8 {
+        Some((v as i8) as i64)
+    } else if off == 16 {
+        Some((v as i16) as i64)
+    } else if off == 32 {
+        Some((v as i32) as i64)
+    } else {
+        None
+    };
+    match s {
+        Some(x) => Some(if is64 { x as u64 } else { (x as u32) as u64 }),
+        None => None,
+    }
+}
+
+pub fn eval_movsx_word(is64: bool, off: i16, v: u64) -> (res: Option<u64>)
+    ensures res == spec_movsx_word(is64, off, v),
+{
+    #[verifier::truncate]
+    let s8 = v as i8;
+    #[verifier::truncate]
+    let s16 = v as i16;
+    #[verifier::truncate]
+    let s32 = v as i32;
+    let x: i64 = match off {
+        8 => s8 as i64,
+        16 => s16 as i64,
+        32 => s32 as i64,
+        _ => return None,
+    };
+    if is64 {
+        #[verifier::truncate]
+        let r = x as u64;
+        Some(r)
+    } else {
+        #[verifier::truncate]
+        let r = x as u32;
+        Some(r as u64)
+    }
+}
+
+pub spec const SPEC_TWO64: int = 0x1_0000_0000_0000_0000;
+
+/// The signed value of a 64-bit word.
+pub open spec fn spec_s64(x: u64) -> int {
+    if x < 0x8000_0000_0000_0000u64 { x as int } else { x - SPEC_TWO64 }
+}
+
+pub proof fn lemma_s64(x: u64)
+    ensures
+        (x as i64) as int == spec_s64(x),
+        (x as i64) as u64 == x,
+{
+    assert(x >= 0x8000_0000_0000_0000u64 ==> (x as i64) as int == x as int - 0x1_0000_0000_0000_0000int) by (bit_vector);
+    assert((x as i64) as u64 == x) by (bit_vector);
+}
+
+pub proof fn lemma_s64_of(v: i64)
+    ensures
+        spec_s64(v as u64) == v,
+        (v as u64) as i64 == v,
+{
+    assert((v as u64) as i64 == v) by (bit_vector);
+    lemma_s64(v as u64);
+}
+
+/// BPF_ALU64 (Documentation/bpf/standardization/instruction-set.rst); None
+/// for an operation that is not one.
+pub open spec fn spec_alu64_word(op: u8, a: u64, b: u64) -> Option<u64> {
+    if op == BPF_ADD {
+        Some(spec_wrap_add64(a, b))
+    } else if op == BPF_SUB {
+        Some(spec_wrap_sub64(a, b))
+    } else if op == BPF_MUL {
+        Some(((a * b) % SPEC_TWO64) as u64)
+    } else if op == BPF_DIV {
+        Some(if b == 0 { 0 } else { a / b })
+    } else if op == BPF_OR {
+        Some(a | b)
+    } else if op == BPF_AND {
+        Some(a & b)
+    } else if op == BPF_LSH {
+        Some(a << (b & 63))
+    } else if op == BPF_RSH {
+        Some(a >> (b & 63))
+    } else if op == BPF_NEG {
+        Some(spec_wrap_sub64(0, a))
+    } else if op == BPF_MOD {
+        Some(if b == 0 { a } else { a % b })
+    } else if op == BPF_XOR {
+        Some(a ^ b)
+    } else if op == BPF_MOV {
+        Some(b)
+    } else if op == BPF_ARSH {
+        Some(((a as i64) >> (b & 63)) as u64)
+    } else {
+        None
+    }
+}
+
+pub open spec fn spec_wrap_add64(a: u64, b: u64) -> u64 {
+    if a + b >= SPEC_TWO64 { (a + b - SPEC_TWO64) as u64 } else { (a + b) as u64 }
+}
+
+pub open spec fn spec_wrap_sub64(a: u64, b: u64) -> u64 {
+    if a >= b { (a - b) as u64 } else { (a - b + SPEC_TWO64) as u64 }
+}
+
+/// BPF_ALU: the same on the low 32 bits.
+pub open spec fn spec_alu32_word(op: u8, a: u32, b: u32) -> Option<u32> {
+    if op == BPF_ADD {
+        Some(((a + b) % 0x1_0000_0000) as u32)
+    } else if op == BPF_SUB {
+        Some(((a - b) % 0x1_0000_0000) as u32)
+    } else if op == BPF_MUL {
+        Some(((a * b) % 0x1_0000_0000) as u32)
+    } else if op == BPF_DIV {
+        Some(if b == 0 { 0 } else { a / b })
+    } else if op == BPF_OR {
+        Some(a | b)
+    } else if op == BPF_AND {
+        Some(a & b)
+    } else if op == BPF_LSH {
+        Some(a << (b & 31))
+    } else if op == BPF_RSH {
+        Some(a >> (b & 31))
+    } else if op == BPF_NEG {
+        Some(((0 - a) % 0x1_0000_0000) as u32)
+    } else if op == BPF_MOD {
+        Some(if b == 0 { a } else { a % b })
+    } else if op == BPF_XOR {
+        Some(a ^ b)
+    } else if op == BPF_MOV {
+        Some(b)
+    } else if op == BPF_ARSH {
+        Some(((a as i32) >> (b & 31)) as u32)
+    } else {
+        None
+    }
+}
+
+/// Fold an instruction over two known values, with the interpreter's own
+/// arithmetic. Division by zero is left to the interpreter.
 pub fn alu_scalar_op(is64: bool, op: u8, a: i64, b: i64) -> (res: Option<i64>)
     ensures
         (op == BPF_DIV || op == BPF_MOD) && (if is64 { b as u64 == 0u64 } else { (b as u32) == 0u32 })
             ==> res.is_none(),
+        is64 ==> (res matches Some(v) ==> spec_alu64_word(op, a as u64, b as u64) == Some(v as u64)),
+        !is64 ==> (res matches Some(v) ==> spec_alu32_word(op, a as u32, b as u32) matches Some(w) && v as u64 == w as u64),
 {
     if is64 {
         #[verifier::truncate]
         let ua = a as u64;
         #[verifier::truncate]
         let ub = b as u64;
-        let r = match op {
-            BPF_ADD => ua.wrapping_add(ub),
-            BPF_SUB => ua.wrapping_sub(ub),
-            BPF_MUL => ua.wrapping_mul(ub),
-            BPF_DIV => if ub == 0 { return None; } else { ua / ub },
-            BPF_OR => ua | ub,
-            BPF_AND => ua & ub,
-            BPF_LSH => ua.wrapping_shl((ub & 63) as u32),
-            BPF_RSH => ua.wrapping_shr((ub & 63) as u32),
-            BPF_NEG => (!ua).wrapping_add(1),
-            BPF_MOD => if ub == 0 { return None; } else { ua % ub },
-            BPF_XOR => ua ^ ub,
-            BPF_MOV => ub,
-            BPF_ARSH => (a.wrapping_shr((ub & 63) as u32)) as u64,
-            _ => return None,
-        };
-        #[verifier::truncate]
-        let out = r as i64;
-        Some(out)
+        if (op == BPF_DIV || op == BPF_MOD) && ub == 0 {
+            return None;
+        }
+        match eval_alu64_word(op, ua, ub) {
+            Ok(r) => {
+                #[verifier::truncate]
+                let out = r as i64;
+                proof { lemma_s64(r); }
+                Some(out)
+            }
+            Err(_) => None,
+        }
     } else {
         #[verifier::truncate]
         let ua = a as u32;
         #[verifier::truncate]
         let ub = b as u32;
-        let r = match op {
-            BPF_ADD => ua.wrapping_add(ub),
-            BPF_SUB => ua.wrapping_sub(ub),
-            BPF_MUL => ua.wrapping_mul(ub),
-            BPF_DIV => if ub == 0 { return None; } else { ua / ub },
-            BPF_OR => ua | ub,
-            BPF_AND => ua & ub,
-            BPF_LSH => ua.wrapping_shl(ub & 31),
-            BPF_RSH => ua.wrapping_shr(ub & 31),
-            BPF_NEG => (!ua).wrapping_add(1),
-            BPF_MOD => if ub == 0 { return None; } else { ua % ub },
-            BPF_XOR => ua ^ ub,
-            BPF_MOV => ub,
-            BPF_ARSH => {
-                #[verifier::truncate]
-                let sa = a as i32;
-                #[verifier::truncate]
-                let sh = sa.wrapping_shr(ub & 31) as u32;
-                sh
-            }
-            _ => return None,
-        };
-        Some(r as u64 as i64)
+        if (op == BPF_DIV || op == BPF_MOD) && ub == 0 {
+            return None;
+        }
+        match eval_alu32_word(op, ua, ub) {
+            Ok(r) => Some(r as i64),
+            Err(_) => None,
+        }
     }
 }
 
 pub fn eval_alu64_word(op: u8, a: u64, b: u64) -> (res: Result<u64, i32>)
     ensures
-        op == BPF_DIV && b == 0u64 ==> res == Ok::<u64, i32>(0u64),
-        op == BPF_MOD && b == 0u64 ==> res == Ok::<u64, i32>(a),
+        res == match spec_alu64_word(op, a, b) {
+            Some(v) => Ok::<u64, i32>(v),
+            None => Err::<u64, i32>(EINVAL),
+        },
 {
+    proof { assert(b & 63 < 64) by (bit_vector); }
+    let sh = b & 63;
     let r = match op {
         BPF_ADD => a.wrapping_add(b),
         BPF_SUB => a.wrapping_sub(b),
@@ -785,9 +985,9 @@ pub fn eval_alu64_word(op: u8, a: u64, b: u64) -> (res: Result<u64, i32>)
         BPF_DIV => if b == 0 { 0 } else { a / b },
         BPF_OR => a | b,
         BPF_AND => a & b,
-        BPF_LSH => a.wrapping_shl((b & 63) as u32),
-        BPF_RSH => a.wrapping_shr((b & 63) as u32),
-        BPF_NEG => (!a).wrapping_add(1),
+        BPF_LSH => a << sh,
+        BPF_RSH => a >> sh,
+        BPF_NEG => 0u64.wrapping_sub(a),
         BPF_MOD => if b == 0 { a } else { a % b },
         BPF_XOR => a ^ b,
         BPF_MOV => b,
@@ -795,8 +995,8 @@ pub fn eval_alu64_word(op: u8, a: u64, b: u64) -> (res: Result<u64, i32>)
             #[verifier::truncate]
             let sa = a as i64;
             #[verifier::truncate]
-            let sh = sa.wrapping_shr((b & 63) as u32) as u64;
-            sh
+            let out = (sa >> sh) as u64;
+            out
         }
         _ => return Err(EINVAL),
     };
@@ -805,9 +1005,13 @@ pub fn eval_alu64_word(op: u8, a: u64, b: u64) -> (res: Result<u64, i32>)
 
 pub fn eval_alu32_word(op: u8, a: u32, b: u32) -> (res: Result<u32, i32>)
     ensures
-        op == BPF_DIV && b == 0u32 ==> res == Ok::<u32, i32>(0u32),
-        op == BPF_MOD && b == 0u32 ==> res == Ok::<u32, i32>(a),
+        res == match spec_alu32_word(op, a, b) {
+            Some(v) => Ok::<u32, i32>(v),
+            None => Err::<u32, i32>(EINVAL),
+        },
 {
+    proof { assert(b & 31 < 32) by (bit_vector); }
+    let sh = b & 31;
     let r = match op {
         BPF_ADD => a.wrapping_add(b),
         BPF_SUB => a.wrapping_sub(b),
@@ -815,9 +1019,9 @@ pub fn eval_alu32_word(op: u8, a: u32, b: u32) -> (res: Result<u32, i32>)
         BPF_DIV => if b == 0 { 0 } else { a / b },
         BPF_OR => a | b,
         BPF_AND => a & b,
-        BPF_LSH => a.wrapping_shl(b & 31),
-        BPF_RSH => a.wrapping_shr(b & 31),
-        BPF_NEG => (!a).wrapping_add(1),
+        BPF_LSH => a << sh,
+        BPF_RSH => a >> sh,
+        BPF_NEG => 0u32.wrapping_sub(a),
         BPF_MOD => if b == 0 { a } else { a % b },
         BPF_XOR => a ^ b,
         BPF_MOV => b,
@@ -825,15 +1029,57 @@ pub fn eval_alu32_word(op: u8, a: u32, b: u32) -> (res: Result<u32, i32>)
             #[verifier::truncate]
             let sa = a as i32;
             #[verifier::truncate]
-            let sh = sa.wrapping_shr(b & 31) as u32;
-            sh
+            let out = (sa >> sh) as u32;
+            out
         }
         _ => return Err(EINVAL),
     };
     Ok(r)
 }
 
-pub fn eval_jmp_cond_word(is32: bool, op: u8, a: u64, b: u64) -> Result<bool, i32> {
+/// Whether a conditional jump is taken. For BPF_JMP32 the caller passes the
+/// low halves, zero-extended.
+pub open spec fn spec_jmp_taken(is32: bool, op: u8, a: u64, b: u64) -> Option<bool> {
+    let sa = if is32 { (a as u32 as i32) as int } else { spec_s64(a) };
+    let sb = if is32 { (b as u32 as i32) as int } else { spec_s64(b) };
+    if op == BPF_JEQ {
+        Some(a == b)
+    } else if op == BPF_JNE {
+        Some(a != b)
+    } else if op == BPF_JGT {
+        Some(a > b)
+    } else if op == BPF_JGE {
+        Some(a >= b)
+    } else if op == BPF_JLT {
+        Some(a < b)
+    } else if op == BPF_JLE {
+        Some(a <= b)
+    } else if op == BPF_JSET {
+        Some((a & b) != 0)
+    } else if op == BPF_JSGT {
+        Some(sa > sb)
+    } else if op == BPF_JSGE {
+        Some(sa >= sb)
+    } else if op == BPF_JSLT {
+        Some(sa < sb)
+    } else if op == BPF_JSLE {
+        Some(sa <= sb)
+    } else {
+        None
+    }
+}
+
+pub fn eval_jmp_cond_word(is32: bool, op: u8, a: u64, b: u64) -> (res: Result<bool, i32>)
+    ensures
+        res == match spec_jmp_taken(is32, op, a, b) {
+            Some(v) => Ok::<bool, i32>(v),
+            None => Err::<bool, i32>(EINVAL),
+        },
+{
+    proof {
+        lemma_s64(a);
+        lemma_s64(b);
+    }
     let taken = match op {
         BPF_JEQ => a == b,
         BPF_JNE => a != b,

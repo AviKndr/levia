@@ -627,8 +627,19 @@ pub struct Tcp {
     in_tw: AtomicBoolCell,
     tw_deadline_ns: AtomicU64Cell,
     peer_adv_wnd: AtomicU32Cell,
+    txq: SpinLock<TxQueue>,
+    txq_used: AtomicBoolCell,
 }
 
+/// Segments in the order they were built under the socket lock. They are sent
+/// after it is dropped, by one CPU at a time, so that two CPUs sending on one
+/// connection cannot reorder them: the peer takes that for loss.
+struct TxQueue {
+    q: Vec<OutSeg>,
+    busy: bool,
+}
+
+exec static TCP_TXQ_CLASS: LockClass = LockClass::new("tcp_txq");
 exec static TCP_TX_CLASS: LockClass = LockClass::new("tcp_tx");
 exec static TCP_CLASS: LockClass = LockClass::new("tcp_sock");
 exec static CONNS_CLASS: LockClass = LockClass::new("tcp_conns");
@@ -949,6 +960,8 @@ fn new_sock(net: Shared<NetNs>, family: u16) -> Shared<Tcp> {
             in_tw: AtomicBoolCell::new(false),
             tw_deadline_ns: AtomicU64Cell::new(0),
             peer_adv_wnd: AtomicU32Cell::new(0),
+            txq: SpinLock::new(&TCP_TXQ_CLASS, TxQueue { q: Vec::new(), busy: false }),
+            txq_used: AtomicBoolCell::new(false),
         }
     })
 }
@@ -1411,6 +1424,52 @@ impl Tcb {
 }
 
 impl Tcp {
+    /// Queue what was built, in order. Called with the socket lock held. A
+    /// loopback connection sends directly: its receiver runs in the same call.
+    fn post_tx(&self, rip: Addr, tx: &mut Vec<OutSeg>)
+        ensures
+            final(tx)@ == old(tx)@ || final(tx)@.len() == 0,
+    {
+        if tx.is_empty() || rip == 1u128 || (inet::is_v4(rip) && (inet::v4_of(rip) >> 24) == 127) {
+            return;
+        }
+        let mut new = vfs::vops::mem_replace(tx, Vec::new());
+        let mut g = self.txq.lock_irqsave();
+        if g.q.is_empty() {
+            g.q = new;
+        } else {
+            g.q.append(&mut new);
+        }
+        self.txq_used.store(true);
+    }
+
+    /// Send what post_tx() queued, and `tx`, with the socket lock dropped. If
+    /// another CPU is sending for this socket, it sends these too.
+    fn send_tx(&self, tx: &mut Vec<OutSeg>, depth: u8)
+        decreases depth, 1u8,
+    {
+        flush_tx_depth(tx, depth);
+        if !self.txq_used.load_relaxed() {
+            return;
+        }
+        let mut round: u64 = 0;
+        while round < u64::MAX
+            decreases u64::MAX - round,
+        {
+            round += 1;
+            let mut batch = {
+                let mut g = self.txq.lock_irqsave();
+                if g.busy || g.q.is_empty() {
+                    return;
+                }
+                g.busy = true;
+                vfs::vops::mem_replace(&mut g.q, Vec::new())
+            };
+            flush_tx_depth(&mut batch, depth);
+            self.txq.lock_irqsave().busy = false;
+        }
+    }
+
     fn mark_in_tw(&self) {
         if !self.in_tw.swap(true) {
             let _ = self.common.ns.tw_count.fetch_add(1);
@@ -1773,6 +1832,7 @@ fn rcv_passive_syn(
     let c = new_sock(net.clone(), lfam);
     c.common.rcvbuf.store(l.common.rcvbuf.load());
     c.common.sndbuf.store(l.common.sndbuf.load());
+    c.common.userlocks.store(l.common.userlocks.load());
     c.ip.ttl.store(l.ip.ttl.load());
     c.ip6.hops.store(l.ip6.hops.load());
     c.ip6.v6only.store(l.ip6.v6only.load());
@@ -2030,9 +2090,6 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
                                         tref.rexmit_one(off, rlen, cap, ttl, &mut tx);
                                         tref.core.set_rto_deadline(now);
                                     }
-                                    DupAckAction::RecoverySack(off, rlen) => {
-                                        tref.rexmit_one(off, rlen, cap, ttl, &mut tx);
-                                    }
                                     DupAckAction::None => {}
                                 }
                             } else {
@@ -2168,13 +2225,14 @@ fn rcv_inner(net: &Shared<NetNs>, src: Addr, dst: Addr, d: &[u8], verify_csum: b
             && !send_rst_now
             && tref.core.st() == St::Established
             && tref.loop_peer.is_none();
+        s.post_tx(tref.core.rip, &mut tx);
         t.unlock();
         need_link_peer
     };
     if check_tw_over {
         s.mark_in_tw();
     }
-    flush_tx_depth(&mut tx, depth);
+    s.send_tx(&mut tx, depth);
     if need_link_peer {
         if let Some(peer) = conns_get(&(net.id, src, sport, dst, dport)) {
             let mut t = s.t.lock_irqsave_inv();
@@ -2403,9 +2461,10 @@ pub fn tick(now: u64) {
                     _ => {}
                 }
             }
+            s.post_tx(t.borrow().core.rip, &mut tx);
             t.unlock();
         }
-        flush_tx(&mut tx);
+        s.send_tx(&mut tx, 4u8);
         if let Some(p) = dec_syn_parent {
             let mut pt = p.t.lock_irqsave_inv();
             pt.borrow_mut().core.dec_syn_backlog();
@@ -3016,6 +3075,7 @@ impl Tcp {
                         }
                     }
                 }
+                self.post_tx(t.borrow().core.rip, &mut tx);
                 t.unlock();
             }
             if fall_back {
@@ -3038,7 +3098,7 @@ impl Tcp {
                 put_tcp_pages_batch(&mut pgs);
                 return Some(r);
             }
-            flush_tx(&mut tx);
+            self.send_tx(&mut tx, 4u8);
             if done >= total_len {
                 super::ip::drain_rx_now();
                 return Some(Ok(done));
@@ -3068,6 +3128,9 @@ impl Tcp {
             || (flags & (MSG_OOB | MSG_PEEK | MSG_ERRQUEUE)) != 0
             || super::BPF_SOCKMAP_ACTIVE.load_relaxed()
             || self.common.peek_off.load() > 0
+            // An ingress cgroup program must decide before any byte reaches
+            // user memory; the callers' kernel-buffer path filters first.
+            || super::cgroup_skb_ingress_may_apply(self.family.load())
         {
             return None;
         }
@@ -3171,12 +3234,13 @@ impl Tcp {
                         }
                     }
                 }
+                self.post_tx(t.borrow().core.rip, &mut tx);
                 t.unlock();
             }
             if fall_back {
                 return None;
             }
-            flush_tx(&mut tx);
+            self.send_tx(&mut tx, 4u8);
             if k > 0 {
                 if let Some((buf_fc, o_fc, e_fc)) = direct_fc {
                     let faulted = crate::uaccess::copy_to_user(ubuf.wrapping_add(n as u64), &buf_fc[o_fc..e_fc]).is_err();
@@ -3566,10 +3630,11 @@ impl Socket for Tcp {
             let iss = tref.core.iss;
             tref.seg(iss, SYN, &[], cap, ttl, &mut tx);
             tref.core.arm(now);
+            self.post_tx(t.borrow().core.rip, &mut tx);
             t.unlock();
         }
         net.snmp.tcp_active_opens.fetch_add(1);
-        flush_tx(&mut tx);
+        self.send_tx(&mut tx, 4u8);
         let st_after = {
             let t = self.t.lock_irqsave_inv();
             let st = t.borrow().core.st();
@@ -3782,6 +3847,7 @@ impl Socket for Tcp {
                         }
                     }
                 }
+                self.post_tx(t.borrow().core.rip, &mut tx);
                 t.unlock();
             }
             if need_connect_wait {
@@ -3797,7 +3863,7 @@ impl Socket for Tcp {
                 res = r;
                 break;
             }
-            flush_tx(&mut tx);
+            self.send_tx(&mut tx, 4u8);
             if finished {
                 super::ip::drain_rx_now();
                 res = Ok(done);
@@ -3983,9 +4049,10 @@ impl Socket for Tcp {
                         ret = Some(Ok((n, n, None, Vec::new())));
                     }
                 }
+                self.post_tx(t.borrow().core.rip, &mut tx);
                 t.unlock();
             }
-            flush_tx(&mut tx);
+            self.send_tx(&mut tx, 4u8);
             if let Some(r) = ret {
                 return r;
             }
@@ -4037,10 +4104,11 @@ impl Socket for Tcp {
                 ShutdownOutcome::NeedOutput => tref.output(now, cap, ttl, &mut tx),
                 ShutdownOutcome::NoOutput => {}
             }
+            self.post_tx(t.borrow().core.rip, &mut tx);
             t.unlock();
         }
         vfs::vops::drop_val(_txg);
-        flush_tx(&mut tx);
+        self.send_tx(&mut tx, 4u8);
         self.common.wake();
         Ok(())
     }
@@ -4246,9 +4314,10 @@ impl Socket for Tcp {
                     {
                         let mut t = self.t.lock_irqsave_inv();
                         t.borrow_mut().output(now, c, tt, &mut tx);
+                        self.post_tx(t.borrow().core.rip, &mut tx);
                         t.unlock();
                     }
-                    flush_tx(&mut tx);
+                    self.send_tx(&mut tx, 4u8);
                 }
                 Ok(())
             }
@@ -4493,9 +4562,10 @@ impl Socket for Tcp {
                 tref.zc_errq.clear();
                 tref.loop_peer = None;
             }
+            self.post_tx(t.borrow().core.rip, &mut tx);
             t.unlock();
         }
-        flush_tx(&mut tx);
+        self.send_tx(&mut tx, 4u8);
         if let Some(p) = dec_syn_parent {
             let mut pt = p.t.lock_irqsave_inv();
             pt.borrow_mut().core.dec_syn_backlog();

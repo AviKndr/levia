@@ -2,6 +2,29 @@ use crate::{futex, ipc, mqueue, nsproxy, process, ptrace, signal};
 use vfs::errno::{EACCES, EINVAL, ENAMETOOLONG, ENOSYS};
 
 #[test]
+fn call_mask_outlives_return_only_for_interruptions() {
+    assert!(signal::call_mask_outlives_return(signal::EINTR));
+    assert!(signal::call_mask_outlives_return(signal::ERESTARTSYS));
+    assert!(signal::call_mask_outlives_return(signal::ERESTARTNOHAND));
+    // EFAULT, EINVAL, ENOMEM, EBADF: the mask is restored before return.
+    for e in [14, 22, 12, 9, 0] {
+        assert!(!signal::call_mask_outlives_return(e));
+    }
+}
+
+#[test]
+fn clock_is_wall_time_names_realtime_realtime_alarm_and_tai() {
+    // CLOCK_REALTIME, CLOCK_REALTIME_ALARM and CLOCK_TAI count from the epoch;
+    // an absolute CLOCK_TAI sleep needs the same conversion as REALTIME.
+    for c in [0u32, 8, 11] {
+        assert!(signal::clock_is_wall_time(c), "clock {c}");
+    }
+    for c in [1u32, 2, 3, 4, 5, 6, 7, 9, 10, 12, u32::MAX] {
+        assert!(!signal::clock_is_wall_time(c), "clock {c}");
+    }
+}
+
+#[test]
 fn nsproxy_pid_map_and_extents() {
     let ext = nsproxy::validate_extent(0, 1000, 65536).expect("valid extent");
     assert_eq!(ext.first, 0);
@@ -44,6 +67,10 @@ fn ipc_id_roundtrip() {
 fn process_wait_codec_and_rlimits() {
     let rl = process::default_rlimits();
     assert_eq!(rl[process::RLIMIT_NOFILE as usize][0], 1024);
+    // The hard limit is within fs.nr_open's default, so setrlimit with the
+    // limits a process starts with succeeds (not the 2^31 - 64 ceiling).
+    assert_eq!(rl[process::RLIMIT_NOFILE as usize][1], 1_048_576);
+    assert!(rl[process::RLIMIT_NOFILE as usize][1] <= process::NR_OPEN_DEFAULT as u64);
     let ex = process::encode_wait_exit(5);
     assert!(process::wifexited(ex));
     assert_eq!(process::wexitstatus(ex), 5);
@@ -51,6 +78,18 @@ fn process_wait_codec_and_rlimits() {
     assert!(process::wifsignaled(sig));
     assert_eq!(process::wtermsig(sig), 11);
     assert!(process::wcoredump(sig));
+}
+
+#[test]
+fn ptrace_exit_report_goes_to_the_tracer_unless_it_is_the_parent() {
+    // A thread is reported at once, whoever traces it.
+    assert_eq!(ptrace::ptrace_exit_report(false, false), ptrace::PTRACE_EXIT_NOW);
+    assert_eq!(ptrace::ptrace_exit_report(false, true), ptrace::PTRACE_EXIT_NOW);
+    // A leader traced by a task other than its parent (seccomp_bpf's tracer
+    // is the tracee's child) is reported when its process is a zombie.
+    assert_eq!(ptrace::ptrace_exit_report(true, false), ptrace::PTRACE_EXIT_AT_ZOMBIE);
+    // A leader traced by its parent is reaped as a child.
+    assert_eq!(ptrace::ptrace_exit_report(true, true), ptrace::PTRACE_EXIT_NONE);
 }
 
 #[test]
@@ -199,4 +238,63 @@ fn m3_rlimit_nproc_enforcement_and_priv_bypass() {
     assert!(!check_rlimit_nproc(100, 10, false));
     assert!(check_rlimit_nproc(100, 10, true));
     assert!(check_rlimit_nproc(100, u64::MAX, false));
+}
+
+#[test]
+fn ptrace_nt_arm_system_call_regset() {
+    // ptrace_regset(): one 4-byte int; the length must be a multiple of 4.
+    assert_eq!(ptrace::validate_regset_request(ptrace::NT_ARM_SYSTEM_CALL, 4), Ok(4));
+    assert_eq!(ptrace::validate_regset_request(ptrace::NT_ARM_SYSTEM_CALL, 8), Ok(4));
+    assert_eq!(ptrace::validate_regset_request(ptrace::NT_ARM_SYSTEM_CALL, 0), Ok(0));
+    assert_eq!(ptrace::validate_regset_request(ptrace::NT_ARM_SYSTEM_CALL, 2), Err(EINVAL));
+    assert_eq!(ptrace::validate_regset_request(0x405, 4), Err(EINVAL));
+    assert_eq!(ptrace::PTRACE_EVENTMSG_SYSCALL_ENTRY, 1);
+    assert_eq!(ptrace::PTRACE_EVENTMSG_SYSCALL_EXIT, 2);
+}
+
+#[test]
+fn fd_limit_follows_a_raised_nr_open() {
+    // fs.nr_open raised past its 1,048,576 default (gVisor
+    // DupLimitedByNROpenSysctl: 2^22; unshare_EMFILE: default + 1024)
+    assert_eq!(process::effective_fd_limit(1 << 22, 1 << 22), 1 << 22);
+    assert_eq!(process::effective_fd_limit(1_048_576 + 1024, u64::MAX), 1_048_576 + 1024);
+    assert_eq!(process::effective_fd_limit(1_048_576, 1 << 22), 1_048_576);
+    assert_eq!(process::NR_OPEN_MAX, 2_147_483_584);
+}
+
+#[test]
+fn signal_kills_by_default_and_deliverable_bits() {
+    for sig in 1..=64u32 {
+        let expect = matches!(signal::default_action(sig), signal::Default::Term | signal::Default::Core);
+        assert_eq!(signal::kills_by_default(sig), expect, "sig {sig}");
+    }
+    assert!(!signal::kills_by_default(0));
+    assert!(!signal::kills_by_default(65));
+    let usr1 = signal::bit(signal::SIGUSR1);
+    let kill = signal::bit(signal::SIGKILL);
+    assert_eq!(signal::deliverable_bits(usr1, 0, usr1), 0);
+    assert_eq!(signal::deliverable_bits(0, usr1, 0), usr1);
+    // SIGKILL cannot be blocked.
+    assert_eq!(signal::deliverable_bits(kill, 0, u64::MAX), kill);
+}
+
+#[test]
+fn sigaltstack_validation_follows_linux_arm64() {
+    use signal::{validate_sigaltstack, MINSIGSTKSZ, SS_AUTODISARM, SS_DISABLE, SS_ONSTACK};
+    let sp = 0x1000_0000u64;
+    // arm64's MINSIGSTKSZ is 5120: one byte less is ENOMEM.
+    assert_eq!(MINSIGSTKSZ, 5120);
+    assert_eq!(validate_sigaltstack(sp, 5119, 0, false), Err(-12));
+    assert_eq!(validate_sigaltstack(sp, 5120, 0, false), Ok((sp, 5120, 0)));
+    // SS_ONSTACK as a mode, and SS_AUTODISARM with either mode, are accepted.
+    assert_eq!(validate_sigaltstack(sp, 8192, SS_ONSTACK, false), Ok((sp, 8192, 0)));
+    assert_eq!(validate_sigaltstack(sp, 8192, SS_AUTODISARM, false), Ok((sp, 8192, 0)));
+    assert_eq!(validate_sigaltstack(sp, 0, SS_DISABLE | SS_AUTODISARM, false), Ok((0, 0, SS_DISABLE)));
+    // Any other mode is EINVAL (sigaltstack02 passes 0x7fff_ffff... and similar).
+    for bad in [4i32, 3, 0x7fff_ffff, -1] {
+        assert_eq!(validate_sigaltstack(sp, 8192, bad, false), Err(-22));
+    }
+    // Changing it while running on it is EPERM, before any other check.
+    assert_eq!(validate_sigaltstack(sp, 8192, 0, true), Err(-1));
+    assert_eq!(validate_sigaltstack(sp, 8192, 4, true), Err(-1));
 }

@@ -113,9 +113,14 @@ EOF
         tail -n 40 "$logf" >&2
         return 1
     fi
-    if grep -a -qE "avos-rust: PANIC|Kernel panic|Oops:|Internal error:|Unable to handle kernel|SOAK_ERR|V7374_FAIL" "$logf"; then
-        echo "FAIL: soak domain=$dom hit kernel error or soak assertion:" >&2
-        grep -a -n -E "avos-rust: PANIC|Kernel panic|Oops:|Internal error:|Unable to handle kernel|SOAK_ERR|V7374_FAIL" "$logf" >&2
+    if ! python3 "$(cd "$(dirname "$0")" && pwd)/console_health.py" "$logf"; then
+        echo "FAIL: soak domain=$dom failed console health check" >&2
+        tail -n 30 "$logf" >&2
+        return 1
+    fi
+    if grep -a -qE "SOAK_ERR|V7374_FAIL" "$logf"; then
+        echo "FAIL: soak domain=$dom hit soak assertion:" >&2
+        grep -a -n -E "SOAK_ERR|V7374_FAIL" "$logf" >&2
         tail -n 30 "$logf" >&2
         return 1
     fi

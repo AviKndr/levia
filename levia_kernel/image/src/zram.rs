@@ -611,7 +611,7 @@ pub fn mmap_file_ref(id: u32, path: String) -> vfs::Result<Arc<crate::usermm::Fi
         return Err(ENODEV);
     }
     let fs = zram_block_fs();
-    Ok(crate::usermm::FileRef::new(fs, ZRAM_INO_BASE + id as Ino, 0, path))
+    Ok(crate::usermm::FileRef::new(fs, ZRAM_INO_BASE + id as Ino, 0, path, true))
 }
 
 pub fn stats_for_diskstats() -> Vec<(u32, u64, u64, u64, u64)> {

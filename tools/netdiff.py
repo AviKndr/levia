@@ -19,7 +19,8 @@ import time
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VM_OUT = os.environ.get("LEVIA_OUT_DIR", os.path.join(REPO_ROOT, ".build", "vm"))
-DANGER_RE = re.compile(r"Kernel panic|Oops:|Internal error:|Unable to handle kernel|BUG:|avos-rust: PANIC")
+sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+from console_health import DANGER_RE, format_findings, scan_text  # noqa: E402
 CASE_RE = re.compile(r"^NETDIFF_CASE\s+(\S+)\s+(PASS|FAIL|SKIP)\s+rc=(-?\d+)\s+errno=(-?\d+)\s+detail=(.*)$")
 
 

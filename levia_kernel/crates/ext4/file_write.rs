@@ -123,34 +123,12 @@ impl<D: Disk> Ext4<D> {
             false
         };
         let wr = self.write_blocks(&mut ind, off, wslice, &mut done);
-        let reuse_info = match self.trunc_reuse {
-            Some(x) if x.0 == ino => {
-                self.trunc_reuse = None;
-                Some(x)
-            }
-            _ => None,
-        };
         if done > 0 || wr.is_ok() {
             let new_end = off.saturating_add(done as u64);
             let meta_changed = new_end > orig_size
                 || ind.blocks512() != orig_blocks
                 || !slice_eq_bytes(ind.root(), &orig_root[..]);
-            let mut cleared_datasync = false;
-            if let Some((_, r_p, r_size, r_blks)) = reuse_info {
-                if off == 0u64
-                    && new_end == r_size
-                    && ind.blocks512() == r_blks
-                    && self.journal.is_some()
-                    && self.opts.defer_commit
-                    && self.opts.data_mode != JournalDataMode::Journal
-                    && matches!(self.map_extent(&ind, 0u32), Ok(ExtentLookup::Mapped(p0, 1u32)) if p0 == r_p)
-                    && matches!(self.map_extent(&ind, 1u32), Ok(ExtentLookup::Hole))
-                {
-                    self.clear_datasync_meta_dirty_ino(ino);
-                    cleared_datasync = true;
-                }
-            }
-            if !cleared_datasync && meta_changed {
+            if meta_changed {
                 self.mark_datasync_meta_dirty(ino);
             }
             if single_txn {
@@ -1316,24 +1294,9 @@ impl<D: Disk> Ext4<D> {
                 }
             }
             ExtentLookup::Hole => {
-                let mut reused_p: Option<u64> = None;
-                if lblk == 0u32 {
-                    if let Some((r_ino, r_p, _, _)) = self.trunc_reuse {
-                        if r_ino == ind.ino {
-                            match self.try_realloc_trunc_block(r_p) {
-                                Ok(true) => reused_p = Some(r_p),
-                                Ok(false) => {}
-                                Err(e) => return Err(e),
-                            }
-                        }
-                    }
-                }
-                let p = match reused_p {
-                    Some(rp) => rp,
-                    None => match self.alloc_block(goal) {
-                        Ok(x) => x,
-                        Err(e) => return Err(e),
-                    },
+                let p = match self.alloc_block(goal) {
+                    Ok(x) => x,
+                    Err(e) => return Err(e),
                 };
                 let mut blk = vec![0u8; bs];
                 copy_bytes_at(blk.as_mut_slice(), in_blk, chunk);

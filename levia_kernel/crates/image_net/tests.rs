@@ -1508,3 +1508,256 @@ fn a62_xtables_android_netd_extensions() {
     assert_eq!(eval_xt_table(false, 1, 0x0e, &hook_entry, &underflow, &mut entries, &mut meta2, &NoBpfHook), XtVerdict::Accept);
     assert_eq!(meta2.ct_mark, 0);
 }
+
+/// One-rule IPv4 filter table on INPUT: `<match> -j <verdict>` then an
+/// underflow rule with `underflow` verdict, then the ERROR terminator.
+fn xt_one_rule_table(mname: &[u8], mrev: u8, mdata: &[u8], verdict: u32, underflow: u32) -> (Vec<u8>, [u32; 5], [u32; 5]) {
+    use crate::xtables::*;
+    let msz = (32 + mdata.len() + 7) / 8 * 8;
+    let e0 = 112 + msz + 40;
+    let mut entries = vec![0u8; e0 + 152 + 176];
+    entries[88..90].copy_from_slice(&((112 + msz) as u16).to_le_bytes());
+    entries[90..92].copy_from_slice(&(e0 as u16).to_le_bytes());
+    entries[112..114].copy_from_slice(&(msz as u16).to_le_bytes());
+    entries[114..114 + mname.len()].copy_from_slice(mname);
+    entries[112 + 31] = mrev;
+    entries[112 + 32..112 + 32 + mdata.len()].copy_from_slice(mdata);
+    let tp = 112 + msz;
+    entries[tp..tp + 2].copy_from_slice(&(XT_STD_TARGET_LEN as u16).to_le_bytes());
+    entries[tp + 32..tp + 36].copy_from_slice(&verdict.to_le_bytes());
+    let u = e0;
+    entries[u + 88..u + 90].copy_from_slice(&112u16.to_le_bytes());
+    entries[u + 90..u + 92].copy_from_slice(&152u16.to_le_bytes());
+    entries[u + 112..u + 114].copy_from_slice(&(XT_STD_TARGET_LEN as u16).to_le_bytes());
+    entries[u + 112 + 32..u + 112 + 36].copy_from_slice(&underflow.to_le_bytes());
+    let er = e0 + 152;
+    entries[er + 88..er + 90].copy_from_slice(&112u16.to_le_bytes());
+    entries[er + 90..er + 92].copy_from_slice(&176u16.to_le_bytes());
+    entries[er + 112..er + 114].copy_from_slice(&(XT_ERR_TARGET_LEN as u16).to_le_bytes());
+    entries[er + 112 + 2..er + 112 + 7].copy_from_slice(b"ERROR");
+    let ue = e0 as u32;
+    (entries, [ue, 0, ue, ue, ue], [ue, ue, ue, ue, ue])
+}
+
+/// `-m limit --limit 1/s --limit-burst 2 -j ACCEPT` with a DROP policy must
+/// admit two packets, then drop until a second has passed.
+#[test]
+fn a62_xtables_limit_is_a_token_bucket() {
+    use crate::xtables::*;
+    let mut rate = [0u8; 40];
+    rate[0..4].copy_from_slice(&10_000u32.to_le_bytes()); // 1/s in 1/10000 s
+    rate[4..8].copy_from_slice(&2u32.to_le_bytes());
+    let (mut e, he, uf) = xt_one_rule_table(b"limit", 0, &rate, XT_VERDICT_ACCEPT as u32, XT_VERDICT_DROP as u32);
+    validate_xt_table(false, 0x0e, &he, &uf, 3, &e).expect("limit rule validates");
+    let mut verdicts = Vec::new();
+    for t in [1_000_000_000u64, 1_000_000_001, 1_000_000_002, 2_000_000_100] {
+        let mut m = XtPktMeta::empty_v4();
+        m.proto = 17;
+        m.now_ns = t;
+        verdicts.push(eval_xt_table(false, 1, 0x0e, &he, &uf, &mut e, &mut m, &NoBpfHook));
+    }
+    assert_eq!(verdicts, vec![XtVerdict::Accept, XtVerdict::Accept, XtVerdict::Drop, XtVerdict::Accept]);
+}
+
+/// NF_QUEUE with no queue reader and NF_STOLEN must not deliver the packet.
+#[test]
+fn a62_xtables_queue_and_stolen_do_not_accept() {
+    use crate::xtables::*;
+    for v in [XT_VERDICT_QUEUE as u32, XT_VERDICT_STOLEN as u32] {
+        let (mut e, he, uf) = xt_one_rule_table(b"comment", 0, &[0u8; 256], v, XT_VERDICT_ACCEPT as u32);
+        validate_xt_table(false, 0x0e, &he, &uf, 3, &e).expect("validates");
+        let mut m = XtPktMeta::empty_v4();
+        assert_eq!(eval_xt_table(false, 1, 0x0e, &he, &uf, &mut e, &mut m, &NoBpfHook), XtVerdict::Drop, "verdict {v:#x}");
+    }
+}
+
+/// Matches whose criteria the evaluator cannot honour are refused when the
+/// table is loaded instead of matching on constants or ignoring criteria.
+#[test]
+fn a62_xtables_refuses_partly_implemented_matches() {
+    use crate::xtables::*;
+    let eopnotsupp = vfs::errno::EOPNOTSUPP;
+    // conntrack --ctorigsrc (XT_CONNTRACK_ORIGSRC = 0x4)
+    let mut ct = [0u8; 160];
+    ct[146..148].copy_from_slice(&(0x0001u16 | 0x0004).to_le_bytes());
+    let (e, he, uf) = xt_one_rule_table(b"conntrack", 3, &ct, XT_VERDICT_ACCEPT as u32, XT_VERDICT_DROP as u32);
+    assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(eopnotsupp));
+    // conntrack --ctstate only is fine
+    ct[146..148].copy_from_slice(&0x0001u16.to_le_bytes());
+    let (e, he, uf) = xt_one_rule_table(b"conntrack", 3, &ct, XT_VERDICT_ACCEPT as u32, XT_VERDICT_DROP as u32);
+    assert!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e).is_ok());
+    let (e, he, uf) = xt_one_rule_table(b"rpfilter", 0, &[0u8; 312], XT_VERDICT_DROP as u32, XT_VERDICT_ACCEPT as u32);
+    assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(eopnotsupp), "rpfilter");
+    // `policy` is evaluated (a7_xtables_policy_match_sec_path_and_bundle);
+    // only the forms needing per-state data are refused there.
+    assert!(!xt_match_supported_rev(false, "owner", 0));
+    assert!(xt_match_supported_rev(false, "owner", 1));
+    assert!(!xt_match_supported_rev(false, "multiport", 0));
+}
+
+/// One rule `-m policy <data> -j DROP` entered only from `hook`, then the
+/// ACCEPT policies and the ERROR entry (Linux rejects `--dir in` reachable
+/// from OUTPUT/POSTROUTING and `--dir out` from PREROUTING/INPUT).
+fn xt_policy_table(hook: usize, flags: u16, plen: u16, elem0_match: u8) -> (Vec<u8>, [u32; 5], [u32; 5]) {
+    use crate::xtables::*;
+    let msz = 344usize; // 32-byte header + 308-byte xt_policy_info, 8-aligned
+    let e0 = 112 + msz + 40;
+    let mut entries = vec![0u8; e0 + 152 + 176];
+    entries[88..90].copy_from_slice(&((112 + msz) as u16).to_le_bytes());
+    entries[90..92].copy_from_slice(&(e0 as u16).to_le_bytes());
+    entries[112..114].copy_from_slice(&(msz as u16).to_le_bytes());
+    entries[114..120].copy_from_slice(b"policy");
+    let d = 112 + 32;
+    entries[d + 74] = elem0_match;
+    entries[d + 304..d + 306].copy_from_slice(&flags.to_le_bytes());
+    entries[d + 306..d + 308].copy_from_slice(&plen.to_le_bytes());
+    let tp = 112 + msz;
+    entries[tp..tp + 2].copy_from_slice(&(XT_STD_TARGET_LEN as u16).to_le_bytes());
+    entries[tp + 32..tp + 36].copy_from_slice(&(XT_VERDICT_DROP as u32).to_le_bytes());
+    entries[e0 + 88..e0 + 90].copy_from_slice(&112u16.to_le_bytes());
+    entries[e0 + 90..e0 + 92].copy_from_slice(&152u16.to_le_bytes());
+    entries[e0 + 112..e0 + 114].copy_from_slice(&(XT_STD_TARGET_LEN as u16).to_le_bytes());
+    entries[e0 + 112 + 32..e0 + 112 + 36].copy_from_slice(&(XT_VERDICT_ACCEPT as u32).to_le_bytes());
+    let er = e0 + 152;
+    entries[er + 88..er + 90].copy_from_slice(&112u16.to_le_bytes());
+    entries[er + 90..er + 92].copy_from_slice(&176u16.to_le_bytes());
+    entries[er + 112..er + 114].copy_from_slice(&(XT_ERR_TARGET_LEN as u16).to_le_bytes());
+    entries[er + 112 + 2..er + 112 + 7].copy_from_slice(b"ERROR");
+    let e0 = e0 as u32;
+    let mut he = [e0; 5];
+    he[hook] = 0;
+    (entries, he, [e0; 5])
+}
+
+#[test]
+fn a7_xtables_policy_match_sec_path_and_bundle() {
+    use crate::xtables::*;
+    let verdict = |flags: u16, hook: usize, sec_path: bool, bundle: bool| {
+        let (mut entries, he, uf) = xt_policy_table(hook, flags, if (flags & XT_POLICY_MATCH_NONE) != 0 { 0 } else { 1 }, 0);
+        assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &entries), Ok(true), "flags {flags:#x} loads");
+        let mut m = XtPktMeta::empty_v4();
+        m.proto = 17;
+        m.xfrm_sec_path = sec_path;
+        m.xfrm_bundle = bundle;
+        eval_xt_table(false, hook, 0x0e, &he, &uf, &mut entries, &mut m, &NoBpfHook)
+    };
+    // --pol ipsec --dir in: only a decapsulated packet (sec path) matches.
+    assert_eq!(verdict(XT_POLICY_MATCH_IN, 1, false, false), XtVerdict::Accept);
+    assert_eq!(verdict(XT_POLICY_MATCH_IN, 1, true, false), XtVerdict::Drop);
+    assert_eq!(verdict(XT_POLICY_MATCH_IN, 1, false, true), XtVerdict::Accept);
+    // --pol ipsec --dir out: only a packet an xfrm bundle will transform.
+    assert_eq!(verdict(XT_POLICY_MATCH_OUT, 3, false, false), XtVerdict::Accept);
+    assert_eq!(verdict(XT_POLICY_MATCH_OUT, 3, false, true), XtVerdict::Drop);
+    assert_eq!(verdict(XT_POLICY_MATCH_OUT, 3, true, false), XtVerdict::Accept);
+    // --pol none inverts.
+    assert_eq!(verdict(XT_POLICY_MATCH_IN | XT_POLICY_MATCH_NONE, 1, false, false), XtVerdict::Drop);
+    assert_eq!(verdict(XT_POLICY_MATCH_IN | XT_POLICY_MATCH_NONE, 1, true, false), XtVerdict::Accept);
+    assert_eq!(verdict(XT_POLICY_MATCH_OUT | XT_POLICY_MATCH_NONE, 3, false, true), XtVerdict::Accept);
+
+    // Linux policy_mt_check: a direction is required, at most 4 elements.
+    let (e, he, uf) = xt_policy_table(1, 0, 1, 0);
+    assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(vfs::errno::EINVAL));
+    let (e, he, uf) = xt_policy_table(1, XT_POLICY_MATCH_IN, 5, 0);
+    assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(vfs::errno::EINVAL));
+    // Per-state criteria and --strict need the states themselves: refused.
+    let (e, he, uf) = xt_policy_table(1, XT_POLICY_MATCH_IN, 1, 0x04 /* proto */);
+    assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(vfs::errno::EOPNOTSUPP));
+    let (e, he, uf) = xt_policy_table(1, XT_POLICY_MATCH_IN | XT_POLICY_MATCH_STRICT, 1, 0);
+    assert_eq!(validate_xt_table(false, 0x0e, &he, &uf, 3, &e), Err(vfs::errno::EOPNOTSUPP));
+    // rpfilter has no reverse-route lookup behind it: still refused.
+    assert_eq!(xt_match_data_supported("rpfilter", 0, &[0u8; 8]), Err(vfs::errno::EOPNOTSUPP));
+}
+
+#[test]
+fn unix_can_enqueue_holds_non_peers_to_max_dgram_qlen() {
+    // unix_recvq_full(): with max_dgram_qlen 10 a non-peer sender may queue
+    // an 11th message and no more; a peer (cap usize::MAX) only by bytes.
+    let cost = unix::unix_msg_cost(1).unwrap();
+    assert!(unix::unix_can_enqueue(cost * 10, cost, 212992, 10, 10, false, false));
+    assert!(!unix::unix_can_enqueue(cost * 11, cost, 212992, 11, 10, false, false));
+    assert!(unix::unix_can_enqueue(cost * 600, cost, 212992, 600, usize::MAX, false, false));
+    assert!(!unix::unix_can_enqueue(212992, cost, 212992, 1, usize::MAX, false, false));
+    assert!(unix::unix_can_enqueue(212992, cost, 212992, 100000, 10, false, true));
+    assert_eq!(unix::UNIX_DEFAULT_MAX_DGRAM_QLEN, 10);
+}
+
+/// A connection with `len` bytes sent and none acknowledged, the peer's
+/// window `wnd` and SACK on. Returns it and its segment size.
+fn tcp_with_unacked(len: usize, wnd: u32, sack: bool) -> (tcp::TcpCore, usize) {
+    let mut core = tcp::TcpCore::new(inet::any_for(sock::AF_INET), tcp::CongAlgo::Cubic);
+    let now = 20_000_000_000u64;
+    core.on_connect(inet::v4(0x0a00_0002), 51000, inet::v4(0x0a00_0001), 443, 1, 5000, 1460, 1500, false, sack, false, 777);
+    core.on_syn_sent_step(
+        8000, 5001, tcp::SYN | tcp::ACK, wnd, 1460, 1500, now, now,
+        tcp::TcpPeerOpts { wscale: None, sackok: sack, ts: None, allow_ws: false, allow_sack: true, allow_ts: false },
+    );
+    let m = core.eff_mss();
+    core.cong.cwnd = 1 << 20;
+    assert_eq!(core.push_send_data(&vec![0x42u8; len], 1 << 20, false), len);
+    while let Some((n, seq, _)) = core.next_output_chunk(false, false) {
+        core.record_output_sent(seq, n, now);
+    }
+    assert_eq!(core.sent(), len);
+    (core, m)
+}
+
+fn rexmits(core: &mut tcp::TcpCore) -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    while let Some(x) = core.next_loss_rexmit() {
+        v.push(x);
+        assert!(v.len() < 1000, "endless retransmission: {:?}", &v[..4]);
+    }
+    v
+}
+
+#[test]
+fn test_fast_recovery_resends_only_the_holes_once() {
+    // One byte short of the peer's window: the kernel used to fill that byte
+    // with one-byte retransmissions of everything outstanding, until the list
+    // of segments was too large to allocate.
+    let now = 21_000_000_000u64;
+    let (mut core, m) = tcp_with_unacked(65534, 65535, true);
+    let una = 5001u32;
+    let at = |k: usize| una + (k * m) as u32;
+    // segments 0 and 5 are missing; 1-4 and 6-7 arrived
+    let blk = |s, e| tcp::SackBlk { start: s, end: e };
+    let none = blk(0, 0);
+    core.set_peer_sacks([blk(at(6), at(8)), blk(at(1), at(5)), none, none], 2);
+    assert_eq!(core.on_dup_ack(m, now), tcp::DupAckAction::None);
+    assert_eq!(core.on_dup_ack(m, now), tcp::DupAckAction::None);
+    assert_eq!(core.on_dup_ack(m, now), tcp::DupAckAction::FastRetrans(0, m));
+    let mut got = rexmits(&mut core);
+    for _ in 0..60 {
+        assert_eq!(core.on_dup_ack(m, now), tcp::DupAckAction::None);
+        got.extend(rexmits(&mut core));
+    }
+    assert_eq!(got, vec![(5 * m, m)]);
+}
+
+#[test]
+fn test_fast_recovery_without_sack_waits_for_partial_acks() {
+    let now = 21_000_000_000u64;
+    let (mut core, m) = tcp_with_unacked(65534, 65535, false);
+    for _ in 0..2 { core.on_dup_ack(m, now); }
+    assert_eq!(core.on_dup_ack(m, now), tcp::DupAckAction::FastRetrans(0, m));
+    for _ in 0..40 {
+        core.on_dup_ack(m, now);
+        assert_eq!(rexmits(&mut core), vec![]);
+    }
+    let nxt = core.snd_nxt();
+    let r = core.on_ack_accepted(5001 + 3 * m as u32, nxt, m, now + 1000, now + 1000, None, -1, 60);
+    assert_eq!(r, Some((false, false, Some((0, m)))));
+}
+
+#[test]
+fn test_timeout_resends_whole_segments() {
+    let (mut core, m) = tcp_with_unacked(10 * 1460 + 7, 65535, true);
+    assert_eq!(core.on_data_timeout(), tcp::DataTimeout::RetransData(m));
+    core.cong.cwnd = (3 * m + 10) as u64;
+    // room for two more whole segments, and ten bytes that stay unused
+    assert_eq!(rexmits(&mut core), vec![(m, m), (2 * m, m)]);
+    core.cong.cwnd = 1 << 20;
+    let rest = rexmits(&mut core);
+    assert_eq!(rest.len(), 8);
+    assert_eq!(rest[7], (10 * m, 7));
+}

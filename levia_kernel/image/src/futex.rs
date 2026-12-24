@@ -206,6 +206,34 @@ exec static BUCKETS: [FutexBucket; FUTEX_HASH_BUCKETS] = [
 ];
 exec static TRANSIT: SpinLock<Vec<Waiter>> = SpinLock::new(&FUTEX_TRANSIT_CLASS, Vec::new());
 
+/// Second part of the key of a mapping made of pages: no inode has this number.
+const PAGE_KEY_TAG: u64 = u64::MAX;
+
+/// The key of a shared (not `FUTEX_PRIVATE_FLAG`) futex at `uaddr` in `v`: `(file,
+/// offset)` in a shared file mapping, `(page, offset in it)` in a shared
+/// mapping made of pages (ashmem, dma-buf), and `(address space, address)` in
+/// a private one. Processes that map the memory at different places meet on
+/// it. Pages used to get the address-space key, so no wake crossed processes
+/// on ashmem: Android's message queues hung and audio never played.
+fn shared_vma_key(mm_id: usize, v: &crate::usermm::Vma, uaddr: u64) -> (k: (usize, u64, u64))
+    ensures
+        !v.shared ==> k == (mm_id, 0u64, uaddr),
+        (v.file is None && v.special is None) ==> k == (mm_id, 0u64, uaddr),
+{
+    if v.shared {
+        if let Some((f, off)) = &v.file {
+            return (f.fs.sb_id(), f.ino, off.saturating_add(uaddr.saturating_sub(v.start)));
+        }
+        if let Some((_, pages, pgoff)) = &v.special {
+            let idx = pgoff.saturating_add((uaddr.saturating_sub(v.start) / 4096) as usize);
+            if idx < pages.len() {
+                return (Shared::id(&pages[idx]) as usize, PAGE_KEY_TAG, uaddr & 4095);
+            }
+        }
+    }
+    (mm_id, 0, uaddr)
+}
+
 /// `get_futex_key()`: a private futex is `(address space, address)`; a shared
 /// one in a shared file mapping is `(file, offset)`, so processes that map it
 /// at different places -- or the same place -- meet on it.
@@ -222,11 +250,7 @@ fn key(uaddr: u64, private: bool) -> (usize, u64, u64) {
     if !private {
         let g = mm.lock();
         if let Some(v) = g.find(uaddr) {
-            if v.shared {
-                if let Some((f, off)) = &v.file {
-                    return (f.fs.sb_id(), f.ino, off.saturating_add(uaddr.saturating_sub(v.start)));
-                }
-            }
+            return shared_vma_key(Shared::id(&mm) as usize, v, uaddr);
         }
     }
     (Shared::id(&mm) as usize, 0, uaddr)
@@ -260,14 +284,7 @@ fn check_and_key(uaddr: u64, private: bool) -> Result<(usize, u64, u64), i32> {
                     Some((f, off)) => Some((f.clone(), off.saturating_add(uaddr.saturating_sub(v.start)))),
                     None => None,
                 };
-                let fk = if v.shared {
-                    match &v.file {
-                        Some((f, off)) => (f.fs.sb_id(), f.ino, off.saturating_add(uaddr.saturating_sub(v.start))),
-                        None => (Shared::id(&mm) as usize, 0, uaddr),
-                    }
-                } else {
-                    (Shared::id(&mm) as usize, 0, uaddr)
-                };
+                let fk = shared_vma_key(Shared::id(&mm) as usize, v, uaddr);
                 (fk, fchk)
             }
             None => return Err(EFAULT),

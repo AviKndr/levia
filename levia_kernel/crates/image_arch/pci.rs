@@ -119,6 +119,16 @@ pub struct BarLayout {
     pub align: u64,
 }
 
+/// True when the byte range [off, off + len) lies inside a BAR of `bar_size`
+/// bytes. Device-supplied offsets (MSI-X table, virtio capabilities) must pass
+/// this before the kernel writes through the BAR mapping.
+pub fn bar_range_ok(bar_size: u64, off: u64, len: u64) -> (ok: bool)
+    ensures
+        ok == (off as int + len as int <= bar_size as int),
+{
+    off <= bar_size && len <= bar_size - off
+}
+
 pub fn decode_bar_size(lo_raw: u32, hi_raw: Option<u32>) -> (res: Option<BarLayout>)
     ensures
         res.is_some() ==> ({
@@ -724,6 +734,9 @@ pub fn enable_msix(d: &Dev, num_vectors: usize) -> Option<Vec<u32>> {
     if bar_va == 0 {
         return None;
     }
+    if !bar_range_ok(d.bar_sizes[bir], off, (table_size as u64) * 16u64) {
+        return None;
+    }
     let n = if num_vectors < table_size { num_vectors } else { table_size };
     write16(d, cap + 2, ctrl | 0x8000 | 0x4000);
     let mut irqs = Vec::with_capacity(n);
@@ -867,11 +880,22 @@ pub fn pci_dev_ctl(d: &Dev, op: u32, vec_idx: usize, is_msix: bool, irqs: &[u32]
         let mask_on = op == 2;
         if is_msix {
             if let Some(p) = find_cap(d, 0x11) {
+                let ctrl = read16(d, p + 2);
+                let raw_sz = (ctrl as u32) & 0x7ffu32;
+                proof {
+                    assert(raw_sz <= 0x7ffu32) by (bit_vector)
+                        requires raw_sz == ((ctrl as u32) & 0x7ffu32);
+                }
+                let tsz = (raw_sz as u64) + 1u64;
+                if (vec_idx as u64) >= tsz {
+                    return false;
+                }
                 let tbl_reg = read32(d, p + 4);
                 let bir = (tbl_reg & 7) as usize;
                 let off = (tbl_reg & !7) as u64;
                 let bar_va = if bir < 6 { d.bar_vas[bir] } else { 0 };
-                if bar_va != 0 {
+                let bar_sz = if bir < 6 { d.bar_sizes[bir] } else { 0 };
+                if bar_va != 0 && bar_range_ok(bar_sz, off, tsz * 16u64) {
                     let vctrl = bar_va
                         .wrapping_add(off)
                         .wrapping_add((vec_idx as u64).wrapping_mul(16))

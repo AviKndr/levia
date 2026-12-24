@@ -168,8 +168,8 @@ pub fn dispatch_netlink_crypto(msg: &[u8]) -> Option<Result<Vec<u8>, i32>> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ArchExecOp {
+#[derive(Clone, Copy)]
+pub(crate) enum ArchExecOp<'a> {
     KunitFaultProbeAddrs,
     KunitFaultProbe,
     KunitCallStubAdd,
@@ -181,7 +181,8 @@ pub(crate) enum ArchExecOp {
     BpfSlicePtr,
     BpfMemReadBytes,
     BpfMemWriteBytes,
-    BpfMemWriteVal,
+    BpfMemCas,
+    BpfCellAddr(&'a sync::hooks::AtomicU64Cell),
     KexecTrampolineCopy,
 }
 
@@ -286,18 +287,17 @@ pub(crate) fn arch_exec_op(
                 }
                 (0, 0)
             }
-            ArchExecOp::BpfMemWriteVal => {
-                if a == 0 {
-                    return (1, 0);
+            ArchExecOp::BpfCellAddr(cell) => (cell as *const _ as usize as u64, 0),
+            // b: old value; c: new value; rw.len(): the width
+            ArchExecOp::BpfMemCas => {
+                use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire}};
+                if rw.len() == 4 {
+                    let r = (*(a as *const AtomicU32)).compare_exchange(b as u32, c as u32, AcqRel, Acquire);
+                    (match r { Ok(v) | Err(v) => v as u64 }, 0)
+                } else {
+                    let r = (*(a as *const AtomicU64)).compare_exchange(b, c, AcqRel, Acquire);
+                    (match r { Ok(v) | Err(v) => v }, 0)
                 }
-                match c {
-                    1 => core::ptr::write_unaligned(a as *mut u8, b as u8),
-                    2 => core::ptr::write_unaligned(a as *mut u16, b as u16),
-                    4 => core::ptr::write_unaligned(a as *mut u32, b as u32),
-                    8 => core::ptr::write_unaligned(a as *mut u64, b),
-                    _ => return (1, 0),
-                }
-                (0, 0)
             }
             ArchExecOp::KexecTrampolineCopy => {
                 extern "C" {

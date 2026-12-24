@@ -1101,9 +1101,8 @@ if [ "$rc" -ne 0 ]; then
   tail -n 50 "$LOGF" >&2
   exit 1
 fi
-if grep -a -qE "avos-rust: PANIC|Kernel panic|Oops:|Internal error:|Unable to handle kernel|WARNING:|lockdep:" "$LOGF"; then
-  echo "FAIL - panic/oops/warning during m12a-smoke" >&2
-  grep -a -n -E "avos-rust: PANIC|Kernel panic|Oops:|Internal error:|Unable to handle kernel|WARNING:|lockdep:" "$LOGF" >&2
+if ! python3 "$(cd "$(dirname "$0")" && pwd)/console_health.py" "$LOGF"; then
+  echo "FAIL - console health check failed during m12a-smoke" >&2
   exit 1
 fi
 for tag in \
