@@ -820,7 +820,7 @@ impl Frame {
                         && crate::time::now_ns() >= RECLAIM_BACKOFF_UNTIL_NS.load_relaxed()
                     {
                         let need0 = high_wmark.saturating_sub(cur_free);
-                        let need = if need0 < 1024 { 1024 } else if need0 > 8192 { 8192 } else { need0 };
+                        let need = if need0 < 1024 { 1024 } else if need0 > RECLAIM_ALLOC_MAX { RECLAIM_ALLOC_MAX } else { need0 };
                         let _ = crate::memory::invoke_reclaim_hook(need);
                     }
                 } else {
@@ -846,9 +846,7 @@ impl Frame {
                             continue;
                         }
                         reclaim_tries += 1;
-                        let cf = crate::memory::ZONE_FREE_PAGES.load_relaxed();
-                        let need_r = high_wmark.saturating_sub(cf);
-                        let req = if need_r < 2048 { 2048 } else if need_r > 8192 { 8192 } else { need_r };
+                        let req = RECLAIM_ALLOC_MAX;
                         let got = crate::memory::invoke_reclaim_hook(req);
                         if crate::memory::ZONE_FREE_PAGES.load_relaxed() > min_rsv {
                             break;
@@ -4537,6 +4535,10 @@ enum ReclaimAct {
 /// page each. Memory is short here, so they must not grow.
 const RECLAIM_BATCH: usize = 128;
 const RECLAIM_EVICT_MAX: usize = 160;
+/// Progress enough to end a reclaim that would have to take pages in use.
+const RECLAIM_ENOUGH: usize = 256;
+/// Most pages an allocation asks for: its thread waits for them (8 MB).
+const RECLAIM_ALLOC_MAX: usize = 2048;
 
 pub fn page_cache_reclaim(target: usize) -> (reclaimed: usize)
     ensures
@@ -4774,7 +4776,8 @@ fn page_cache_reclaim_batch(target: usize) -> (r: (usize, usize))
         };
         if let Some(mut pc) = pc_guard3 {
             let max_m = pc.mapped_lru.len();
-            let max_scan3 = if max_m < 16384 { max_m } else { 16384 };
+            // the list goes round, so the next batch goes on from here
+            let max_scan3 = if max_m < 4096 { max_m } else { 4096 };
             let mut li3: usize = 0;
             while li3 < max_scan3 && reclaimed < target && evicted_keys.len() < RECLAIM_EVICT_MAX
                 invariant
@@ -5081,10 +5084,50 @@ fn page_cache_evict_keys(keys: &Vec<(usize, Ino, u64)>, target: usize) -> usize 
     reclaimed
 }
 
+/// `ptep_test_and_clear_young()`: was the page at `va` used since the last look?
+/// If so, the entry now there. The caller holds the mm lock, and flushes the
+/// TLB when it is done.
+fn leaf_clear_young(pt: &PageTables, va: u64) -> (r: Option<u64>)
+    ensures
+        r matches Some(d) ==> !mm::pgtable::spec_desc_af(d),
+{
+    let (zb, znp, zva) = crate::memory::zone_geom();
+    if let Some(l3) = pt.find_l3_table_geom(zb, znp, zva, va) {
+        if let Some(d) = mm::pgtable::desc_make_old(pt.read_l3_entry_geom(zb, znp, zva, l3, va)) {
+            pt.write_l3_entry_geom(zb, znp, zva, l3, va, d);
+            return Some(d);
+        }
+    }
+    None
+}
+
+/// An access flag fault: marks the page at `va` used, and returns the entry
+/// now there. None if the fault was not one.
+fn leaf_set_young(pt: &PageTables, va: u64) -> (r: Option<u64>)
+    ensures
+        r matches Some(d) ==> mm::pgtable::spec_desc_af(d),
+{
+    let (zb, znp, zva) = crate::memory::zone_geom();
+    if let Some(l3) = pt.find_l3_table_geom(zb, znp, zva, va) {
+        if let Some(d) = mm::pgtable::desc_make_young(pt.read_l3_entry_geom(zb, znp, zva, l3, va)) {
+            pt.write_l3_entry_geom(zb, znp, zva, l3, va, d);
+            crate::sysreg::barrier_dsb_ishst_isb();
+            return Some(d);
+        }
+    }
+    None
+}
+
+/// Pages found in use that one pass over a process passes by before it stops.
+const RECLAIM_YOUNG_MAX: usize = 4096;
+
+/// Unmaps clean file pages. With `second_chance`, one that was used since the
+/// last look stays, and is only marked: a page in constant use is never taken.
 fn reclaim_mm_clean_file_pass(
     g: &mut Mm,
     max_unmap: usize,
     only_single: bool,
+    second_chance: bool,
     evict_keys: &mut Vec<(usize, Ino, u64)>,
 ) -> usize {
     if g.mlockall_flags != 0 || g.file_mapped_pages == 0 || max_unmap == 0 {
@@ -5105,8 +5148,9 @@ fn reclaim_mm_clean_file_pass(
     let mut batch_po = [0u64; 64];
     let mut dropped_frames: Vec<Shared<Frame>> = Vec::new();
     let mut cg_uncharge_total: u64 = 0;
+    let mut young: usize = 0;
     let mut step: usize = 0;
-    while step < 4096 && unmapped < max_unmap
+    while step < 4096 && unmapped < max_unmap && young < RECLAIM_YOUNG_MAX
         invariant
             0 <= step <= 4096,
             batch_va@.len() == 64,
@@ -5189,7 +5233,9 @@ fn reclaim_mm_clean_file_pass(
                 None => None,
             };
             if let Some((fp, ino, po)) = cand_info {
-                if bn < 64 {
+                if second_chance && leaf_clear_young(&g.pt, va).is_some() {
+                    young = young.saturating_add(1);
+                } else if bn < 64 {
                     batch_va[bn] = va;
                     batch_fp[bn] = fp;
                     batch_ino[bn] = ino;
@@ -5268,7 +5314,11 @@ fn reclaim_mm_clean_file_pass(
         cursor = next_c;
     }
     g.reclaim_cursor = cursor;
-    if unmapped > 0 {
+    if young > 0 {
+        g.aged = true;
+    }
+    // Also after clearing flags alone: a page the TLB still knows gets none.
+    if unmapped > 0 || young > 0 {
         tlb_flush_asid(g.pt.root_pa());
     }
     vfs::vops::drop_val(dropped_frames);
@@ -5333,12 +5383,18 @@ fn reclaim_clean_mapped_file_pages(target: usize) -> usize {
     let mut reclaimed: usize = 0;
     let mut evict_keys: Vec<(usize, Ino, u64)> = Vec::new();
     let mut pass: usize = 0;
-    while pass < 4 && reclaimed < target
+    // Three rounds of four passes: two take what was not used since the last
+    // look, and only if they found next to nothing, the third takes any page.
+    while pass < 12 && reclaimed < target
         invariant
-            0 <= pass <= 4,
-        decreases 4usize - pass,
+            0 <= pass <= 12,
+        decreases 12usize - pass,
     {
-        let only_single = pass < 2;
+        if pass >= 4 && pass % 4 == 0 && reclaimed >= RECLAIM_ENOUGH {
+            break;
+        }
+        let second_chance = pass < 8;
+        let only_single = pass % 4 < 2;
         let use_bg = (pass % 2) == 0;
         let list = if use_bg { &bg_mms } else { &other_mms };
         let per_pass_budget = if only_single {
@@ -5360,7 +5416,7 @@ fn reclaim_clean_mapped_file_pages(target: usize) -> usize {
             if let Some(mut g) = m.try_lock() {
                 let rem = per_pass_budget - unmapped_this;
                 let cap_mm = if only_single { rem } else if rem > 2048 { 2048 } else { rem };
-                let u = reclaim_mm_clean_file_pass(&mut g, cap_mm, only_single, &mut evict_keys);
+                let u = reclaim_mm_clean_file_pass(&mut g, cap_mm, only_single, second_chance, &mut evict_keys);
                 unmapped_this = unmapped_this.saturating_add(u);
                 let _ = VM_EVENTS.pgscan.fetch_add(u as u64);
             }
@@ -5422,7 +5478,9 @@ fn reclaim_pages_inner(target: usize) -> usize {
             reclaimed = reclaimed.saturating_add(gained);
         }
     }
-    if reclaimed >= target {
+    // Pages nobody maps go first. While there are any, those that programs
+    // run from stay: taking them too made every app wait for the disk.
+    if reclaimed >= target || reclaimed >= RECLAIM_ENOUGH {
         return reclaimed;
     }
     reclaimed = reclaimed.saturating_add(reclaim_clean_mapped_file_pages(target.saturating_sub(reclaimed)));
@@ -6542,6 +6600,22 @@ pub fn compact_zone() -> usize {
     moved
 }
 
+/// `si_mem_available()`: what programs can still get. The reserve reclaim keeps
+/// free is not for them, and part of the caches is in use. (Without that Levia
+/// promised some 200 MB that it then had to take from running programs.)
+fn mem_available_kb(total: u64, free: u64, cache: u64, reclaimable: u64, low: u64, high: u64) -> (r: u64)
+    ensures
+        r <= total,
+        r <= free + cache + reclaimable,
+        free + cache + reclaimable <= high ==> r == 0,
+        high <= free && free + cache + reclaimable <= u64::MAX ==> r <= free - high + cache + reclaimable,
+{
+    let c = cache - if cache / 2 < low { cache / 2 } else { low };
+    let k = reclaimable - if reclaimable / 2 < low { reclaimable / 2 } else { low };
+    let sum = free.saturating_add(c).saturating_add(k).saturating_sub(high);
+    if sum > total { total } else { sum }
+}
+
 pub fn meminfo_stats() -> MeminfoStats {
     let mut s = MeminfoStats::zeroed();
     let total_kb = crate::memory::total_kb() as u64;
@@ -6589,11 +6663,10 @@ pub fn meminfo_stats() -> MeminfoStats {
     s.active_file_kb = active_p.saturating_mul(4);
     s.inactive_file_kb = cached_p.saturating_sub(active_p).saturating_mul(4);
     s.dirty_kb = dirty_p.saturating_mul(4);
-    let avail_raw = (free_kb as u64)
-        .saturating_add(cached_p.saturating_sub(dirty_p).saturating_mul(4))
-        .saturating_add(buffers_kb as u64)
-        .saturating_add((slab_kb as u64) / 2);
-    s.available_kb = if avail_raw > total_kb { total_kb } else { avail_raw };
+    let (_, low_wmark, high_wmark) = zone_watermarks();
+    s.available_kb = mem_available_kb(total_kb, free_kb as u64, cached_p.saturating_mul(4),
+        (buffers_kb as u64).saturating_add((slab_kb as u64) / 2),
+        (low_wmark as u64).saturating_mul(4), (high_wmark as u64).saturating_mul(4));
     s.anon_pages_kb = anon_p.saturating_add(thp_p).saturating_mul(4);
     s.mapped_kb = mapped_p.saturating_mul(4);
     s.slab_kb = slab_kb as u64;
@@ -8138,6 +8211,8 @@ pub struct Mm {
     pub(crate) file_mapped_pages: usize,
     /// Where the next search for clean file pages to unmap begins.
     pub(crate) reclaim_cursor: u64,
+    /// Reclaim has cleared access flags here: a fault may be for one of them.
+    pub(crate) aged: bool,
     pub(crate) has_sealed: bool,
     pub(crate) vma_table_dirty: bool,
     pub(crate) ro_runs: Vec<RoRun>,
@@ -8907,7 +8982,7 @@ impl Mm {
             uffd_wp_pages: BTreeSet::new(), uffd_wp_map: BTreeMap::new(),
             uffd_rwp_pages: BTreeSet::new(), uffd_rwp_map: BTreeMap::new(),
             hugetlb_priv_resv: BTreeSet::new(),
-            hugetlb_priv_alloc: BTreeSet::new(), membarrier_state: 0, maxrss_pages: 0, file_mapped_pages: 0, reclaim_cursor: 0, has_sealed: false,
+            hugetlb_priv_alloc: BTreeSet::new(), membarrier_state: 0, maxrss_pages: 0, file_mapped_pages: 0, reclaim_cursor: 0, aged: false, has_sealed: false,
             vma_table_dirty: false,
             ro_runs: Vec::new(),
             ro_run_pages: 0,
@@ -12342,6 +12417,10 @@ impl Mm {
             crate::numa_mm::memory_failure_record(page / PAGE, false, false);
             return Err(crate::signal::SIGBUS);
         }
+        // A write to such a page is a copy-on-write fault, which maps it anew.
+        if self.aged && !write && leaf_set_young(&self.pt, page).is_some() {
+            return Ok(());
+        }
         // Unified fast path for private COW and fresh anonymous write faults
         // (avoids `v.clone_meta()`, `current_process()`, parent Frame `Shared` clone/drop, and redundant PT walks).
         if write && !exec
@@ -14744,7 +14823,7 @@ impl Mm {
             uffd_rwp_pages: BTreeSet::new(), uffd_rwp_map: BTreeMap::new(),
             hugetlb_priv_resv: BTreeSet::new(),
             hugetlb_priv_alloc: BTreeSet::new(), membarrier_state: self.membarrier_state,
-            maxrss_pages: 0, file_mapped_pages: 0, reclaim_cursor: 0, has_sealed: self.has_sealed,
+            maxrss_pages: 0, file_mapped_pages: 0, reclaim_cursor: 0, aged: self.aged, has_sealed: self.has_sealed,
             vma_table_dirty: true,
             ro_runs: Vec::new(),
             ro_run_pages: 0,

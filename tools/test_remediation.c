@@ -6695,6 +6695,103 @@ static void case_oom_reclaimable(void) {
     report_case("oom_reclaimable", st == 0, det);
 }
 
+/* mem_available: MemAvailable leaves out the reserve that reclaim keeps free.
+ * (Linux counts Buffers in the file lists too; Levia counts them apart.) */
+static void case_mem_available(void) {
+    char det[200];
+    long zf = 0, high = 0;
+    crf_zoneinfo(&zf, &high);
+    long av = mbc_field("\nMemAvailable:"), fr = mbc_field("\nMemFree:");
+    long most = fr - high * 4 + mbc_field("\nActive(file):") + mbc_field("\nInactive(file):") + mbc_field("\nSReclaimable:") + mbc_field("\nBuffers:") + 1024;
+    snprintf(det, sizeof det, "MemAvailable %ld kB, at most %ld (free %ld, reserve %ld)", av, most, fr, high * 4);
+    report_case("mem_available", high > 0 && av > 0 && av <= most, det);
+}
+
+/* reclaim_keeps_hot: with memory short, pages in constant use stay. Levia took
+ * mapped file pages in address order and never looked whether they were used:
+ * three processes that ran from the same 120 MB lost it again and again to one
+ * reading a file, and on Android an app launch took up to 10 s. */
+static struct { volatile int stop; volatile long n; volatile long maj; volatile double sum, max; } *rkh;
+static void case_reclaim_keeps_hot(void) {
+    enum { HOT = 120, COLD = 480, LEFT = 240, NP = 3 }; /* MB: just enough for the hot pages, the reserve and the kernel */
+    static char block[1 << 20];
+    char det[256];
+    const char *mp = "/tmp/rm_rkh";
+    mkdir("/tmp", 0777);
+    mkdir(mp, 0755);
+    int mnt = mount("/dev/vda", mp, "ext4", 0, NULL), bad = mnt != 0;
+    int h = open("/tmp/rm_rkh/h", O_CREAT | O_RDWR | O_TRUNC, 0600), c = open("/tmp/rm_rkh/c", O_CREAT | O_RDWR | O_TRUNC, 0600);
+    for (int i = 0; !bad && i < HOT + COLD; i++) {
+        memset(block, i + 1, sizeof block);
+        bad = write(i < HOT ? h : c, block, sizeof block) != sizeof block;
+    }
+    rkh = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (bad || fsync(h) || fsync(c) || rkh == MAP_FAILED) {
+        snprintf(det, sizeof det, "files on /dev/vda: errno %d", errno);
+        report_case("reclaim_keeps_hot", 0, det);
+        umount(mp);
+        return;
+    }
+    posix_fadvise(h, 0, 0, POSIX_FADV_DONTNEED);
+    posix_fadvise(c, 0, 0, POSIX_FADV_DONTNEED);
+    size_t hog = (size_t)(mbc_field("\nMemFree:") / 1024 - LEFT) << 20;
+    pid_t ps[NP + 1];
+    int st, wrong = 0;
+    for (int a = 0; a < NP; a++) {
+        if ((ps[a] = fork()) == 0) {
+            const volatile unsigned char *x = mmap(NULL, HOT << 20, PROT_READ | PROT_EXEC, MAP_PRIVATE, h, 0);
+            unsigned s = a + 1;
+            int rc = 0;
+            for (size_t o = 0; o < (size_t)HOT << 20; o += 4096) rc |= x[o] != (unsigned char)((o >> 20) + 1);
+            while (!rkh->stop) {
+                double t = cc_ts(CLOCK_MONOTONIC);
+                for (int i = 0; i < 64; i++) {
+                    size_t o = (size_t)(rand_r(&s) % (HOT * 256)) * 4096;
+                    rc |= x[o] != (unsigned char)((o >> 20) + 1);
+                }
+                t = cc_ts(CLOCK_MONOTONIC) - t;
+                if (a == 0) {
+                    struct rusage ru;
+                    getrusage(RUSAGE_SELF, &ru);
+                    rkh->maj = ru.ru_majflt;
+                    rkh->n++;
+                    rkh->sum += t;
+                    if (t > rkh->max) rkh->max = t;
+                }
+                usleep(2000);
+            }
+            _exit(rc);
+        }
+    }
+    sleep(1);
+    char *m = mmap(NULL, hog, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    for (size_t i = 0; m != MAP_FAILED && i < hog; i += 4096) m[i] = 1;
+    if ((ps[NP] = fork()) == 0) {
+        int rc = 0;
+        if (m != MAP_FAILED) munmap(m, hog);
+        for (int i = 0; !rkh->stop; i = (i + 1) % COLD)
+            rc |= pread(c, block, sizeof block, (off_t)i << 20) != sizeof block || block[4096] != (char)(HOT + i + 1);
+        _exit(rc);
+    }
+    sleep(1);
+    rkh->n = 0;
+    rkh->sum = rkh->max = 0;
+    long f0 = rkh->maj, s0 = crf_scans();
+    sleep(6);
+    long f1 = rkh->maj, s1 = crf_scans();
+    double avg = rkh->n ? rkh->sum / rkh->n * 1e3 : -1, max = rkh->max * 1e3;
+    rkh->stop = 1;
+    for (int a = 0; a <= NP; a++) { waitpid(ps[a], &st, 0); wrong |= st; }
+    if (m != MAP_FAILED) munmap(m, hog);
+    close(h);
+    close(c);
+    unlink("/tmp/rm_rkh/h");
+    unlink("/tmp/rm_rkh/c");
+    umount(mp);
+    snprintf(det, sizeof det, "hog %zu MB, major faults on hot pages +%ld, scans +%ld, 64 touches avg %.2f ms max %.0f ms, status %#x", hog >> 20, f1 - f0, s1 - s0, avg, max, wrong);
+    report_case("reclaim_keeps_hot", m != MAP_FAILED && !wrong && s1 - s0 > 20000 && f1 - f0 < 1000 && avg >= 0 && avg < 1, det);
+}
+
 /* proc_status_mem: the memory lines of /proc/<pid>/status. Android's lmkd drops
  * a process it cannot read RssAnon of, so without it nothing is ever killed. */
 static long psm_field(const char *path, const char *name, char *all, size_t cap) {
@@ -7443,6 +7540,8 @@ int main(int argc, char **argv) {
     if (!only || strstr(only, "futex_shared_mappings")) run_case("futex_shared_mappings", case_futex_shared_mappings);
     if (!only || strstr(only, "binder_fd_array")) run_case("binder_fd_array", case_binder_fd_array);
     if (!only || strstr(only, "tagged_mm_calls")) run_case("tagged_mm_calls", case_tagged_mm_calls);
+    if (!only || strstr(only, "reclaim_keeps_hot")) run_case("reclaim_keeps_hot", case_reclaim_keeps_hot);
+    if (!only || strstr(only, "mem_available")) run_case("mem_available", case_mem_available);
     if (!only || strstr(only, "coarse")) run_case("coarse_clock_fresh", case_coarse_clock_fresh);
     if (!only || strstr(only, "keyring")) {
         run_case("keyring_session_inherited_at_fork", case_keyring_session_inherited_at_fork);
