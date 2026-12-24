@@ -8,9 +8,7 @@ use image_sec::bpf::{BPF_ATOMIC_CMPXCHG, BPF_ATOMIC_XCHG};
 use sync::hooks::AtomicU64Cell;
 use vfs::errno::{EFAULT, EINVAL};
 use vfs::vops::vec_zeroed;
-use super::verus;
-#[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use crate::bpf::prelude::*;
 
 verus! {
 

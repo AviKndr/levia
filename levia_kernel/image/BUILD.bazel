@@ -33,7 +33,6 @@ rust_static_library(
         "src/blk.rs",
         "src/boot.rs",
         "src/bpf.rs",
-        "src/cells.rs",
         "src/cgroup.rs",
         "src/crypto.rs",
         "src/devices.rs",
@@ -164,7 +163,6 @@ rust_image(
 rust_test(
     name = "image_host_test",
     srcs = [
-        "src/cells.rs",
         "src/devmodel.rs",
         "src/gem.rs",
         "src/net/xfrm.rs",
@@ -179,7 +177,6 @@ rust_test(
         "//levia_kernel/crates/dt:dt_host",
         "//levia_kernel/crates/image_io:image_io_host",
         "//levia_kernel/crates/image_net:image_net_host",
-        "//levia_kernel/crates/image_sec:image_sec_host",
         "//levia_kernel/crates/sync:sync_host",
         "//levia_kernel/crates/vfs:vfs_host",
     ],

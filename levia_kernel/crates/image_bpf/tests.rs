@@ -1126,3 +1126,64 @@ mod batch57 {
         assert!(code.contains(&(0xdac0_0c00 | (7 << 5) | 7)), "rev x7, x7");
     }
 }
+
+#[test]
+fn map_values_shared_between_threads_keep_every_change() {
+    use crate::cells::*;
+    let v = ValBuf::new(&[0u8; 20]);
+    assert_eq!((v.len, v.cells.len()), (20, 3));
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                for _ in 0..20_000 {
+                    cells_update(&v.cells, 0, 8, BPF_ADD as i32, 1, 0).unwrap();
+                    cells_update(&v.cells, 8, 4, BPF_ADD as i32, 1, 0).unwrap();
+                    cells_update(&v.cells, 12, 4, BPF_ADD as i32 | BPF_ATOMIC_FETCH, 2, 0).unwrap();
+                }
+            });
+        }
+    });
+    let b = v.to_vec();
+    assert_eq!(u64::from_le_bytes(b[..8].try_into().unwrap()), 80_000);
+    assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 80_000);
+    assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()), 160_000);
+}
+
+#[test]
+fn map_value_accesses_of_every_width_and_offset() {
+    use crate::cells::*;
+    let init: Vec<u8> = (0..24).map(|i| i * 7 + 3).collect();
+    for sz in [1usize, 2, 4, 8] {
+        for off in 0..=24usize {
+            let v = ValBuf::new(&init);
+            let ok = off + sz <= 24;
+            let val = 0x8182_8384_8586_8788u64;
+            let mut want = init.clone();
+            if ok {
+                let mut w = [0u8; 8];
+                w[..sz].copy_from_slice(&init[off..off + sz]);
+                assert_eq!(cells_load(&v.cells, off, sz), Some(u64::from_le_bytes(w)));
+                want[off..off + sz].copy_from_slice(&val.to_le_bytes()[..sz]);
+            } else {
+                assert_eq!(cells_load(&v.cells, off, sz), None);
+            }
+            assert_eq!(cells_store(&v.cells, off, sz, val), ok);
+            assert_eq!(v.to_vec(), want);
+        }
+    }
+    let v = ValBuf::new(&init);
+    assert!(!cells_store(&v.cells, usize::MAX, 8, 1) && cells_load(&v.cells, usize::MAX, 8).is_none());
+    assert!(cells_update(&v.cells, 6, 4, BPF_ADD as i32, 1, 0).is_err());
+    assert!(cells_update(&v.cells, 0, 4, 0x77, 1, 0).is_err());
+}
+
+#[test]
+fn compare_and_exchange_32_ignores_the_high_half_of_r0() {
+    use crate::cells::*;
+    let v = ValBuf::new(&[5, 0, 0, 0, 9, 0, 0, 0]);
+    assert_eq!(cells_update(&v.cells, 0, 4, BPF_ATOMIC_CMPXCHG, 0x7_0000_0008, 0x1_0000_0005), Ok(5));
+    assert_eq!(v.to_vec(), [8, 0, 0, 0, 9, 0, 0, 0]);
+    assert_eq!(cells_update(&v.cells, 0, 8, BPF_ATOMIC_CMPXCHG, 1, 8), Ok(0x9_0000_0008));
+    assert_eq!(cells_update(&v.cells, 4, 4, BPF_ATOMIC_XCHG, 3, 0), Ok(9));
+    assert_eq!(v.to_vec(), [8, 0, 0, 0, 3, 0, 0, 0]);
+}

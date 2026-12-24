@@ -117,7 +117,7 @@ contract correctness image src/bpf.rs rt_entry_addr_in_bounds
 contract correctness image src/bpf.rs rt_raw_read
 contract correctness crates/image_bpf bpf.rs scalar_alu_bounds
 contract correctness crates/image_bpf bpf.rs step_alu_insn
-contract correctness image src/cells.rs atomic_next
+contract correctness crates/image_bpf cells.rs atomic_next
 
 # ---- Named Speed / Fast-Path Invariant Contracts ----
 contract speed image src/usermm.rs theorem_bloom_zero_false_negatives
