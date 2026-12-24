@@ -7,8 +7,8 @@ extern crate alloc;
 use crate::anon::{install_anon, AnonFile, AnonHandle, PollHub, POLLIN, POLLOUT};
 use crate::module::{arch_exec_op, ArchExecOp};
 #[cfg(verus_keep_ghost)]
-use image_bpf::cells::spec_width_ok;
-use image_bpf::cells::{atomic_next, cells_load, cells_read, cells_store, cells_update, cells_write, ValBuf};
+use crate::cells::spec_width_ok;
+use crate::cells::{atomic_next, cells_load, cells_read, cells_store, cells_update, cells_write, ValBuf};
 use crate::process;
 use crate::syscall::file;
 use crate::uaccess::{copy_from_user, copy_to_user, read_cstr};

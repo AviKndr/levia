@@ -3,7 +3,6 @@
 extern crate alloc;
 
 pub mod bpf;
-pub mod cells;
 
 #[cfg(test)]
 mod tests;

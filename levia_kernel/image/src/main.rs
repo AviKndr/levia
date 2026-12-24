@@ -38,6 +38,7 @@ mod binder;
 pub mod blk;
 mod boot;
 mod bpf;
+mod cells;
 mod cgroup;
 pub mod crypto;
 mod devices;
